@@ -106,6 +106,18 @@ def test_end_to_end_hand_off_plan_copied_landed_release_with_a_retry_and_a_bypas
     assert len(w.clients[0].ops("lost")) == 1
 
 
+def test_the_gen_stats_line_counts_the_cumem_calls_made_since_the_pool_started_serving(world):
+    """A generation rank maps its own machine's arena at its pool's start and nothing after: its stats line carries
+    the process's cuMem calls since start_gen_pool took the counts (arena.cumem_calls)."""
+    from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka
+
+    w = world()
+    assert w.pool.stats()["cumem_serving"] is None
+    w.pool.cumem_at_start = ka.cumem_calls()
+    ka.tally("import_handle")
+    assert w.pool.stats()["cumem_serving"]["import_handle"] == 1 and w.pool.stats()["cumem_serving"]["map"] == 0
+
+
 def test_a_request_ending_before_its_copies_landed_is_held_until_landed_then_released(world):
     w = world(pages_per_step=2, lead_s=0.0)
     req = w.request(9, blocks=8, max_new=2)  # a short decode: due at once, 4 steps of copies

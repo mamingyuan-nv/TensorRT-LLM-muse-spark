@@ -85,6 +85,7 @@ import dataclasses
 import functools
 import heapq
 import itertools
+import json
 import os
 import sys
 import threading
@@ -95,6 +96,7 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence
 
 from . import check_pool_only
 from . import settings as pool_settings
+from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
                        split_pages, unpack_u64)
@@ -1001,9 +1003,10 @@ class CtxPool:
             "reference_bad",
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
-            "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart"), 0)
+            "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable"), 0)
         self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_pull": 0.0,
                        "admission_stall_fa_full": 0.0, "save": 0.0}
+        self._unmappable_seen: Set[Tuple[str, int]] = set()  # arenas a load could never map (logged once each)
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
         self.ms = {k: Samples() for k in ("lookup", "load_copy", "load_readback", "load_verdict", "save_pass")}
         self.hook_ms = {k: Samples() for k in HOOKS}  # executor-thread time per hook call
@@ -1566,6 +1569,7 @@ class CtxPool:
         loaded: List[Tuple[int, int, BoundPage]] = []  # (group, page index, bound page)
         gen_items: List[Tuple[GenRead, int, List[Tuple[int, int]]]] = []  # (row, k, device regions)
         nbytes = 0
+        bound = None
         try:
             for group, block_hash, page_index in pages:
                 group = int(group)
@@ -1593,6 +1597,11 @@ class CtxPool:
                 loaded.append((group, int(page_index), bound))
                 nbytes += sum(n for _, n in regions)
         except Exception as exc:  # noqa: BLE001 - an arena that cannot be reached: the request restarts
+            if isinstance(exc, ArenaError) and not isinstance(exc, NotReady):
+                # an arena this process can never map (its import failed, it came after the start's imports, it was
+                # given back): a fresh lookup would bind the same rows again -- this load recomputes instead
+                self._note_unmappable(exc, bound)
+                return self._load_failed(st, f"unmappable: {exc}", reoffer=False)
             return self._load_failed(st, f"{type(exc).__name__}: {exc}", reoffer=True)
         failure = None
         copy_started = time.perf_counter()
@@ -1910,6 +1919,17 @@ class CtxPool:
                 "admission_stall_fa_full_s": r(self.wait_s["admission_stall_fa_full"]),
                 "admission_stall_fa_full_p99_s": waits.get("p99"),
                 "admission_stall_fa_full_waiting": len(self._stalled)}
+
+    def _note_unmappable(self, exc: Exception, bound: Optional[BoundPage]) -> None:
+        """A load whose rows are in an arena this process can never map: counted (load_unmappable), logged once per
+        arena -- every load reading it recomputes from then on, none restarts into the same rows."""
+        self.counts["load_unmappable"] += 1
+        run = bound.runs[0] if bound is not None and bound.runs else None
+        where = (run.machine, int(run.numa)) if run is not None else ("?", -1)
+        if where not in self._unmappable_seen:
+            self._unmappable_seen.add(where)
+            _log("warning", f"rank {self.rank}: {where[0]} location {where[1]} cannot be mapped here ({exc}): each "
+                 "load reading it recomputes instead of restarting (counted load_unmappable; logged once per arena)")
 
     def _load_failed(self, st: Optional[_Req], reason: str, reoffer: bool) -> LoadResult:
         self.counts["load_failed"] += 1
@@ -2581,7 +2601,7 @@ class CtxPool:
                 "hook_ms": {k: v.quantiles() for k, v in self.hook_ms.items()},
                 "save_bytes": self.counts["save_bytes"], "save_pass_ms": ms["save_pass"],
                 "save_gbps": round(self.counts["save_bytes"] / max(self.wait_s["save"], 1e-9) / 1e9, 3),
-                "events": self._event_counts()}
+                "events": self._event_counts(), "cumem_serving": self.cumem_serving()}
 
     def _event_counts(self) -> dict:
         """The save and load copiers' CUDA events (remote.CudaEvents) by flag set: created, reused, destroyed, free,
@@ -2597,6 +2617,11 @@ class CtxPool:
             for k, v in row.items():
                 mine[k] = mine.get(k, 0) + int(v)
         return out
+
+    def cumem_serving(self) -> Optional[Dict[str, int]]:
+        """This process's cuMem calls through its arenas since its pool started serving (arena.cumem_calls; the smoke
+        wants none with TRTLLM_KV_POOL_IMPORT_AT_START); None before `start_ctx_pool` took the start's counts."""
+        return cumem_since(getattr(self, "cumem_at_start", None))
 
     def _hook_done(self, name: str, started: float) -> None:
         """An executor-thread hook's time (`_hook`): into hook_ms; one over SLOW_HOOK_MS is counted and warned about."""
@@ -2735,7 +2760,7 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
 
     from .layout import from_kv_layout
     from .mover import MoverLink, layout_doc
-    from .remote import BatchCopier, RemoteArenas
+    from .remote import IMPORT_AT_START_ENV, IMPORT_WAIT_S, IMPORT_WAIT_S_ENV, BatchCopier, RemoteArenas
 
     s = pool_settings()
     if not s.on:
@@ -2755,7 +2780,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     slots = int(torch.cuda.device_count())
     numa = check_slot(mover.export, slot, slots)  # its GPU as its export numbers it, or the pool does not start
     local = mover.import_arena(device=device_index)
-    arenas = RemoteArenas(machine, device=device_index)
+    at_start = int(_env_float(IMPORT_AT_START_ENV, 0))  # the arenas imported at the start, none later (off: 0)
+    arenas = RemoteArenas(machine, device=device_index, start=not at_start)  # with it: no import thread at all
     arenas.set_local(local)
     fabric = fabric_of(cuda_uuid(slot))  # its NVLink domain, or unknown
     directory = DirectoryLink.connect(s.directory, machine=machine, timeout_s=tun.request_timeout_s,
@@ -2774,6 +2800,19 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
                    ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits,
                    pad=pad, load_is_move=s.load_is_move)
+    if at_start:  # every arena this rank reads, mapped here, before it serves; the pool does not start otherwise
+        try:
+            summary = arenas.import_at_start(
+                at_start, timeout_s=_env_float(IMPORT_WAIT_S_ENV, IMPORT_WAIT_S), slots=slots,
+                local_segments=sum(len(rows) for rows in (mover.export.get("numa") or {}).values()))
+        except BaseException:
+            pool.close()
+            raise
+        for key, cost in summary["per_arena"].items():
+            _log("info", f"rank {rank}: imported {json.dumps(dict(cost, arena=key), sort_keys=True)}")
+        line = {k: v for k, v in summary.items() if k != "per_arena"}
+        _log("info", f"rank {rank}: arenas_at_start {json.dumps(dict(line, machine=machine), sort_keys=True)}")
+    pool.cumem_at_start = cumem_calls()  # what it maps from now on is counted on its stats line (cumem_serving)
     _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
          f"{len(load_copiers)} loaders, load-is-move {'on' if pool.load_is_move else 'off'}"

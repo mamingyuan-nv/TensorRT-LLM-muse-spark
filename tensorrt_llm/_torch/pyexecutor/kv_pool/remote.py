@@ -20,7 +20,10 @@ copies with an event per batch, and the source token buckets.
   `set_local`); and the device arenas (ranks' spare HBM, arena.CuMemDeviceArena) of every machine, this one
   included, by FABRIC too, but the one this process owns (`add_owned`). `address(grains)` resolves a grain run of
   any arena by (machine, location). An arena not imported yet raises `NotReady`: "not yet" is never "absent" (I5) --
-  the caller waits, bounded and counted.
+  the caller waits, bounded and counted. With IMPORT_AT_START_ENV (off by default) an engine imports at its pool's
+  start instead, on its own thread, before it serves: it waits (bounded) for that many machines' arenas, checks the
+  machine's GPU mappings against the pool's share of MACHINE_MAPPINGS (refused before anything is mapped), maps them
+  all, and seals -- an export offered later is never imported (`late`): serving never maps.
 - `BatchCopier`: the copy engine on one stream through l1_peer's `CopyEngine` (fabric.py:534: one
   cudaMemcpyBatchAsync per batch, every source read when the stream reaches its copy; an engine that declares
   `takes_arrays` gets each batch's int64 arrays as they are, no Python object per copy), in batches of at least
@@ -82,6 +85,18 @@ __all__ = [
 
 CARD_BPS = 25e9
 MACHINE_BPS = 60e9
+#: The switch (off by default): the host arenas -- machines, this one included -- an engine imports at its pool's
+#: start, before it serves, and nothing after (`RemoteArenas.import_at_start`); and how long it waits for their
+#: exports at most (the movers make their arenas once their engines attached: the slowest machine's reclaim and
+#: creation). Past it the pool does not start: never a half-mapped pool, never a map while serving.
+IMPORT_AT_START_ENV = "TRTLLM_KV_POOL_IMPORT_AT_START"
+IMPORT_WAIT_S_ENV = "TRTLLM_KV_POOL_IMPORT_WAIT_S"
+IMPORT_WAIT_S = 1800.0
+#: One machine's GPU mappings at most (2^19, measured 2115791: every process's, the hand-off's cuda_ipc imports
+#: included); the pool's own imports take half of it at most, estimated at the start for every engine of the machine
+#: (each imports the same arenas) and refused before anything is mapped.
+MACHINE_MAPPINGS = 1 << 19
+POOL_MAPPING_SHARE = 0.5
 MIN_BATCH_PAGES = 32
 #: (machine, forwarding card) of host memory on another machine; (machine, GPU, "hbm") of a device arena on any
 #: machine; None: this machine's host arena (not paced).
@@ -132,6 +147,9 @@ class RemoteArenas:
         self._queue: Deque[str] = deque()
         self.failed: Dict[str, str] = {}
         self.import_s: Dict[str, float] = {}
+        self.import_cost: Dict[str, dict] = {}  # arena id -> its import's segments, bytes and seconds per phase
+        self.sealed = False  # imported at the start: an export offered from now on is never imported
+        self.late: Dict[str, dict] = {}  # exports offered after the seal (counted; their grains never resolve here)
         self._closed = False
         self._thread = threading.Thread(target=self._loop, name="kvpool-remote-import", daemon=True)
         if start:
@@ -189,6 +207,11 @@ class RemoteArenas:
                 self._offered[key] = export
                 for location in export.get("numa", {}):
                     self._where.setdefault((machine, int(location)), key)
+                if self.sealed:  # serving never maps: imported at the start or never
+                    self.late[key] = export
+                    self.failed[key] = ("offered after the pool started (imported at the start only, "
+                                        f"{IMPORT_AT_START_ENV}): never mapped here")
+                    continue
                 if export.get("kind") not in ("cumem", CuMemDeviceArena.kind):
                     self.failed[key] = (f"its arena is {export.get('kind')!r}: no copy engine of another machine "
                                         "reaches it (the network path is not in M1)")
@@ -222,6 +245,8 @@ class RemoteArenas:
                 elif arena is not None:
                     self._register(key, arena)
                     self.import_s[key] = time.perf_counter() - started
+                    cost = getattr(arena, "import_cost", None)
+                    self.import_cost[key] = dict(cost or {}, wall_s=self.import_s[key], attempts=attempt + 1)
                 else:
                     self.failed[key] = error
                 self._cv.notify_all()
@@ -235,6 +260,60 @@ class RemoteArenas:
                 if self._closed:
                     return
             self.import_pending()
+
+    def import_at_start(self, expect: int, *, timeout_s: float = IMPORT_WAIT_S, slots: int = 1,
+                        local_segments: int = 0, limit: Optional[int] = None) -> dict:
+        """IMPORT_AT_START_ENV: every arena this engine will read, imported on the calling thread before it serves.
+        Waits (at most `timeout_s`) until `expect` host arenas -- this machine's own included -- are offered; checks
+        this machine's GPU mappings -- this engine's segments to import plus `local_segments` (its own machine's
+        arena), times `slots`, the machine's engines, each importing the same -- against `limit` (the pool's share of
+        MACHINE_MAPPINGS): over it, refused before anything is mapped; imports them all (and any device arena
+        offered by then); then seals: an export offered later is never imported (`late`). Raises ArenaError on a
+        timeout, over the limit, or an import that failed: the pool does not start. Returns the summary: per arena its
+        import's segments, GiB and seconds (import, map, set-access), the totals, the mappings and the limit."""
+        limit = int(MACHINE_MAPPINGS * POOL_MAPPING_SHARE) if limit is None else int(limit)
+        deadline = time.monotonic() + float(timeout_s)
+        with self._cv:
+            while True:
+                hosts = {k for k, e in self._offered.items() if e.get("kind") != CuMemDeviceArena.kind}
+                hosts |= {self.machine} & set(self._arenas)
+                if len(hosts) >= int(expect):
+                    break
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ArenaError(f"{len(hosts)} of the {expect} host arenas ({IMPORT_AT_START_ENV}) offered in "
+                                     f"{timeout_s:g} s ({sorted(hosts)}): the pool does not start")
+                self._cv.wait(min(left, 1.0))
+            pending = list(self._queue)
+            segments = sum(len(rows) for k in pending for rows in (self._offered[k].get("numa") or {}).values())
+        mine = segments + int(local_segments)
+        machine_mappings = mine * max(1, int(slots))
+        if machine_mappings > limit:
+            raise ArenaError(f"{len(pending)} arenas to import: {mine} GPU mappings in this engine ({segments} + "
+                             f"{local_segments} of its own machine's), {machine_mappings} for the machine's {slots} "
+                             f"engines, over the pool's {limit} ({POOL_MAPPING_SHARE:g} of {MACHINE_MAPPINGS}): "
+                             "nothing mapped, the pool does not start")
+        started = time.perf_counter()
+        self.import_pending()
+        wall = time.perf_counter() - started
+        with self._cv:
+            failed = {k: self.failed[k] for k in pending if k in self.failed}
+            self.sealed = True
+            self._cv.notify_all()
+        if failed:
+            raise ArenaError(f"imports at the pool's start failed: {failed}: the pool does not start")
+        costs = {k: dict(self.import_cost.get(k) or {}) for k in pending}
+        total = {f: sum(float(c.get(f) or 0.0) for c in costs.values())
+                 for f in ("segments", "bytes", "import_s", "map_s", "access_s", "reserve_s")}
+        n = max(1.0, total["segments"])
+        return {"arenas": len(pending), "segments": int(total["segments"]),
+                "gib": round(total["bytes"] / (1 << 30), 1), "wall_s": round(wall, 3),
+                "import_ms_per_segment": round(1e3 * total["import_s"] / n, 3),
+                "map_ms_per_segment": round(1e3 * total["map_s"] / n, 3),
+                "access_s": round(total["access_s"], 4), "reserve_s": round(total["reserve_s"], 4),
+                "mappings": mine, "machine_mappings": machine_mappings, "limit": limit, "slots": int(slots),
+                "per_arena": {k: {f: (round(v, 4) if isinstance(v, float) else v) for f, v in c.items()}
+                              for k, c in costs.items()}}
 
     def wait(self, machines: Sequence[str], timeout: float) -> bool:
         """True once every arena offered for each machine (its host arena at least) is mapped; False at `timeout` or as
@@ -294,7 +373,8 @@ class RemoteArenas:
     def describe(self) -> dict:
         with self._cv:
             return {"machine": self.machine, "mapped": sorted(self._arenas), "queued": list(self._queue),
-                    "failed": dict(self.failed), "import_s": {m: round(s, 4) for m, s in self.import_s.items()}}
+                    "failed": dict(self.failed), "import_s": {m: round(s, 4) for m, s in self.import_s.items()},
+                    "sealed": self.sealed, "late": sorted(self.late)}
 
     def close(self) -> None:
         """Stop importing and unmap the arenas this process imported (no copy may be in flight; the local host

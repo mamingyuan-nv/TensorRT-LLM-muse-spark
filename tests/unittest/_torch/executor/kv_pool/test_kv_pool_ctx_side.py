@@ -162,6 +162,27 @@ def test_a_later_turn_loads_the_bytes_an_earlier_turn_wrote_from_both_machines_a
     assert stats["recomputed_owned_blocks"] == 0 and stats["recomputed_on_gen_blocks"] == 0
 
 
+def test_a_load_from_an_arena_this_rank_can_never_map_recomputes_and_never_restarts_into_it(world):
+    """An arena whose import failed, that came after the start's imports (TRTLLM_KV_POOL_IMPORT_AT_START) or that was
+    given back can never be mapped here: a load reading it recomputes (no fresh lookup, which would bind the same rows
+    again and again: 910 restarts in the CPU world), counted load_unmappable, warned once per arena. Not imported
+    *yet* (NotReady) still restarts with a fresh lookup."""
+    w = world
+    hashes = chain(14, 31)
+    w.store(hashes, 10, seed=31)
+    with w.arenas._cv:  # the generation machine's arena, where the pre-copies landed: never mappable from now on
+        w.arenas._arenas.pop("m1")
+        w.arenas.failed["m1"] = "offered after the pool started (imported at the start only): never mapped here"
+    result, _placed = second_turn(w, 1, hashes, 10, urid=531)
+    assert not result.ok and not result.reoffer and result.reason.startswith("unmappable")
+    again, _placed = second_turn(w, 2, hashes, 10, urid=532)
+    assert not again.ok and not again.reoffer
+    assert w.pool.counts["load_unmappable"] == 2 and w.pool._unmappable_seen == {("m1", 0)}
+    assert w.pool.recomputed_owned.get("load_failed:unmappable", 0) == 20  # both loads' 10 blocks, recomputed
+    w.pump()
+    assert w.reads_held() == 0  # their grants went back (load_done)
+
+
 @pytest.mark.parametrize("share,expected", [(1.0, 14), (0.5, 7), (0.0, 0)])
 def test_the_read_back_share_picks_evenly_spaced_pages(share, expected):
     w = World(readback=share)
@@ -1190,6 +1211,21 @@ def test_one_hello_with_the_layout_and_the_directorys_groups_must_be_the_layouts
         kc.CtxPool(directory=wrong, mover=w.mover, layout=w.layout, machine="m0", rank=0, local_arena=w.m0,
                    arenas=w.arenas, device_regions=w.device.regions, load_copiers=[w.load_copier],
                    save_copier=w.save_copier, ring=w.ring, check=w.check, threads=False)
+
+
+def test_the_stats_line_counts_the_cumem_calls_made_since_the_pool_started_serving(world):
+    """start_ctx_pool takes the process's cuMem counts as the pool starts serving (arena.cumem_calls); its stats line
+    then carries every call since -- none, with TRTLLM_KV_POOL_IMPORT_AT_START: serving never maps."""
+    from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka
+
+    w = world
+    assert w.pool.stats()["cumem_serving"] is None  # not started by start_ctx_pool
+    w.pool.cumem_at_start = ka.cumem_calls()
+    assert set(w.pool.stats()["cumem_serving"].values()) == {0}
+    ka.tally("map", 2)
+    ka.tally("set_access")
+    got = w.pool.stats()["cumem_serving"]
+    assert (got["map"], got["set_access"], got["import_handle"]) == (2, 1, 0)
 
 
 def test_check_slices_too_small_for_a_page_are_never_used():
