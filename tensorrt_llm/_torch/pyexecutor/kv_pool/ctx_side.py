@@ -71,6 +71,7 @@ callables.
 """
 
 import dataclasses
+import functools
 import heapq
 import itertools
 import os
@@ -127,6 +128,10 @@ GEN_PIECE_MIB_ENV = "TRTLLM_KV_POOL_GEN_PIECE_MIB"  # one pull of a gen rank's H
 #: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
 GEN_READ_BPS = 24e9
 REPORT_INTERVAL_S = 60.0
+#: The executor-thread hooks whose time per call the stats line reports (hook_ms); a call over SLOW_HOOK_MS is counted
+#: (slow_hooks) and warned about with its time.
+HOOKS = ("pending", "answer_now", "note_unit", "bind", "snapshot", "verdict", "handoff", "release", "note_iteration")
+SLOW_HOOK_MS = 50.0
 LOG_FIRST = 20  # rate-limited warnings: the first ones, then every LOG_EVERY-th
 LOG_EVERY = 1000
 
@@ -209,6 +214,24 @@ def _warn(counter: int, text: str) -> None:
     """A warning, rate-limited by its counter (the first LOG_FIRST, then every LOG_EVERY-th)."""
     if counter <= LOG_FIRST or counter % LOG_EVERY == 0:
         _log("warning", f"{text} ({counter} so far)")
+
+
+def _hook(name: str):
+    """An executor-thread hook of CtxPool, timed: ms per call into `hook_ms[name]` (`_hook_done`)."""
+
+    def wrap(fn):
+
+        @functools.wraps(fn)
+        def timed(self, *args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                self._hook_done(name, started)
+
+        return timed
+
+    return wrap
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -833,6 +856,8 @@ class _Pass:
     touched: List[Tuple[_Req, List[int]]]  # (request, its fa_write targets) the pass wrote window or FA pages of
     write_deadline: Optional[float] = None  # until when the pass waits for write targets not in yet
     poisoned: bool = False  # its ordering failed: its copies may read reused pages, nothing of it is used
+    nbytes: int = 0  # what its copies move
+    queued_at: float = 0.0  # when they were queued (perf_counter): its in-pass save time ends when they ran
 
 
 class CtxPool:
@@ -957,11 +982,13 @@ class CtxPool:
             "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "pad_retired", "reference_compared",
             "reference_bad",
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
-            "admission_stall_fa_full", "admission_stall_dropped"), 0)
+            "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes"), 0)
         self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_pull": 0.0,
-                       "admission_stall_fa_full": 0.0}
+                       "admission_stall_fa_full": 0.0, "save": 0.0}
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
-        self.ms = {k: Samples() for k in ("lookup", "load_copy", "load_readback", "load_verdict")}
+        self.ms = {k: Samples() for k in ("lookup", "load_copy", "load_readback", "load_verdict", "save_pass")}
+        self.hook_ms = {k: Samples() for k in HOOKS}  # executor-thread time per hook call
+        self._final_logged = False
         self.load_blocks = dict.fromkeys([f"le_{b}" for b in LOAD_BUCKETS] + [f"over_{LOAD_BUCKETS[-1]}"], 0)
         self.recomputed_owned: Dict[str, int] = {}  # by reason
         self.recomputed_on_gen = 0
@@ -1052,6 +1079,7 @@ class CtxPool:
             st = self._state(rid)
             return None if st is None else st.answer
 
+    @_hook("pending")
     def pending(self, items: Sequence[Tuple[int, Optional[int], Callable[[], Tuple[Sequence[bytes], int]]]],
                 wait_s: Optional[float] = None) -> Set[int]:
         """The V2 scheduler's gate, once per pass for the first chunks without an allocation: (rid, urid, ask) each,
@@ -1100,6 +1128,7 @@ class CtxPool:
         st = self._state(rid)
         return st is not None and st.answer is not None
 
+    @_hook("answer_now")
     def answer_now(self, rid: int) -> Optional[LookupAnswer]:
         """A reservation that found no answer (an admission path that skipped the gate): the bounded wait of the
         gate, then None -- counted `admit_unanswered`, which must stay 0."""
@@ -1175,6 +1204,7 @@ class CtxPool:
 
     # ---- 2. binds (queued by the executor thread, answered to the loader thread and the snapshot) ----
 
+    @_hook("note_unit")
     def note_unit(self, rid: int, end_block: int, win_blocks: Sequence[int] = (), *, bind: bool = True,
                   max_new: Optional[int] = None) -> None:
         """Where the request's prompt ends -- its new end unit, the chain's blocks -- and the blocks of that end's
@@ -1207,6 +1237,7 @@ class CtxPool:
         chain. Nothing of it is bound or signed (a signature under this id would land on that other chain)."""
         return st.answer is not None and st.answer.status != OK
 
+    @_hook("bind")
     def bind(self, rid: int, first: int, end: int, windows: Optional[Mapping[int, Sequence[int]]] = None, *,
              snapshot: Sequence[int] = (), max_new: Optional[int] = None) -> int:
         """Queue the bind of a confirmed reservation: resume at end unit `end`, loading full-attention blocks [first,
@@ -1768,6 +1799,7 @@ class CtxPool:
         repeated = {k for k in kinds.values() if list(kinds.values()).count(k) > 1}
         return {pg: (f"pg{pg}" if kind in repeated else kind) for pg, kind in sorted(kinds.items())}
 
+    @_hook("note_iteration")
     def note_iteration(self, kv_cache_manager, level, holding: int) -> None:
         """One executor iteration once scheduling allocated its pages (PyExecutor._prepare_and_schedule_batch): each
         GPU pool group's unavailable / evictable / free pages (`kv_cache_manager._get_storage_statistics(level)`,
@@ -1788,6 +1820,7 @@ class CtxPool:
         except Exception as exc:  # noqa: BLE001 - a readout must never cost the executor
             self.counts["kv_readout_errors"] += 1
             _warn(self.counts["kv_readout_errors"], f"rank {self.rank}: the GPU pool readout failed: {exc!r}")
+            self._maybe_report()
             return
         line = None
         with self._lock:
@@ -1810,6 +1843,7 @@ class CtxPool:
                 h["peak"] = h["now"]
         if line is not None:
             _log("info", f"rank {self.rank}: kv_pools {line}")
+        self._maybe_report()  # the stats line on every executor's schedule, whether the rank loads or not
 
     def note_admission(self, held: Sequence[int], admitted: Sequence[int]) -> None:
         """The V2 scheduler's pass (`_schedule_loop`): `held`, the first chunks it held because the GPU pool of
@@ -2016,6 +2050,7 @@ class CtxPool:
 
     # ---- the send gate's question ----
 
+    @_hook("verdict")
     def verdict(self, rid: int) -> Optional[Verdict]:
         """None while a load's read-back is unanswered; ok for a request without a load (or not in the pool); a
         verdict past the verify timeout is bad (counted, `lost`)."""
@@ -2047,6 +2082,7 @@ class CtxPool:
         self.wait_s["write"] += time.monotonic() - now
         return st.write
 
+    @_hook("snapshot")
     def snapshot(self, saves: Sequence[Any], *, order_after: Optional[Callable[[], None]] = None,
                  order_before: Optional[Callable[[], None]] = None) -> int:
         """Copy-on-save into the arena, in the pass (executor thread): `saves` are RequestTransfers (request_id,
@@ -2067,8 +2103,9 @@ class CtxPool:
                 return 0
             if order_after is not None:
                 order_after()
-            ticket = self._submit(self.save_copier, plan_copies(rows, to_host=True),
-                                  then=lambda _t, s=step: self._saved(s))
+            plan = plan_copies(rows, to_host=True)
+            step.nbytes, step.queued_at = sum(plan[2]), time.perf_counter()
+            ticket = self._submit(self.save_copier, plan, then=lambda _t, s=step: self._saved(s))
         except Exception as exc:  # noqa: BLE001 - the pass's saves are lost, never half-registered
             # Nothing of the pass was queued, or the copier drained the stream before it raised: no sign task of the
             # pass goes out, and every window and FA write it touched is given up (signed later, a snapshot would
@@ -2193,8 +2230,14 @@ class CtxPool:
                     st.drain.add(st.fa_writes[target].task)
 
     def _saved(self, step: _Pass) -> None:
-        """A save ticket's copies ran (any thread): what follows goes out from the completer."""
+        """A save ticket's copies ran (any thread): what follows goes out from the completer. The pass's in-pass save
+        (save_bytes, save_pass_ms: from its snapshot to its copies run, the copy stream's wait for the forward
+        included) is counted here."""
+        took = time.perf_counter() - step.queued_at
         with self._save_cv:
+            self.counts["save_bytes"] += step.nbytes
+            self.wait_s["save"] += took
+            self.ms["save_pass"].add(took * 1e3)
             self._sign_ready.append(step)
             self._save_cv.notify_all()
 
@@ -2337,6 +2380,7 @@ class CtxPool:
 
     # ---- 5. hand-off, and the page-freeing paths ----
 
+    @_hook("handoff")
     def handoff(self, rid: int, peers: Sequence[Tuple[str, int, int]], max_new: Optional[int] = None) -> bool:
         """`release_transfer` succeeded (executor thread): the generation rank owns the request's blocks. Void after the
         request was released or lost (I8): nothing is sent. `max_new`: the request's maximum new tokens (the
@@ -2382,6 +2426,7 @@ class CtxPool:
             if st is not None and not st.end_reason:
                 st.end_reason = str(reason)
 
+    @_hook("release")
     def release(self, rid: int, reason: str = "", keep: bool = False) -> bool:
         """The request's pages are being freed (the connector's request_reset) before its hand-off: send failure,
         cancel, error, timeout (2.7) -- its grants go back, then `lost`; a host copy it resumed from is not freed by it.
@@ -2472,9 +2517,21 @@ class CtxPool:
                 "reference_compared": self.counts["reference_compared"], "reference_bad": self.counts["reference_bad"],
                 "recomputed_owned_blocks": sum(self.recomputed_owned.values()),
                 "recomputed_owned_by_reason": dict(self.recomputed_owned),
-                "recomputed_on_gen_blocks": self.recomputed_on_gen, "kv_pools": kv_pools}
+                "recomputed_on_gen_blocks": self.recomputed_on_gen, "kv_pools": kv_pools,
+                "hook_ms": {k: v.quantiles() for k, v in self.hook_ms.items()},
+                "save_bytes": self.counts["save_bytes"], "save_pass_ms": ms["save_pass"],
+                "save_gbps": round(self.counts["save_bytes"] / max(self.wait_s["save"], 1e-9) / 1e9, 3)}
+
+    def _hook_done(self, name: str, started: float) -> None:
+        """An executor-thread hook's time (`_hook`): into hook_ms; one over SLOW_HOOK_MS is counted and warned about."""
+        ms = (time.perf_counter() - started) * 1e3
+        self.hook_ms[name].add(ms)
+        if ms > SLOW_HOOK_MS:
+            self.counts["slow_hooks"] += 1
+            _warn(self.counts["slow_hooks"], f"rank {self.rank}: {name} took {ms:.1f} ms on the executor thread")
 
     def _maybe_report(self) -> None:
+        """The stats line, every REPORT_INTERVAL_S: from each executor iteration (note_iteration) and each load."""
         now = self._clock()
         if now - self._reported >= REPORT_INTERVAL_S:
             self._reported = now
@@ -2489,6 +2546,9 @@ class CtxPool:
             self._save_cv.notify_all()
         for t in self._threads:
             t.join(timeout=5.0)
+        if not self._final_logged:  # the last stats line, `final`: a run that did nothing says so too
+            self._final_logged = True
+            _log("info", f"rank {self.rank}: {dict(self.stats(), final=True)}")
         if _ACTIVE is self:
             _ACTIVE = None
 

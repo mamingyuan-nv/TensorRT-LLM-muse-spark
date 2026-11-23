@@ -28,8 +28,10 @@ Every hook is inert with the switch off: each section has its off case (the main
 
 __extra_import_path__ = ["."]
 
+import ast
 import contextlib
 import random
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -980,6 +982,42 @@ def test_the_gpu_pool_readout_keeps_every_iterations_peak_per_pool_group(monkeyp
         assert w.pool.counts["kv_readout_errors"] == 1 and w.pool.stats()["kv_pools"]["iterations"] == 4
     finally:
         w.close()
+
+
+#: The G1 readout's pattern of a context rank's stats line (m1_gates readout CTX_STATS).
+CTX_STATS = re.compile(r"\[kv-pool ctx\] rank (\d+)(?: \(slot \d+\))?: (\{.*\})\s*$")
+
+
+def test_the_stats_line_comes_from_every_iteration_and_once_more_at_close_even_without_a_load(monkeypatch):
+    """A rank that never loads still writes its stats line: from note_iteration every REPORT_INTERVAL_S (its readout
+    failing too) and a last one at close marked final -- each in the readout's pattern, with the hook timers and the
+    in-pass save counters."""
+    lines = []
+    monkeypatch.setattr(kc, "_log", lambda level, text: lines.append(f"[kv-pool ctx] {text}"))
+    t = [100.0]
+    w = World(clock=lambda: t[0])
+    try:
+        kv = FakeKvManager()
+        hashes = hashes_of(list(range(6 * TPB + 2)))
+        w.store(hashes, 6)  # a turn that loads nothing: lookup, bind, the passes' saves, the hand-off
+        w.pool.note_iteration(kv, kv.LEVEL, 1)
+        assert not [line for line in lines if CTX_STATS.match(line)]  # not due yet
+        t[0] += kc.REPORT_INTERVAL_S
+        w.pool.note_iteration(kv, kv.LEVEL, 1)
+        t[0] += kc.REPORT_INTERVAL_S
+        w.pool.note_iteration(SimpleNamespace(_stats_life_cycle_metadata=dict,
+                                              _get_storage_statistics=lambda level: []), kv.LEVEL, 1)
+    finally:
+        w.close()
+    stats = [ast.literal_eval(m.group(2)) for m in map(CTX_STATS.match, lines) if m]
+    assert len(stats) == 3 and [s.get("final", False) for s in stats] == [False, False, True]
+    first = stats[0]
+    assert first["counts"]["save_pages"] > 0 and first["save_bytes"] > 0 and first["save_pass_ms"]["n"] >= 1
+    assert first["hook_ms"]["snapshot"]["n"] >= 1 and first["hook_ms"]["handoff"]["n"] == 1
+    assert first["counts"]["slow_hooks"] == 0 and first["counts"]["loads"] == 0
+    assert stats[1]["counts"]["kv_readout_errors"] == 1  # the failed readout still reported its line
+    w.close()  # a second close writes no second final line
+    assert len([line for line in lines if CTX_STATS.match(line)]) == 3
 
 
 def test_a_first_chunk_held_for_full_attention_room_counts_its_stall_until_admitted():
