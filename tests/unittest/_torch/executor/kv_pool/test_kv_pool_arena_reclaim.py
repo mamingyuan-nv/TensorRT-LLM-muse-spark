@@ -88,6 +88,23 @@ def test_reclaim_binds_every_chunk_to_its_node_and_faults_the_whole_target():
     assert p["memfree_before"] == 2 * U and p["s"] >= 0.0
 
 
+def test_a_pass_unmaps_every_chunk_it_faulted_before_it_returns(monkeypatch):
+    """Each chunk's mmap is closed (unmapped) by the pass itself, no view of it alive then -- before, close() met the
+    view it still held, raised BufferError (swallowed), and the chunks went only with the collector."""
+    made, real = [], mmap.mmap
+
+    def recorded(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(ka.mmap, "mmap", recorded)
+    node = Node(free=2 * U, cache=100 * U)
+    _calls, bind, populate = stand_ins(node)
+    p = ka.numa_reclaim(1, 7 * U, margin=U, chunk=3 * U, safety=U, meminfo=node.meminfo, buddy=lambda n: {},
+                        bind=bind, populate=populate)
+    assert p["touched_bytes"] == 8 * U and len(made) == 3 and all(m.closed for m in made)
+
+
 def test_reclaim_takes_no_more_than_the_nodes_clean_cache_allows():
     """An MPOL_BIND fault the node cannot meet would wake the OOM killer: the pass stops a chunk short of the node's
     free + clean page cache (less `safety`), and says how much it could not do."""

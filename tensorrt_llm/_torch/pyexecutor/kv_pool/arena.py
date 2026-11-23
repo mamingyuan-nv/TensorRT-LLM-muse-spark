@@ -1290,7 +1290,8 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
     info = meminfo(node)
     huge0 = info.get("AnonHugePages", 0)
     out = {"touched_bytes": 0, "huge_bytes": 0}
-    maps: List[Tuple[mmap.mmap, np.ndarray]] = []
+    maps: List[mmap.mmap] = []
+    view = None
     touched = 0
     try:
         while touched < target:
@@ -1300,8 +1301,8 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
                 out["short_bytes"] = target - touched
                 break
             m = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            maps.append(m)
             view = np.frombuffer(m, dtype=np.uint8)
-            maps.append((m, view))
             base = int(view.ctypes.data)
             if not bind(base, size, node):
                 out["skipped"] = f"mbind MPOL_BIND to node {node} refused: {os.strerror(ctypes.get_errno() or 0)}"
@@ -1317,8 +1318,9 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
             info = meminfo(node) or info
         out["huge_bytes"] = max(0, info.get("AnonHugePages", 0) - huge0)
     finally:
-        for m, _ in maps:
-            with contextlib.suppress(BufferError, ValueError):
+        view = None  # the one view alive (the last chunk's) first: an mmap a view still holds refuses to close
+        for m in maps:
+            with contextlib.suppress(BufferError, ValueError):  # (a traceback in flight may hold a view)
                 m.close()
         maps.clear()
     out["touched_bytes"] = touched
