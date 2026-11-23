@@ -162,6 +162,27 @@ def test_a_later_turn_loads_the_bytes_an_earlier_turn_wrote_from_both_machines_a
     assert stats["recomputed_owned_blocks"] == 0 and stats["recomputed_on_gen_blocks"] == 0
 
 
+def test_a_load_from_an_arena_this_rank_can_never_map_recomputes_and_never_restarts_into_it(world):
+    """An arena whose import failed, that came after the start's imports (TRTLLM_KV_POOL_IMPORT_AT_START) or that was
+    given back can never be mapped here: a load reading it recomputes (no fresh lookup, which would bind the same rows
+    again and again: 910 restarts in the CPU world), counted load_unmappable, warned once per arena. Not imported
+    *yet* (NotReady) still restarts with a fresh lookup."""
+    w = world
+    hashes = chain(14, 31)
+    w.store(hashes, 10, seed=31)
+    with w.arenas._cv:  # the generation machine's arena, where the pre-copies landed: never mappable from now on
+        w.arenas._arenas.pop("m1")
+        w.arenas.failed["m1"] = "offered after the pool started (imported at the start only): never mapped here"
+    result, _placed = second_turn(w, 1, hashes, 10, urid=531)
+    assert not result.ok and not result.reoffer and result.reason.startswith("unmappable")
+    again, _placed = second_turn(w, 2, hashes, 10, urid=532)
+    assert not again.ok and not again.reoffer
+    assert w.pool.counts["load_unmappable"] == 2 and w.pool._unmappable_seen == {("m1", 0)}
+    assert w.pool.recomputed_owned.get("load_failed:unmappable", 0) == 20  # both loads' 10 blocks, recomputed
+    w.pump()
+    assert w.reads_held() == 0  # their grants went back (load_done)
+
+
 @pytest.mark.parametrize("share,expected", [(1.0, 14), (0.5, 7), (0.0, 0)])
 def test_the_read_back_share_picks_evenly_spaced_pages(share, expected):
     w = World(readback=share)
