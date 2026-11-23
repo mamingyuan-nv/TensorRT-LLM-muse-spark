@@ -959,6 +959,9 @@ class Mover:
         #: read brought wrong bytes) or wrong again (the source's bytes are not what was signed)
         self._mismatch = {"tasks": 0, "pages": 0, "land_pages": 0, "shifted_pages": 0, "scratch_ok_pages": 0,
                           "scratch_bad_pages": 0, "scratch_failed": 0}
+        #: pulls answered unsafe (their read may still write), by path: a rank's landing pad (gen HBM), its pad for
+        #: a lender's victim pages, a land pull's grains (the write-back)
+        self._unsafe = {"pad": 0, "victim": 0, "land": 0}
         #: work not started yet, per kind: {key: (when queued, bytes)} -- jobs on the node pools, pulls waiting for a
         #: reader -- for the queue depth in stats()
         self._queued: Dict[str, Dict[int, Tuple[float, int]]] = {k: {} for k in TASK_KINDS}
@@ -1056,15 +1059,17 @@ class Mover:
                 instance, rank, generation, pages = task.source
                 self.gen_source.read(instance, rank, generation, pages, task.pieces, timeout)
                 task.pull = "read"
-        except PadUnsafe as exc:
-            task.pull, task.error = "unsafe", f"pull: {exc}"
-            ended = getattr(exc, "ended", None)
         except Exception as exc:  # noqa: BLE001 - a read that failed: answered, never checked
-            task.pull, task.error = "failed", f"pull: {type(exc).__name__}: {exc}"
+            task.pull = self._pull_state(exc)
+            task.error = f"pull: {exc}" if task.pull == "unsafe" else f"pull: {type(exc).__name__}: {exc}"
+            ended = getattr(exc, "ended", None) if task.pull == "unsafe" else None
         task.read_s = time.perf_counter() - started
         with self._lock:
             counts = self._pull_counts(task)
             counts[task.pull] = counts.get(task.pull, 0) + 1  # "void" only once a victim pull was void
+            if task.pull == "unsafe":
+                path = "land" if task.header.get("land") else "victim" if task.source[0] == "victim" else "pad"
+                self._unsafe[path] += 1
             counts["read_s"] += task.read_s
             counts["queue_s"] += queued_s
             if task.pull == "read":
@@ -1079,6 +1084,15 @@ class Mover:
         except Exception as exc:  # noqa: BLE001 - a pool that is shut down: the pull is answered failed
             task.pull, task.error = "failed", f"pull: the check could not start: {exc}"
             self._finish(task)
+
+    @staticmethod
+    def _pull_state(exc: BaseException) -> str:
+        """A pull's read that raised, as its answer -- the one place a read's error becomes one: "unsafe" when the
+        read may still write its destination (PadUnsafe: an error with a request of it possibly in flight, or a read
+        still running), so the directory keeps a land pull's grains quarantined and the rank a pad slice out until the
+        mover says it ended; "failed" only when nothing of it writes any more. The CPU world's ablation patches this:
+        every error "failed"."""
+        return "unsafe" if isinstance(exc, PadUnsafe) else "failed"
 
     def _after_unsafe(self, task: _Task, ended: threading.Event, limit_s: float = 3600.0) -> None:
         """A land pull answered unsafe: once its read has really ended (`ended`), one more `landed` for the task --
@@ -1340,11 +1354,13 @@ class Mover:
             out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
                    "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
                    "pull_mismatch": dict(self._mismatch),
+                   "unsafe": dict(self._unsafe),
                    "pulls": dict(self._pull_stats, latency_ms=self._latency[False].stats(),
                                  land=dict(self._land_stats, latency_ms=self._latency[True].stats())),
                    "pass": self.pass_info["impl"]}
         if self.gen_source is not None:
             out["gen_source"] = dict(getattr(self.gen_source, "counts", {}) or {})
+            out["unsafe"]["scratch_retired"] = int(out["gen_source"].get("scratch_retired", 0))
         return out
 
     def close(self) -> None:

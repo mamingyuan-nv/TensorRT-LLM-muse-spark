@@ -324,6 +324,7 @@ def test_a_read_that_fails_or_may_still_write_is_answered_without_a_check():
             assert "mismatch_pages" not in fields  # nothing was checked
         stats = mover.stats()["pulls"]
         assert (stats["failed"], stats["unsafe"], stats["read"]) == (1, 1, 0)
+        assert mover.stats()["unsafe"] == {"pad": 1, "victim": 0, "land": 0, "scratch_retired": 0}  # by path
     finally:
         mover.close()
         arena.close()
