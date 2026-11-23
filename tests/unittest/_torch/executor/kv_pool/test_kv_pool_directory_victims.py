@@ -308,6 +308,34 @@ def test_a_moves_timeout_grows_with_its_bytes():
     assert m.deadline == pytest.approx(p.t + want)
 
 
+def test_a_moves_deadline_covers_the_lenders_queue_and_its_steps():
+    """A lender copies its moves in order, a step budget at a time, and acts only between its steps (2155028: a
+    deadline of the move's own bytes timed out 151 of 304 moves queued behind others at 0.8-2 s steps). A move's
+    deadline is victim_timeout_s, plus the bytes of the moves in flight to that lender and its own at the slower of
+    victim_timeout_gibps and the lender's pace (its offer's step_bytes a step_s), plus a step for each of them."""
+    p = pool(victim_moves_per_lender=4)
+    lend = Lender(p)
+    step_bytes = 4 * p.d.fa_grains * kp.GRAIN_BYTES
+    p.send({"op": "lend_offer", "peer": "lend0", "pages": {str(FA): 64, str(WIN): 32},
+            "total": {str(FA): 64, str(WIN): 32}, "inflight_p99": {}, "step_s": 0.8, "step_bytes": step_bytes})
+    lend.offered = {FA: 64, WIN: 32}
+    for k in range(3):
+        copy_turn(p, f"r{k}", chain(f"q{k}", 8))
+    p.tick(0.1)
+    moves = [m for _, m, _ in p.box if m.get("op") == "victim_move"]
+    assert len(moves) == 3
+    rate = min(p.d.victim_timeout_gibps * (1 << 30), step_bytes / 0.8)
+    ahead = 0
+    for k, move in enumerate(moves):
+        nbytes = kp.GRAIN_BYTES * sum(
+            o["pages"] * (p.d.fa_grains if o["group"] == FA else p.d.win_grains) for o in move["objects"])
+        ahead += nbytes
+        assert move["timeout_s"] == pytest.approx(p.d.victim_timeout_s + ahead / rate + 0.8 * (k + 1))
+    lend.serve()  # answered: nothing is in flight to it any more, the next move's deadline starts afresh
+    lender = p.d.victims.lenders["lend0"]
+    assert lender["moves"] == 0 and lender["inflight_bytes"] == 0
+
+
 def test_placement_stays_within_the_lenders_offer():
     p = pool()
     lend = Lender(p, fa=4, win=1)  # room for half a unit

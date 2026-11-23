@@ -46,9 +46,13 @@ Everything runs on the executor thread, in `tick`, and none of it may lengthen a
   up to `step_bytes`, one larger move alone in its step. The KV cache manager is called once per object (borrow, slot
   ids) and once per step for the moves that landed (unhold); a page costs no call, only arithmetic. A move whose slots
   cannot all be borrowed answers ok false and keeps nothing (counted victim_offer_miss: the offer counted pages it
-  could not take); one that waited past half its timeout answers ok false unread (the directory gives up a move at
-  its timeout, which grows with the move's bytes, and unpins the host copies);
-- the offer: per pool group what a borrow at the floor may take -- free slots plus evictable pages less this rank's
+  could not take); a move whose deadline (`timeout_s` after it came) passed -- still queued or begun -- answers ok
+  false, its slots given back, nothing of it lent (counted victim_move_expired_dropped): the directory gave it up and
+  unpinned the host copies, and its deadline already covers this lender's queue and steps (victim.py), so copying it
+  late only delays the moves behind it (2155028: 151 timed out, each answered late);
+- the offer (with this rank's step time: the p90 of the interval between ticks, and `step_bytes` -- the directory
+  sets a move's deadline by them): per pool group what a borrow at the floor may take -- free slots plus evictable
+  pages less this rank's
   own queued victims (a page at >= 80 other than those would be counted too: its borrow comes back empty) -- above an
   admission reserve, its total, and the p99 of its own in-flight
   pages (unavailable less what the lender holds) over the last `p99_window` iterations -- until `p99_min` samples the
@@ -201,6 +205,8 @@ class VictimLender:
         self.steps = 0
         self.counts = collections.Counter()
         self.tick_ms: Deque[float] = collections.deque(maxlen=4096)
+        self._tick_at: Optional[float] = None
+        self.step_s: Deque[float] = collections.deque(maxlen=512)  # the interval between ticks (the rank's steps)
 
     # ---- the directory's messages (its link's thread) ----
 
@@ -248,9 +254,14 @@ class VictimLender:
             if self.state != "lending":  # `start` never ran (or never finished): nothing is registered while serving
                 raise RuntimeError("the lender was not started with its pool (VictimLender.start): it lends nothing")
             self.steps += 1
+            t = self.clock()
+            if self._tick_at is not None:
+                self.step_s.append(t - self._tick_at)
+            self._tick_at = t
             self._revoked(impl)
             while self.frees:
                 self._free(impl, self.frees.popleft())
+            self._expire(t)
             self._landed(impl)
             submitted = self._submit(impl, started)
             self._offer(kv_cache_manager, level)
@@ -365,8 +376,9 @@ class VictimLender:
                 self.held.pop(t, None)
             if m["error"]:
                 impl.release_external_pages(mine, self.stream)
-                self.counts["copy_failed"] += 1
-                self._refuse(m["msg"], f"the copies failed: {m['error']}")
+                if not m.get("dropped"):
+                    self.counts["copy_failed"] += 1
+                self._refuse(m["msg"], m["error"] if m.get("dropped") else f"the copies failed: {m['error']}")
                 continue
             landed.append(m)
             tags += mine
@@ -389,6 +401,30 @@ class VictimLender:
             self.send("victim_landed", task=m["msg"].get("task"), ok=True, objects=objects)
             self.counts["landed"] += 1
 
+    def _expire(self, now: float) -> None:
+        """Every move whose deadline passed: a queued one answers ok false at once, unread; one begun stops -- no more
+        of it is copied, and once its copies in flight ran it gives its slots back and answers ok false (_landed)."""
+        if any(now - came > float(msg.get("timeout_s") or 5.0) for came, msg in self.moves):
+            keep: Deque[Tuple[float, dict]] = collections.deque()
+            for came, msg in self.moves:
+                if now - came > float(msg.get("timeout_s") or 5.0):
+                    self.counts["victim_move_expired_dropped"] += 1
+                    self._refuse(msg, "its deadline passed in the lender's queue: the directory gave it up")
+                else:
+                    keep.append((came, msg))
+            self.moves = keep
+        for m in self.active:
+            if not m["error"] and now - m["came"] > float(m["msg"].get("timeout_s") or 5.0):
+                m["error"], m["left"], m["dropped"] = "its deadline passed: the directory gave it up", 0, True
+                self.counts["victim_move_expired_dropped"] += 1
+
+    def _step_p90(self) -> Optional[float]:
+        """The p90 of this rank's step (the interval between ticks), None before 8 of them."""
+        if len(self.step_s) < 8:
+            return None
+        v = sorted(self.step_s)
+        return v[min(len(v) - 1, int(0.9 * (len(v) - 1) + 0.5))]
+
     def _refuse(self, msg: Mapping[str, Any], error: str) -> None:
         self.send("victim_landed", task=msg.get("task"), ok=False, objects=[], error=error)
 
@@ -401,7 +437,7 @@ class VictimLender:
         while len(self.moves) > int(self.opt["max_moves"]):  # a backlog the pace cannot take: the oldest go unread
             self._refuse(self.moves.popleft()[1], "the lender's queue is full")
             self.counts["refused_backlog"] += 1
-        now, budget, whole = self.clock(), int(self.opt["step_bytes"]), bool(self.opt["whole_moves"])
+        budget, whole = int(self.opt["step_bytes"]), bool(self.opt["whole_moves"])
         chunks: List[Tuple[dict, dict, int, int]] = []  # (move, object, first page, end page)
         used = [0]
 
@@ -433,11 +469,6 @@ class VictimLender:
         while self.moves and used[0] < budget and (not chunks or (time.perf_counter() - started) * 1e3
                                                    <= float(self.opt["step_ms"])):
             came, msg = self.moves[0]
-            if now - came > 0.5 * float(msg.get("timeout_s") or 5.0):
-                self.moves.popleft()
-                self.counts["expired"] += 1
-                self._refuse(msg, "it waited past half its timeout for the lender's copy stream")
-                continue
             if whole and chunks:
                 need = sum(int(o["pages"]) * self.page_bytes[int(o["group"])] for o in msg.get("objects") or ())
                 if used[0] + need > budget:
@@ -446,6 +477,7 @@ class VictimLender:
             m = self._borrow(impl, msg)
             if m is None:
                 continue
+            m["came"] = came
             self.active.append(m)
             self.counts["moves"] += 1
             if not take(m):
@@ -553,7 +585,8 @@ class VictimLender:
         self._offer_at, self._offer_last = now, dict(pages)
         p99 = {g: self.p99[g].p99(total[g]) for g in self.groups}
         self.send("lend_offer", pages={str(g): n for g, n in pages.items()},
-                  total={str(g): n for g, n in total.items()}, inflight_p99={str(g): n for g, n in p99.items()})
+                  total={str(g): n for g, n in total.items()}, inflight_p99={str(g): n for g, n in p99.items()},
+                  step_s=self._step_p90(), step_bytes=int(self.opt["step_bytes"]))
         self.counts["offers"] += 1
 
     def stats(self) -> dict:

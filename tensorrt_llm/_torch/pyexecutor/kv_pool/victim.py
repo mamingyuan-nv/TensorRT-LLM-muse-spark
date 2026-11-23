@@ -64,8 +64,11 @@ from .protocol import GRAIN_BYTES, HOST, LANDING, OWNED, VICTIM
 
 VICTIM_ENV = "TRTLLM_KV_POOL_VICTIM"
 #: directory options of the book (Directory DEFAULTS): placement starts when an arena has less than `victim_watermark`
-#: of its grains free; a move not answered in `victim_timeout_s` plus its bytes at `victim_timeout_gibps` (a lender
-#: copies a move a step budget at a time: a large one takes many steps) is given up (host copies unpinned); at most
+#: of its grains free; a move not answered by its deadline is given up (host copies unpinned) -- `victim_timeout_s`,
+#: plus the bytes of the lender's moves in flight and its own at `victim_timeout_gibps` (or the lender's own pace,
+#: its offer's step_bytes a step_s, if slower), plus one lender step for each of them (a lender copies its moves in
+#: order, a step budget at a time, and acts only between its steps; 2155028: a deadline of the move's own bytes alone
+#: timed out 151 of 304 moves queued behind others at 0.8-2 s steps); at most
 #: `victim_moves_per_lender` moves in flight per lender and `victim_units_per_tick` new ones per tick.
 OPTIONS = {"victim": False, "victim_watermark": 0.05, "victim_timeout_s": 5.0, "victim_timeout_gibps": 0.25,
            "victim_moves_per_lender": 4,
@@ -109,7 +112,7 @@ class VictimRow:
 
 
 class _Move:
-    __slots__ = ("task", "peer", "uid", "objects", "deadline", "hosts", "pages")
+    __slots__ = ("task", "peer", "uid", "objects", "deadline", "hosts", "pages", "nbytes")
 
 
 class VictimBook:
@@ -142,7 +145,8 @@ class VictimBook:
         instance = info["instance"] or str(info.get("name") or peer)
         self.lenders[peer] = {"instance": instance, "rank": info["rank"], "machine": info["machine"],
                               "numa": info["numa"], "source": src, "offer": {}, "asked": {}, "credit": {},
-                              "cap": {}, "lent": {}, "keys": set(), "moves": 0}
+                              "cap": {}, "lent": {}, "keys": set(), "moves": 0, "inflight_bytes": 0,
+                              "step_s": 0.0, "step_bytes": 0}
         self.d._announce("victim_sources", {f"{instance}/{info['rank']}": src}, peer, ("mover", ))
         self.d._count("victim_lenders")
 
@@ -159,6 +163,8 @@ class VictimBook:
         lender["cap"] = {int(g): max(0, int(total[g]) - int(p99.get(g, 0))) for g in total}
         lender["asked"] = {}  # the new offer already counts what was lent before it and what was given back
         lender["credit"] = {}
+        lender["step_s"] = float(msg.get("step_s") or 0.0)  # the lender's step (p90; none yet: 0)
+        lender["step_bytes"] = int(msg.get("step_bytes") or 0)
 
     def _room(self, peer: str, lender: dict, group: int) -> int:
         """Pages of `group` the lender may still be asked for: its offer less what was asked since, plus what the
@@ -293,9 +299,10 @@ class VictimBook:
             m.pages[group] += n
             objs.append({"kind": kind, "key": o.key.hex(), "version": o.version, "group": group, "pages": n,
                          "runs": o.host.wire()})
-        nbytes = (m.pages[d.fa_group] * d.fa_grains + m.pages[d.win_group] * d.win_grains) * GRAIN_BYTES
-        timeout = float(d.cfg["victim_timeout_s"]) + nbytes / (float(d.cfg["victim_timeout_gibps"]) * (1 << 30))
+        m.nbytes = (m.pages[d.fa_group] * d.fa_grains + m.pages[d.win_group] * d.win_grains) * GRAIN_BYTES
+        timeout = self._timeout(lender, m.nbytes)
         m.deadline = now + timeout
+        lender["inflight_bytes"] += m.nbytes
         for h in m.hosts:  # pinned until the answer: the unit is not evictable meanwhile (I3)
             d._read(h)
         for g, n in m.pages.items():
@@ -307,12 +314,23 @@ class VictimBook:
         d._count("victim_moves")
         d._count("victim_move_pages", sum(m.pages.values()))
 
+    def _timeout(self, lender: dict, nbytes: int) -> float:
+        """A new move's deadline after now (OPTIONS): the moves in flight to this lender go first."""
+        cfg = self.d.cfg
+        rate = float(cfg["victim_timeout_gibps"]) * (1 << 30)
+        step_s, step_bytes = float(lender.get("step_s") or 0.0), int(lender.get("step_bytes") or 0)
+        if step_s > 0 and step_bytes > 0:
+            rate = min(rate, step_bytes / step_s)
+        return (float(cfg["victim_timeout_s"]) + (lender["inflight_bytes"] + nbytes) / rate
+                + step_s * (lender["moves"] + 1))
+
     def _end_move(self, m: _Move) -> None:
         self.moves.pop(m.task, None)
         self.moving_units.pop(m.uid, None)
         lender = self.lenders.get(m.peer)
         if lender is not None:
             lender["moves"] = max(0, lender["moves"] - 1)
+            lender["inflight_bytes"] = max(0, lender["inflight_bytes"] - m.nbytes)
         for h in m.hosts:
             self.d._unread(h)
 
