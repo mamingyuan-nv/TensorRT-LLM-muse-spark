@@ -2429,7 +2429,9 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                          "world's device world catches it on every seed",
                   "I40": "few allocations here choose among arenas (a context machine's one NUMA node, pre-copies on "
                          "their GPU's): the directory world's LRU world catches it on every seed",
-                  "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed"}
+                  "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed",
+                  "I51": "an end and the one it continued seldom complete on one landing here, and this world has no "
+                         "check of its own for it: the directory world's chase world catches it on every seed"}
 
 
 def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_seed():

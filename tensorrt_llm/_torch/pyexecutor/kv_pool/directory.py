@@ -231,6 +231,9 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
       pool's one LRU) -- that arena churns while the others' older units go stale
   I41 a pull's destinations by free grains alone: its source rank's machine (NIC loopback, the costlier gen tax)
       taken like any other, not only once no other machine has free room for the chain
+  I51 ends completing on one landing taken successor first, and a superseded end that never completed leaves the
+      end it continued: an end, its successor and theirs land together -> the oldest stays, neither superseded nor
+      a leaf (stranded_sources), pinned until the newest end goes
 """
 
 import atexit
@@ -271,8 +274,8 @@ from .victim import VictimBook  # noqa: E402
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41))  # (I27-I29: pool-infra's C; I32-I33:
-#                                       M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU)
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 51))  # (I27-I29: pool-infra's C;
+#                       I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I51: supersede)
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -2151,6 +2154,9 @@ class Directory:
                     u.pending -= 1
                     if u.pending == 0:
                         done.append(u)
+            # ancestors first (I51): an end and its successor completing on this landing, the successor first would
+            # delete the end it continued before that one could supersede the end it continued in turn
+            done.sort(key=lambda u: (-u.end if "I51" in self.ablate else u.end, u.uid))
             for u in done:  # completing one may delete its predecessor, which uses this segment too
                 if u.live:
                     self._complete(u)
@@ -2169,14 +2175,41 @@ class Directory:
         self._push(u)
         src, u.source = u.source, None
         if src is not None:
+            if self.record_events:  # the line the world checks I51 by: the ends it continued up to one that completed,
+                line, x = [], src  # each with whether ends off the line hang from it now (a branch point)
+                while x is not None:
+                    line.append(x)
+                    x = x.source
+                on = {u.uid} | {x.uid for x in line}
+                self._event("complete", uid=u.uid, end=u.end, line=[(x.uid, bool(x.kids - on)) for x in line])
             self._supersede(src, u)
 
     def _supersede(self, src: _Unit, by: _Unit) -> None:
-        if not src.live or src is by or (src.kids - {by.uid}):
-            return  # gone already, or a branch point other ends hang from
-        self._event("supersede", key=src.key, end=src.end, by=by.key, by_end=by.end, by_pending=by.pending)
-        self._count("superseded")
-        self._void(src, "superseded")
+        """`by` landed whole: the end it continued goes (I13). While that end never completed itself (`source` still
+        set: it died before, or goes here before its own completion ran), so does the end it continued, up the line
+        (I51) -- else that one would stay neither superseded nor a leaf, pinned under `by`. A branch point (other ends
+        hang from it) stays and ends the walk. The one hook every supersede goes through: event `supersede` {key, end,
+        by, by_end, by_pending}, count `superseded`, then the end is voided (`superseded`)."""
+        while src is not None:
+            up = src.source
+            if src.live and src is not by:
+                if src.kids - {by.uid}:
+                    return  # a branch point other ends hang from
+                self._event("supersede", key=src.key, end=src.end, by=by.key, by_end=by.end, by_pending=by.pending)
+                self._count("superseded")
+                self._void(src, "superseded")
+            if "I51" in self.ablate:
+                return
+            src = up
+
+    def stranded_sources(self) -> int:
+        """Ends live, not a leaf, not a branch point (one end below them) and not the end a live one continues
+        (`source`): what no completion supersedes and no eviction takes while the end below stays. I51 keeps the
+        completion race out of it; what it still counts: a branch point whose other ends went, an end registered
+        after a deeper one of its chain, and the end a next turn registered below without resuming at it (it
+        recomputed that end's blocks: its window was still landing at the bind)."""
+        srcs = {id(u.source) for u in self.units.values() if u.source is not None}
+        return sum(1 for u in self.units.values() if len(u.kids) == 1 and id(u) not in srcs)
 
     # ---- segments ----
 
@@ -4897,7 +4930,8 @@ class Directory:
 
     def stats(self, full: bool = False) -> dict:
         """The stats line (every `stats_every_s`, and at the end). Besides the tables' sizes and the counters:
-        - The full-table audit (orphan_bytes, unreachable_bytes, stranded_windows, stranded_fa_heads): computed on
+        - The full-table audit (orphan_bytes, unreachable_bytes, stranded_windows, stranded_fa_heads,
+          stranded_sources): computed on
           every `stats_audit_every`-th line, with `full` (the last line) and on every line with `debug`; the lines
           between repeat its last values, audit_age_s old (0 on a line that computed them).
         - arenas {"<machine>/<numa>" or a device arena's id: {free, total, reserved (grains), fill (used share of what
@@ -4922,6 +4956,8 @@ class Directory:
           hand-off), beside sel_release_chains (exclusive) and sel_inclusive_chains. P fixed (`pull_gibps_fixed`):
           precopy's budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have
           done).
+        - stranded_sources: ends no completion supersedes and no eviction takes while the one end below them stays
+          (`stranded_sources`; I51 keeps it about 0).
         - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, in
           `tick` ("tick") and, in the server, in making and writing the stats line ("stats": the line before this
           one's and earlier), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
@@ -4977,7 +5013,8 @@ class Directory:
         dup = self.dup_gen_bytes()
         every = max(1, int(self.stats_audit_every))
         if full or self.debug or self._stats_n % every == 0 or self._audit[0] is None:
-            self._audit = (now, {"orphan_bytes": self.orphan_bytes(), **self.reachability()})
+            self._audit = (now, {"orphan_bytes": self.orphan_bytes(), **self.reachability(),
+                                 "stranded_sources": self.stranded_sources()})
         self._stats_n += 1
         audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3))
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
