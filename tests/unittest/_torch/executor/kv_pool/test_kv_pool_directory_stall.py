@@ -23,7 +23,7 @@ __extra_import_path__ = ["."]
 import gc
 
 import pytest
-from directory_fakes import Pool, chain, export, kd, kp
+from directory_fakes import FA, Pool, chain, export, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -178,6 +178,34 @@ def test_a_recording_replays_through_a_fresh_directory(tmp_path):
     assert got["handoff"]["n"] == 1 and got["tick"]["n"] == 1 and got["_handoffs"] == 1
     assert set(got) >= {"hello", "lookup", "bind", "sig", "win_landed", "handoff", "precopy_plan", "copied", "landed",
                         "gen_end"}
+
+
+def test_a_copied_naming_a_window_write_is_ignored_not_checked():
+    """`copied` reports a context rank's FA write (fa_write) or a generation rank's pre-copy; a window's write is
+    signed (`win_landed`). Grace replay 2170317: a `copied` naming a window's task had it checked, the mover's
+    `landed` applied it, and `_apply` raised AttributeError on the directory's one thread. Now such a `copied` is
+    ignored and counted, copied_wrong_task; the window and the pre-copies land as ever."""
+    p = Pool(debug=True)
+    c = chain("w", 8)
+    p.lookup("r1", c)
+    answer, _ = p.bind("r1", 0, 2)
+    tid = answer["write"]["task"]
+    p.box.clear()
+    p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "tasks": [tid]})
+    assert p.d.counts["copied_wrong_task"] == 1 and p.d.tasks[tid].state == "planned"
+    assert not [m for _, m, _ in p.box if m.get("op") == "copied"]  # nothing went to a mover to check
+    p.send({"op": "landed", "peer": "mv:m0", "task": tid, "rid": "r1", "group": FA})  # a stray answer: not applied
+    assert p.d.counts["landed_unexpected"] == 1 and p.d.tasks[tid].state == "planned"
+    p.sign("r1", c, 0, 8)
+    p.win("r1", answer["write"])
+    assert tid not in p.d.tasks and p.d.counts.get("landed_tasks", 0) == 0
+    p.handoff("r1", c, 0)
+    plan = p.plan("r1", 0)
+    t0 = plan["tasks"][0][0]
+    p.copied("r1", [t0], 0)
+    assert p.d.tasks[t0].state == "checking"
+    p.land(t0)
+    assert t0 not in p.d.tasks and p.d.counts["landed_tasks"] == 1
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():

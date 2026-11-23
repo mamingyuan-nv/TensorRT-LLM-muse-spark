@@ -4519,6 +4519,9 @@ class Directory:
             tids.append(msg["task"])
         for tid in tids:
             t = self.tasks.get(int(tid))
+            if t is not None and t.kind not in ("pre", "fa"):
+                self._count("copied_wrong_task")  # (a window's write is signed, `win_landed`; a pull's is a mover's)
+                continue
             if t is None:
                 rt = self.retired.get(int(tid))
                 if rt is not None:  # the late end of a timed-out copy: nothing more of it can land
