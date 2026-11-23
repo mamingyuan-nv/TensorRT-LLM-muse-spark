@@ -2283,8 +2283,12 @@ class CtxPool:
                       for j, (_row, _k, regions) in enumerate(p["piece"])]
             with p["lock"]:
                 p["freed"] = True  # by the H2D copies' end, below
-            ticket = self._submit(copier, plan_copies(copies, to_host=False),
-                                  then=lambda _t, r=region: self.pad.release(r))
+            try:
+                ticket = self._submit(copier, plan_copies(copies, to_host=False),
+                                      then=lambda _t, r=region: self.pad.release(r))
+            except BaseException:  # its `then` is dropped: the slice back here (load() fails the load)
+                self._pad_back_after_failed_h2d(region)
+                raise
             tickets.append(ticket)
             unseen.append(ticket)
             return None
@@ -2358,6 +2362,19 @@ class CtxPool:
                 p["done"].wait(wait_s)
                 free(p, abandon=True)
         return tickets, failure
+
+    def _pad_back_after_failed_h2d(self, region: Any) -> None:
+        """A checked piece whose H2D submit raised: the copier drops a failed ticket's `then`, so its slice goes back
+        here -- after the copier drained the stream, RegionPool.release still waiting for anything queued over it --;
+        a stream nothing shows drained keeps it out, retired (counted). (The device world, g1 seed 0: an injected
+        cudaMemcpyAsync failure left a slice of ctx:c0:3 out for good.)"""
+        try:
+            self.pad.release(region)
+        except Exception as exc:  # noqa: BLE001 - its copies cannot be shown run: never reused
+            with self._lock:
+                self.counts["pad_retired"] += 1
+            _warn(self.counts["pad_retired"], f"rank {self.rank}: a landing pad slice whose H2D copies failed "
+                  f"cannot be shown free ({type(exc).__name__}: {exc}): that slice is retired")
 
     @staticmethod
     def _pad_checked(fields: Mapping[str, Any]) -> bool:
