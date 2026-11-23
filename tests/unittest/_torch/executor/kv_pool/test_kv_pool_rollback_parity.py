@@ -25,9 +25,11 @@ holds its window, so it resumes at the match point; else the deepest end on its 
 The replay: one real Directory a tree (the client's cache-bust marker: trees share nothing), each 64-token block two
 pool blocks of 32 tokens (chain hashes over the block ids), each insert a whole turn through the directory's protocol
 (lookup, write bind, signatures, window, hand-off, the generation rank's pre-copies landing), each query a lookup with
-the rank's rewind tail (20 blocks = 640 tokens) and max_end = blocks - 1. The pool's resume must be mainline's:
-min(2 x resume_r10, blocks - 1) -- the share that differs is reported and must be ~0; without the tail (the
-ablation) it is the deepest end on the path, 2 x end_on_path, and the rewind requests differ."""
+the rank's rewind tail (20 blocks = 640 tokens) and max_end = blocks - 1. Each end registers with its own tail, as
+its writer declares it: the blocks its request computed past the resume point its query got, at most 20
+(ctx_side.end_tail) -- so the short turns' ends hold only their own tails. The pool's resume must be mainline's:
+min(2 x resume_r10, blocks - 1) -- the share that differs is reported and must be at most 0.2 %; without the tail
+(the ablation) it is the deepest end on the path, 2 x end_on_path, and the rewind requests differ."""
 
 __extra_import_path__ = ["."]
 
@@ -37,7 +39,11 @@ import json
 import os
 
 import pytest
+from dataplane_fakes import load_kv_pool
 from directory_fakes import Pool  # noqa: E402
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.kv_pool.ctx_side import end_tail  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -66,12 +72,13 @@ def block_ids(e: dict) -> list:
     return [first + i for first, count in e["runs"] for i in range(count)]
 
 
-def register(pool: Pool, rid: str, c: bytes) -> None:
+def register(pool: Pool, rid: str, c: bytes, tail=None) -> None:
     """A request's prompt saved: a turn that loads nothing (write bind), signs its blocks, writes its window, hands
-    off, and the generation rank lands it: its end unit registered (rows that already exist stay)."""
+    off, and the generation rank lands it: its end unit registered (rows that already exist stay), with its own tail
+    (`win_tail`; None: the rank's)."""
     n = len(c) // 16
     pool.lookup(rid, c)
-    answer, _ = pool.bind(rid, 0, 2)
+    answer, _ = pool.bind(rid, 0, 2, **({"win_tail": tail} if tail is not None else {}))
     pool.sign(rid, c, 0, n)
     if answer.get("write"):
         pool.win(rid, answer["write"])
@@ -81,8 +88,9 @@ def register(pool: Pool, rid: str, c: bytes) -> None:
 
 
 def replay(path: str, tail: int):
-    """Every tree of the sample through its own Directory; per query (pool resume, expected, no-tail expected)."""
-    rows, trees = [], {}
+    """Every tree of the sample through its own Directory; per query (pool resume, expected, no-tail expected), and
+    the own tail every end registered with."""
+    rows, trees, tails = [], {}, []
     with gzip.open(path, "rt") as f:
         events = [json.loads(line) for line in f]
     by_tree = {}
@@ -90,7 +98,7 @@ def replay(path: str, tail: int):
         by_tree.setdefault(e["tree"], []).append(e)
     for tree, evs in by_tree.items():
         pool = Pool(debug=False, segments=64, gps=8192, fa_grains=1, win_grains=1, segment_blocks=32)
-        chains = {}
+        chains, resumed = {}, {}
         for e in evs:
             rid = f"r{e['idx']}"
             if e["ev"] == "query":
@@ -102,10 +110,15 @@ def replay(path: str, tail: int):
                 plain = min(SPLIT * int(e["end_on_path"]), n - 1)
                 rows.append(dict(idx=e["idx"], n=n, got=int(got["resume"]), want=want, plain=plain,
                                  tail_unit=got.get("unit"), rollback=int(e.get("rollback_r10") or 0)))
+                resumed[rid] = int(got["resume"])
             elif e["ev"] == "insert" and rid in chains:
-                register(pool, rid, chains[rid])
+                n = len(chains[rid]) // 16
+                own = end_tail(TAIL, n, resumed[rid]) if tail else None  # what its turn computed, at most 20
+                register(pool, rid, chains[rid], own)
+                if own is not None:
+                    tails.append(own)
         trees[tree] = dict(pool.d.counts)
-    return rows, trees
+    return rows, trees, tails
 
 
 def report(rows):
@@ -118,10 +131,15 @@ def report(rows):
 
 
 def test_the_pool_lookup_resumes_where_mainline_does_on_the_recorded_sequence():
-    rows, _ = replay(SAMPLE, TAIL)
-    out = report(rows)
+    """With every end's own tail (the short turns' ends hold less than 20 blocks): the resumes still are mainline's."""
+    rows, _, tails = replay(SAMPLE, TAIL)
+    out = dict(report(rows), ends=len(tails), short_tail_ends=sum(1 for t in tails if t < TAIL),
+               short_tail_share=round(sum(1 for t in tails if t < TAIL) / max(1, len(tails)), 5),
+               short_tail_hist={f"le_{b}": sum(1 for t in tails if t < TAIL and t <= b and t > b - 4)
+                                for b in (3, 7, 11, 15, 19)})
     print("\nROLLBACK PARITY", json.dumps(out))
     assert out["rollback_queries"] > 50  # the sample holds the rewind pattern
+    assert out["short_tail_ends"] > 0  # ... and short turns
     assert out["differ_share"] <= 0.002, out
 
 
@@ -129,7 +147,7 @@ def test_without_the_tail_every_rewind_request_resumes_shallower():
     """The ablation (TRTLLM_KV_POOL_REWIND_TAIL=0: no tail on the lookup): exact ends only -- never deeper than
     mainline, and shallower on every rewind request (and on a prompt whose own end is stored already: capped at
     blocks - 1, it falls back to the end before)."""
-    rows, _ = replay(SAMPLE, 0)
+    rows, _, _ = replay(SAMPLE, 0)
     out = report(rows)
     print("\nROLLBACK PARITY (no tail)", json.dumps(out))
     assert out["tail_resumes"] == 0 and all(r["got"] <= r["want"] for r in rows)

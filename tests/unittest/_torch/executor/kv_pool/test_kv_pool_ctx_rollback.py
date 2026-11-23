@@ -67,7 +67,7 @@ def test_a_resume_inside_a_deeper_end_s_tail_loads_the_point_s_window_out_of_tha
     answer = w.pool.answer(1)
     e = w.unit(a, 12)
     assert (answer.fa_blocks, answer.resume, answer.unit, answer.unit_end) == (10, 10, e.uid, 12)
-    assert answer.end_unit(10) == (e.uid, 12) and answer.end_unit(8) == (None, 8)
+    assert answer.end_unit(10) == (e.uid, 12, None) and answer.end_unit(8) == (None, 8, None)  # (no own tail)
     w.pool.note_unit(1, 14, tail_snapshot(14), bind=False)
     win = snapshot_blocks(10)  # the point's own window, blocks 6-9: a subset of the end's snapshot
     w.pool.bind(1, 0, 10, {WIN: win}, snapshot=tail_snapshot(12), unit=e.uid, unit_end=12)
