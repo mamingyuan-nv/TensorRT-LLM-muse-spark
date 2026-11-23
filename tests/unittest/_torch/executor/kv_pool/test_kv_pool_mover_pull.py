@@ -384,6 +384,45 @@ def test_the_server_tells_the_directory_only_of_pulls_that_checked_and_connects_
         arena.close()
 
 
+def test_a_pad_pull_answered_unsafe_is_followed_by_pull_ended_to_its_rank_alone_once_its_read_ended(tmp_path):
+    """An unsafe pad pull's answer carries `ends`; the link keeps the rank's callback for the `pull_ended` the mover
+    sends once the read has ended (its PadUnsafe's `ended`), and the directory hears neither. A read that never says
+    it ended gets no follow-up, and a closing mover waits no more."""
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    told = []
+    server = km.MoverServer(mover, str(tmp_path / "mover.sock"), directory=lambda op, f, p: told.append((op, f)))
+    link = km.MoverLink(str(tmp_path / "mover.sock"), fingerprint=mover.fingerprint, rank=0, role="ctx")
+    try:
+        _data, sigs = held(source, (1, 2))
+        got, more = [], threading.Semaphore(0)
+        source.unsafe = 1
+        task = link.post(pull(export, [1, 2]), sigs, on_result=lambda op, f, p: (got.append((op, f)), more.release()))
+        assert more.acquire(timeout=10)
+        (op, answer), = got
+        assert op == "verified" and answer["pull"] == "unsafe" and answer["ends"] and not answer["ok"]
+        assert not more.acquire(timeout=3 * km.AFTER_UNSAFE_POLL_S)  # its read has not ended: nothing more
+        assert task in link._waiting  # kept for the follow-up
+        source.ended[0].set()
+        assert more.acquire(timeout=10)
+        op, ended = got[1]
+        assert op == "pull_ended" and ended["task"] == task and ended["pull"] == "unsafe" and ended["ended"]
+        assert task not in link._waiting and told == []  # the rank's alone, then forgotten
+        assert mover.stats()["pulls"]["ended"] == 1 and mover.stats()["pulls"]["land"]["ended"] == 0
+        source.unsafe = 1
+        link.post(pull(export, [1, 2]), sigs, on_result=lambda op, f, p: (got.append((op, f)), more.release()))
+        assert more.acquire(timeout=10) and got[2][1]["ends"]
+    finally:
+        link.close()
+        server.close()
+        mover.close()  # its follow-up waits no more (that read never ended): given up, counted
+        arena.close()
+    deadline = time.monotonic() + 10
+    while not mover.stats()["pulls"]["abandoned"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(got) == 3 and mover.stats()["pulls"]["ended"] == 1 and mover.stats()["pulls"]["abandoned"] == 1
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # NixlPullSource
 

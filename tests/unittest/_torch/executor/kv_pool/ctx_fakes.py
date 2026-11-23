@@ -115,7 +115,8 @@ def mover_config(ring_grains: int = RING_GRAINS, check_grains: int = CHECK_GRAIN
 class FakeGenSource:
     """mover.GenSource over fake generation HBM: per (instance, rank) a Device whose full-attention page p is what
     that rank holds at page index p. `flip`: the next read finds one bit off in its first page (its bytes broke on
-    the way); `fail`: the next read raises; `unsafe`: the next read raises mover.PadUnsafe (it may still write).
+    the way); `fail`: the next read raises; `unsafe`: the next read raises mover.PadUnsafe (it may still write),
+    whose `ended` (appended to `ended`) the test sets once that read is to have ended -- `close` sets them all.
     `reads`: (instance, rank, generation, pages) of every read."""
 
     def __init__(self):
@@ -123,6 +124,7 @@ class FakeGenSource:
         self.flip = 0
         self.fail = 0
         self.unsafe = 0
+        self.ended: List[threading.Event] = []
         self.reads: List[tuple] = []
         self.connected: Dict[str, dict] = {}
 
@@ -136,7 +138,8 @@ class FakeGenSource:
             raise RuntimeError("an injected NIC read failure")
         if self.unsafe:
             self.unsafe -= 1
-            raise km.PadUnsafe("an injected NIC read that could not be stopped")
+            self.ended.append(threading.Event())
+            raise km.PadUnsafe("an injected NIC read that could not be stopped", ended=self.ended[-1])
         device = self.hbm[(instance, int(rank))]
         for i, (page, spans) in enumerate(zip(pages, dsts)):
             data = bytearray(device.read(FA, int(page)))
@@ -152,7 +155,8 @@ class FakeGenSource:
                 done += n
 
     def close(self):
-        pass
+        for ended in self.ended:
+            ended.set()
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -331,7 +335,12 @@ class Mover:
 
     def _run(self, header, payload, on_result):
         self._reads(header)
-        op, fields, out = self.mover.run(header, payload, timeout=30)
+
+        def follow_up(op, fields, out):  # a pad pull's `pull_ended`, to the engine alone (the answer goes below)
+            if op == "pull_ended" and on_result is not None:
+                on_result(op, fields, out)
+
+        op, fields, out = self.mover.run(header, payload, timeout=30, replies=[follow_up])
         with self._lock:
             self.results.append((header, op, fields, out))
         if on_result is not None:

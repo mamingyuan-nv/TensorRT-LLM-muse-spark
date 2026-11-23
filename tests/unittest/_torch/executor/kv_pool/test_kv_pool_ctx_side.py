@@ -1633,9 +1633,10 @@ def test_without_a_gen_source_in_the_mover_a_gen_held_prefix_is_recomputed(monke
         w.close()
 
 
-def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice(monkeypatch):
-    """A read that may still write its pad slice (`pull` "unsafe"): the load fails and is offered again, that slice
-    never comes back (pad_retired), the other one serves the next pull."""
+def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice_until_its_read_has_ended(monkeypatch):
+    """A read that may still write its pad slice (`pull` "unsafe", answered with `ends`): the load fails and is offered
+    again, that slice stays out (pad_retired) while the read may still write it, and comes back with the mover's
+    `pull_ended` once the read has ended (pad_recovered) -- before, it was out for the rest of the run."""
     source = FakeGenSource()
     w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
     try:
@@ -1646,9 +1647,23 @@ def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice(monkeypatch):
         result, _placed = second_turn(w, 5, hashes, 12, urid=505, window=False)
         assert not result.ok and result.reoffer and "could not be stopped" in result.reason
         c = w.pool.counts
-        assert (c["pad_retired"], c["gen_read_errors"]) == (1, 1) and w.pool.pad.in_use() == 1
+        assert (c["pad_retired"], c["pad_recovered"], c["gen_read_errors"]) == (1, 0, 1) and w.pool.pad.in_use() == 1
+        unsafe, = [f for _h, f, _p in w.mover.ops("verified") if f["pull"] == "unsafe"]
+        assert unsafe["ends"]
         w.pump()
         assert w.sent("load_done") and w.reads_held() == 0
+        time.sleep(3 * km.AFTER_UNSAFE_POLL_S)
+        assert w.pool.pad.in_use() == 1  # the read has not ended: still out
+        source.ended[0].set()  # the mover closed its peer's endpoints and let go of the transfer
+        deadline = time.monotonic() + 10
+        while w.pool.pad.in_use() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert w.pool.pad.in_use() == 0 and c["pad_recovered"] == 1 and c["pad_retired"] == 1
+        assert w.mover.mover.stats()["pulls"]["ended"] == 1
+        both = [w.pool.pad.take(timeout=0) for _ in range(2)]  # both slices free for the next load
+        assert all(r is not None for r in both) and len({r.index for r in both}) == 2
+        for r in both:
+            w.pool.pad.release(r)
     finally:
         w.close()
 
