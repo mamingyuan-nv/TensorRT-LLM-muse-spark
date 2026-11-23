@@ -15,7 +15,7 @@
 """The pool's one LRU (kv_pool/directory.py, increment 2 of 60_FINAL_CAPACITY_ARCH.md): with no room in any candidate
 arena the pool's oldest evictable unit goes, whichever candidate it is in (I40); a pull lands on its source rank's
 own machine only when no other machine can take it (I41); the stats line's per-arena eviction ages and inflow, the
-per-machine pull inflow, the duplicate counters; the smoke's arena cap.
+per-machine pull inflow, the duplicate counters; the smoke's arena cap; the context ranks' host_prefix question.
 The randomized directory world checks both rules on every seed (its LRU world)."""
 
 __extra_import_path__ = ["."]
@@ -233,3 +233,24 @@ def test_a_decoding_rank_counts_blocks_another_gen_rank_owns():
     assert p.d.dup_gen_gen_bytes() == {"g/1": 8 * p.d.fa_page_bytes}
     p.gen_end("r1", gen=1)
     assert p.d.dup_gen_gen_bytes() == {}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 5. host_prefix: how much of a chain the pool holds now (a context rank's reuse-tree duplicate counter)
+
+
+def test_host_prefix_answers_the_leading_blocks_the_pool_holds_now():
+    p = Pool()
+    c = chain("s", 8)
+    p.turn("r1", c)
+    c2 = chain("s", 12, c)
+    other = chain("z", 4)
+    age = p.unit(c, 8).last_use
+    p.t += 5
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8, 12, 4]}, c + c2 + other)
+    assert a["status"] == "ok" and a["host"] == [8, 8, 0] and p.unit(c, 8).last_use == age  # (no age touched)
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8, 4]}, c)  # the hashes do not add up
+    assert a["status"] == "refused"
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [1] * 65}, c[:H] * 65)
+    assert a["status"] == "refused" and p.d.counts["host_prefix_refused"] == 2
+    assert p.d.counts["host_prefix_queries"] == 1 and p.d.counts["host_prefix_chains"] == 3

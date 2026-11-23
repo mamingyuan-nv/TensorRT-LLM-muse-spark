@@ -221,9 +221,9 @@ if __package__ in (None, ""):  # run by path (as mover.py): this directory is th
     __package__ = "kv_pool"
 
 from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QUARANTINED, G_READ,  # noqa: E402
-                       G_RELEASED, G_WRITING, HASH_BYTES, HOST, LANDING, LEAVING, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK,
-                       OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, WAIT, grains_for, pack_frame, pack_u64,
-                       split_pages)
+                       G_RELEASED, G_WRITING, HASH_BYTES, HOST, HOST_PREFIX_CHAINS, LANDING, LEAVING, MAX_HEADER,
+                       MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, WAIT, grains_for,
+                       pack_frame, pack_u64, split_pages)
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
@@ -4173,6 +4173,29 @@ class Directory:
         self.exports.pop(a.arena_id, None)
         self._announce("exports", {a.arena_id: None})
 
+    def _on_host_prefix(self, msg: dict, payload: bytes) -> None:
+        """A context rank's question for its reuse-tree duplicate counter: per chain, its leading blocks the pool
+        holds now (rows owned by the host and owned, in a host or device arena). Read-only: no state, no age."""
+        lengths = msg.get("lengths")
+        if not isinstance(lengths, list) or len(lengths) > HOST_PREFIX_CHAINS or \
+                not all(isinstance(n, int) and n >= 0 for n in lengths) or sum(lengths) * HB != len(payload):
+            self._count("host_prefix_refused")
+            self._reply(msg, REFUSED, error=f"host_prefix: at most {HOST_PREFIX_CHAINS} chains, lengths [blocks] "
+                                            "summing to the payload's hashes")
+            return
+        host, off = [], 0
+        for n in lengths:
+            held = 0
+            for s, k in self._walk(payload[off:off + n * HB], n):
+                if s.owner != HOST or s.state != OWNED or s.host is None:
+                    break
+                held += k
+            host.append(held)
+            off += n * HB
+        self._count("host_prefix_queries")
+        self._count("host_prefix_chains", len(lengths))
+        self._reply(msg, OK, host=host)
+
     def _on_arena_revoke(self, msg: dict, payload: bytes) -> None:
         """Lever D: the owner of a device arena gives it back (its clean shutdown, its own writes into it stopped):
         nothing new goes there; the writes into it go -- one whose copies ran (copied, waiting for its signatures)
@@ -4262,7 +4285,9 @@ class Directory:
             still lands -- each goes once its successor landed whole (I13); meanwhile the chain has two windows.
           - dup_ctx_inflight_bytes {context rank, total}: host-owned blocks a request's binds served (and the window
             of the end it resumed) while it is not handed off yet -- its context rank's HBM holds them too; `total`
-            counts a block two requests loaded once."""
+            counts a block two requests loaded once.
+          - (a context rank's own line: tree_host_dup_bytes, its reuse tree's blocks the pool holds too, from
+            `host_prefix`.)"""
         free = sum(a.free for a in self.arenas.values())
         total = sum(a.total for a in self.arenas.values())
         per_msg = {op: round(c[1] / c[0] * 1e6, 1) for op, c in self.cpu.items() if c[0]}

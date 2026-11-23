@@ -116,7 +116,12 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
     "moved": ("ctx -> directory", "M4 load-is-move (TRTLLM_KV_POOL_LOAD_IS_MOVE): these grants' loads passed their "
               "whole read-back and the request's first prefill pass ran: the host copies of the private segments it "
               "moves may go, its pages are the one copy until its hand-off (I14)"),
+    "host_prefix": ("ctx -> directory", "how much of each of these chains the pool holds now (a context rank's "
+                    "reuse-tree duplicate counter, tree_host_dup_bytes); read-only"),
 }
+
+#: at most this many chains in one host_prefix
+HOST_PREFIX_CHAINS = 64
 
 
 @dataclasses.dataclass(frozen=True)
@@ -388,6 +393,12 @@ FIELDS: Dict[str, Dict[str, str]] = {
                                "`revoked`. A rank that leaves meanwhile takes the arena with it (as any owner)"},
     "revoked": {"dir->": "arena_id: nothing references its grains -- no row, write, read or quarantine: the owner may "
                          "unmap it (the exports' push names it gone)"},
+    "host_prefix": {"->dir": "lengths [blocks per chain], at most HOST_PREFIX_CHAINS; payload: the chains' block "
+                             "hashes (HASH_BYTES each) back to back, sum(lengths) of them. No state changes, no age "
+                             "is touched",
+                    "answer": "status ok | refused (malformed, or too many chains), host [per chain: its leading "
+                              "blocks the pool holds now -- rows owned by the host, in a host or device arena; a "
+                              "row still landing, leaving, or lent to a victim lender ends the count]"},
 }
 
 
