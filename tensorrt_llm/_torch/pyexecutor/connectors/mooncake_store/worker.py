@@ -690,6 +690,8 @@ class _Snapshot:
     page_ids: Tuple[Tuple[int, bytes], ...] = ()
     #: RECEIPTS_ENV: each page's region sums (what this rank remembers of the pages it saved, `_remember_saved`).
     page_sums: Tuple[Tuple[int, ...], ...] = ()
+    #: REFERENCE_EVIDENCE_ENV (reference_evidence.py): the sampled pages of this copy by key, and its timing marks.
+    evidence: Optional[dict] = None
 
 
 class _PassPieces:
@@ -1359,6 +1361,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     _reference_arm = False
     #: The executor's host phase timer (TLLM_HOST_PHASE_TIMING), or None: times this worker's page-wait snapshots.
     host_timer = None
+    #: REFERENCE_EVIDENCE_ENV (reference_evidence.py): the evidence log and the device-page claim table, or None.
+    _evidence = None
+    _evidence_claims = None
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -1705,6 +1710,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "a",
                 buffering=1,
             )
+
+        from .reference_evidence import SlotClaims, open_evidence
+        self._evidence = open_evidence(self._rank)
+        self._evidence_claims = SlotClaims() if self._evidence is not None else None
 
         #: HBM this rank lent to the pool (TRTLLM_MOONCAKE_STORE_LEND_HBM, see hbm_lend.py): mounted at the end of
         #: `register_kv_cache_layout`, unmounted and freed by `shutdown`. None unless lending.
@@ -2107,17 +2116,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"before it started, warmup's, held nothing of it): {addressing.describe()}"
         )
 
-    def _reference_compare(self, transfers: RequestTransfers, index: int) -> None:
+    def _reference_compare(self, transfers: RequestTransfers, index: int, witness: Optional[list] = None) -> None:
         """The reference arm: every page a pool load brought, compared byte for byte with the store's copy of the same
         page (written through by the new end that wrote the pool's), host and generation sources alike; on the pool's
-        counts as reference_compared / reference_bad / reference_missing (the store had none: evicted at its share)."""
+        counts as reference_compared / reference_bad / reference_missing (the store had none: evicted at its share).
+
+        `witness` (REFERENCE_EVIDENCE_ENV): [load start, release time or None, guarded checksums or None] -- each
+        compared page's evidence goes to the evidence log (`_evidence_page`, `_evidence_compare_end`)."""
         keys, addresses, sizes, _ = self._resolve([transfers])
         staging = self._async_load_stagings[index]
         compared = bad = missing = 0
         first_bad = None
-        for batch_keys, batch_addresses, batch_sizes in zip(
+        evidence = self._evidence_compare_start(transfers, keys, sizes, witness) if witness is not None else None
+        for start, (batch_keys, batch_addresses, batch_sizes) in zip(range(0, len(keys), self._batch_size), zip(
             _batched(keys, self._batch_size), _batched(addresses, self._batch_size), _batched(sizes, self._batch_size)
-        ):
+        )):
             targets, target_sizes = describe_batch_for_get(staging, batch_sizes)
             results = list(self._store.batch_get_into_multi_buffers(list(batch_keys), targets, target_sizes))
             for i, key in enumerate(batch_keys):
@@ -2130,10 +2143,221 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     _device_bytes(a, n).numpy().tobytes() for a, n in zip(batch_addresses[i], batch_sizes[i])
                 )
                 compared += 1
-                if stored[: len(loaded)] != loaded:
+                differs = stored[: len(loaded)] != loaded
+                if differs:
                     bad += 1
                     first_bad = first_bad or str(key)
+                if evidence is not None:
+                    self._evidence_page(evidence, start + i, str(key), stored[: len(loaded)], loaded, differs)
+        if evidence is not None:
+            self._evidence_compare_end(evidence, compared, bad, missing)
         self.kv_pool.note_reference(compared, bad, missing, first_bad)
+
+    # ---- REFERENCE_EVIDENCE_ENV (reference_evidence.py): which copy of a page is wrong ----
+
+    def _evidence_regions(self, group: int) -> List[Tuple[int, str, int]]:
+        """(bytes, element, buffers) of each region of `group`'s pages, in page order."""
+        layout = self._addressing.layout if self._addressing is not None else None
+        if layout is None:
+            return []
+        names = {torch.bfloat16: "bf16", getattr(torch, "float8_e4m3fn", None): "e4m3"}
+        out = []
+        for region in layout.group(group).regions:
+            element = names.get(region.dtype)
+            if element is None:
+                element = {1: "e4m3", 2: "bf16"}.get(int(self._kv_element_size or 0), "u8")
+            out.append((int(region.size), element, max(1, len(region.buffers))))
+        return out
+
+    def _evidence_guard(self, transfers: RequestTransfers, stream) -> Optional[tuple]:
+        """Landed-after-H2D, on the loader thread before the release: the loaded pages' device checksums, queued on
+        `stream` right behind the load's H2D and read-back, and copied to pinned memory there (the caller then records
+        the page-reuse wait's event after them). (keys, sizes, host sums, done event, device buffers) or None."""
+        try:
+            keys, addresses, sizes, _ = self._resolve([transfers])
+            if not keys or not getattr(self, "_region_elements", None) or self._device_index is None:
+                return None
+            groups = [page.layer_group_id for page in transfers.pages]
+            regions = self._checksum_regions(groups, addresses, sizes, len(keys))
+            device = torch.device("cuda", self._device_index)
+            with torch.cuda.stream(stream):
+                counts = torch.zeros(2, dtype=torch.int64, device=device)
+                sums = torch.zeros(len(keys) * max(self._trailer_regions, 1), dtype=torch.int64, device=device)
+            scan_nonfinite(regions, counts, self._kv_element_size, stream, sums=sums, scan=False)
+            host = torch.zeros(sums.numel(), dtype=torch.int64, pin_memory=True)
+            with torch.cuda.stream(stream):
+                host.copy_(sums, non_blocking=True)
+                done = torch.cuda.Event()
+                done.record(stream)
+            return keys, sizes, host, done, (sums, counts)
+        except Exception as exc:  # noqa: BLE001 - a diagnostic must not fail the load
+            self._evidence.count("guard_errors")
+            logger.warning_once(f"[kv-pool evidence] rank {self._rank}: the guarded checksums failed: {exc!r}",
+                                key="kv_pool_evidence_guard_error")
+            return None
+
+    def _evidence_compare_start(self, transfers, keys, sizes, witness) -> dict:
+        """The comparison's evidence state: the guarded checksums' receipt check (1 found, 0 absent, -1 unknown)."""
+        state = {"rid": int(transfers.request_id), "witness": witness, "t0": time.time(), "pages": transfers.pages,
+                 "rows": [], "guarded": None, "claimed": 0, "detailed": 0}
+        guard = witness[2]
+        if guard is not None and getattr(self, "_receipts", False):
+            g_keys, g_sizes, host, done, _ = guard
+            done.synchronize()
+            per = max(self._trailer_regions, 1)
+            sums = host.tolist()
+            folds = [fold_checksum(sums[i * per:i * per + len(g_sizes[i])]) for i in range(len(g_keys))]
+            found = self._receipts_present([receipt_key(k, f) for k, f in zip(g_keys, folds)])
+            state["guarded"] = list(found) if found is not None and len(found) == len(g_keys) else None
+        return state
+
+    def _evidence_page(self, state: dict, position: int, key: str, stored: bytes, loaded: bytes, differs: bool) -> None:
+        from .reference_evidence import key_block, page_diff, page_hash
+
+        ev = self._evidence
+        page = state["pages"][position]
+        guarded = state["guarded"][position] if state["guarded"] is not None else None
+        row = [key_block(key), int(page.layer_group_id), int(page.page_index), page_hash(stored), guarded]
+        if differs:
+            witness = state["witness"]
+            claim = self._evidence_claims.other_since(page.layer_group_id, page.page_index, state["rid"], witness[0])
+            released = witness[1] if witness[1] is not None else witness[0]
+            claim_row = [claim[0], claim[1], round((claim[2] - released) * 1e3, 3)] if claim else None
+            state["claimed"] += claim is not None
+            row += [page_hash(loaded), claim_row]
+            if ev.detail_bad():
+                state["detailed"] += 1
+                record = {"op": "ref_bad", "rid": state["rid"], "key": key, "pos": position, "lg": row[1],
+                          "page": row[2], "xs": row[3], "xn": row[5], "guarded": guarded, "claim": claim_row,
+                          "stored_receipt": self._object_consistent(key, stored),
+                          "device_receipt": self._object_consistent(key, loaded),
+                          "diff": page_diff(stored, loaded, self._evidence_regions(page.layer_group_id))}
+                raw = ev.raw(f"lg{row[1]}", stored, loaded)
+                if raw:
+                    record["raw"] = raw
+                ev.write(record)
+        state["rows"].append(row)
+
+    def _evidence_compare_end(self, state: dict, compared: int, bad: int, missing: int) -> None:
+        ev, witness, guarded = self._evidence, state["witness"], state["guarded"]
+        bad_rows = [r for r in state["rows"] if len(r) > 5]
+        ev.count("ref_loads")
+        ev.count("ref_pages", compared)
+        ev.count("ref_bad", bad)
+        ev.count("ref_bad_claimed", state["claimed"])
+        if guarded is not None:
+            ev.count("guard_pages", len(guarded))
+            ev.count("guard_receipt_found", sum(1 for g in guarded if g == 1))
+            ev.count("guard_receipt_absent", sum(1 for g in guarded if g == 0))
+            ev.count("ref_bad_guard_found", sum(1 for r in bad_rows if r[4] == 1))
+            ev.count("ref_bad_guard_absent", sum(1 for r in bad_rows if r[4] == 0))
+        ev.write({"op": "ref_load", "rid": state["rid"], "t_load": witness[0], "t_landed": witness[1],
+                  "t_cmp0": state["t0"], "t_cmp1": time.time(), "compared": compared, "bad": bad, "missing": missing,
+                  "guarded": guarded is not None, "pages": state["rows"]})
+
+    def _evidence_mark(self, entries, keys, kept: int, stream, copy_stream) -> Optional[dict]:
+        """Executor thread, the ring copy about to be queued: its sampled pages (by key) with their request, page id
+        and whether that id is still one of the request's pages (KVCacheManagerV2's page-storage snapshot), and an event
+        recorded on `stream` -- the point the copy waits for -- to time the copy's start from. None: no page sampled."""
+        ev = self._evidence
+        pages: Dict[int, dict] = {}
+        index = 0
+        for entry in entries:
+            for page in entry.pages:
+                if index >= kept:
+                    break
+                if ev.sampled(keys[index]):
+                    pages[index] = {"key": keys[index], "rid": int(entry.request_id), "lg": int(page.layer_group_id),
+                                    "page": int(page.page_index)}
+                index += 1
+        if not pages:
+            return None
+        source = getattr(self, "_page_ready_source", None)
+        if source is not None:
+            for item in pages.values():
+                try:
+                    snapshots = source(item["rid"], [item["lg"]])
+                    snap = snapshots.get(item["lg"]) if snapshots else None
+                    item["owned"] = None if snap is None else int(item["page"]) in set(snap.base_page_indices)
+                except Exception:  # noqa: BLE001 - unknown
+                    item["owned"] = None
+        mark = torch.cuda.Event(enable_timing=True)
+        mark.record(stream)
+        current = torch.cuda.current_stream()
+        return {"pages": pages, "mark": mark, "t_enqueue": time.time(), "stream": int(stream.cuda_stream),
+                "current_stream": int(current.cuda_stream), "copy_stream": int(copy_stream.cuda_stream),
+                "truth": ev.truth_pass()}
+
+    def _evidence_truth(self, witness: dict, keys, addresses, sizes, kept: int) -> None:
+        """Executor thread, a sampled pass, the ring copy queued and nothing of the pass released yet: a full device
+        synchronize, then each sampled page's device bytes -- the pages as the forward left them."""
+        from .reference_evidence import page_hash
+
+        began = time.monotonic()
+        torch.cuda.synchronize()
+        for i, item in witness["pages"].items():
+            if i < kept:
+                item["truth"] = page_hash(b"".join(
+                    _device_bytes(a, n).numpy().tobytes() for a, n in zip(addresses[i], sizes[i])))
+        witness["truth_ms"] = round((time.monotonic() - began) * 1e3, 3)
+        self._evidence.count("truth_passes")
+
+    def _evidence_ring(self, snapshot: _Snapshot) -> Dict[int, dict]:
+        """Save thread, the copy done, before the put: each sampled page's ring bytes; {index in the snapshot: item}."""
+        from .reference_evidence import host_bytes, page_hash
+
+        witness = snapshot.evidence
+        by_key = {item["key"]: item for item in witness["pages"].values()}
+        out: Dict[int, dict] = {}
+        for i, key in enumerate(snapshot.keys):
+            item = by_key.get(key)
+            if item is None:
+                continue
+            payload = snapshot.payload[i] if i < len(snapshot.payload) else snapshot.sizes[i]
+            item["ring"] = page_hash(host_bytes(snapshot.addresses[i], payload))
+            item["fold"] = f"{snapshot.folds[i]:016x}" if i < len(snapshot.folds) else None
+            out[i] = item
+        try:
+            witness["mark_to_copy_ms"] = round(witness["mark"].elapsed_time(snapshot.started), 4)
+            witness["copy_ms"] = round(snapshot.started.elapsed_time(snapshot.finished), 4)
+        except Exception:  # noqa: BLE001 - timing unknown
+            witness["mark_to_copy_ms"] = witness["copy_ms"] = None
+        return out
+
+    def _evidence_put(self, snapshot: _Snapshot, items: Dict[int, dict]) -> None:
+        """Save thread, after the put: the ring bytes again (unchanged while the put read them?) and the record."""
+        from .reference_evidence import host_bytes, page_hash
+
+        ev, witness = self._evidence, snapshot.evidence
+        for i, item in items.items():
+            payload = snapshot.payload[i] if i < len(snapshot.payload) else snapshot.sizes[i]
+            item["ring_after"] = page_hash(host_bytes(snapshot.addresses[i], payload))
+        rows = list(items.values())
+        ev.count("put_pages", len(rows))
+        ev.count("put_ring_changed", sum(1 for r in rows if r["ring_after"] != r["ring"]))
+        ev.count("put_truth_pages", sum(1 for r in rows if "truth" in r))
+        ev.count("put_truth_differs", sum(1 for r in rows if "truth" in r and r["truth"] != r["ring"]))
+        ev.count("put_not_owned", sum(1 for r in rows if r.get("owned") is False))
+        if (witness.get("mark_to_copy_ms") or 0) < 0:
+            ev.count("put_copy_before_mark")
+        ev.write({"op": "put", "t_enqueue": witness["t_enqueue"], "stream": witness["stream"],
+                  "current_stream": witness["current_stream"], "copy_stream": witness["copy_stream"],
+                  "mark_to_copy_ms": witness.get("mark_to_copy_ms"), "copy_ms": witness.get("copy_ms"),
+                  "truth_ms": witness.get("truth_ms"), "pages": rows})
+
+    def _evidence_get(self, transfers, start: int, batch_keys, target_addresses, batch_sizes) -> None:
+        """A store load's batch as the store returned it, before the scatter: the sampled keys' bytes."""
+        from .reference_evidence import host_bytes, page_hash
+
+        ev = self._evidence
+        rows = []
+        for i, key in enumerate(batch_keys):
+            if ev.sampled(key):
+                rows.append([key, page_hash(host_bytes(target_addresses[i][0], sum(batch_sizes[i])))])
+        if rows:
+            rids = sorted({int(entry.request_id) for entry in transfers})
+            ev.count("get_pages", len(rows))
+            ev.write({"op": "get", "rids": rids, "pages": rows})
 
     def _pool_device_regions(self, layer_group_id: int, page_index: int) -> List[Tuple[int, int]]:
         """(address, bytes) of one page's device regions, in the order the pool's host copy concatenates them."""
@@ -2187,9 +2411,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 else:
                     gate.issued_after(ticket, stream)
 
-            def after_readback(rid, stream=stream, gate=gate, ticket=ticket, unpublished=unpublished):
+            # REFERENCE_EVIDENCE_ENV with the reference arm: [load start, release time, guarded device checksums].
+            witness = ([time.time(), None, None]
+                       if getattr(self, "_evidence", None) is not None and self._reference_arm else None)
+
+            def after_readback(rid, stream=stream, gate=gate, ticket=ticket, unpublished=unpublished,
+                               transfers=transfers, witness=witness):
                 # `rid`: the load's read-back is queued on this stream (None: there is none, or the load failed first).
                 if rid is not None:
+                    if witness is not None:  # queued before the page-reuse wait's event below, so it covers them
+                        witness[2] = self._evidence_guard(transfers, stream)
                     self._note_pending_page_read(rid, stream)
                 if unpublished[0] is not None:
                     event, unpublished[0] = unpublished[0], None
@@ -2221,12 +2452,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
             pages = [(page.layer_group_id, page.block_hash, page.page_index) for page in transfers.pages]
             extra = {"after_readback": after_readback, "landed": lambda end=end: end(_POOL_LANDED)} if late else {}
+            if witness is not None:
+                self._evidence_claims.note([transfers], "pool_load", witness[0])
+                if late:
+                    extra["landed"] = lambda end=end, witness=witness: (witness.__setitem__(1, time.time()),
+                                                                        end(_POOL_LANDED))
             result = self.kv_pool.load(transfers.request_id, pages, copier, wait_ready=wait_ready, stamps=stamps,
                                        queued_at=queued_at, claim=claim if gate is not None else None,
                                        issued=issued if gate is not None else None, **extra)
             if result.ok and getattr(self, "_reference_arm", False):
                 try:
-                    self._reference_compare(transfers, index)
+                    if witness is not None:
+                        self._reference_compare(transfers, index, witness=witness)
+                    else:
+                        self._reference_compare(transfers, index)
                 except Exception as exc:  # noqa: BLE001 - a comparison that could not run says nothing of the load
                     logger.error(f"mooncake-store rank {self._rank}: a reference comparison failed: {exc!r}")
             end(result)
@@ -3673,6 +3912,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             picked = (
                 [i for i in range(len(batch_keys)) if chosen[start + i]] if meta is not None else []
             )
+            if getattr(self, "_evidence", None) is not None and staging is not None:
+                self._evidence_get(transfers, start, batch_keys, target_addresses, batch_sizes)
             if picked and staging is not None:
                 # What the pool returned, before it touches the device.
                 self._dg2_host(
@@ -3795,6 +4036,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     def _claim(self, transfers: Sequence[RequestTransfers], kind: str) -> None:
         """Record the pages a save or load now owns; report a page another request's save or load still owns."""
+        claims = getattr(self, "_evidence_claims", None)
+        if claims is not None:
+            claims.note(transfers, kind)
         if self._dg2 is None:
             return
         now = time.time()
@@ -4069,8 +4313,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if self._snapshot_stream is None:
                 self._snapshot_stream = torch.cuda.Stream()
             copy_stream = self._snapshot_stream
+            # REFERENCE_EVIDENCE_ENV: marked on `stream` at the point the copy waits for, before the wait.
+            witness = (self._evidence_mark(entries, keys, kept, stream, copy_stream)
+                       if getattr(self, "_evidence", None) is not None else None)
             copy_stream.wait_stream(stream)
             snapshot = _Snapshot(offset, list(keys), slot_addresses, [t + in_object for t in totals], meta or None)
+            snapshot.evidence = witness
             snapshot.payload = tuple(totals)
             snapshot.region_sizes = tuple(tuple(int(z) for z in sizes[i]) for i in range(kept))
             if self._receipts:
@@ -4143,6 +4391,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             event = torch.cuda.Event(blocking=self._blocking_save_wait)
             event.record(copy_stream)
             stream.wait_event(event)
+            if snapshot.evidence is not None and snapshot.evidence["truth"]:
+                self._evidence_truth(snapshot.evidence, keys, addresses, sizes, kept)
         self._release(entries, "save")
         if pieces is not None:
             pieces.queued()
@@ -5573,6 +5823,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._digest_file.writelines(lines)
         if meta is not None and snapshot.before:
             self._dg2_copy("S0", [(keys[i], snapshot.before[i], meta[i]) for i in sorted(snapshot.before)])
+        witness = (self._evidence_ring(snapshot)
+                   if snapshot.evidence is not None and self._evidence is not None else None)
         for start in range(0, len(keys), self._batch_size):
             batch = list(range(start, min(start + self._batch_size, len(keys))))
             if self._bad_keys:
@@ -5602,6 +5854,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 present = self._rewrite_bad_keys([keys[i] for i in batch], present)
             pending = [i for i, status in zip(batch, present) if status != 1]
             present_count += len(batch) - len(pending)
+            if witness:
+                for i, status in zip(batch, present):
+                    if i in witness and status == 1:
+                        witness[i]["put"] = "present"
             if meta is not None:
                 skipped = [i for i in sorted(set(batch) - set(pending)) if i in snapshot.before]
                 self._dg2_mark("SP", [(keys[i], meta[i]) for i in skipped], ["-"] * len(skipped))
@@ -5655,6 +5911,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 raise
             # Every outcome by page index (not by position in `pending`, which the recheck below may shrink).
             outcome = {i: (results[j] if j < len(results) else "missing") for j, i in enumerate(pending)}
+            if witness:
+                for i in pending:
+                    if i in witness:
+                        witness[i]["put"] = outcome[i]
             if picked:
                 self._dg2_mark("SR", [(keys[i], meta[i]) for i in picked], [outcome[i] for i in picked])
             ok = [i for i in pending if isinstance(outcome[i], int) and outcome[i] >= 0]
@@ -5692,6 +5952,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 logger.warning(
                     f"mooncake-store rank {self._rank} failed to save {len(failed)} of {len(pending)} pages"
                 )
+        if witness:
+            self._evidence_put(snapshot, witness)
         return written, present_count, written_bytes
 
     def _dg2_copy(self, op, items) -> None:
@@ -5974,6 +6236,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._save_staging = None
         self._save_stream = None
         self._snapshot_ring = None
+        evidence, self._evidence = self._evidence, None
+        if evidence is not None:  # the loader and save threads have stopped above
+            evidence.close()
         global _LOCAL_WORKER
         if _LOCAL_WORKER is self:
             _LOCAL_WORKER = None
