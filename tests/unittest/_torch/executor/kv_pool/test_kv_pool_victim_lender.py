@@ -329,6 +329,28 @@ def test_the_source_is_registered_at_start_then_lend_source_and_offers_with_the_
                      "inflight_p99": {str(FA): 16, str(WIN): 8}}
 
 
+def test_between_offers_a_tick_only_samples_its_in_flight_pages(monkeypatch):
+    """2145770: the tick took 0.24-0.43 ms at p50 on the executor thread, most of it the in-flight p99's sort and the
+    count of the rank's queued victims, done every iteration though an offer goes out at most every offer_min_s. A
+    tick between offers only adds each group's sample; the p99 is taken for an offer that goes out."""
+    r = lending(offer_min_s=0.1, offer_max_s=1.0)
+    taken = []
+    real = vl.InflightP99.p99
+    monkeypatch.setattr(vl.InflightP99, "p99", lambda self, total: taken.append(total) or real(self, total))
+    r.tick()  # the first iteration offers
+    assert len(r.ops("lend_offer")) == 1 and len(taken) == 2  # once per group, for that offer
+    for _ in range(50):  # within offer_min_s of it: samples only
+        r.t += 0.001
+        r.tick()
+    assert len(r.ops("lend_offer")) == 1 and len(taken) == 2
+    assert all(len(p.samples) == 51 for p in r.lender.p99.values())  # every iteration sampled
+    r.t += 1.0  # past offer_max_s: the next iteration offers, its p99 over every sample
+    r.tick()
+    assert len(r.ops("lend_offer")) == 2 and len(taken) == 4
+    assert r.ops("lend_offer")[-1]["inflight_p99"] == {str(g): real(p, 64 if g == FA else 32)
+                                                       for g, p in r.lender.p99.items()}
+
+
 def test_before_enough_samples_the_p99_is_the_larger_of_their_max_and_the_default_share():
     p = vl.InflightP99(window=10, min_samples=3, default_frac=0.5)
     assert p.p99(64) == 32

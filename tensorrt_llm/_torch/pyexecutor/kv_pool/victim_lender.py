@@ -416,31 +416,35 @@ class VictimLender:
         return {"msg": dict(msg), "objects": objects, "rows": rows}
 
     def _offer(self, kv_cache_manager, level) -> None:
+        """Every iteration: the in-flight sample of each group (the p99's window counts iterations). The offer itself
+        -- the count of this rank's queued victims, the p99's sort -- only once `offer_min_s` passed since the last
+        one (2145770: done every iteration, they were most of the tick's 0.24-0.43 ms p50)."""
         stats = kv_cache_manager._get_storage_statistics(level)
-        held = collections.Counter(self.held.values())
+        held = collections.Counter(self.held.values())  # pages of copies still running: a step's moves at most
+        for g in self.groups:
+            self.p99[g].add(max(0, int(stats[self._pg[g]].unavailable) - held[g]))  # the rank's own in-flight pages
+        now = self.clock()
+        if now - self._offer_at < float(self.opt["offer_min_s"]):
+            return
         queued = collections.Counter(self.lent.values())
         count_below = getattr(kv_cache_manager.impl, "num_evictable_pages_below", None)
-        pages, total, p99 = {}, {}, {}
+        pages, total = {}, {}
         for g in self.groups:
             st = stats[self._pg[g]]
             free, evictable, unavailable = int(st.free), int(st.evictable), int(st.unavailable)
-            t = free + evictable + unavailable
-            self.p99[g].add(max(0, unavailable - held[g]))  # the rank's own in-flight pages
-            total[g], p99[g] = t, self.p99[g].p99(t)
+            total[g] = t = free + evictable + unavailable
             # what a borrow at floor P_VICTIM may take: free slots and the evictable pages below it -- exactly, from
             # the manager (b690cpp-b329cb72aa and later); else the evictable pages less this rank's own queued victims
             # (a page at >= P_VICTIM other than ours would be counted too: its borrow comes back empty,
             # victim_offer_miss)
             below = int(count_below(g, P_VICTIM)) if count_below is not None else max(0, evictable - queued[g])
             pages[g] = max(0, free + below - int(float(self.opt["reserve"]) * t))
-        now = self.clock()
-        if now - self._offer_at < float(self.opt["offer_min_s"]):
-            return
         moved = any(abs(pages[g] - self._offer_last.get(g, -(1 << 62))) >= float(self.opt["offer_step"]) * total[g]
                     for g in self.groups)
         if not moved and now - self._offer_at < float(self.opt["offer_max_s"]):
             return
         self._offer_at, self._offer_last = now, dict(pages)
+        p99 = {g: self.p99[g].p99(total[g]) for g in self.groups}
         self.send("lend_offer", pages={str(g): n for g, n in pages.items()},
                   total={str(g): n for g, n in total.items()}, inflight_p99={str(g): n for g, n in p99.items()})
         self.counts["offers"] += 1
