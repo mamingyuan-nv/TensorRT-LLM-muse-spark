@@ -264,6 +264,7 @@ __all__ = [
     "free_reason",
     "is_dummy",
     "lazy_refusal",
+    "lost_ack_on",
     "pool_groups",
     "pool_rid",
     "precopy_start",
@@ -349,6 +350,14 @@ RELEASE_BUDGET_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_BUDGET_MS"
 #: gate's refusal for the oldest unbound request each round (py_executor `_kv_pool_fit_need`): its missing pages go to
 #: `report_deficit` as a refused admission's (counted fit_need_reports).
 FIT_NEED_ENV = "TRTLLM_KV_POOL_GEN_FIT_NEED"
+#: Off unless 1 (M1 lead 11-23): a request this rank gives up -- `lost`: refused at its receipt (the copy path broken,
+#: no pages), given up live or held at the copy path's break (unless break-kept), or at its take -- keeps its pages
+#: until the directory answered that `lost` (asked as a request: answered ok once the directory gave the request up;
+#: `unknown` -- no answer, the link broke -- is never that answer), or LOST_HOLD_S_ENV passed (counted
+#: gen_lost_held_timeout). Freed before, a page the directory still counts as this rank's may be another request's by
+#: the time it orders a pull, a gen move or a gen read of it.
+LOST_ACK_ENV = "TRTLLM_KV_POOL_GEN_LOST_ACK"
+LOST_HOLD_S_ENV = "TRTLLM_KV_POOL_GEN_LOST_HOLD_S"  # (5 s) the longest such a request's pages wait for that answer
 #: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
 #: 21:51-22:52: ~0.65 us a block at the start, ~0.85 after 20-30 min; 3.5 ms for a 4,100-block request). A rank's
 #: cheaper early closes do not loosen the budget; its measured median above it tightens it.
@@ -367,8 +376,9 @@ PARTIAL_MIN_BLOCKS = 64
 #: deferral never yields to a refused admission or to the recent need; room_deferred_held: the room reports count the
 #: requests whose holds ended and whose closes wait as held finished chains, their pages as not free;
 #: gen_break_frees_named: the copy-path breaker frees a held request's pages at once though its first gen_end named
-#: them readable (a gen read may still read them).
-GEN_ABLATIONS = ("admission_override_off", "room_deferred_held", "gen_break_frees_named")
+#: them readable (a gen read may still read them); gen_lost_frees_before_ack: with LOST_ACK_ENV, a request given up is
+#: freed as before, without waiting for the directory's answer to its `lost` (still asked).
+GEN_ABLATIONS = ("admission_override_off", "room_deferred_held", "gen_break_frees_named", "gen_lost_frees_before_ack")
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
 #: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
@@ -418,12 +428,14 @@ class GenTunables:
     plan_wait_s: float = 0.05  # a `wait` answer without its own wait_s
     hold_alarm_s: float = 60.0
     tombstones: int = 65536
+    lost_hold_s: float = 5.0  # LOST_ACK_ENV: a given-up request's pages wait this long at most for its `lost`'s answer
 
     @classmethod
     def from_env(cls) -> "GenTunables":
         return cls(step_s=_env_float(STEP_MS_ENV, 50.0) / 1e3,
                    request_timeout_s=_env_float(REQUEST_TIMEOUT_S_ENV, 1.0),
-                   hold_alarm_s=_env_float(HOLD_ALARM_S_ENV, 60.0))
+                   hold_alarm_s=_env_float(HOLD_ALARM_S_ENV, 60.0),
+                   lost_hold_s=_env_float(LOST_HOLD_S_ENV, 5.0))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -479,6 +491,11 @@ def release_window_on(writeback: str) -> bool:
 def fit_need_on(writeback: str) -> bool:
     """FIT_NEED_ENV for `writeback`: on iff 1, and only in pull_lazy (pull pulls every keeper anyway)."""
     return writeback == "pull_lazy" and os.environ.get(FIT_NEED_ENV, "0").strip() == "1"
+
+
+def lost_ack_on() -> bool:
+    """LOST_ACK_ENV: on iff 1."""
+    return os.environ.get(LOST_ACK_ENV, "0").strip() == "1"
 
 
 def release_budget_s() -> float:
@@ -934,6 +951,23 @@ class GenDirectory:
         if answer.setdefault("status", "unknown") == "unknown":
             self.counts["unknown"] += 1
         return answer
+
+    def request_async(self, op: str, callback: Callable[[Mapping[str, Any]], None], **fields) -> None:
+        """`request` without waiting: `callback(answer)` -- the answer, or `unknown` after timeout_s -- on the client's
+        receiver thread. A client without request_async (a stand-in) is asked in place."""
+        self.counts["requests"] += 1
+
+        def done(answer) -> None:
+            answer = dict(answer or {})
+            if answer.setdefault("status", "unknown") == "unknown":
+                self.counts["unknown"] += 1
+            callback(answer)
+
+        ask = getattr(self._client, "request_async", None)
+        if ask is None:
+            done(self._client.request(op, b"", timeout_s=self.timeout_s, **fields))
+        else:
+            ask(op, b"", callback=done, timeout_s=self.timeout_s, **fields)
 
     def send(self, op: str, **fields) -> bool:
         ok = self._client.send(op, b"", **fields) is not False
@@ -1417,6 +1451,16 @@ class _Req:
         return int(np.count_nonzero(self.blocks_state != DONE))
 
 
+@dataclasses.dataclass
+class _LostWait:
+    """LOST_ACK_ENV: a request this rank gave up, its `lost` not answered yet. Its pages stay until the answer, or
+    until `at` + lost_hold_s: registered and taken, through `_releasable_locked`; else held at its `take` (`request`)
+    and handed back by `release_ready`."""
+    urid: str
+    at: float  # when it was given up (this rank's clock)
+    request: Any = None
+
+
 class GenPool:
     """A generation rank's pool (see the module doc). Executor thread: `on_received`, `take`, `release_ready`,
     `report_deficit`, `holds_pages`, `stall_summary`, `close`. With `threads=False` a test runs the pool thread's
@@ -1429,7 +1473,8 @@ class GenPool:
     calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank; `copy_thread_init`
     (the copy thread's first call: its CUDA device) and `copy_sync` (waits for the copy stream: a failed batch's
     drain) go to D2HPush; `release_budget_s`: RELEASE_BUDGET_ENV (0: off), `close_s_per_block` its prediction until
-    measured; `ablate` (tests only): GEN_ABLATIONS switched off; `fit_need`: FIT_NEED_ENV (pull_lazy only)."""
+    measured; `ablate` (tests only): GEN_ABLATIONS switched off; `fit_need`: FIT_NEED_ENV (pull_lazy only);
+    `lost_ack`: LOST_ACK_ENV."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
@@ -1442,7 +1487,8 @@ class GenPool:
                  writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False,
                  in_flight: Optional[Callable[[], Any]] = None, copy_thread_init: Optional[Callable[[], None]] = None,
                  copy_sync: Optional[Callable[[], None]] = None, release_budget_s: float = 0.0,
-                 close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = (), fit_need: bool = False):
+                 close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = (), fit_need: bool = False,
+                 lost_ack: bool = False):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1490,6 +1536,11 @@ class GenPool:
         self._ready: Deque[_Req] = deque()
         self._done_rids: "OrderedDict[int, None]" = OrderedDict()  # ended here: `take` frees them as usual
         self._lost_sent: "OrderedDict[str, None]" = OrderedDict()
+        #: LOST_ACK_ENV: rid -> its unanswered `lost` (oldest first), and rids by urid (the answer names the urid);
+        #: the requests held at their take whose wait ended, for `release_ready`
+        self._lost_wait: "OrderedDict[int, _LostWait]" = OrderedDict()
+        self._lost_rid: Dict[str, int] = {}
+        self._lost_ready: List[Any] = []
         self._heap: List[tuple] = []  # (prio, seq, qver, task): queued copies
         self._due: List[tuple] = []  # (time, seq, kind, object): the pool thread's schedule
         self._seq = itertools.count()
@@ -1543,6 +1594,7 @@ class GenPool:
         self._deferred_step_max = 0
         self.ablate = frozenset(ablate)
         self.fit_need = bool(fit_need) and writeback == "pull_lazy"  # FIT_NEED_ENV: py_executor's `_kv_pool_fit_need`
+        self.lost_ack = bool(lost_ack)  # LOST_ACK_ENV
         unknown = self.ablate - set(GEN_ABLATIONS)
         if unknown:
             raise ValueError(f"unknown gen ablations {sorted(unknown)}: {GEN_ABLATIONS}")
@@ -1712,6 +1764,7 @@ class GenPool:
                 self._count("not_pooled_copy_path_broken")
                 with self._lock:
                     self._note_done_locked(rid)
+                    self._lost_wait_locked(rid, pool_rid(request))
                 self._queue_lost(pool_rid(request), "copy_path_broken")
                 return
             blocks = int(getattr(request, "py_prompt_len", 0) or 0) // self.tokens_per_block
@@ -1726,6 +1779,7 @@ class GenPool:
                 self._count("no_pages")
                 with self._lock:
                     self._note_done_locked(rid)
+                    self._lost_wait_locked(rid, urid)
                 self._queue_lost(urid, "no_pages")
                 return
             st = _Req(rid, urid, request, kv_cache_manager, cache, blocks, pages,
@@ -1753,7 +1807,13 @@ class GenPool:
         rid = int(request.py_request_id)
         with self._lock:
             if rid in self._done_rids:
-                return False  # released by `release_ready`, freed at its end, or lost: freed as usual
+                w = self._lost_wait.get(rid)
+                if w is None:
+                    return False  # released by `release_ready`, freed at its end, or lost: freed as usual
+                if w.request is None:  # given up, its `lost` not answered yet: its pages wait (LOST_ACK_ENV)
+                    w.request = request
+                    self._count("gen_lost_held")
+                return True
             st = self._reqs.get(rid)
             if st is not None and st.taken:
                 return True  # still held
@@ -1792,6 +1852,10 @@ class GenPool:
             self._count("taken")
             if lost is not None:
                 self._lose_locked(st, lost)
+                if not st.lost_sent:
+                    self._lost_wait_locked(st.rid, st.urid)
+                    if st.rid in self._lost_wait:
+                        self._count("gen_lost_held")
             else:
                 st.state = "held"
                 self._rekey_locked(st)
@@ -1993,6 +2057,12 @@ class GenPool:
         out = []
         pieces = None
         with self._lock:
+            if self._lost_wait:
+                self._expire_lost_waits_locked(now)
+            if self._lost_ready:
+                out.extend(self._lost_ready)
+                self._count("gen_lost_released", len(self._lost_ready))
+                self._lost_ready = []
             if not self._batch_open and not self._closed and not self._step_quiet and self._copy_broken is None:
                 pieces = self._take_pieces_locked()
                 if pieces:
@@ -2419,6 +2489,8 @@ class GenPool:
         held request counts -- its pages come back once this rank needs them, through its room reports -- until an
         admission waited past the alarm for pulls that would cover it."""
         with self._lock:
+            if any(w.request is not None for w in self._lost_wait.values()) or self._lost_ready:
+                return True  # given up, waiting for the answer to its `lost` (lost_hold_s at most)
             if self.lazy:
                 return bool(self._held) and not self._lazy_alarmed
             return any(not st.alarmed for st in self._held.values())
@@ -2439,7 +2511,7 @@ class GenPool:
     # ---- holds (under the lock) ----
 
     def _releasable_locked(self, st: _Req) -> bool:
-        return st.inflight == 0 and (st.state == "lost" or not st.pending())
+        return st.inflight == 0 and (st.state == "lost" or not st.pending()) and st.rid not in self._lost_wait
 
     def _settle_locked(self, st: _Req) -> None:
         """After any change: an ended request that may go now is queued for `release_ready`; a lost one that was
@@ -2795,7 +2867,10 @@ class GenPool:
                 st.break_kept_at = self._clock()
                 self._count("break_kept_named")
             else:
+                at_once = st.state == "held" and st.named_pages > 0  # (gen_break_frees_named: freed at once)
                 self._lose_locked(st, "copy_path_broken")
+                if not st.lost_sent and not at_once:
+                    self._lost_wait_locked(st.rid, st.urid)
             self._count("lost_copy_path_broken")
             if not st.lost_sent:
                 st.lost_sent = True
@@ -2942,7 +3017,9 @@ class GenPool:
                 op, fields = self._outbox.popleft()
                 if self._undrained and fields.get("drained"):
                     fields = self._withhold_drain_locked(op, fields)
-            if fields is not None:
+            if fields is not None and op == "lost":
+                self._send_lost_msg(str(fields["rid"]), str(fields.get("why") or "lost"), bool(fields.get("drained")))
+            elif fields is not None:
                 self.directory.send(op, **fields)
 
     def _withhold_drain_locked(self, op: str, fields: dict) -> Optional[dict]:
@@ -2979,7 +3056,7 @@ class GenPool:
         elif kind == "lost":
             _, urid, why, drained = item
             self._count("lost_sent")
-            self.directory.send("lost", rid=urid, why=why, side="gen", drained=bool(drained) and not self._undrained)
+            self._send_lost_msg(urid, why, bool(drained) and not self._undrained)
         elif kind == "deficit":
             with self._lock:
                 tails = [st for st in self._held.values() if st.state == "held"]
@@ -3010,8 +3087,64 @@ class GenPool:
             if not drained:
                 st.owe_drained = [t.tid for t in st.tasks.values()]
         self._count("lost_sent")
-        self.directory.send("lost", rid=st.urid, why=st.reason or "lost", side="gen",
-                            drained=drained and not self._undrained)
+        self._send_lost_msg(st.urid, st.reason or "lost", drained and not self._undrained)
+
+    def _send_lost_msg(self, urid: str, why: str, drained: bool) -> None:
+        """`lost` to the directory: a message; with LOST_ACK_ENV a request, its answer ending the wait of the request's
+        pages (`_lost_answer`)."""
+        fields = {"rid": urid, "why": why, "side": "gen", "drained": bool(drained)}
+        if not self.lost_ack:
+            self.directory.send("lost", **fields)
+            return
+        self._count("lost_asked")
+        self.directory.request_async("lost", lambda answer: self._lost_answer(urid, answer), **fields)
+
+    def _lost_answer(self, urid: str, answer: Mapping[str, Any]) -> None:
+        """The directory's answer to a `lost` (the client's receiver thread): ok or gone -- it voided or tombstoned
+        the unit -- ends the wait of the request's pages; anything else (unknown, refused) is never that answer: they
+        wait on, for lost_hold_s at most."""
+        status = str(answer.get("status"))
+        if status not in ("ok", "gone"):
+            self._count(f"lost_answer_{status}")
+            return
+        self._count("lost_answered")
+        with self._lock:
+            rid = self._lost_rid.get(urid)
+            if rid is not None:
+                self._end_lost_wait_locked(rid)
+                self._cv.notify_all()
+
+    def _lost_wait_locked(self, rid: int, urid: str) -> None:
+        """LOST_ACK_ENV: request `rid` is given up now: its pages wait for its `lost`'s answer (not ablated)."""
+        if not self.lost_ack or "gen_lost_frees_before_ack" in self.ablate or rid in self._lost_wait:
+            return
+        self._lost_wait[rid] = _LostWait(str(urid), self._clock())
+        self._lost_rid[str(urid)] = rid
+        while len(self._lost_wait) > self.tun.tombstones:
+            self._count("gen_lost_held_dropped")
+            self._end_lost_wait_locked(next(iter(self._lost_wait)))
+
+    def _end_lost_wait_locked(self, rid: int) -> None:
+        """The wait of given-up request `rid` ended (answered, timed out): what it held goes -- a request held at its
+        take to `release_ready`, a registered one through `_settle_locked`; one still decoding is freed at its end."""
+        w = self._lost_wait.pop(rid, None)
+        if w is None:
+            return
+        self._lost_rid.pop(w.urid, None)
+        if w.request is not None:
+            self._lost_ready.append(w.request)
+        st = self._reqs.get(rid)
+        if st is not None and st.taken:
+            self._settle_locked(st)
+
+    def _expire_lost_waits_locked(self, now: float) -> None:
+        """Waits older than lost_hold_s end unanswered (counted): the pages go without the directory's answer."""
+        while self._lost_wait:
+            rid, w = next(iter(self._lost_wait.items()))
+            if now - w.at <= self.tun.lost_hold_s:
+                return
+            self._count("gen_lost_held_timeout")
+            self._end_lost_wait_locked(rid)
 
     def _send_end(self, st: _Req, now: float) -> None:
         """`gen_end`: the request ended. The answer's `hold` is what the pool needs from this rank at this moment:
@@ -3344,11 +3477,16 @@ class GenPool:
             held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
             lazy = self._lazy_stats_locked() if self.lazy else None
             ready_now = sum(1 for st in self._ready if st.state != "released")
+            lost_waiting = len(self._lost_wait)
+            lost_held = sum(1 for w in self._lost_wait.values() if w.request is not None)
         closes = counts.get("release_close_steps", 0)
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
                 "ticks": self._ticks, "writeback": self.writeback, "lazy": lazy,
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "copy_path_broken": self._copy_broken,
+                "lost_ack": {"on": self.lost_ack, "waiting": lost_waiting, "held": lost_held,
+                             "asked": counts.get("lost_asked", 0), "answered": counts.get("lost_answered", 0),
+                             "timeouts": counts.get("gen_lost_held_timeout", 0)},
                 "window_release": {"on": self.release_window, "ok": self._window_release_ok,
                                    "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
                 "released_blocks_by_cause": {c: counts.get(f"released_blocks_{c}", 0)
@@ -3575,6 +3713,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     release_window = release_window_on(writeback)
     budget_s = release_budget_s()
     fit_need = fit_need_on(writeback)
+    lost_ack = lost_ack_on()
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
              f"{writeback}")
@@ -3659,14 +3798,14 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
                    in_flight=in_flight, copy_thread_init=lambda: bind_thread_device(device_index),
                    copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s,
-                   fit_need=fit_need)
+                   fit_need=fit_need, lost_ack=lost_ack)
     directory.on_landed = pool.on_directory_message
     budget = f"{budget_s * 1e3:g} ms a step" if budget_s else "off"
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
          f"{described['kind'] if described else 'none'}, write-back {writeback}, close budget {budget}, fit need "
-         f"{'on' if fit_need else 'off'}"
+         f"{'on' if fit_need else 'off'}, lost ack {'on' if lost_ack else 'off'}"
          + ("" if groups is None else f" (pool groups: full attention {groups.fa}, window {list(groups.win)}; window "
                                       f"layer groups {list(groups.window_layers)} released at holds: "
                                       f"{'on' if release_window else 'off'})"))

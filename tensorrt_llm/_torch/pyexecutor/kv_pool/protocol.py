@@ -102,7 +102,8 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
                "becomes the host; the gen may release those pages"),
     "gen_end": ("gen -> directory", "a request ended; which blocks have not landed yet, and where they are in this "
                 "rank's HBM: on gen and not landed is a readable location, not a miss (P1CAL 2125845)"),
-    "lost": ("anyone -> directory", "cancelled, failed, a check that did not match: the whole end unit is void (I13)"),
+    "lost": ("anyone -> directory", "cancelled, failed, a check that did not match: the whole end unit is void (I13); "
+                                    "a message, or a request -> answered ok once the directory has given the unit up"),
     "pull": ("directory -> a writeback mover", "M1b (TRTLLM_KV_POOL_GEN_WRITEBACK=pull): read a gen rank's blocks over "
              "the NIC into this machine's grains, check them against the writer signatures, answer landed"),
     "room": ("gen -> directory", "pull_lazy only (TRTLLM_KV_POOL_GEN_WRITEBACK=pull_lazy: a finished chain stays on "
@@ -415,7 +416,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "can still touch the arena; another rank's copies are not covered; drained frees that "
                       "sender's quarantine for the request's tasks, also after the tombstone, I20), scope "
                       "(optional, ctx: `moved` -- only the segments its `moved` made its own are gone, the request "
-                      "runs again under the same id, e.g. a failed load's restart; absent: the whole request)"},
+                      "runs again under the same id, e.g. a failed load's restart; absent: the whole request)",
+             "answer": "with a seq only (a request): status ok, rid -- sent after the directory voided the request's "
+                       "units and tombstoned it (the moved scope: after its moved segments went), on every path: "
+                       "killed now, already tombstoned, an unknown rid (tombstoned now), the moved scope"},
     "moved": {"->dir": "a context rank's push in load-is-move only (M4), never answered: rid, grants [grant, ...] "
                        "(binds of the request whose loads passed a read-back of every page -- every `verified` ok -- "
                        "with its first prefill pass run, I14: never at bind, never for a load still waiting to "

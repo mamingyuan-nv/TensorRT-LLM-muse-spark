@@ -5461,6 +5461,16 @@ class Directory:
         return sorted(spans)
 
     def _on_lost(self, msg: dict, payload: bytes) -> None:
+        """A request given up by its sender. Sent as a request (with a seq), it is answered ok -- on every path, and
+        only once the directory has given the request up (voided its units, tombstoned it; the moved scope: lost its
+        moved segments) -- so the sender may hold the request's pages until then (the gen side's lost ack); sent as a
+        message, it is not answered, as before."""
+        self._lost(msg)
+        if "seq" in msg:
+            self._flush_notes()  # (its release notes -- `landed` rows the kill queued -- go before the answer)
+        self._reply(msg, OK, rid=str(msg.get("rid")))
+
+    def _lost(self, msg: dict) -> None:
         rid, peer = str(msg.get("rid")), msg.get("peer")
         if msg.get("scope") == "moved":  # the request runs again: only the segments its `moved` made its own go
             req = self.reqs.get(rid)

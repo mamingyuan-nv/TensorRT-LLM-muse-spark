@@ -979,3 +979,32 @@ def _microbenchmark(p: Pool, blocks: int, more: int):
         per_request.setdefault(kind, []).append((sum(dt for _, dt in p.times), len(p.times)))
         p.t += 1.0
     return per_op, per_request
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the lost ack (the gen side's TRTLLM_KV_POOL_GEN_LOST_ACK)
+
+
+def test_a_lost_request_is_answered_ok_only_after_the_directory_gave_it_up():
+    """`lost` with a seq is a request: answered ok once the request is killed -- its end void, its rows gone, its
+    tombstone made, the gen rank's release notes queued before the answer -- and so on every path: already
+    tombstoned, an unknown rid, the moved scope. Without a seq (today's send) nothing is answered."""
+    p = Pool()
+    c = chain("a", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    assert p.unit(c, 8) is not None and not p.d._tombstoned("r1")
+    p.box.clear()
+    out = p.send({"op": "lost", "peer": "gen0", "rid": "r1", "why": "test", "side": "gen", "drained": True,
+                  "seq": 7})
+    answers = [i for i, (d, m, _) in enumerate(out) if m.get("re") == 7]
+    assert len(answers) == 1 and out[answers[0]][1]["status"] == "ok" and out[answers[0]][1]["rid"] == "r1"
+    assert answers[0] == len(out) - 1  # (after everything the kill sent)
+    assert p.d._tombstoned("r1") and p.unit(c, 8) is None and p.seg(c, 0) is None
+    for rid, extra in (("r1", {}), ("never-seen", {}), ("r2", {"scope": "moved", "side": "ctx"})):
+        a, _ = p.ask({"op": "lost", "peer": "ctx0", "rid": rid, "why": "test", "side": "gen", "drained": True,
+                      **extra})
+        assert a["status"] == "ok" and a["rid"] == rid
+    assert p.d._tombstoned("never-seen")
+    assert not [m for _, m, _ in p.send({"op": "lost", "peer": "gen0", "rid": "r3", "why": "test", "side": "gen",
+                                        "drained": True}) if "re" in m]  # (a message: no answer)
