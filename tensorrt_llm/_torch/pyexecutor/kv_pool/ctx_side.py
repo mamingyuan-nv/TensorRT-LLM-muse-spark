@@ -117,7 +117,7 @@ import weakref
 from collections import OrderedDict, deque
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from . import REWIND_TAIL_ENV, TIMELINE_ENV, check_pool_only
+from . import LANDED_AFTER_H2D_ENV, REWIND_TAIL_ENV, TIMELINE_ENV, check_pool_only
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
@@ -906,6 +906,14 @@ def gates_holding() -> int:
     return sum(gate.holding() for gate in list(_GATES))
 
 
+def held_rids() -> Set[int]:
+    """The pool request ids every send gate of the process holds now (take_bad_verdicts leaves them to the gate)."""
+    out: Set[int] = set()
+    for gate in list(_GATES):
+        out.update(gate.held_rids())
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the context rank's pool
 
@@ -997,6 +1005,12 @@ class _Req:
     readback_at: float = 0.0  # when its read-back started (perf_counter), until its verdict
     verify_deadline: float = 0.0
     verdict: Optional[Verdict] = None
+    verdict_told: bool = False  # LANDED_AFTER_H2D_ENV: its final verdict is in take_bad_verdicts / take_good_verdicts
+    #: LANDED_AFTER_H2D_ENV: what its save passes would publish -- ring sign tasks, its whole window, its FA write
+    #: tasks -- held until its verdict is good and its in-pass landing (`landing`: the ticket's outcome, True landed /
+    #: False failed / None pending) landed; dropped if either went bad
+    deferred: Optional["_Pass"] = None
+    landing: Optional[Callable[[], Optional[bool]]] = None
     # where the new end's window snapshot and (copy mode) new full-attention blocks go, and how far they are
     write: Optional[WriteTarget] = None
     write_final: bool = False  # the binds are over and no write target came: none will
@@ -1089,7 +1103,8 @@ class CtxPool:
                  check: Sequence[Sequence[int]] = (), mode: str = "unique", readback: float = 1.0,
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
-                 pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False, lender=None):
+                 pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False, lender=None,
+                 landed_after_h2d: Optional[bool] = None):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -1113,6 +1128,14 @@ class CtxPool:
         self.readback = float(readback)
         self.load_is_move = bool(load_is_move) and mode == "unique"  # M4 (LOAD_IS_MOVE_ENV): `moved`, see the doc
         self.timeline = bool(timeline)  # TIMELINE_ENV: each request's Timeline, its line at its end
+        #: LANDED_AFTER_H2D_ENV (the worker reads it: in-pass loads need it): a load lands once its H2D ran, its
+        #: read-back goes on behind it, and the verdict's guards hold (see the env's doc)
+        self.landed_after_h2d = (os.environ.get(LANDED_AFTER_H2D_ENV, "0").strip() == "1"
+                                 if landed_after_h2d is None else bool(landed_after_h2d))
+        self._bad_verdicts: List[int] = []  # LANDED_AFTER_H2D_ENV: final verdicts not taken yet (take_*_verdicts)
+        self._good_verdicts: List[int] = []
+        self._parked: Set[int] = set()  # requests whose deferred publication waits for its landing's outcome
+        self._timeout_scan_at = 0.0  # take_bad_verdicts' next look for read-backs past the verify timeout
         #: the rewind tail its lookups carry and the window below a point (blocks; `set_rewind_tail`, from the
         #: connector), 0 with REWIND_TAIL_ENV=0; binds of a point inside a deeper end's tail, by how far below that end
         self.rewind_tail = self.rewind_window = self._connector_tail = 0
@@ -1207,6 +1230,10 @@ class CtxPool:
             "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable",
             "rollback_resumes", "rollback_blocks",
             "dup_samples", "dup_key_errors", "dup_walk_errors", "dup_query_failed", "dup_unsupported"), 0)
+        if self.landed_after_h2d:  # LANDED_AFTER_H2D_ENV: its counters only with it
+            self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
+                               deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
+                               good_verdicts=0, gate_bad_verdict_restarts=0)
         if self.timeline:
             self.counts.update(timelines=0, timeline_errors=0)
             self._tl_page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
@@ -1849,7 +1876,9 @@ class CtxPool:
     def load(self, rid: int, pages: Sequence[Tuple[int, bytes, int]], copier, *,
              wait_ready: Optional[Callable[[], None]] = None, stamps=None,
              queued_at: Optional[float] = None, claim: Optional[Callable[[], bool]] = None,
-             issued: Optional[Callable[[], None]] = None) -> LoadResult:
+             issued: Optional[Callable[[], None]] = None,
+             after_readback: Optional[Callable[[Optional[int]], None]] = None,
+             landed: Optional[Callable[[], None]] = None) -> LoadResult:
         """Load a confirmed reservation's pages ((group, block hash, page index) each) on `copier`'s stream: the bind
         answer, the copies, `load_done`, the read-back (see the module doc). Never raises: a failure gives the grants
         back and returns ok=False, re-offerable when a fresh lookup may serve the request. `stamps` (TIMELINE_ENV, the
@@ -1860,7 +1889,42 @@ class CtxPool:
         the worker passes both): `claim()` once the copies are planned, before the first write to a device page --
         False (the gate already failed the ticket) and nothing is written, the load fails re-offerable; `issued()`
         once every copy is queued on the copier's stream and none has failed (after the "end" mark, before the host
-        waits for them): the gate records there the event the pass's forward waits for."""
+        waits for them): the gate records there the event the pass's forward waits for.
+
+        Landed after the H2D (LANDED_AFTER_H2D_ENV, `landed_after_h2d`; the worker passes both callbacks then): the
+        read-back's copies are queued on the same stream right behind the H2D, the host waiting for neither, and
+        `after_readback(rid)` is told once they are queued (the worker's page-reuse wait: a page this load wrote is
+        not given to a new owner before they read it); `after_readback(None)`: no read-back of this load reads its
+        pages after load returns (none chosen, or the load failed first) -- told exactly once, on every path, before
+        load returns. `landed()` once the host saw the H2D run (the pool's copies and the checked generation reads'),
+        before it waits for the read-back: from there on the load is ok (ok=True) -- a bad read-back after it reaches
+        the executor through take_bad_verdicts (and the send gate), not as a failed load. A load that fails before
+        it calls no `landed()`. Without the switch (or without `after_readback`) neither is called but
+        after_readback(None), and the load is as before."""
+        told: List[Optional[int]] = []
+
+        def tell(value: Optional[int]) -> None:
+            if after_readback is None or told:
+                return
+            told.append(value)
+            try:
+                after_readback(value)
+            except Exception as exc:  # noqa: BLE001 - the worker's hook: counted, the load goes on
+                self.counts["landing_hook_errors"] += 1
+                _warn(self.counts["landing_hook_errors"], f"request {rid}: after_readback raised {exc!r}")
+
+        early = self.landed_after_h2d and after_readback is not None
+        try:
+            return self._load(rid, pages, copier, wait_ready=wait_ready, stamps=stamps, queued_at=queued_at,
+                              claim=claim, issued=issued, tell=tell if early else None,
+                              landed=landed if early else None)
+        finally:
+            tell(None)
+
+    def _load(self, rid: int, pages: Sequence[Tuple[int, bytes, int]], copier, *, wait_ready, stamps, queued_at,
+              claim, issued, tell: Optional[Callable[[Optional[int]], None]],
+              landed: Optional[Callable[[], None]]) -> LoadResult:
+        """`load`'s body; `tell` (LANDED_AFTER_H2D_ENV): the read-back queued behind the H2D, `landed` once it ran."""
         self.counts["loads"] += 1
         with self._lock:
             st = self._state(rid)
@@ -1929,6 +1993,7 @@ class CtxPool:
         copy_started = time.perf_counter()
         stamps = stamps if tl is not None else None
         issue = gen_s = 0.0
+        rb: Optional[dict] = None
         if claim is not None and not claim():  # nothing queued yet: the grants go back, no page was written
             return self._load_failed(st, "the landing gate refused the claim", reoffer=True)
         try:
@@ -1949,8 +2014,13 @@ class CtxPool:
                 stamps.mark("end")
             if issued is not None and failure is None:
                 issued()
+            if tell is not None and failure is None:  # behind the H2D on this stream: it reads what landed
+                rb = self._queue_read_back(st, loaded, copier, early=True)
+                tell(rid if rb["queued"] else None)
             self._wait_copies(copier, tickets + gen_tickets)
         except Exception as exc:  # noqa: BLE001 - the copier drained the stream before it raised (I3)
+            if rb is not None:
+                self._cancel_read_back(st, rb, copier)
             return self._load_failed(st, f"copy failed: {type(exc).__name__}: {exc}", reoffer=True)
         if failure is not None:  # nothing pulled from a generation rank went H2D unchecked
             reason, reoffer = failure  # a bad check reached the directory from the mover (meta stage "pad")
@@ -1973,8 +2043,16 @@ class CtxPool:
             self.counts["load_moved_pages"] += sum(1 for _g, _i, bound in loaded if bound.move)
             self.load_blocks[bucket] += 1
             self._return_grants_locked(st)  # the copies reading the grains ran: the read counts go back (I3)
+        if rb is not None:  # LANDED_AFTER_H2D_ENV: the pages are in, the pass may compute over them from here on
+            self.counts["landed_early"] += 1
+            if landed is not None:
+                try:
+                    landed()
+                except Exception as exc:  # noqa: BLE001 - the worker's hook: counted, the verdict still comes
+                    self.counts["landing_hook_errors"] += 1
+                    _warn(self.counts["landing_hook_errors"], f"request {st.drid}: landed raised {exc!r}")
         readback_started = time.perf_counter()
-        posted = self._read_back(st, loaded, copier)
+        posted = self._read_back(st, loaded, copier) if rb is None else self._finish_read_back(st, rb, copier)
         self.ms["load_readback"].add((time.perf_counter() - readback_started) * 1e3)
         with self._lock:
             st.readback_at = readback_started
@@ -2385,16 +2463,23 @@ class CtxPool:
         """Copy the selected loaded pages into the check area, a slice at a time, and once a slice's copies ran post
         its `readback` task (the writers' signatures as payload); returns the pages read back, and only after every
         read-back copy ran. A slice is free again only once the mover answered for it (`_check_done`)."""
+        return self._finish_read_back(st, self._queue_read_back(st, loaded, copier), copier)
+
+    def _queue_read_back(self, st: _Req, loaded: List[Tuple[int, int, BoundPage]], copier,
+                         early: bool = False) -> dict:
+        """The read-back's copies queued on `copier`'s stream -- behind what the stream has queued already (the H2D,
+        with LANDED_AFTER_H2D_ENV), nothing waited for but check slices --, each slice's task posted once its copies
+        ran (`_post_readback`). What `_finish_read_back` needs: the pages chosen, the tickets, the bind, an error."""
         chosen = [loaded[i] for i in self._selected(len(loaded))]
-        if not chosen:
-            with self._lock:
-                st.verdict = st.verdict or Verdict(True, "not read back")
-            return 0
+        rb = {"chosen": chosen, "outstanding": deque(), "bind_id": st.bind_id, "error": None, "queued": 0,
+              "cancelled": False}
+        if not chosen:  # (its verdict once the load is done: `_finish_read_back`)
+            return rb
         with self._lock:
             st.readback_posting = True
             st.verify_deadline = self._clock() + self.tun.verify_timeout_s
             bind_id, grants = st.bind_id, list(st.grants)
-        outstanding: Deque[Any] = deque()
+        outstanding: Deque[Any] = rb["outstanding"]
         try:
             by_group: Dict[int, List[Tuple[int, BoundPage]]] = {}
             for group, page_index, bound in chosen:
@@ -2403,7 +2488,7 @@ class CtxPool:
                 gpp = self._gpp[group]
                 start = 0
                 while start < len(rows):
-                    region = self._take_check(copier, outstanding)
+                    region = self._take_check(copier, outstanding, early)
                     counted = False
                     try:
                         numa, seg, first = self._check_rows[region.index]
@@ -2422,7 +2507,9 @@ class CtxPool:
                         counted = True
                         outstanding.append(self._submit(
                             copier, plan_copies(copies, to_host=True),
-                            then=lambda _t, h=header, sg=sigs, r=region: self._post_readback(st, h, sg, r, bind_id)))
+                            then=lambda _t, h=header, sg=sigs, r=region: self._readback_ran(rb, st, h, sg, r,
+                                                                                            bind_id)))
+                        rb["queued"] += 1
                     except BaseException:
                         # No task will answer for this slice (the copier drained the stream before it raised, and a
                         # failed ticket runs no `then`): it is free again here, and not awaited.
@@ -2434,31 +2521,79 @@ class CtxPool:
                     start += len(chunk)
                     self.counts["readback_tasks"] += 1
                     self.counts["readback_pages"] += len(chunk)
-            self._wait_copies(copier, outstanding)
         except Exception as exc:  # noqa: BLE001 - unverifiable: the request fails at the send gate
+            rb["error"] = exc
+        return rb
+
+    def _readback_ran(self, rb: dict, st: _Req, header: dict, sigs: bytes, region, bind_id: int) -> None:
+        """A read-back slice's copies ran: checked by the mover (`_post_readback`) -- unless the load failed after
+        they were queued (`_cancel_read_back`): then the slice is free again, nothing of it is checked."""
+        if not rb["cancelled"]:
+            self._post_readback(st, header, sigs, region, bind_id)
+            return
+        with self._lock:
+            if self._state(st.rid) is st and st.bind_id == bind_id:
+                st.readbacks -= 1
+        self._check_done(region)
+
+    def _cancel_read_back(self, st: _Req, rb: dict, copier) -> None:
+        """LANDED_AFTER_H2D_ENV: the load failed after its read-back was queued (an H2D that did not run whole): none
+        of it is checked -- pages that never landed would read as bad and give up sound sources' objects --, its
+        slices come back once their copies ran, and nothing queued still reads the pages once the load is reported."""
+        rb["cancelled"] = True
+        self.counts["readback_cancelled"] += int(rb["queued"] > 0)
+        for ticket in rb["outstanding"]:
+            try:
+                copier.wait(ticket)
+            except Exception:  # noqa: BLE001 - drained by the copier before it raised
+                pass
+        with self._lock:
+            st.readback_posting = False
+
+    def _finish_read_back(self, st: _Req, rb: dict, copier) -> int:
+        """Wait for the read-back's queued copies (`_queue_read_back`): an error on the way -- queueing or the copies
+        -- makes the verdict bad (`readback_refused`, `lost`), and nothing queued may still read the pages once the
+        load is reported. Returns the pages read back (none chosen: the verdict is "not read back")."""
+        if not rb["chosen"]:
             with self._lock:
-                if self._state(st.rid) is st and st.bind_id == bind_id and (st.verdict is None or st.verdict.ok):
-                    st.verdict = Verdict(False, f"readback_refused: not done: {type(exc).__name__}: {exc}")
-                    self._lost_locked(st, "readback_refused")
-            for ticket in outstanding:  # nothing queued may still read the pages once the load is reported
+                st.verdict = st.verdict or Verdict(True, "not read back")
+            return 0
+        outstanding, bind_id, exc = rb["outstanding"], rb["bind_id"], rb["error"]
+        try:
+            if exc is None:
                 try:
-                    copier.wait(ticket)
-                except Exception:  # noqa: BLE001 - drained by the copier before it raised
-                    pass
+                    self._wait_copies(copier, outstanding)
+                except Exception as err:  # noqa: BLE001
+                    exc = err
+            if exc is not None:
+                with self._lock:
+                    if self._state(st.rid) is st and st.bind_id == bind_id and (st.verdict is None or st.verdict.ok):
+                        st.verdict = Verdict(False, f"readback_refused: not done: {type(exc).__name__}: {exc}")
+                        self._lost_locked(st, "readback_refused")
+                for ticket in outstanding:  # nothing queued may still read the pages once the load is reported
+                    try:
+                        copier.wait(ticket)
+                    except Exception:  # noqa: BLE001 - drained by the copier before it raised
+                        pass
         finally:
             with self._lock:
                 st.readback_posting = False
                 self._settle_locked(st)
-        return len(chosen)
+        return len(rb["chosen"])
 
-    def _take_check(self, copier, outstanding: Deque[Any]):
+    def _take_check(self, copier, outstanding: Deque[Any], early: bool = False):
         """A free slice of the check area. Slices come free when the mover answers, and a slice's task goes to the
         mover only once someone saw its copies run: this loader's own earlier slices are waited for first, oldest
-        first, before it blocks (bounded) on another thread's answer."""
+        first, before it blocks (bounded) on another thread's answer. `early` (LANDED_AFTER_H2D_ENV, queued before
+        the load lands): a wait here delays its landing (counted landed_slice_waits)."""
+        waited = False
         while True:
             region = self.check.take(timeout=0)
             if region is not None:
                 return region
+            if early and not waited:
+                waited = True
+                self.counts["landed_slice_waits"] += 1
             if outstanding:
                 copier.wait(outstanding.popleft())
                 continue
@@ -2518,6 +2653,8 @@ class CtxPool:
     def _settle_locked(self, st: _Req) -> None:
         if st.verdict is None and st.loaded and not st.readback_posting and st.readbacks <= 0:
             st.verdict = Verdict(True, "read back")
+        if st.verdict is not None:
+            self._verdict_final_locked(st)
         if st.verdict is not None and st.tl is not None:
             st.tl.mark("verdict", self._clock())
         if st.verdict is not None and st.readback_at:
@@ -2565,7 +2702,139 @@ class CtxPool:
             st.verdict = Verdict(False, f"verify_timeout: no verdict in {self.tun.verify_timeout_s:.0f} s")
             self.counts["verify_timeouts"] += 1
             self._lost_locked(st, "verify_timeout")
+            self._verdict_final_locked(st)
             return st.verdict
+
+    # ---- landed after the H2D (LANDED_AFTER_H2D_ENV): the verdict's guards ----
+
+    def _verdict_final_locked(self, st: _Req) -> None:
+        """Under self._lock: the load's verdict is final. With LANDED_AFTER_H2D_ENV the request may have computed
+        already: it goes into take_bad_verdicts / take_good_verdicts (once), and what its passes publish is released
+        or dropped (`_deferred_locked`)."""
+        if not self.landed_after_h2d or st.verdict_told or not st.bind_load:
+            return
+        st.verdict_told = True
+        (self._good_verdicts if st.verdict.ok else self._bad_verdicts).append(st.rid)
+        self.counts["good_verdicts" if st.verdict.ok else "bad_verdicts"] += 1
+        self._deferred_locked(st)
+
+    def _settle_deferred_locked(self, st: _Req, why: str) -> None:
+        """Under self._lock: the request's life here ends, or it runs again (a release, its hand-off, an eviction):
+        what it holds back goes out if it may now, else is dropped -- never left behind (its ring ranges, its FA write
+        tasks' drain)."""
+        self._parked.discard(st.rid)
+        if st.deferred is None:
+            return
+        step, st.deferred = st.deferred, None
+        if self._publish_state_locked(st) == "post":
+            self.counts["deferred_released"] += 1
+            with self._save_cv:
+                self._sign_ready.append(step)
+                self._save_cv.notify_all()
+            return
+        self.counts["deferred_dropped"] += 1
+        self._drop_step_locked(step, why)
+
+    def take_bad_verdicts(self) -> List[int]:
+        """LANDED_AFTER_H2D_ENV, the executor thread once a round: the requests whose load's verdict turned bad since
+        the last call -- their pass computed over pages that are not the truth: the executor voids it and the request
+        recomputes (no pool load; its grants' objects were given up, `lost` went). Each bad verdict reaches one
+        handler once: a request a send gate holds (its context computed) is the gate's (`SendGate(restart=)`; it is
+        left out here, the gate takes it with `take_bad_verdict`). A load's read-back past the verify timeout is bad
+        here too (looked for once a second). O(new verdicts + held requests), O(states) once a second."""
+        if not self.landed_after_h2d:
+            return []
+        held = held_rids()
+        with self._lock:
+            now = self._clock()
+            if now >= self._timeout_scan_at:
+                self._timeout_scan_at = now + 1.0
+                for st in list(self._req.values()):
+                    if (st.bind_load and st.loaded and st.verdict is None and st.verify_deadline
+                            and now > st.verify_deadline):
+                        st.verdict = Verdict(False, f"verify_timeout: no verdict in {self.tun.verify_timeout_s:.0f} s")
+                        self.counts["verify_timeouts"] += 1
+                        self._lost_locked(st, "verify_timeout")
+                        self._verdict_final_locked(st)
+            out = [rid for rid in self._bad_verdicts if rid not in held]
+            self._bad_verdicts = [rid for rid in self._bad_verdicts if rid in held]
+        return out
+
+    def take_bad_verdict(self, rid: int) -> None:
+        """LANDED_AFTER_H2D_ENV (the send gate, for a request it holds): its bad verdict is handled there, not by
+        take_bad_verdicts."""
+        with self._lock:
+            if int(rid) in self._bad_verdicts:
+                self._bad_verdicts.remove(int(rid))
+
+    def note_gate_restart(self) -> None:
+        """A send gate restarted a request it held for its bad verdict (SendGate(restart=))."""
+        with self._lock:
+            self.counts["gate_bad_verdict_restarts"] += 1
+
+    def take_good_verdicts(self) -> List[int]:
+        """LANDED_AFTER_H2D_ENV, the executor thread once a round: the requests whose load's verdict came in good since
+        the last call -- the reuse tree may commit their blocks now (the executor's commit hold)."""
+        with self._lock:
+            out, self._good_verdicts = self._good_verdicts, []
+        return out
+
+    def _publish_state_locked(self, st: _Req) -> str:
+        """Under self._lock: what becomes of the request's save publications now -- "post" (no load, or its verdict
+        good and its in-pass landing, if any, landed), "drop" (its verdict bad, or its landing failed), "hold"."""
+        if not self.landed_after_h2d:
+            return "post"
+        if st.lost_sent or (st.verdict is not None and not st.verdict.ok):
+            return "drop"
+        landing = None
+        if st.landing is not None:
+            try:
+                landing = st.landing()
+            except Exception:  # noqa: BLE001 - an outcome that cannot be read is not a landing
+                landing = False
+        if landing is False:
+            return "drop"
+        if (st.bind_load and st.verdict is None) or (st.landing is not None and landing is None):
+            return "hold"
+        return "post"
+
+    def _deferred_locked(self, st: _Req) -> None:
+        """Under self._lock: the request's held publications go out (to the save completer, its next round) or are
+        dropped, as `_publish_state_locked` says; held still, the request stays parked."""
+        if st.deferred is None:
+            self._parked.discard(st.rid)
+            return
+        state = self._publish_state_locked(st)
+        if state == "hold":
+            self._parked.add(st.rid)
+            return
+        self._parked.discard(st.rid)
+        step, st.deferred = st.deferred, None
+        if state == "post":
+            self.counts["deferred_released"] += 1
+            with self._save_cv:
+                self._sign_ready.append(step)
+                self._save_cv.notify_all()
+            return
+        self.counts["deferred_dropped"] += 1
+        self._drop_step_locked(step, "its load's verdict was bad or its landing failed: what it computed is not "
+                                     "published")
+
+    def _drop_step_locked(self, step: "_Pass", why: str) -> None:
+        """Under self._lock: a held step's publications are dropped -- its ring ranges back (never signed: the
+        hand-off's signed_from goes above them), its windows given up, its FA write tasks failed and drained."""
+        for task in step.signs:
+            self.ring.give_back([g for runs in task.pages for g in runs])
+            top = int(task.meta["first"]) + len(task.pages) - 1
+            if task.st.unsigned_top is None or top > task.st.unsigned_top:
+                task.st.unsigned_top = top
+        for st in step.windows:
+            self._give_up_window_locked(st, why, force=True)
+        for st, task in step.fa_tasks:
+            if not st.lost_sent:
+                self._send_locked(st.rid, "copied", rid=st.drid, failed=[task])
+                st.drain.add(task)
+                self._drained_locked(st)
 
     # ---- 4. saves (the executor thread's wait_for_save; the save completer) ----
 
@@ -2584,14 +2853,25 @@ class CtxPool:
 
     @_hook("snapshot")
     def snapshot(self, saves: Sequence[Any], *, order_after: Optional[Callable[[], None]] = None,
-                 order_before: Optional[Callable[[], None]] = None) -> int:
+                 order_before: Optional[Callable[[], None]] = None,
+                 landing: Optional[Mapping[int, Callable[[], Optional[bool]]]] = None) -> int:
         """Copy-on-save into the arena, in the pass (executor thread): `saves` are RequestTransfers (request_id,
         pages of PageTransfer(block_hash, layer_group_id, page_index)). `order_after()` makes the copy stream wait
         for the pass; `order_before()` makes the pass's stream wait for the copies (nothing reuses a page before its
         copy read it). A full-attention page no ring grain is free for is dropped (counted: its block has no writer
         signature, so the new end is not registered); a window page without its write target gives the window up.
         Never raises: a pass that fails part way gives back its ring grains and gives up every window and FA write
-        it touched (counted save_errors). Returns the pages copied."""
+        it touched (counted save_errors). Returns the pages copied. `landing` (LANDED_AFTER_H2D_ENV, the worker):
+        {request id: its in-pass load's landing outcome -- a callable, True landed / False failed / None pending}
+        for the requests this pass computed over a load still in flight: what their saves publish waits for that and
+        for their verdict (as every request's does whose load's verdict is pending), and is dropped if either goes
+        bad."""
+        if landing and self.landed_after_h2d:
+            with self._lock:
+                for rid, outcome in landing.items():
+                    st = self._state(rid)
+                    if st is not None:
+                        st.landing = outcome
         rows: List[Tuple[Sequence[Tuple[int, int]], List[Tuple[int, int]]]] = []
         step = _Pass([], [], [], [], [])
         taken: List[Tuple[Grains, ...]] = []  # every ring range this pass took
@@ -2755,6 +3035,7 @@ class CtxPool:
         returns the sign tasks posted."""
         posted = 0
         while True:
+            self._check_parked()
             with self._save_cv:
                 ready = list(self._sign_ready)
                 self._sign_ready.clear()
@@ -2763,6 +3044,8 @@ class CtxPool:
             with self._save_cv:
                 while not self._saves and not self._sign_ready and block and not self._closed:
                     self._save_cv.wait(0.5)
+                    if self._parked:  # LANDED_AFTER_H2D_ENV: a held landing's outcome is looked at again
+                        break
                 if self._sign_ready:
                     continue
                 if not self._saves:
@@ -2780,7 +3063,11 @@ class CtxPool:
 
     def _passed(self, step: _Pass) -> int:
         """A pass's copies ran: its full-attention sign tasks, the window snapshots it made whole, the FA write tasks
-        it finished; then its writes are no longer in flight. Returns the sign tasks posted."""
+        it finished; then its writes are no longer in flight. With LANDED_AFTER_H2D_ENV, what a request whose verdict
+        (or in-pass landing) is still pending would publish is held on it (`deferred`), what a bad one would is
+        dropped. Returns the sign tasks posted."""
+        if self.landed_after_h2d and not step.poisoned:
+            self._hold_back(step)
         posted = 0
         if step.poisoned:
             for task in step.signs:
@@ -2816,6 +3103,40 @@ class CtxPool:
                 st.writes_inflight -= 1
                 self._drained_locked(st)
         return posted
+
+    def _hold_back(self, step: _Pass) -> None:
+        """LANDED_AFTER_H2D_ENV: the step keeps only what may be published now; a request's held part goes on its
+        `deferred` step (released or dropped with its verdict and landing), a dropped part is dropped here."""
+        with self._lock:
+            keep_signs, keep_windows, keep_fa = [], [], []
+            for item, st, keep, kind in ([(t, t.st, keep_signs, "signs") for t in step.signs] +
+                                         [(s, s, keep_windows, "windows") for s in step.windows] +
+                                         [(x, x[0], keep_fa, "fa_tasks") for x in step.fa_tasks]):
+                state = self._publish_state_locked(st)
+                if state == "post":
+                    keep.append(item)
+                    continue
+                if st.deferred is None:
+                    st.deferred = _Pass([], [], [], [], [])
+                getattr(st.deferred, kind).append(item)
+                self.counts["deferred_publications"] += 1
+                if state == "drop":
+                    self._deferred_locked(st)
+                else:
+                    self._parked.add(st.rid)
+            step.signs, step.windows, step.fa_tasks = keep_signs, keep_windows, keep_fa
+
+    def _check_parked(self) -> None:
+        """LANDED_AFTER_H2D_ENV (the save completer, each round): held publications whose landing's outcome came."""
+        if not self._parked:
+            return
+        with self._lock:
+            for rid in list(self._parked):
+                st = self._state(rid)
+                if st is None:
+                    self._parked.discard(rid)
+                    continue
+                self._deferred_locked(st)
 
     def _post_sign(self, task: _SignTask) -> None:
         pages = [[g.as_list()[1:] for g in runs] for runs in task.pages]
@@ -2936,6 +3257,7 @@ class CtxPool:
                                             "request's (fewer new blocks than the tail past its resume point)")
             elif st.write is not None and not st.win_done:
                 self._give_up_window_locked(st, "its window snapshot was not whole at the hand-off")
+            self._settle_deferred_locked(st, "held back at the hand-off with its verdict or landing still pending")
             for i, target in enumerate(st.fa_writes):  # FA writes it did not write whole fail, then drain
                 if i not in st.fa_reported:
                     st.fa_reported.add(i)
@@ -3138,6 +3460,8 @@ class CtxPool:
                 return True
             self.counts["kept"] += 1
             self._return_grants_locked(st)
+            self._settle_deferred_locked(st, "the request runs again: what it held back is not published")
+            st.verdict_told, st.landing = False, None
             if st.tl is not None:
                 st.tl.restarts += 1
                 st.tl.mark("restart", self._clock(), first=False)
@@ -3176,6 +3500,7 @@ class CtxPool:
         st.bind_event.set()
         self._return_grants_locked(st)
         self._lost_locked(st, why)
+        self._settle_deferred_locked(st, f"the request ended here ({why}): what it held back is not published")
         if st.tl is not None and not st.tl.end:  # its line, from the directory thread (behind its `lost`)
             st.tl.mark("end", self._clock())
             st.tl.end = str(why)
@@ -3331,20 +3656,28 @@ class SendGate:
 
     `pool()`: the process's CtxPool or None (no pool yet: nothing was loaded, nothing to verify); `finished(req)`:
     the coordinator's "this request is sent now" condition; `rid_of(req)`: the pool's request id (the connector's);
-    `key_of(req)`: the coordinator's (what `forget` is called with)."""
+    `key_of(req)`: the coordinator's (what `forget` is called with).
+
+    `restart(request, reason)` (LANDED_AFTER_H2D_ENV, the executor's restart for a bad verdict): with the pool's
+    `landed_after_h2d` a bad verdict does not fail the request -- it is let out of the gate (no longer held, its
+    hold state left for the restart to replace) and runs again from its prompt without the pool's prefix; its
+    grants' objects were given up already (`lost`). Without the switch, or without `restart`, it fails as before."""
 
     def __init__(self, pool: Callable[[], Optional[CtxPool]], *, finished: Callable[[Any], bool],
                  hold: Callable[[Any], Any], unhold: Callable[[Any, Any], None], fail: Callable[[Any, str], None],
                  rid_of: Callable[[Any], int] = lambda r: r.request_id,
-                 key_of: Optional[Callable[[Any], int]] = None):
+                 key_of: Optional[Callable[[Any], int]] = None,
+                 restart: Optional[Callable[[Any, str], None]] = None):
         self._pool = pool
         self._finished = finished
-        self._hold, self._unhold, self._fail = hold, unhold, fail
+        self._hold, self._unhold, self._fail, self._restart = hold, unhold, fail, restart
         self._rid_of = rid_of
         self._key_of = key_of or rid_of
         self._held: "OrderedDict[int, Tuple[Any, Any]]" = OrderedDict()  # key -> (request, what unhold restores)
         self._failing: Set[int] = set()  # held, handed to `fail`, waiting for the error pass
         self.counts = {"held": 0, "released": 0, "failed": 0, "passed": 0, "rounds_held": 0, "stale": 0}
+        if restart is not None:
+            self.counts["restarted"] = 0
         _GATES.add(self)
 
     def admit(self, requests: Sequence[Any]) -> List[Any]:
@@ -3388,9 +3721,22 @@ class SendGate:
         return out
 
     def _failed(self, key: int, req: Any, verdict: Verdict) -> None:
+        pool = self._pool()
+        if pool is not None and pool.landed_after_h2d:
+            pool.take_bad_verdict(self._rid_of(req))  # this gate handles it, not take_bad_verdicts
+            if self._restart is not None:
+                self._held.pop(key, None)
+                self.counts["restarted"] += 1
+                pool.note_gate_restart()
+                self._restart(req, verdict.reason)
+                return
         self._failing.add(key)
         self.counts["failed"] += 1
         self._fail(req, verdict.reason)
+
+    def held_rids(self) -> Set[int]:
+        """The pool request ids this gate holds now."""
+        return {int(self._rid_of(req)) for req, _state in list(self._held.values())}
 
     def forget(self, key: int) -> None:
         """The request was freed (cancelled, failed) while held."""
