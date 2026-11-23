@@ -432,8 +432,11 @@ DEFAULTS = {
     #                            or room then makes at once (the M1x3 microbench, x86: a plan that issued 25 tasks
     #                            took 2 ms; Grace runs the planner 2.6x slower: 8 keep a plan near 1.6 ms there);
     #                            0: no cap
-    "pull_plan_on_hand": False,  # ... and from a hand-off or a gen_end too (False: those queue the chain's pulls for
-    #                              the next landing, room or tick -- at most a tick later, tick_s)
+    "pull_plan_hand_tasks": -1,  # ... a plan from a hand-off or a gen_end issues at most this many (-1: the plan's
+    #                              cap, pull_plan_max_tasks: stage 2a's 16-task plans were most of their p99s, 2.9 /
+    #                              4.4 ms on Grace), the rest at the next landing, room or tick; 0: none -- every
+    #                              chain's first pulls wait for those (the directory world's long prefill lost its end
+    #                              so); 2: the world's coverage counts move (a seed without a supersede, I40 6 of 8)
     "pull_burst_s": 0.25,  # a gen GPU's pull bucket holds max(a pull task, P x this) -- plus what its instance's quiet
     #                        part held back, at most P x quiet_s, so the pulls average P over the quiet schedule (0:
     #                        one pull task, as before: stage 1 lost the budget of every gap over 7.8 ms between plans)
@@ -4678,7 +4681,7 @@ class Directory:
             return False  # its gen_end named no page for it: pre-copied
         return bool(self._pullers())
 
-    def _plan_pulls(self, now: float) -> None:
+    def _plan_pulls(self, now: float, cap: Optional[int] = None) -> None:
         """M1b write-back: pull tasks for the gen-owned segments readable on their ranks, round-robin over the gen
         ranks: into the pulling mover's own machine (I15) with the most free grains and less than
         `pull_inflight_bytes` in flight; each takes its bytes from its gen GPU's egress only if the bucket stays at
@@ -4703,7 +4706,8 @@ class Directory:
         keys = keys[self._pull_rr:] + keys[:self._pull_rr]
         busy = set()
         waiting: Dict[str, set] = {}  # gen -> chains that wait whole now (the ones behind them go first)
-        issued, cap = 0, int(self.pull_plan_max_tasks) or math.inf
+        issued = 0
+        cap = int(self.pull_plan_max_tasks if cap is None or cap < 0 else cap) or math.inf
         while len(busy) < len(keys):
             for key in keys:
                 if key in busy:
@@ -4800,17 +4804,17 @@ class Directory:
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
 
     def _plan_hand(self, now: float) -> None:
-        """A hand-off or a gen_end queued a chain's pulls: planned from it only with pull_plan_on_hand, else at the
-        next landing, room or tick (stage 2a on Grace: gen_end's p99 4.4 ms, handoff's 2.9 -- the plan inside them
-        issuing a new chain's first tasks)."""
-        if self.pull_plan_on_hand:
-            self._plan_soon(now)
+        """A hand-off or a gen_end queued a chain's pulls: a plan from it issues at most pull_plan_hand_tasks (its
+        chain's first pulls start at once; stage 2a on Grace: gen_end's p99 4.4 ms, handoff's 2.9 -- a full plan
+        inside them), the rest at the next landing, room or tick."""
+        if self.pull_plan_hand_tasks != 0:
+            self._plan_soon(now, self.pull_plan_hand_tasks)
 
-    def _plan_soon(self, now: float) -> None:
+    def _plan_soon(self, now: float, cap: Optional[int] = None) -> None:
         """A landing, a hand-off, a gen_end or a room may let pulls go: planned now if the last plan is at least
         `pull_plan_gap_s` old, else at the next of these after that or the next tick (0: now, as before)."""
         if self.pull_plan_gap_s <= 0 or now - self._plan_at >= self.pull_plan_gap_s:
-            self._plan_pulls(now)
+            self._plan_pulls(now, cap)
 
     def _pull_level(self, key: str, instance: str, now: float) -> float:
         """The bytes gen `key`'s pulls may take now: a bucket at the instance's budget P holding max(a pull task,

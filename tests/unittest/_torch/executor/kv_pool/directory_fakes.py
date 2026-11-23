@@ -78,7 +78,7 @@ class Pool:
         options.setdefault("pull_burst_s", 0.0)
         options.setdefault("pull_recheck_s", 0.0)
         options.setdefault("pull_plan_max_tasks", 0)
-        options.setdefault("pull_plan_on_hand", True)
+        options.setdefault("pull_plan_hand_tasks", -1)
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
                               **options)
         self.box: List[Tuple[str, dict, bytes]] = []
