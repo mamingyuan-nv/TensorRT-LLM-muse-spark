@@ -1047,6 +1047,12 @@ SlotCount StorageManager::numExternalPages() const noexcept
     return mExternal ? static_cast<SlotCount>(mExternal->entries.size()) : 0;
 }
 
+SlotCount StorageManager::numEvictableBelow(LifeCycleId lc, Priority bound) const
+{
+    auto const& lvl = mLevels.at(kHotLevel);
+    return lvl.controller.numEvictablePagesBelow(getPoolGroupIndex(kHotLevel, lc), bound);
+}
+
 void StorageManager::releaseAllExternal()
 {
     if (!mExternal)

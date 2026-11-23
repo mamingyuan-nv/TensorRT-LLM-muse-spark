@@ -214,6 +214,9 @@ public:
     std::vector<int64_t> externalSlotIds(std::vector<uint64_t> const& tags) const;
     // Lent slots (HELD or queued).
     SlotCount numExternalPages() const noexcept;
+    // Pages of the hot pool group of `lc` queued for eviction below `bound`: what borrowExternal with floor
+    // `bound` may evict besides the free slots (its room check), so a lender can say how much it can lend.
+    SlotCount numEvictableBelow(LifeCycleId lc, Priority bound) const;
     // Every lent slot back (shutdown).
     void releaseAllExternal();
     // ~ExternalPage: the eviction list destroyed a lent page (revocation); bumps the slot's generation.

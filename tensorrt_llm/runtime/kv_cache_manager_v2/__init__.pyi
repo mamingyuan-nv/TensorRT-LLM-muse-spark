@@ -781,6 +781,9 @@ class KVCacheManager:
     def external_page_slot_ids(self, tags: Sequence[int]) -> list[int]: ...
     @property
     def num_external_pages(self) -> int: ...
+    def num_evictable_pages_below(self, life_cycle: int, bound: int) -> int:
+        """Pages of the pool group queued for eviction below priority `bound`: with the free slots, what a borrow
+        at floor `bound` may take."""
     def external_page_generations(self, life_cycle: int) -> tuple[int, int]:
         """(host address, number of slots) of the pool group's generation words: one uint64 per slot,
         +1 whenever a lent slot is revoked or given back, before the slot is reused."""

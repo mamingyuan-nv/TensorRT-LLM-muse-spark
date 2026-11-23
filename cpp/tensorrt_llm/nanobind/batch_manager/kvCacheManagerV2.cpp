@@ -2674,6 +2674,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("num_external_pages", &kv::KvCacheManager::numExternalPages)
         .def(
+            "num_evictable_pages_below",
+            [](kv::KvCacheManager const& self, int lifeCycle, int bound)
+            { return self.numEvictablePagesBelow(kv::LifeCycleId{lifeCycle}, bound); },
+            nb::arg("life_cycle"), nb::arg("bound"), nb::call_guard<nb::gil_scoped_release>(),
+            "Pages of the pool group of life cycle `life_cycle` queued for eviction below priority `bound`: with the "
+            "free slots, what borrow_external_pages with floor `bound` may take.")
+        .def(
             "external_page_generations",
             [](kv::KvCacheManager& self, int lifeCycle)
             { return self.externalPageGenerations(kv::LifeCycleId{lifeCycle}); },

@@ -153,6 +153,9 @@ public:
     std::vector<uint64_t> takeRevokedExternalPages();
     std::vector<int64_t> externalPageSlotIds(std::vector<uint64_t> const& tags);
     int numExternalPages() const;
+    // Pages of the hot pool group of `lifeCycle` queued for eviction below `bound` (StorageManager::numEvictableBelow):
+    // with the free slots, what borrowExternalPages at floor `bound` may take.
+    int numEvictablePagesBelow(LifeCycleId lifeCycle, Priority bound) const;
     // The generation words of the slots of the hot pool group of `lifeCycle` (StorageManager::externalGenerations):
     // (host address, number of slots).
     std::pair<uintptr_t, int64_t> externalPageGenerations(LifeCycleId lifeCycle);

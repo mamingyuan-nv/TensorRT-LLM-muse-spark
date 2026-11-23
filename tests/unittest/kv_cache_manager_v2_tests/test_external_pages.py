@@ -152,6 +152,25 @@ def test_borrow_takes_only_room_below_its_floor():
         manager.shutdown()
 
 
+def test_evictable_pages_below_a_priority_are_what_a_borrow_at_that_floor_may_take():
+    manager = _manager(quota=4 << 20)
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    lc = int(manager.get_layer_group_id(0))
+    try:
+        assert manager.num_evictable_pages_below(lc, 100) == 0
+        _commit_chain(manager, list(range(100, 100 + 8 * TPB)), stream)  # 8 tree pages at 35
+        lent = manager.borrow_external_pages(lc, 4, 80, 80, int(stream))
+        manager.unhold_external_pages(lent, 80, int(stream))  # 4 victims queued at 80
+        assert [manager.num_evictable_pages_below(lc, b) for b in (35, 36, 80, 81)] == [0, 8, 8, 12]
+        free = _stats(manager).free
+        assert manager.borrow_external_pages(lc, free + 9, 80, 80, int(stream)) == []  # never a victim at 80
+        more = manager.borrow_external_pages(lc, free + 8, 80, 80, int(stream))
+        assert len(more) == free + 8 and manager.num_evictable_pages_below(lc, 80) == 0
+        assert manager.take_revoked_external_pages() == [] and all(i >= 0 for i in manager.external_page_slot_ids(lent))
+    finally:
+        manager.shutdown()
+
+
 def test_level_adjustment_refuses_while_external_pages_are_lent():
     manager = _manager()
     stream = CudaStream(torch.cuda.Stream().cuda_stream)

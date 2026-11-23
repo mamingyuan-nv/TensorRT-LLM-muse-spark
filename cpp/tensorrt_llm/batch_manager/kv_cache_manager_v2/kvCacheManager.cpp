@@ -290,6 +290,12 @@ int KvCacheManager::numExternalPages() const
     return static_cast<int>(mStorage->numExternalPages());
 }
 
+int KvCacheManager::numEvictablePagesBelow(LifeCycleId lifeCycle, Priority bound) const
+{
+    auto const apiLock = lockShared();
+    return static_cast<int>(mStorage->numEvictableBelow(lifeCycle, bound));
+}
+
 std::pair<uintptr_t, int64_t> KvCacheManager::externalPageGenerations(LifeCycleId lifeCycle)
 {
     KVCM2_API_GUARD();
