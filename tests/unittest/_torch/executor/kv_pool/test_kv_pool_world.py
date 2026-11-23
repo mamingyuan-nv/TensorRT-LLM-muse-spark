@@ -2192,6 +2192,12 @@ class World:
         """Everything closed, whatever state a failure (or an ablation) left a component in: first what may still copy
         into an arena (the generation ranks' pre-copies, the context ranks' saves), then the movers, the mappings,
         and the arenas last."""
+        # The NIC reads this world made unstoppable end with it. Its steps set each one's `ended` a few steps after
+        # the read (`_unsafe_ended`); a world that failed first never would, and the mover's follow-up waiter
+        # (Mover._after_unsafe: a daemon thread waiting up to an hour on it) would go on holding the task's replies --
+        # and through them this world, its devices, arenas and pools -- past its test.
+        for ended in [e for e, _dsts in self.unsafe_reads] + [item[1] for item in self.unsafe_ends]:
+            ended.set()
         closers = [lambda g=g: g.pool.close(timeout_s=1.0) for g in self.gen] + [c.pool.close for c in self.ctx]
         closers += [mv.close for mv in self.movers.values()] + [c.arenas.close for c in self.ctx]
         closers += [a.close for a in self.arenas.values()]
