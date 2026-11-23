@@ -1125,6 +1125,7 @@ class CtxPool:
             "load_moved_pages", "arena_waits", "readback_pages", "readback_tasks", "readback_bad",
             "suspect_grants", "verify_timeouts", "lost", "save_pages", "save_dropped", "save_after_lost",
             "sign_tasks", "sign_refused", "win_pages", "win_signed", "win_refused", "win_given_up", "win_unlisted",
+            "short_tail_ends",
             "write_waits", "write_mismatch", "fa_write_pages", "fa_write_missing", "fa_tasks_copied",
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
             "kept", "kept_dropped", "evicted_states", "over_cap", "end_mismatch", "remote_task_refused",
@@ -2714,6 +2715,20 @@ class CtxPool:
                     self._fail_window_locked(task.st)
                 self._drained_locked(task.st)
 
+    @staticmethod
+    def _short_tail(st: _Req) -> bool:
+        """Whether the new end's snapshot lacks exactly the bottom of its rewind tail: one run of unwritten slots right
+        above its sinks, every slot above it written -- blocks this request never held, as it computed fewer blocks
+        past its resume point than the tail (it holds the window it loaded and what it computed)."""
+        written = [i in st.win_written for i in range(len(st.win_blocks))]
+        if all(written):
+            return False
+        first = written.index(False)
+        above = first
+        while above < len(written) and not written[above]:
+            above += 1
+        return 0 < above < len(written) and all(written[above:])
+
     def _give_up_window_locked(self, st: _Req, why: str, force: bool = False) -> None:
         """Under self._lock: the new end's window snapshot cannot be whole -- the directory fails its write task now
         (`copied` failed) and gets its grains back once nothing of this rank writes them (`copied` drained, a
@@ -2769,7 +2784,12 @@ class CtxPool:
             if not peers:
                 self.counts["handoff_no_peer"] += 1
             self.counts["handoff_extra_peers"] += max(0, len(peers) - 1)  # one generation rank owns the request
-            if st.write is not None and not st.win_done:
+            short = st.write is not None and not st.win_done and self._short_tail(st)
+            if short:  # (the directory counts it and what later turns recompute for it)
+                self.counts["short_tail_ends"] += 1
+                self._give_up_window_locked(st, "the bottom of its window snapshot's rewind tail was never this "
+                                            "request's (fewer new blocks than the tail past its resume point)")
+            elif st.write is not None and not st.win_done:
                 self._give_up_window_locked(st, "its window snapshot was not whole at the hand-off")
             for i, target in enumerate(st.fa_writes):  # FA writes it did not write whole fail, then drain
                 if i not in st.fa_reported:
@@ -2787,7 +2807,7 @@ class CtxPool:
             signed = max(st.blocks if st.signed_low is None else st.signed_low,
                          0 if st.unsigned_top is None else st.unsigned_top + 1)  # every block from it on is signed
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
-                      "loaded": loaded, "signed_from": max(loaded, signed)}
+                      "loaded": loaded, "signed_from": max(loaded, signed), **({"short_tail": True} if short else {})}
             if max_new is not None:
                 fields["max_new"] = int(max_new)
             self.counts["handoffs"] += 1
