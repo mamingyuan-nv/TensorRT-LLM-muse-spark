@@ -47,6 +47,7 @@ SEGS = 2  # ... segments per NUMA arena: 2048 grains, tens of ends each (a FA bl
 STAGE1 = dict(ctx=("c0", "c1"), gen=("g0", ), ctx_ranks=2, gen_ranks=4, sessions=24)
 M1X3 = dict(ctx=tuple(f"c{i}" for i in range(7)), gen=tuple(f"g{i}" for i in range(4)), ctx_ranks=2, gen_ranks=4,
             sessions=80)
+SMALL, DEEP = (12, 30), (48, 96)  # the demotion world's first turns, blocks (small: under DEMOTE_BLOCKS)
 OPTS = dict(segment_blocks=16, quiet_s=0.0, hold_valve=False, pull_gibps_fixed=64.0, theta_every_s=1e9,
             lookup_ttl_s=60.0, stats_audit_every=1000)
 
@@ -56,8 +57,16 @@ class PlacementWorld:
     context ranks, handed to random generation ranks; a decode of 0.25-2 s; each pull landed 1-3 steps after its
     order. Run for `steps`, the arenas read at the end."""
 
-    def __init__(self, shape: dict, seed: int, steps: int = 3000, **options):
-        self.rng = random.Random(seed)
+    def __init__(self, shape: dict, seed: int, steps: int = 3000, small_share: float = 0.0, deep_gap: float = 60.0,
+                 gap=(0.5, 2.0), first=(24, 48), grow=(4, 12), decode=(5, 40), idle: float = 60.0, **options):
+        """`small_share` (the demotion world): that share of new sessions is one short turn (SMALL blocks) that never
+        comes back, the rest deep (DEEP blocks first) and back after deep_gap x uniform(*gap) steps, 4-12 turns; 0:
+        every session as described above. `computed` records every turn's (time, blocks computed, blocks)."""
+        self.rng = random.Random(seed)  # the workload: sessions, their chains, gaps and ranks
+        self.net = random.Random(seed + 1000)  # the movers' latencies (apart: two arms see the same workload)
+        self.small_share, self.deep_gap, self.kind, self.computed = small_share, deep_gap, {}, []
+        self.lo, self.hi = gap
+        self.first, self.grow, self.decode, self.idle = first, grow, decode, idle  # blocks, blocks, steps, steps
         self.t = 100.0
         self.d = kd.Directory(FP, clock=lambda: self.t, wall=lambda: self.t, gen_writeback="pull",
                               **dict(OPTS, **options))
@@ -95,7 +104,7 @@ class PlacementWorld:
         out = self.d.handle(msg, payload)
         for dest, m, _ in out:
             if m.get("op") == "pull":
-                self.later(self.rng.randint(1, 3), self.land, dest, m)
+                self.later(self.net.randint(1, 3), self.land, dest, m)
         return out
 
     def ask(self, msg: dict, payload: bytes = b"") -> dict:
@@ -114,7 +123,11 @@ class PlacementWorld:
     # ---- one turn: lookup, bind, loads, the writer's sigs and window, hand-off; then the decode's end ----
 
     def turn(self, sid: int, prev: bytes, k: int) -> None:
-        n = len(prev) // H + (self.rng.randint(24, 48) if not prev else self.rng.randint(4, 12))
+        if not prev and self.small_share:
+            self.kind[sid] = "small" if self.rng.random() < self.small_share else "deep"
+        kind = self.kind.get(sid)
+        first = SMALL if kind == "small" else DEEP if kind == "deep" else self.first
+        n = len(prev) // H + (self.rng.randint(*first) if not prev else self.rng.randint(*self.grow))
         c = chain(f"s{sid}", n, prev)
         rid = f"s{sid}t{k}"
         peer, m = self.rng.choice(self.ctx)
@@ -125,6 +138,7 @@ class PlacementWorld:
         if bind.get("grant"):
             self.send({"op": "load_done", "peer": peer, "rid": rid, "grant": bind["grant"]})
         hit = bind["hit"]
+        self.computed.append((self.t, n - hit, n))
         self.send({"op": "sig", "peer": f"mv:{m}", "rid": rid, "group": FA, "pages": n - hit, "meta": {"first": hit},
                    "ok": True, "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0},
                   kp.pack_u64([sig_of(c[b * H:(b + 1) * H]) for b in range(hit, n)]))
@@ -137,15 +151,20 @@ class PlacementWorld:
         r = int(g.split(":")[1])
         self.send({"op": "handoff", "peer": peer, "rid": rid, "gen": ["G", r, f"u-{rid}"], "blocks": n,
                    "loaded": hit, "max_new": 1, "signed_from": hit})
-        self.later(self.rng.randint(5, 40), self.end, sid, c, k, rid, g, r)
+        self.later(self.rng.randint(*self.decode), self.end, sid, c, k, rid, g, r)
 
     def end(self, sid: int, c: bytes, k: int, rid: str, g: str, r: int) -> None:
         n = len(c) // H
         pages = [next(self.pages[g]) for _ in range(n)]
         self.send({"op": "gen_end", "peer": g, "rid": rid, "gen": ["G", r, f"u-{rid}"], "generation": 3,
                    "pages": {str(FA): pages}, "seq": next(self._seq)})
-        if k < self.rng.randint(1, 12):  # its next turn after an idle gap; else a new session in its place
-            self.later(self.rng.expovariate(1 / 60), self.turn, sid, c, k + 1)
+        kind = self.kind.get(sid)
+        if kind == "small":  # its conversation's last turn
+            self.later(self.rng.expovariate(1 / 20), self.turn, sid + 10000, b"", 0)
+        elif kind == "deep" and k < self.rng.randint(4, 12):  # back after a long idle gap
+            self.later(self.deep_gap * self.rng.uniform(self.lo, self.hi), self.turn, sid, c, k + 1)
+        elif kind is None and k < self.rng.randint(1, 12):  # its next turn after an idle gap; else a new session in
+            self.later(self.rng.expovariate(1 / self.idle), self.turn, sid, c, k + 1)  # its place
         else:
             self.later(self.rng.expovariate(1 / 20), self.turn, sid + 10000, b"", 0)
 
@@ -168,7 +187,7 @@ class PlacementWorld:
             self.t = nxt
             for dest, m, _ in self.d.tick():
                 if m.get("op") == "pull":
-                    self.later(self.rng.randint(1, 3), self.land, dest, m)
+                    self.later(self.net.randint(1, 3), self.land, dest, m)
         st = self.d.stats(full=True)
         for (m, numa), v in samples.items():
             st["arenas"][f"{m}/{numa}"]["fill"] = round(sum(v) / len(v), 4)
@@ -220,3 +239,43 @@ def test_the_old_rule_at_the_m1x3_shape(seed):
     print(f"\n[placement] m1x3 seed {seed} evict: lowest fill {low:.3f}, age p50 spread {ages:.3f}, below {below}, "
           f"loopback {st['pull_loopback_share']}")
     assert not below and ages <= 0.10 and not st["counts"].get("pull_on_source")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# small-end demotion (gap audit #5: mainline's evictor, --demote-small-tokens 16384 --demote-small-s 300)
+
+TPB = 16  # tokens per block in the demotion world
+DEMOTE = dict(tokens_per_block=TPB, demote_small_tokens=32 * TPB, demote_small_s=40.0)  # (ends under 32 blocks)
+
+
+MIX = dict(steps=6000, small_share=0.8, deep_gap=400.0, gap=(0.8, 1.4))  # deep ends back 16-28 s later: about the
+MIXED = dict(STAGE1, sessions=48)  # ... pool's eviction age without demotion (20-22 s here)
+
+
+def recomputed(w: PlacementWorld) -> float:
+    """U: blocks computed per turn over the run's last half (the pool full, evicting)."""
+    scored = [c for t, c, _ in w.computed if t > 100.0 + w.steps * STEP / 2]
+    return sum(scored) / len(scored)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_small_end_demotion_lowers_what_deep_conversations_recompute(seed):
+    """Four sessions in five are one short turn that never comes back (mainline: 84 % of the requests under 16 k
+    tokens are their conversation's last), the others deep and back after about the pool's eviction age (mainline:
+    the client's 300 s idle cap against an eviction age of 287-295 s). With demotion (the default 16384 tokens /
+    300 s, here 32 blocks / 40 s) the small ends leave first and fewer deep returns miss: U is lower than with small
+    ends evicted at their normal age (demote_small_s 0) on every seed (34-51 % here). The stats keep the real ages:
+    evicted_demoted counts the small ends that went early, never as evicted_young."""
+    on = PlacementWorld(MIXED, seed, **MIX, **DEMOTE)
+    st = on.run()
+    off = PlacementWorld(MIXED, seed, **MIX, **dict(DEMOTE, demote_small_s=0.0))
+    st_off = off.run()
+    u_on, u_off = recomputed(on), recomputed(off)
+    print(f"\n[demote] seed {seed}: U {u_on:.2f} on, {u_off:.2f} off ({100 * (u_on / u_off - 1):+.1f} %); evicted "
+          f"{st['counts'].get('evicted_local')} ({st['counts'].get('evicted_demoted')} demoted, "
+          f"{st['counts'].get('demoted_reused', 0)} reused), age p50 {st['evict_age_s']['p50']} / "
+          f"{st_off['evict_age_s']['p50']} s")
+    assert u_on < u_off, (u_on, u_off)
+    c = st["counts"]
+    assert c.get("evicted_demoted") and not st_off["counts"].get("evicted_demoted")
+    assert c.get("evicted_young", 0) <= st_off["counts"].get("evicted_young", 0)

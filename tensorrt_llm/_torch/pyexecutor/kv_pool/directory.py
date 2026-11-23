@@ -362,7 +362,14 @@ DEFAULTS = {
     "demand_window_s": DEMAND_WINDOW_S,  # ... over the pre-copy demand of this long
     "theta_min": THETA_MIN,  # ... its lowest value above 0, bytes x s
     "gone_keep": 1 << 16,  # lost rows and ends remembered for the miss buckets (each)
-    "min_age_s": 30.0,  # an evicted unit touched more recently than this is counted (evicted_young)
+    "min_age_s": 30.0,  # an evicted unit touched more recently than this is counted (evicted_young; not a demoted one)
+    "demote_small_tokens": 16384,  # small-end demotion (mainline's evictor, --demote-small-tokens / --demote-small-s,
+    "demote_small_s": 300.0,  # recipe.yaml:583-584): a leaf end shallower than this many tokens is ordered in the
+    #                           pool's LRU as if last used demote_small_s earlier -- 84 % of such requests are their
+    #                           conversation's last (gap audit #5: under a pure LRU 200-300 GiB of them). Its real
+    #                           age stays its age everywhere else (eviction ages, evicted_young). 0 (either): off
+    #                           (TRTLLM_KV_POOL_DEMOTE_SMALL_TOKENS / _S); needs the layout's tokens per block
+    "tokens_per_block": 0,  # the pool layout's (its hello's layout doc `tpb`); 0 until one is known: no demotion
     "gen_egress_bps": 16e9,  # the hard ceiling of everything that reads one gen GPU's HBM, bytes/s (0: no limit)
     "gen_egress_burst": float(256 << 20),  # ... banked at most (a few 64 MiB pieces)
     "gen_writeback": "d2h",  # d2h: the gen pre-copies (push); pull: movers pull from gen HBM (M1b); pull_lazy:
@@ -693,7 +700,7 @@ class _Win:
 
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
-                 "live")
+                 "live", "order")  # order: its place in the pool's LRU -- last_use, demote_small_s less if small
 
 
 class _Req:
@@ -1133,7 +1140,7 @@ class Directory:
                 continue  # nothing of it in the host: giving it up frees nothing
             if arenas and not any(self._touches(u, a) for a in arenas):
                 continue
-            key = (u.rid == rid, u.last_use, u.uid)
+            key = (u.rid == rid, u.order, u.uid)
             if best is None or key < best[0]:
                 best = (key, u)
         if best is None:
@@ -1181,7 +1188,7 @@ class Directory:
         weight = {a.key: w for a, w in cands}
         top = {a.key: (self._heap_top(a), a) for a, _ in cands}  # each candidate's oldest evictable unit
         while True:
-            tops = [(u.last_use, -weight[k], k, a, u) for k, (u, a) in top.items() if u is not None]
+            tops = [(u.order, -weight[k], k, a, u) for k, (u, a) in top.items() if u is not None]
             if not tops:
                 return None
             if near:
@@ -1789,9 +1796,12 @@ class Directory:
 
     # ---- units, ages, eviction ----
 
-    def _touch(self, u: _Unit, now: float, force: bool = False) -> None:
+    def _touch(self, u: _Unit, now: float, force: bool = False, reused: bool = False) -> None:
         """A real use of `u` (I6) -- its age is its last touch: registration (the hand-off), a part landing, a
-        lookup, a bind and its load_done, its decode's end (P1CAL: 39 % of LRU victims had landed < 30 s before)."""
+        lookup, a bind and its load_done, its decode's end (P1CAL: 39 % of LRU victims had landed < 30 s before).
+        `reused` (a bind resumes it): counted if it was demoted (demoted_reused)."""
+        if reused and getattr(u, "order", None) is not None and u.order < u.last_use:
+            self._count("demoted_reused")
         if "I6" in self.ablate and not force:
             return
         u.last_use = now
@@ -1808,8 +1818,9 @@ class Directory:
             keys = {x.host.arena.key for x in u.path if x.host is not None}
             if u.win.host is not None:
                 keys.add(u.win.host.arena.key)
+        u.order = u.last_use - (self.demote_small_s if self._small(u) else 0.0)
         # equal ages (a lookup touches every end of a chain at once; exclusive mode writes one whole): its tail first
-        item = (u.last_use, 0 if "I17" in self.ablate else -u.end, u.seq, u.uid)
+        item = (u.order, 0 if "I17" in self.ablate else -u.end, u.seq, u.uid)
         for k in keys:
             heapq.heappush(self._heaps.setdefault(k, []), item)
         self._entries += len(keys)
@@ -1823,6 +1834,11 @@ class Directory:
                 self._heaps[k] = live
                 n += len(live)
             self._entries, self._entries_cap = n, 2 * n + 64
+
+    def _small(self, u: _Unit) -> bool:
+        """Small-end demotion (mainline's evictor): a leaf end shallower than demote_small_tokens."""
+        return (self.demote_small_tokens > 0 and self.demote_small_s > 0 and self.tokens_per_block > 0 and
+                not u.kids and u.end * self.tokens_per_block < self.demote_small_tokens)
 
     def _own(self, u: _Unit) -> List[_Seg]:
         return [s for s in u.path if len(s.units) == 1 and u.uid in s.units]
@@ -1919,6 +1935,9 @@ class Directory:
                         arena=list(arena.key) if arena is not None else None, among=len(arenas))
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
+        demoted = u.order < u.last_use
+        if demoted:
+            self._count("evicted_demoted")  # (its real age below stays its age: never counted evicted_young)
         if "I17" in self.ablate:  # regardless of what descends from it: its whole path goes, the chain's head too
             for x in u.path:
                 if self.segs.get(x.key) is x and x.owner == HOST:
@@ -1928,7 +1947,7 @@ class Directory:
         if arena is not None:  # every arena the eviction frees grains in (its window's, its own rows'): the age of
             for key in {h.arena.key for h in [u.win.host] + [s.host for s in own] if h is not None} | {arena.key}:
                 self._evict_age_by.setdefault(key, deque(maxlen=4096)).append(age)  # what leaves that arena
-        if age < self.min_age_s:
+        if age < self.min_age_s and not demoted:
             self._count("evicted_young")
         self._void(u, "evicted")
 
@@ -2838,6 +2857,8 @@ class Directory:
             self.win_group = int(win[0][0])
             self.win_grains = grains_for(sum(int(r[0]) for r in win[0][2]))
         self.regions = {int(g[0]): [str(r[2]) for r in g[2]] for g in doc["groups"]}
+        if doc.get("tpb"):
+            self.tokens_per_block = int(doc["tpb"])
 
     def _eta(self, s: _Seg) -> float:
         if s.task is not None:
@@ -3047,7 +3068,7 @@ class Directory:
         hit = 0
         if unit is not None:
             req.resume = unit
-            self._touch(unit, now)
+            self._touch(unit, now, reused=True)
             hit = want
             for s, k in walk:
                 if s.start >= want:
@@ -5329,6 +5350,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["debug"] = True
     if os.environ.get("TRTLLM_KV_POOL_PULL_NEAR", "").strip() == "1" and "pull_near" not in options:
         options["pull_near"] = True  # read once at the start
+    for key in ("demote_small_tokens", "demote_small_s"):  # small-end demotion (on by default, mainline's 16384 / 300)
+        v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
+        if v and key not in options:
+            options[key] = float(v) if key.endswith("_s") else int(v)
     rule = os.environ.get("TRTLLM_KV_POOL_PULL_SOURCE_RULE", "").strip()
     if rule and "pull_source_rule" not in options:
         options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm), read once

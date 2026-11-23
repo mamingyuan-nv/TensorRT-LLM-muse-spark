@@ -67,9 +67,9 @@ class _Win:  # (no host copy: what an eviction of the stand-in frees is the test
     host = None
 
 
-class _Unit:
+class _Unit:  # (its place in the LRU, `order`, its last use: no small-end demotion without a layout)
     def __init__(self, last_use: float):
-        self.last_use, self.win, self.path, self.uid = last_use, _Win(), [], id(self)
+        self.last_use, self.order, self.win, self.path, self.uid = last_use, last_use, _Win(), [], id(self)
 
 
 @pytest.mark.parametrize("gap, near, first", [(5.0, False, "m0"), (5.0, True, "m1"), (20.0, True, "m0")])
@@ -327,3 +327,40 @@ def test_host_prefix_answers_the_leading_blocks_the_pool_holds_now():
     a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [1] * 65}, c[:H] * 65)
     assert a["status"] == "refused" and p.d.counts["host_prefix_refused"] == 2
     assert p.d.counts["host_prefix_queries"] == 1 and p.d.counts["host_prefix_chains"] == 3
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 5. small-end demotion (gap audit #5; the world: test_kv_pool_directory_placement.py)
+
+
+@pytest.mark.parametrize("demote_s", [300.0, 0.0])
+def test_a_small_end_goes_before_an_older_deep_one_and_keeps_its_real_age(demote_s):
+    """m0 holds two windows. A deep end (12 blocks, 48 tokens) and, 3 s later, a small one (4 blocks: under
+    demote_small_tokens 32) are registered; a third window needs room. Demoted by 300 s, the small end goes first,
+    counted evicted_demoted -- and not evicted_young: its real age, 3 s, is what the stats keep. Off (demote_small_s
+    0), the older deep end goes, a young eviction."""
+    p = Pool(segments=1, gps=32, tokens_per_block=4, demote_small_tokens=32, demote_small_s=demote_s)
+    deep, small = chain("d", 12), chain("s", 4)
+    p.turn("rd", deep)
+    p.t += 3.0
+    p.turn("rs", small)
+    p.t += 3.0
+    p.turn("rc", chain("c", 4))  # (its 8 FA grains fit m1's room either way)
+    gone = "rs" if demote_s else "rd"
+    assert (p.unit(small, 4) is None) == (gone == "rs") and (p.unit(deep, 12) is None) == (gone == "rd")
+    c = p.d.counts
+    assert c.get("evicted_demoted", 0) == (1 if demote_s else 0) and c.get("evicted_young", 0) == (0 if demote_s
+                                                                                                   else 1)
+    assert p.d._evict_ages[-1] == pytest.approx(3.0 if demote_s else 6.0)  # (the real age, either way)
+
+
+def test_a_bind_that_resumes_a_demoted_end_is_counted():
+    p = Pool(segments=2, gps=64, tokens_per_block=4, demote_small_tokens=32)
+    small = chain("s", 4)
+    p.turn("r1", small)
+    assert p.unit(small, 4).order == p.unit(small, 4).last_use - 300.0
+    p.t += 5.0
+    p.turn("r2", chain("s", 12, small))  # resumes the small end: its next turn
+    assert p.d.counts["demoted_reused"] == 1
+    deep = p.unit(chain("s", 12, small), 12)
+    assert deep.order == deep.last_use  # (12 blocks, 48 tokens: not small)
