@@ -198,6 +198,7 @@ import itertools
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -291,10 +292,15 @@ VF_RAILS = "rdma_vf_rail0:1,rdma_vf_rail1:1,rdma_vf_rail2:1,rdma_vf_rail3:1"
 #: its `room` reports say when; see the module doc).
 WRITEBACK_ENV = "TRTLLM_KV_POOL_GEN_WRITEBACK"
 WRITEBACKS = ("d2h", "pull", "pull_lazy")
-#: pull_lazy only, off unless 1 (coordinator 11-22, way (a)): when a finished request is held, its window layer groups'
-#: pages go back through release_block_pages -- they are never the pool's (the next turn's window is the context
-#: rank's bind write) -- while its full-attention pages stay held. Needs a KV cache whose release_block_pages takes
-#: window groups; the first refusal turns it off for the process (counted, logged once).
+#: The write-backs that hold a finished request for its pull (2144819): its IndexMapper slot goes back at its hold
+#: (and, with RELEASE_WINDOW_ENV, its window pages); the executor frees every other resource of it then too
+#: (py_executor._free_held_request_extras). Only the full-attention pages the directory's hold list names stay.
+HOLDING_WRITEBACKS = ("pull", "pull_lazy")
+#: pull and pull_lazy, off unless 1 (coordinator 11-22, way (a); pull too since 2144819): when a finished request is
+#: held, its window layer groups' pages go back through release_block_pages -- they are never the pool's (a pull lands
+#: only the prompt chain's full-attention blocks; the next turn's window is the context rank's bind write) -- while
+#: its full-attention pages stay held. Needs a KV cache whose release_block_pages takes window groups; the first
+#: refusal turns it off for the process (counted, logged once).
 RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
@@ -1432,7 +1438,10 @@ class GenPool:
         self._room_free: Dict[int, int] = {}  # pool group -> free pages at the last sample
         self._held_extra: Dict[int, int] = {}  # pool group -> what held requests keep besides prompt blocks (_Req)
         self._held_win_max = 0
-        self.release_window = bool(release_window) and self.lazy
+        self._held_peak = 0  # held requests at once, the most seen
+        #: HOLDING_WRITEBACKS: a held request's window pages (RELEASE_WINDOW_ENV) and IndexMapper slot go back
+        self._post_hold_on = groups is not None and writeback in HOLDING_WRITEBACKS
+        self.release_window = bool(release_window) and self._post_hold_on
         self._window_release_ok = self.release_window
         self._window_released: Dict[int, int] = {}  # layer group -> pages given back at holds
         self._post_hold: Deque[_Req] = deque()  # held, their window pages and slot not given back yet (oldest first)
@@ -1444,7 +1453,7 @@ class GenPool:
         # manager's life cycles call a window too -- never a full-attention group
         self._window_layers: Tuple[int, ...] = ()
         odd = None
-        if self.lazy:
+        if self._post_hold_on:
             self._window_layers = tuple(sorted(lg for lg in layout.window_groups if groups.layers.get(lg, (0, 0))[1]))
             if set(layout.window_groups) != set(groups.window_layers):
                 odd = (f"the layout's window groups {sorted(layout.window_groups)} are not the KV cache manager's "
@@ -1648,6 +1657,7 @@ class GenPool:
                 self._forget_locked(st)
                 return False
             self._held[rid] = st
+            self._held_peak = max(self._held_peak, len(self._held))
             st.held_now = st.blocks
             self._held_blocks += st.blocks
             self._count("held")
@@ -1657,18 +1667,35 @@ class GenPool:
             st.named = ({str(self.fa_group): np.where(readable, st.pages, -1).tolist()} if self.readable else {})
             st.named_pages = int(np.count_nonzero(readable)) if self.readable else 0
             self._queue_release_locked(st)  # what landed during the decode goes at once
-        if self.lazy:
+        if self._post_hold_on:
             self._after_hold(st)
         return True
 
+    def note_gen_init_hold(self, why: str) -> None:
+        """The V2 scheduler's gen-init headroom gate held a request (executor thread; `why`: its refusal, which names
+        the pool group short). Counted -- gen_init_holds, and gen_init_holds_held_windows / gen_init_holds_held_fa when
+        held finished requests kept pages of that group then (a window group's: what 2144819's pull arm starved on)."""
+        self._count("gen_init_holds")
+        m = re.search(r"pool group (\d+)", str(why))
+        if m is None or self.groups is None:
+            return
+        pg = int(m.group(1))
+        with self._lock:
+            held_windows = pg in self.groups.win and self._held_extra.get(pg, 0) > 0
+            held_fa = pg == self.groups.fa and self._held_blocks > 0
+        if held_windows:
+            self._count("gen_init_holds_held_windows")
+        if held_fa:
+            self._count("gen_init_holds_held_fa")
+
     def _after_hold(self, st: _Req) -> None:
-        """pull_lazy, a finished request just held (executor thread): what its cache keeps besides its prompt blocks,
-        per pool group -- its decode's own full-attention pages and its window pages, which all go only when it is
-        released whole -- and, with RELEASE_WINDOW_ENV, the pages of every window layer group (target and drafter)
-        given back now; its full-attention pages stay held. Then its IndexMapper slot (its row of the batched page
-        table, KVCacheManagerV2.release_index_slot) goes back: a held cache is never scheduled again, its page indices
-        stay its own (get_base_page_indices) and every reader of its pages -- the gen_reads, the pulls -- takes the
-        pages the first gen_end named, never that row."""
+        """pull / pull_lazy, a finished request just held (executor thread): what its cache keeps besides its prompt
+        blocks, per pool group -- its decode's own full-attention pages and its window pages, which all go only when
+        it is released whole -- and, with RELEASE_WINDOW_ENV, the pages of every window layer group (target and
+        drafter) given back now; its full-attention pages stay held. Then its IndexMapper slot (its row of the batched
+        page table, KVCacheManagerV2.release_index_slot) goes back: a held cache is never scheduled again, its page
+        indices stay its own (get_base_page_indices) and every reader of its pages -- the gen_reads, the pulls --
+        takes the pages the first gen_end named, never that row."""
         extra: Dict[int, int] = {}
         windows: List[Tuple[int, int, int]] = []
         for lg, (pg, _window) in sorted(self.groups.layers.items()):
@@ -1703,9 +1730,9 @@ class GenPool:
             return None
 
     def _post_hold_releases(self) -> None:
-        """pull_lazy, every step (executor thread): the held requests whose take is RELEASE_AFTER_TICKS ticks old and
-        that no unprocessed batch holds -- their caches' last update_resources is past -- give back their window pages
-        (RELEASE_WINDOW_ENV) and their IndexMapper slot, oldest first, at most MAX_RELEASES requests a step."""
+        """pull / pull_lazy, every step (executor thread): the held requests whose take is RELEASE_AFTER_TICKS ticks
+        old and that no unprocessed batch holds -- their caches' last update_resources is past -- give back their window
+        pages (RELEASE_WINDOW_ENV) and their IndexMapper slot, oldest first, at most MAX_RELEASES requests a step."""
         done, busy = 0, None
         while done < MAX_RELEASES:
             with self._lock:
@@ -1767,7 +1794,7 @@ class GenPool:
         self._count("window_release_requests")
 
     def _release_slot(self, st: _Req) -> None:
-        """pull_lazy: a held request's IndexMapper slot back to its manager (see `_after_hold`), counted
+        """pull / pull_lazy: a held request's IndexMapper slot back to its manager (see `_after_hold`), counted
         (held_index_slots_released); a manager without the call keeps it, said once."""
         if not self._slot_release_ok:
             return
@@ -2905,7 +2932,8 @@ class GenPool:
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "copy_path_broken": self._copy_broken,
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
-                "held": {"now_pages": held_now, "requests": held_reqs, "permille_hist": sparse(self._held_hist)},
+                "held": {"now_pages": held_now, "requests": held_reqs, "requests_peak": self._held_peak,
+                         "permille_hist": sparse(self._held_hist)},
                 "quota": {"epoch": self._quota_epoch, "bytes": int(self._quota_bytes), "pages": self._step_pages,
                           "bps": round(self._quota_bps), "quiet": list(self._quiet) if self._quiet else None,
                           "use_pct_hist": sparse(self._use_hist)},
@@ -3015,6 +3043,27 @@ def write_layout(executor) -> Optional[str]:
         return None
 
 
+def bind_thread_device(device: int, *, torch_cuda=None, runtime=None) -> None:
+    """Make `device` the calling thread's CUDA device: torch's (cudaSetDevice, which also makes its primary context
+    current for the driver calls) and that of the CUDA runtime CudaEvents calls. A new thread's device is 0 -- on any
+    other rank the copy thread's first event made a context on rank 0's GPU, out of memory there, and left the thread
+    a destroyed context (2143404: 709 on every copy after it). `torch_cuda`, `runtime`: stand-ins (tests)."""
+    if torch_cuda is None:
+        import torch
+
+        torch_cuda = torch.cuda
+    torch_cuda.set_device(int(device))
+    if runtime is None:
+        try:
+            from cuda.bindings import runtime
+        except ImportError:
+            from cuda import cudart as runtime
+    err = runtime.cudaSetDevice(int(device))
+    err = err[0] if isinstance(err, tuple) else err
+    if err != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaSetDevice({device}) failed: {err}")
+
+
 def create_for_executor(executor) -> Optional[GenPool]:
     """The generation pool of a disaggregated generation executor (TRTLLM_KV_POOL=unique or copy: the directory's
     plans decide what this rank copies in either), or None (logged) when this executor is not one. Attaches to this
@@ -3060,10 +3109,11 @@ def create_for_executor(executor) -> Optional[GenPool]:
         raise ValueError(f"{WRITEBACK_ENV}=pull_lazy: {refusal}")
     kv_layout = build_kv_cache_layout_v2(kv_cache_manager)
     layout = from_kv_layout(kv_layout)
-    groups = pool_groups(kv_cache_manager, layout.fa_groups[0]) if writeback == "pull_lazy" else None
+    groups = pool_groups(kv_cache_manager, layout.fa_groups[0]) if writeback in HOLDING_WRITEBACKS else None
     release_window = os.environ.get(RELEASE_WINDOW_ENV, "0").strip() == "1"
     if release_window and groups is None:
-        _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull_lazy's only; ignored with write-back {writeback}")
+        _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
+             f"{writeback}")
     page_bytes = layout.group(layout.fa_groups[0]).page_bytes
     regions = [(int(r.base), int(r.stride), int(r.size)) for r in kv_layout.group(layout.fa_groups[0]).regions]
     socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()
@@ -3087,6 +3137,9 @@ def create_for_executor(executor) -> Optional[GenPool]:
     arenas.set_local(mover.import_arena(device=device_index))
     hello = gen_hello(instance=str(instance), rank=rank, fingerprint=layout.fingerprint(), layout=layout_doc(layout),
                       export=mover.export, device=device_index, slots=slots)
+    fa_slots = int(getattr(kv_layout.group(layout.fa_groups[0]).regions[0], "num_slots", 0) or 0)
+    if fa_slots > 0:
+        hello["fa_pool_pages"] = fa_slots  # the full-attention pool group's pages (one a block): the hold budget's
     fabric = fabric_of(cuda_uuid(device_index))  # its NVLink domain, or unknown
     if fabric:
         hello["fabric"] = fabric
@@ -3112,7 +3165,6 @@ def create_for_executor(executor) -> Optional[GenPool]:
         arenas.close()
         mover.close()
 
-    fa_slots = int(getattr(kv_layout.group(layout.fa_groups[0]).regions[0], "num_slots", 0) or 0)
     step_log = None
     pattern = os.environ.get(STEP_LOG_ENV, "").strip()
     if pattern:
@@ -3132,20 +3184,6 @@ def create_for_executor(executor) -> Optional[GenPool]:
 
     copy_stream = int(stream.cuda_stream)
 
-    def bind_copy_thread() -> None:
-        """The copy thread runs on this rank's GPU: its events (the CUDA runtime) and its driver copies in this GPU's
-        context. A new thread's device is 0 -- on any other rank its first event made a context on rank 0's GPU,
-        out of memory there, and left the thread a destroyed context (2143404: 709 on every copy after it)."""
-        torch.cuda.set_device(device_index)
-        try:
-            from cuda.bindings import runtime as cudart
-        except ImportError:
-            from cuda import cudart
-        err = cudart.cudaSetDevice(int(device_index))
-        err = err[0] if isinstance(err, tuple) else err
-        if err != cudart.cudaError_t.cudaSuccess:
-            raise RuntimeError(f"cudaSetDevice({device_index}) failed: {err}")
-
     pool = GenPool(directory=directory, layout=layout, fa_regions=regions, machine=machine, gen=(str(instance), rank),
                    arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
                                                      batch_pages=cap, max_inflight=2),
@@ -3155,7 +3193,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
                                                  source.error or "not described"),
                    spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
-                   in_flight=in_flight, copy_thread_init=bind_copy_thread,
+                   in_flight=in_flight, copy_thread_init=lambda: bind_thread_device(device_index),
                    copy_sync=lambda: engine.synchronize(copy_stream))
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "

@@ -449,7 +449,7 @@ class GenWorld:
             kvm = FakeKvManager(self, r, device, win_slots, win_pages, window_release=window_release,
                                 index_rows=index_rows)
             groups = (gs.PoolGroups(layers={FA: (FA_PG, False), WIN: (WIN_PG, True)}, fa=FA_PG, win=(WIN_PG, ),
-                                    stats=kvm.stats) if writeback == "pull_lazy" else None)
+                                    stats=kvm.stats) if writeback in gs.HOLDING_WRITEBACKS else None)
             pool = gs.GenPool(directory=link, layout=self.layout, fa_regions=regions, machine=GEN_MACHINE,
                               gen=("g", r), arenas=self.arenas, copier=copier, quota_gibps=gibps, lead_s=lead_s,
                               tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
