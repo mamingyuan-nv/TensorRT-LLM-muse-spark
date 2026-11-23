@@ -1972,6 +1972,11 @@ TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_so
 #: ablated), an arena's younger ends go while another's older ones are evictable (lru); destinations by free grains
 #: (I41 ablated), chains land on their source machine though another could take them (source).
 LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3})
+#: ... and its I40 ablation's: 32 sessions, every option the default. With 12, the I40 ablation shows on 6-7 of 8 seeds
+#: only since pulls take the generation machine's free room before any eviction (pull_source_rule room: fewer
+#: evictions choose among arenas), also under the old rule and the old pacing; with 32 on all 8. That is no weaker
+#: coverage: the `lru` check depends on neither, and the LRU world and the I41 ablation (8 of 8) run with 12.
+LRU_I40 = dict(LRU, sessions=32)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2109,10 +2114,8 @@ def test_an_lru_world_evicts_the_pools_oldest_and_lands_pulls_off_their_source(s
 
 def test_without_the_pools_one_lru_an_lru_world_evicts_younger_ends():
     """I40 ablated -- the candidate first by weight and key evicts until it fits --: an end goes while an older one
-    is evictable in another candidate arena, on every seed (lru). (Under the old source rule, pull_source_rule evict,
-    the world this ablation was sized for: with room, the generation machine's free room takes pulls before any
-    eviction, and the ablation shows on 6 of 8 seeds only; the `lru` check itself does not depend on the rule.)"""
-    assert set(_caught("I40", **dict(LRU, options={"pull_source_rule": "evict"})).values()) == {"lru"}
+    is evictable in another candidate arena, on every seed (lru), in the busier LRU world (LRU_I40)."""
+    assert set(_caught("I40", **LRU_I40).values()) == {"lru"}
 
 
 def test_without_source_last_an_lru_world_lands_chains_on_their_source():
