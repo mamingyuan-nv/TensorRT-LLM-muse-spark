@@ -1461,6 +1461,147 @@ __global__ void __launch_bounds__(128) fin2_kernel(const FinArgs a)
 }
 
 // ==================================================================================================================
+// fin2_lean (gen lever a2a_finalize_lean, task 2 item 3.2): fin2_kernel's per-row arithmetic, operation for operation
+// and in the same order (packed f32x2 on the same (even, odd) pairs of the same 32 elements per thread, the same
+// sum-of-squares tree, warp butterfly 16..1, cross-warp (w0 + w2) + (w1 + w3), div.full, rsqrt.approx.ftz, the local
+// slots accumulated in k order by fma from +0, one RNE to BF16), the same pushes and the same resets -- so every
+// stored value and every reset word is fin2's. Only the schedule differs:
+// * fin2 keeps all 8 slots' row slices (rr[8][4], 128 registers) and the (1 + gain) pairs (32) live: 224 registers a
+//   thread, 2 CTAs (8 warps) per SM. Here a slot's slice is loaded when that slot is reduced and the gain pairs are
+//   rebuilt from the raw weight words (the same f2add of the same bf2pair: the same pairs), for 4 CTAs per SM;
+// * a persistent grid (at most kFinLeanCtasPerSm CTAs per SM) walks the rows with a stride, so the ~60 % of rows
+//   without a local slot cost a few loads instead of a CTA launch each.
+// PDL: the gain words are loaded before griddepcontrol.wait; with `push` each CTA triggers after its LAST row's
+// pushes (a CTA barrier, before that row's resets), as fin2's last CTAs do; without `push` the trigger is right after
+// the wait (trig_mode 0) or at exit (trig_mode 1), as fin2's. Grid: min(ep * rmax, SMs x kFinLeanCtasPerSm) x 128.
+// ==================================================================================================================
+constexpr int kFinLeanCtasPerSm = 4;
+
+template <int PUSH>
+__global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2_lean_kernel(const FinArgs a)
+{
+    __shared__ float s_part[8][4];
+    int const t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    uint4 graw[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+        graw[m] = *reinterpret_cast<uint4 const*>(a.nw + 1024 * m + 8 * t); // immutable weights: before the wait
+    uint64_t const one2 = pk2(1.0f, 1.0f);
+    cudaGridDependencySynchronize();
+    if (PUSH == 0 && a.trig_mode == 0)
+        cudaTriggerProgrammaticLaunchCompletion();
+    int64_t const n = (int64_t) a.ep * a.rmax;
+    uint8_t* const base = PUSH ? a.lx0 + (int64_t) a.me * a.lx_stride + (int64_t) a.par * lx_par_bytes(a.ep) : nullptr;
+    for (int64_t row = blockIdx.x; row < n; row += gridDim.x)
+    {
+        bool const last_row = row + gridDim.x >= n;
+        unsigned local = 0; // bit k: slot k's expert ran on this rank
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+        {
+            int const ix = a.e2p[row * 8 + k];
+            if (ix >= 0 && ix < a.g2_rows)
+                local |= 1u << k;
+        }
+        bool const any = local != 0;
+        uint64_t acc[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            acc[i] = pk2(0.0f, 0.0f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+        {
+            if (!(local & (1u << k)))
+                continue;
+            int const ix = a.e2p[row * 8 + k];
+            float const wk = __bfloat162float(a.w[row * 8 + k]);
+            uint4 rr[4];
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+                rr[m] = *reinterpret_cast<uint4 const*>(a.g2 + (int64_t) ix * a.g2_rs + 1024 * m + 8 * t);
+            uint64_t sp[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                sp[i] = f2mul(f2add(bf2pair(u4w(graw[i >> 2], i & 3)), one2), bf2pair(u4w(rr[i >> 2], i & 3)));
+            uint64_t tm[4];
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+            {
+                uint64_t const q0 = f2fma(sp[4 * m], sp[4 * m], f2mul(sp[4 * m + 1], sp[4 * m + 1]));
+                uint64_t const q1 = f2fma(sp[4 * m + 2], sp[4 * m + 2], f2mul(sp[4 * m + 3], sp[4 * m + 3]));
+                tm[m] = f2add(q0, q1);
+            }
+            uint64_t const u = f2add(f2add(tm[0], tm[1]), f2add(tm[2], tm[3]));
+            float ul, uh;
+            upk2(u, ul, uh);
+            float p = __fadd_rn(ul, uh);
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1)
+                p = __fadd_rn(p, __shfl_xor_sync(0xffffffffu, p, off));
+            if (lane == 0)
+                s_part[k][warp] = p;
+            __syncthreads();
+            float const tot = __fadd_rn(__fadd_rn(s_part[k][0], s_part[k][2]), __fadd_rn(s_part[k][1], s_part[k][3]));
+            float const rs = rsqrt_ftz(__fadd_rn(div_full(tot, 4096.0f), a.eps));
+            uint64_t const rp = pk2(rs, rs), wp = pk2(wk, wk);
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                acc[i] = f2fma(f2mul(sp[i], rp), wp, acc[i]);
+        }
+        uint4 o[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m)
+        {
+            uint32_t ow[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+            {
+                float lo, hi;
+                upk2(acc[4 * m + w], lo, hi);
+                __nv_bfloat162 const h = __float22bfloat162_rn(make_float2(lo, hi));
+                ow[w] = *reinterpret_cast<uint32_t const*>(&h);
+            }
+            o[m] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        if (PUSH == 0)
+        {
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+                *reinterpret_cast<uint4*>(a.out + row * 4096 + 1024 * m + 8 * t) = o[m];
+            __syncthreads(); // s_part of this row is read by every thread before the next row writes it
+            continue;
+        }
+        int const s = (int) (row / a.rmax), c = (int) (row - (row / a.rmax) * a.rmax);
+        if (any)
+        {
+            uint8_t* dst = a.sy0 + (int64_t) s * a.sy_stride + hy_cin_off(a.par, a.ep)
+                + ((int64_t) a.me * kHyMaxTok + c) * kHyCRow;
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+                st_v2u64(dst + (int64_t) (1024 * m + 8 * t) * 2, canon(((uint64_t) o[m].y << 32) | o[m].x),
+                    canon(((uint64_t) o[m].w << 32) | o[m].z));
+        }
+        __syncthreads(); // every read of this row's LX chunks (weights) is done (and of its s_part)
+        if (last_row && a.trig_mode == 0)
+            cudaTriggerProgrammaticLaunchCompletion();
+        uint4 const sv = make_uint4(kW, kW, kW, kW);
+        int const nq = any ? (a.meta ? 146 : 145) : 0;
+        for (int q = t; q < 2 + nq; q += 128)
+        {
+            int const qq = q < 2 ? kQIds + q : (q - 2 < 145 ? q - 2 : kQWr);
+            *reinterpret_cast<uint4*>(base + lx_off(n, row, qq)) = sv;
+        }
+        if (a.meta && c == 0 && t < 4)
+            *reinterpret_cast<uint4*>(base + lx_hist_off(n, s, t)) = sv;
+    }
+    if (a.trig_mode == 1)
+    {
+        __syncthreads();
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+}
+
+// ==================================================================================================================
 // producers / helpers
 // ==================================================================================================================
 __device__ __forceinline__ uint32_t hash3(uint32_t a, uint32_t b, uint32_t c)

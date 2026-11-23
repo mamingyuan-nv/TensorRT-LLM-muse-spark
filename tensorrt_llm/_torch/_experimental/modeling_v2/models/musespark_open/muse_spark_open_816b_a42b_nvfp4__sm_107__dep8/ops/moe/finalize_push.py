@@ -57,6 +57,12 @@ class FinalizePush(OpWrapper):
     PDL: the gain (a constant parameter) is loaded before ``griddepcontrol.wait``; with ``push`` the trigger follows
     the pushes (a CTA barrier), before the resets; without ``push`` the trigger is at exit (as the Triton kernel's)
     unless ``early_trigger`` (right after the wait).
+
+    ``lean`` (gen lever ``a2a_finalize_lean``, default off): ``fin2_lean_kernel`` -- the same arithmetic in the same
+    order, so the same stored values, pushes and resets -- with each slot's row slice loaded when it is reduced
+    (``fin2_kernel`` keeps all 8 live: 224 registers, 2 CTAs per SM) and a persistent grid of at most 4 CTAs per SM
+    walking the rows (the rows without a local slot no longer cost a CTA each); with ``push`` each CTA triggers after
+    its last row's pushes.
     """
 
     def __call__(
@@ -77,10 +83,12 @@ class FinalizePush(OpWrapper):
         push: bool,
         early_trigger: bool = False,
         pdl: bool = True,
+        lean: bool = False,
     ) -> Optional[torch.Tensor]:
         """``gemm2_output`` rows of 4,096 BF16 at unit stride, ``expanded_idx_to_permuted_idx`` / ``routing_weights``
         dense ``[ep * rmax, 8]``; ``lx`` / ``hop`` the symmetric regions (``push``) or None; ``out`` the
-        ``[ep * rmax, 4096]`` BF16 output without ``push``. Returns ``out``."""
+        ``[ep * rmax, 4096]`` BF16 output without ``push``. ``lean`` (gen lever ``a2a_finalize_lean``): the same
+        values, pushes and resets from ``fin2_lean_kernel`` (fewer registers, a persistent grid). Returns ``out``."""
         from ..comm._a2a import library
 
         lib = library.a2a_stack()
@@ -94,9 +102,8 @@ class FinalizePush(OpWrapper):
         f.me, f.ep, f.rmax, f.par = int(ep_rank), int(ep_size), int(runtime_max_tokens_per_rank), int(parity)
         f.flags, f.meta = 0, 1
         f.trig_mode = 0 if (push or early_trigger) else 1
-        rc = lib.lib.dep8_a2a_stack_finalize(
-            lib.ctypes.byref(f), 1 if push else 0, 1 if pdl else 0, torch.cuda.current_stream().cuda_stream
-        )
+        launch = lib.lib.dep8_a2a_stack_finalize_lean if lean else lib.lib.dep8_a2a_stack_finalize
+        rc = launch(lib.ctypes.byref(f), 1 if push else 0, 1 if pdl else 0, torch.cuda.current_stream().cuda_stream)
         if rc != 0:
             raise RuntimeError(f"finalize_push: launch failed (rc={rc}; < 0: outside the kernel's envelope)")
         return out
@@ -119,6 +126,7 @@ class FinalizePush(OpWrapper):
         push: bool,
         early_trigger: bool = False,
         pdl: bool = True,
+        lean: bool = False,
     ) -> torch.Tensor:
         """FP64: each local slot's row scaled by ``1 + gain``, RMS-normalized, weighted, summed; rounded once to
         BF16 (the rows the kernel writes or pushes; the regions, parity and launch flags are ignored)."""
@@ -148,6 +156,7 @@ class FinalizePush(OpWrapper):
         push: bool,
         early_trigger: bool = False,
         pdl: bool = True,
+        lean: bool = False,
     ) -> None:
         """The kernel reads one row stride, dense ``[rows, 8]`` index / weight buffers, 4,096 BF16 gain values, and
         writes dense BF16 rows; it bounds the index by ``gemm2_rows`` only."""

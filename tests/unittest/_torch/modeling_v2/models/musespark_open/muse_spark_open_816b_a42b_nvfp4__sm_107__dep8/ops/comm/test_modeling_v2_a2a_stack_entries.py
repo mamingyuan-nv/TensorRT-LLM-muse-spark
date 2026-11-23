@@ -244,9 +244,11 @@ def test_the_launches_refuse_outside_their_envelope():
         a.ep_base = 32
     f = lib.FinalizeArgs()
     f.ep, f.rmax, f.par, f.trig_mode, f.out, f.g2_rows = 1, 4, 0, 0, 0, 1
-    assert lib.lib.dep8_a2a_stack_finalize(ctypes.byref(f), 0, 1, s) < 0, "local mode without out"
-    f.rmax = 257
-    assert lib.lib.dep8_a2a_stack_finalize(ctypes.byref(f), 1, 1, s) < 0, "rmax"
+    for launch in (lib.lib.dep8_a2a_stack_finalize, lib.lib.dep8_a2a_stack_finalize_lean):
+        f.rmax = 4
+        assert launch(ctypes.byref(f), 0, 1, s) < 0, "local mode without out"
+        f.rmax = 257
+        assert launch(ctypes.byref(f), 1, 1, s) < 0, "rmax"
     c = lib.CombineArgs()
     c.ep, c.rmax, c.L, c.hidden, c.split, c.out = 1, 4, 0, 4096, 3, 0
     assert lib.lib.dep8_a2a_stack_combine(ctypes.byref(c), 1, s) < 0, "split 3"
@@ -302,10 +304,10 @@ def _finalize_set(kind, seed, g2_rows=2048, rows=512):
     return g2.contiguous(), e2p.contiguous(), w.contiguous(), nw.to(torch.bfloat16).contiguous()
 
 
-def _push_local(g2, e2p, w, nw, eps, rows):
+def _push_local(g2, e2p, w, nw, eps, rows, lean=False):
     ep, rmax = (8, rows // 8) if rows % 8 == 0 and rows // 8 <= 256 else (1, rows)
     out = torch.full((rows, HID), 7.0, dtype=torch.bfloat16, device="cuda")
-    finalize_push(g2, g2.shape[0], e2p, w, nw, eps, out, None, None, 0, ep, rmax, 0, False)
+    finalize_push(g2, g2.shape[0], e2p, w, nw, eps, out, None, None, 0, ep, rmax, 0, False, lean=lean)
     return out
 
 
@@ -347,6 +349,35 @@ def test_finalize_push_diag_106496_rows_is_the_sparse_finalize_bitwise():
                 total += 512
     assert total == 106_496
     assert not bad, f"finalize_push differs from finalize_bf16 on {bad}"
+
+
+@pytest.mark.parametrize("cell", finalize_push.CELLS, ids=lambda c: c.why)
+def test_the_lean_finalize_is_fin2_bitwise_on_every_cell(cell):
+    """gen lever a2a_finalize_lean: fin2_lean_kernel writes fin2_kernel's rows bit for bit (pad rows included), and a
+    smaller grid than rows (the persistent stride) covers every row: no row keeps the 7.0 fill."""
+    rows = cell.spec["rows"]
+    g2, e2p, w, nw = _finalize_set(cell.spec.get("values", "normal"), rows, rows=rows)
+    if cell.spec.get("pad_rows"):
+        e2p[1::5] = -1
+    for eps in (1e-5, 1e-6):
+        lean = _push_local(g2, e2p, w, nw, eps, rows, lean=True)
+        assert ndiff(lean, _push_local(g2, e2p, w, nw, eps, rows)) == 0
+
+
+def test_the_lean_finalize_on_the_diag_106496_rows_is_fin2_bitwise():
+    kinds = ["normal", "wide", "tiny", "tinier", "huge", "rowscale", "bits", "zeros_nan"]
+    total, bad = 0, {}
+    for rep in range(13):
+        for ki, kind in enumerate(kinds):
+            for eps in (1e-5, 1e-6):
+                g2, e2p, w, nw = _finalize_set(kind, 1000 * rep + 10 * ki + (eps == 1e-6))
+                d = ndiff(_push_local(g2, e2p, w, nw, eps, 512, lean=True), _push_local(g2, e2p, w, nw, eps, 512))
+                if d:
+                    bad[f"{kind}/{rep}/{eps}"] = d
+                total += 512
+    assert total == 106_496
+    assert not bad, f"the lean finalize differs from fin2 on {bad}"
+
 
 
 # ----------------------------------------------------------------------------------------------- dispatch
@@ -480,7 +511,7 @@ def test_prerouted_experts_cells_are_the_catalog_op_bitwise(cell):
 # ----------------------------------------------------------------------------------------------- whole round
 
 
-def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True):
+def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False):
     """One stack round on one rank: dispatch, experts on its metadata, finalize push, combine (``combine=False``:
     the round stops after the finalize push, as an abandoned round does)."""
     lib = moe_library.library()
@@ -497,7 +528,7 @@ def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True):
     buffers = r.buffers
     g2 = prerouted_experts(v["x"], v["sf"].reshape(-1), v["ids"], v["sc"], r.meta, wts.arguments, tile, config, buffers,
                            max(sizes[1], sizes[2]), sizes[2])
-    finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True)
+    finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True, lean=lean)
     if not combine:
         return None, (g2, sizes, (tile, config))
     return r.combine(L, rmax), (g2, sizes, (tile, config))
@@ -526,14 +557,16 @@ def _reference_round(wts, payloads, L, rmax, nw, tactic, eps=1e-5):
     return a2a_stack_combine.reference([rows.cpu()], tt, ts, 0, rmax)
 
 
+@pytest.mark.parametrize("lean", [False, True], ids=["fin2", "fin2_lean"])
 @pytest.mark.parametrize("tokens", [20, 32, 64, 128, "uneven"])
-def test_a_whole_round_is_the_served_chain_bitwise_and_leaves_the_regions_clean(tokens):
+def test_a_whole_round_is_the_served_chain_bitwise_and_leaves_the_regions_clean(tokens, lean):
+    """Also with the lean finalize (gen lever a2a_finalize_lean): the same pushes and the same resets."""
     L, rmax = L_of(tokens), rmax_of(tokens)
     r = OneRank()
     wts = Weights(experts=EXPERTS1)
     nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
     payloads = payloads_of(L, "uniform", 5 + L)
-    out, (_g2, _sizes, tactic) = _round(r, wts, payloads, L, rmax, nw)
+    out, (_g2, _sizes, tactic) = _round(r, wts, payloads, L, rmax, nw, lean=lean)
     torch.cuda.synchronize()
     want = _reference_round(wts, payloads, L, rmax, nw, tactic)
     assert ndiff(out.cpu(), want) == 0
