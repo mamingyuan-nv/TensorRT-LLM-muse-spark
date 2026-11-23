@@ -1,0 +1,499 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The context side's hot-path hooks on the executor thread, at production chain lengths, on CPU: one request of 1k
+and of 4k blocks through the real connector leader (scheduler.py, pool mode) and the real CtxPool (ctx_side.py) over
+the real in-process directory (ctx_fakes.World, arena segments as large as a production pass needs) -- the gate, the
+reservation, each pass's metadata and copy-on-save (the full-attention pages into the signing ring, the window
+snapshot), the hand-off, or the release before one.
+
+The budget, per request, counted rather than only timed (deterministic: one thread, the world's clock):
+  ops         every bytecode the executor-thread hooks run (sys.settrace opcode events) and every C function they call
+              (sys.setprofile): at most OPS_PER_BLOCK per block; a 4k-block request at most LINEAR_SLACK x 4 times a
+              1k-block one, and its costliest pass at most LINEAR_SLACK times the 1k one's (a pass is CHUNK_BLOCKS
+              blocks either way: O(blocks) a request, never O(blocks) a pass)
+  messages    what the rank sends the directory for the request: at most MESSAGES_PER_REQUEST, whatever its length
+  mover       sign tasks posted to the mover: at most MOVER_POSTS_PER_PASS a pass (one per contiguous block range)
+  copies      one copier submit a pass, all on the save copier's own stream, at most two copies per page region
+              (its ring range; under copy, its FA write too), its batches cut every batch_pages pages, and no wait for
+              a copy on the executor thread (ctx_side never imports CUDA: no .item(), .cpu() or synchronize of its
+              own; its only host syncs are the copier's event waits, counted here)
+  time        the pool's own hook timers (CtxPool.hook_ms): HOOK_BUDGET_MS per constant-size hook and per pass, with
+              WALL_SLACK for a loaded CPU
+Each regression the 11-22 stall was suspected of -- a directory message per block, a synchronous copy per page, an
+index rebuilt per block, a busy-poll per page -- is put back in turn and must break the budget.
+
+`profile_request` is the same request under cProfile (a stall's first suspect list)."""
+
+__extra_import_path__ = ["."]
+
+import cProfile
+import ctypes
+import gc
+import io
+import math
+import pstats
+import sys
+import time
+from collections import defaultdict
+from types import SimpleNamespace
+
+import pytest
+
+xxhash = pytest.importorskip("xxhash")
+import ctx_fakes  # noqa: E402
+from ctx_fakes import TPB, WIN, WINDOW_BLOCKS, World  # noqa: E402
+from dataplane_fakes import load_kv_pool  # noqa: E402
+
+pytestmark = pytest.mark.cpu_only
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import RequestData, SchedulerOutput  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import (  # noqa: E402
+    MooncakeStoreConnectorScheduler,
+)
+from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState  # noqa: E402
+
+BAD = -1
+CHUNK_BLOCKS = 256  # one 8192-token chunk of the production layout (32 tokens a block)
+BIG_SEG = 160 << 20  # arena segments of 320 grains: a pass's ring and check area fit one, as on a production arena
+OPS_PER_BLOCK = 1200  # bytecodes and C calls a block, every hook of the request together (measured 11-22: see the test)
+LINEAR_SLACK = 1.25
+MESSAGES_PER_REQUEST = 4  # lookup, bind, hand-off (or lost): measured 3
+MOVER_POSTS_PER_PASS = 2  # the pass's full-attention range, the window snapshot in the last
+HOOK_BUDGET_MS = 2.0  # per constant-size hook call, and per pass of CHUNK_BLOCKS blocks (measured ~2 ms a pass)
+WALL_SLACK = 4.0  # a shared or slower CPU: the counts above are the strict part of the budget
+EXECUTOR_HOOKS = ("gate", "reserve", "pass", "handoff", "release")
+
+
+class Ops:
+    """The executor-thread hooks of one request, by name: their operations (`count`: every bytecode they run and every
+    C function they call) or their wall time; `active` while one runs (the copier's waits count only then)."""
+
+    def __init__(self, count: bool = False):
+        self.count = bool(count)
+        self.ops = defaultdict(int)
+        self.wall = defaultdict(float)
+        self.passes = 0
+        self.pass_ops = []  # each pass's operations
+        self.pass_wall_max = 0.0
+        self.copy_waits = 0
+        self.active = False
+        self._n = 0
+
+    def _frame(self, frame, event, arg):
+        frame.f_trace_opcodes = True
+        return self._opcode
+
+    def _opcode(self, frame, event, arg):
+        if event == "opcode":
+            self._n += 1
+        return self._opcode
+
+    def _c_call(self, frame, event, arg):
+        if event == "c_call":
+            self._n += 1
+
+    def run(self, name, fn, *args, **kwargs):
+        self._n = 0
+        self.active = True
+        started = time.perf_counter()
+        if self.count:
+            sys.settrace(self._frame)
+            sys.setprofile(self._c_call)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if self.count:
+                sys.setprofile(None)
+                sys.settrace(None)
+            self.wall[name] += time.perf_counter() - started
+            self.active = False
+            self.ops[name] += self._n
+
+
+class PoolWorker:
+    """The leader's view of its process-local worker in pool mode (test_kv_pool_ctx_connector_hooks.PoolWorker): the
+    window group and the pool; pool mode never probes the store."""
+
+    windowed_group_ids = (WIN, )
+    _window_fallback = True
+
+    def __init__(self, pool):
+        self.kv_pool = pool
+
+    def sink_blocks(self, layer_group_id):
+        return 0
+
+    def stale_blocks(self, layer_group_id, history_length):
+        if layer_group_id != WIN:
+            return 0, 0
+        return 0, max(0, (history_length + 1 - WINDOW_BLOCKS * TPB) // TPB)
+
+    def store_loads_disabled(self):
+        return False
+
+
+@pytest.fixture
+def store_config(tmp_path, monkeypatch):
+    path = tmp_path / "mooncake.json"
+    path.write_text('{"metadata_server": "http://127.0.0.1:8080/metadata", "master_server_address": '
+                    '"127.0.0.1:50051", "protocol": "tcp", "device_name": "", "global_segment_size": "1GiB", '
+                    '"local_buffer_size": "256MiB", "model_key": "test-model"}')
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(path))
+    for name in ("TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE", "TRTLLM_MOONCAKE_STORE_SAVE_DEDUPE",
+                 "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC", "TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE",
+                 "TRTLLM_MOONCAKE_STORE_EVICTOR", "TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    return path
+
+
+def llm_args():
+    return SimpleNamespace(
+        model="/models/test-model",
+        kv_cache_config=SimpleNamespace(tokens_per_block=TPB,
+                                        block_reuse_config=SimpleNamespace(swa_endpoint_rewind_tokens=8)),
+        tensor_parallel_size=1, pipeline_parallel_size=1, context_parallel_size=1, sparse_attention_config=None,
+        enable_attention_dp=True,
+        kv_connector_config=SimpleNamespace(connector="mooncake-store", mooncake_store=SimpleNamespace(run_dir=None)))
+
+
+def make_request(request_id, tokens, urid):
+    return SimpleNamespace(
+        request_id=request_id, py_request_id=request_id, cache_salt=None, lora_task_id=None, multimodal_hashes=None,
+        multimodal_positions=None, multimodal_lengths=None, get_tokens=lambda _beam=0, t=tuple(tokens): list(t),
+        py_disaggregated_params=SimpleNamespace(disagg_request_id=urid), is_context_init_state=True,
+        py_max_new_tokens=48, is_last_context_chunk=False, context_current_position=0, context_chunk_size=None,
+        state=LlmRequestState.CONTEXT_INIT, is_finished_due_to_cancellation=False, py_kv_transfer_timed_out=False)
+
+
+class CheapStream:
+    """The save copier's stream for a cost measurement: dataplane_fakes.StreamOrderedCopies without its per-call scan
+    of every queued copy (its checks are the other suites'), so what is counted is the pool's work alone. A copy is
+    queued in O(1) and runs when an event after it is waited for, as on a CUDA stream. `staged`: bytes copied into
+    anything but the arena's mapped segments (`arena`: [lo, hi) address ranges) -- a host bounce buffer the copy
+    engine cannot reach directly."""
+
+    def __init__(self, arena=()):
+        self.issued, self.ran, self.arena, self.staged = [], 0, list(arena), 0
+
+    def copy(self, dsts, srcs, sizes, stream):
+        for dst, n in zip(dsts, sizes):
+            if not any(lo <= dst and dst + n <= hi for lo, hi in self.arena):
+                self.staged += int(n)
+        self.issued += zip(dsts, srcs, sizes)
+        return "batched"
+
+    def record(self, stream):
+        return len(self.issued)
+
+    def wait(self, mark):
+        for dst, src, n in self.issued[self.ran:mark]:
+            ctypes.memmove(dst, src, n)
+        self.ran = max(self.ran, mark)
+
+    def query(self, mark):
+        return mark <= self.ran
+
+    def release(self, mark):
+        pass
+
+
+def world_for(blocks: int) -> World:
+    """A context rank whose ring holds a pass of CHUNK_BLOCKS full-attention pages (arena segments of BIG_SEG, which
+    World and fake_cumem_export read at call time), whose device holds the request's pages and whose save copier
+    runs on a CheapStream."""
+    saved = ctx_fakes.SEG
+    ctx_fakes.SEG = BIG_SEG
+    try:
+        w = World(slots=blocks + 8, ring_grains=CHUNK_BLOCKS + 8, segments=2,
+                  tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0))
+    finally:
+        ctx_fakes.SEG = saved
+    gps = BIG_SEG // GRAIN_BYTES
+    w.save_stream = CheapStream([(w.m0.address(Grains(w.m0.machine, int(numa), seg, 0, gps)),
+                                  w.m0.address(Grains(w.m0.machine, int(numa), seg, 0, gps)) + BIG_SEG)
+                                 for numa, rows in w.export["numa"].items() for seg in range(len(rows))])
+    w.streams = [w.load_stream]
+    w.save_copier._engine = w.save_copier._events = w.save_stream
+    return w
+
+
+def leader(w: World):
+    scheduler = MooncakeStoreConnectorScheduler(llm_args())
+    scheduler._worker = PoolWorker(w.pool)
+    return scheduler
+
+
+def count_copy_waits(w: World, ops: Ops) -> None:
+    """Every wait for a save copy the executor thread makes inside a hook (`ops.active`) counts, and every stream a save
+    copy is issued on is recorded (`ops.streams`)."""
+    copier = w.save_copier
+    wait, wait_batch, copy = copier.wait, copier._wait_batch, copier._engine.copy
+    ops.streams = set()
+
+    def recorded_copy(dsts, srcs, sizes, stream):
+        ops.streams.add(int(stream))
+        return copy(dsts, srcs, sizes, stream)
+
+    copier._engine.copy = recorded_copy
+
+    def counted_wait(ticket):
+        ops.copy_waits += int(ops.active)
+        return wait(ticket)
+
+    def counted_wait_batch(batch):
+        ops.copy_waits += int(ops.active)
+        return wait_batch(batch)
+
+    copier.wait, copier._wait_batch = counted_wait, counted_wait_batch
+
+
+def drive(w: World, scheduler, ops: Ops, blocks: int, *, rid: int = 1, hand_off: bool = True) -> None:
+    """One request of `blocks` whole blocks (and two tokens of a last one) through every executor-thread hook of the
+    context side: the V2 scheduler's gate, the reservation (a miss), each pass's metadata and copy-on-save (chunks of
+    CHUNK_BLOCKS blocks), then its hand-off -- or, without `hand_off`, its release before one (request_reset). The
+    pool's own threads' work in between (the lookup, the bind, the save completer, the mover's answers) runs
+    unmeasured, as it runs elsewhere in an executor."""
+    urid = 5000 + rid
+    tokens = list(range(rid * 1_000_000, rid * 1_000_000 + blocks * TPB + 2))
+    request = make_request(rid, tokens, urid)
+    ops.run("gate", scheduler.pool_pending_answers, [request])
+    w.pump()
+    ops.run("gate", scheduler.pool_pending_answers, [request])
+    assert ops.run("reserve", scheduler.reserve_prefix, request, 0, rid) == (0, False)
+    pages = blocks + 1  # the partial last block has a page too
+    fa = list(range(pages))
+    total, chunk = len(tokens), CHUNK_BLOCKS * TPB
+    for i, lo in enumerate(range(0, total, chunk)):
+        size = min(chunk, total - lo)
+        request.context_current_position, request.context_chunk_size = lo, size
+        request.is_last_context_chunk = lo + size >= total
+        live = (lo + size) // TPB
+        win = [BAD] * max(0, live - WINDOW_BLOCKS) + list(range(max(0, live - WINDOW_BLOCKS), pages))
+        data = RequestData(request_id=rid, new_tokens=tokens if i == 0 else [], new_block_ids=[], computed_position=lo,
+                           num_scheduled_tokens=size, current_block_ids_by_layer_group=[win, fa])
+        output = SchedulerOutput(new_requests=[data]) if i == 0 else SchedulerOutput(cached_requests=[data])
+        started, before = time.perf_counter(), ops.ops["pass"]
+        metadata = ops.run("pass", scheduler.build_connector_meta, output)
+        ops.run("pass", w.pool.snapshot, metadata.saves)
+        ops.passes += 1
+        ops.pass_ops.append(ops.ops["pass"] - before)
+        ops.pass_wall_max = max(ops.pass_wall_max, time.perf_counter() - started)
+        w.pool.complete_saves()
+        w.pump()
+    if hand_off:
+        assert w.pool.verdict(rid).ok
+        assert ops.run("handoff", w.pool.handoff, rid, [("gen0", 1, urid)], max_new=48)
+        assert not ops.run("handoff", scheduler.request_finished, request, [])
+    else:
+        request.state = LlmRequestState.DISAGG_TRANS_ERROR
+        ops.run("release", scheduler.request_reset, request)
+    w.pump()
+
+
+def _request(blocks: int, hand_off: bool, count: bool) -> SimpleNamespace:
+    w = world_for(blocks)
+    gc.collect()
+    gc.disable()  # the timed run times the pool, not a collection of the worlds before it
+    try:
+        ops = Ops(count)
+        count_copy_waits(w, ops)
+        drive(w, leader(w), ops, blocks, hand_off=hand_off)
+        assert not w.violations()
+        copier = w.save_copier.stats
+        return SimpleNamespace(
+            ops=ops, messages=w.directory.counts["requests"] + w.directory.counts["sent"],
+            mover_posts=w.pool.counts["sign_tasks"], submits=copier["submits"], batches=copier["batches"],
+            copies=copier["copies"], streams=set(ops.streams), save_stream=w.save_copier.stream,
+            staged=w.save_stream.staged,
+            regions=max(len(w.device.regions(g.group_id, 0)) for g in w.layout.groups),
+            batch_pages=w.save_copier.batch_pages, inflight_waits=copier["inflight_waits"] + copier["guard_waits"],
+            hook_ms={k: v.quantiles() for k, v in w.pool.hook_ms.items()}, slow_hooks=w.pool.counts["slow_hooks"])
+    finally:
+        gc.enable()
+        w.close()
+        del w
+        gc.collect()  # a 4k-block world's device and arenas before the next one
+
+
+def measure(blocks: int, hand_off: bool = True) -> SimpleNamespace:
+    """One request of `blocks` blocks (`drive`) twice: its operations counted, then timed (the rank's counters and
+    the pool's hook timers from the timed run)."""
+    counted, timed = _request(blocks, hand_off, True), _request(blocks, hand_off, False)
+    timed.blocks, timed.ops_by_hook, timed.pass_ops = blocks, dict(counted.ops.ops), list(counted.ops.pass_ops)
+    timed.copy_waits = counted.ops.copy_waits + timed.ops.copy_waits
+    return timed
+
+
+def check(small, large) -> None:
+    """The budget of one 1k-block (`small`) and one 4k-block (`large`) request: one AssertionError listing every
+    part it broke."""
+    broken = []
+
+    def need(ok, what):
+        if not ok:
+            broken.append(what)
+
+    for name in EXECUTOR_HOOKS:
+        if name in large.ops_by_hook:
+            need(large.ops_by_hook[name] <= LINEAR_SLACK * 4 * max(small.ops_by_hook[name], 1) + 1000,
+                 f"{name}: {large.ops_by_hook[name]} ops at {large.blocks} blocks against {small.ops_by_hook[name]} at "
+                 f"{small.blocks}: more than linear in the chain")
+    need(max(large.pass_ops) <= LINEAR_SLACK * max(small.pass_ops), f"a pass of {CHUNK_BLOCKS} blocks costs "
+         f"{max(large.pass_ops)} ops on a {large.blocks}-block chain against {max(small.pass_ops)} on a "
+         f"{small.blocks}-block one: a pass grows with the chain")
+    budget_s = HOOK_BUDGET_MS * WALL_SLACK / 1e3
+    for m in (small, large):
+        ops = sum(m.ops_by_hook.get(name, 0) for name in EXECUTOR_HOOKS)
+        need(ops <= OPS_PER_BLOCK * m.blocks, f"{ops} ops for a request of {m.blocks} blocks")
+        need(m.messages <= MESSAGES_PER_REQUEST, f"{m.messages} directory messages for a request of {m.blocks} blocks")
+        need(m.mover_posts <= MOVER_POSTS_PER_PASS * m.ops.passes, f"{m.mover_posts} mover posts in {m.ops.passes} "
+             "passes")
+        need(m.submits <= m.ops.passes, f"{m.submits} copier submits in {m.ops.passes} passes")
+        need(m.streams <= {m.save_stream}, f"save copies issued on streams {sorted(m.streams)}, not only the save "
+             f"copier's {m.save_stream}")
+        need(m.copies <= 2 * m.regions * (m.blocks + m.ops.passes * (WINDOW_BLOCKS + 1)), f"{m.copies} copies for a "
+             f"request of {m.blocks} blocks")
+        need(m.staged == 0, f"{m.staged} B of saves copied into memory outside the arena (a staging buffer)")
+        most = m.ops.passes * (math.ceil((CHUNK_BLOCKS + WINDOW_BLOCKS + 1) / m.batch_pages) + 1)
+        need(m.batches <= most, f"{m.batches} copy batches in {m.ops.passes} passes")
+        need(m.copy_waits == 0 and m.inflight_waits == 0, f"the executor thread waited for copies: "
+             f"{m.copy_waits} waits, {m.inflight_waits} in-flight waits")
+        need(m.ops.pass_wall_max <= budget_s, f"a pass took {m.ops.pass_wall_max * 1e3:.1f} ms")
+        for name in ("reserve", "handoff", "release"):
+            need(m.ops.wall[name] <= budget_s, f"{name} took {m.ops.wall[name] * 1e3:.1f} ms")
+        need(m.ops.wall["gate"] <= budget_s * m.blocks / 1024, f"the gate took {m.ops.wall['gate'] * 1e3:.1f} ms")
+        need(m.slow_hooks == 0, f"{m.slow_hooks} hook calls over {kc.SLOW_HOOK_MS} ms")
+        for name in ("snapshot", "pending", "handoff", "release"):
+            quantiles = m.hook_ms.get(name) or {}
+            need(quantiles.get("max", 0.0) <= HOOK_BUDGET_MS * WALL_SLACK, f"{name}: {quantiles} ms per call")
+    assert not broken, "; ".join(broken)
+
+
+def profile_request(blocks: int, top: int = 25) -> str:
+    """cProfile of one request of `blocks` blocks through every hook (the pool's threads' work included), sorted by
+    own time: a stall's first suspect list."""
+    w = world_for(blocks)
+    try:
+        scheduler = leader(w)
+        profiler = cProfile.Profile()
+        profiler.enable()
+        drive(w, scheduler, Ops(), blocks)
+        profiler.disable()
+    finally:
+        w.close()
+    out = io.StringIO()
+    pstats.Stats(profiler, stream=out).sort_stats("tottime").print_stats(top)
+    return out.getvalue()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("hand_off", [True, False], ids=["handed_off", "released"])
+def test_every_executor_thread_hook_stays_inside_its_budget_at_1k_and_4k_blocks(store_config, hand_off):
+    small, large = measure(1024, hand_off), measure(4096, hand_off)
+    print(f"\nHOT PATH {'hand-off' if hand_off else 'release'}: ops 1k {small.ops_by_hook} 4k {large.ops_by_hook}, "
+          f"per pass {max(small.pass_ops)} / {max(large.pass_ops)}; ms 1k "
+          f"{({k: round(v * 1e3, 2) for k, v in small.ops.wall.items()})} 4k "
+          f"{({k: round(v * 1e3, 2) for k, v in large.ops.wall.items()})}; pass max ms "
+          f"{small.ops.pass_wall_max * 1e3:.2f} / {large.ops.pass_wall_max * 1e3:.2f}; messages {small.messages} / "
+          f"{large.messages}; mover posts {small.mover_posts} / {large.mover_posts}; submits {small.submits} / "
+          f"{large.submits}; batches {small.batches} / {large.batches}")
+    check(small, large)
+
+
+def _message_per_block(monkeypatch):
+    entry = kc.CtxPool._snapshot_entry
+
+    def snapshot_entry(self, e, step, rows, taken):
+        entry(self, e, step, rows, taken)
+        with self._lock:
+            for _page in e.pages:
+                self._send_locked(None, "copied", rid=str(e.request_id), tasks=[])
+
+    monkeypatch.setattr(kc.CtxPool, "_snapshot_entry", snapshot_entry)
+
+
+def _copy_sync_per_page(monkeypatch):
+    def submit(self, copier, plan, *, source=None, then=None):
+        dsts, srcs, sizes, ends = plan
+        start, ticket = 0, None
+        for end in ends:
+            ticket = copier.submit(dsts[start:end], srcs[start:end], sizes[start:end], source=source)
+            copier.wait(ticket)
+            start = end
+        return copier.submit([], [], [], source=source, then=then)
+
+    monkeypatch.setattr(kc.CtxPool, "_submit", submit)
+
+
+def _staged_through_host(monkeypatch):
+    entry = kc.CtxPool._snapshot_entry
+
+    def staged(self, e, step, rows, taken):
+        before = len(rows)
+        entry(self, e, step, rows, taken)
+        bounce = getattr(self, "_bounce", None)
+        if bounce is None:
+            bounce = self._bounce = (ctypes.c_ubyte * (1 << 20))()
+        for i in range(before, len(rows)):  # each page through a host buffer of its own, then into the arena
+            device, _spans = rows[i]
+            rows[i] = (device, [(ctypes.addressof(bounce), sum(n for _a, n in device))])
+
+    monkeypatch.setattr(kc.CtxPool, "_snapshot_entry", staged)
+
+
+def _index_per_block(monkeypatch):
+    ordinal = kc._Req.ordinal
+
+    def rebuilt(self, block_hash):
+        self.index = None
+        return ordinal(self, block_hash)
+
+    monkeypatch.setattr(kc._Req, "ordinal", rebuilt)
+
+
+def _busy_poll_per_page(monkeypatch):
+    regions = kc.CtxPool._snapshot_entry
+
+    def polling(self, e, step, rows, taken):
+        for _page in e.pages:
+            for _ in range(200):  # a poll(0) / sleep(0) loop around a non-blocking check
+                self.ring.free_grains()
+        regions(self, e, step, rows, taken)
+
+    monkeypatch.setattr(kc.CtxPool, "_snapshot_entry", polling)
+
+
+@pytest.mark.parametrize("regression, broken", [
+    (_message_per_block, "directory messages for a request"),
+    (_copy_sync_per_page, "copier submits in"),
+    (_copy_sync_per_page, "the executor thread waited for copies"),
+    (_staged_through_host, "outside the arena"),
+    (_index_per_block, "a pass grows with the chain"),
+    (_index_per_block, "more than linear in the chain"),
+    (_busy_poll_per_page, "ops for a request of"),
+], ids=["message_per_block", "copy_sync_per_page-submits", "copy_sync_per_page-waits", "staged_through_host",
+        "index_per_block-pass",
+        "index_per_block-request", "busy_poll_per_page"])
+def test_each_regression_the_stall_was_suspected_of_breaks_its_part_of_the_budget(store_config, monkeypatch,
+                                                                                  regression, broken):
+    regression(monkeypatch)
+    with pytest.raises(AssertionError, match=broken):
+        check(measure(1024), measure(4096))

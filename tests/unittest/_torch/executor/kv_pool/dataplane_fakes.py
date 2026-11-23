@@ -258,7 +258,9 @@ class StreamOrderedCopies:
     (`wait`) -- the latest a real stream may be (cudaMemcpyBatchAsync with srcAccessOrderStream reads its source when
     the stream reaches the copy). `host_write` / `host_read` are the CPU touching host bytes: a write into bytes a
     queued copy still has to read or write, or a read of bytes a queued copy still has to write, is recorded in
-    `violations` (I3: the staging reuse of 11-22)."""
+    `violations` (I3: the staging reuse of 11-22). Not for timing or operation counts: every call scans every copy
+    queued so far (O(copies issued)), so a pass looks as if it grew with the chain; the hot-path budget test
+    (test_kv_pool_ctx_hot_path_budget.py) runs the save copier on an O(1) stand-in instead."""
 
     def __init__(self, fail_on_call: Optional[int] = None):
         self.issued: List[list] = []  # [dst, src, n, ran]
