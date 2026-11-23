@@ -340,6 +340,35 @@ def test_split_pages_whole_pages_at_once_are_the_pages_cut_grain_by_grain():
         kp.split_pages([[0, 0, 0, 5]], 2, 2)
 
 
+def test_the_servers_log_lines_are_written_off_its_thread_in_order():
+    """Stage 2b-pull: each stats line held the serving thread 127-143 ms live (print and flush to directory.log on a
+    network filesystem), 4.3 ms in the Grace replay that writes nothing. The server's lines go to a writer thread:
+    queueing one waits for no write; flush_log waits for them all, in order; a full queue waits for room."""
+    import time
+
+    class Slow:
+        def __init__(self):
+            self.lines = []
+
+        def write(self, text):
+            time.sleep(0.05)
+            self.lines.append(text)
+
+        def flush(self):
+            pass
+
+    f = Slow()
+    w = kd._LineWriter(f, queue_len=2)
+    t0 = time.perf_counter()
+    w.put("a")
+    w.put("b")
+    assert time.perf_counter() - t0 < 0.04  # (queued: nothing written on this thread)
+    for line in "cdef":
+        w.put(line)  # (the queue full at times: a wait for room)
+    w.flush()
+    assert "".join(x for x in f.lines if x != "\n") == "abcdef" and w.written == 6 and w.waited >= 1
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:

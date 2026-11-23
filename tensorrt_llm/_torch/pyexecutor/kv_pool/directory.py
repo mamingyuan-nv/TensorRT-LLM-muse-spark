@@ -6419,7 +6419,10 @@ class DirectoryServer:
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
         self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
-        self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+        self._logger = None if log else _LineWriter(sys.stderr)  # (a line is its writer thread's to write)
+        if self._logger is not None:
+            atexit.register(self._logger.flush, 5.0)  # (a death's last lines too)
+        self.log = log or self._logger.put
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, int(port)))
@@ -6591,6 +6594,54 @@ class DirectoryServer:
         self._sock.close()
         self._sel.close()
 
+    def flush_log(self) -> None:
+        """Every line queued so far written (the job's end: the last stats line, the recorder's)."""
+        if self._logger is not None:
+            self._logger.flush()
+
+
+class _LineWriter:
+    """The server's log lines -- the stats line above all: ~100 KB of JSON every stats_every_s --, written to `f`
+    from a thread of its own. Stage 2b-pull: each stats line held the serving thread 127-143 ms live (print and flush
+    to directory.log on a network filesystem), 4.3 ms in the Grace replay that builds the line and writes nothing
+    (2171747). The serving thread only queues; a full queue (`queue_len` lines) waits for room (counted), the lines
+    in order."""
+
+    def __init__(self, f, queue_len: int = 1024):
+        import queue
+        import threading
+        self.f, self.written, self.waited = f, 0, 0
+        self.q: "queue.Queue" = queue.Queue(maxsize=queue_len)
+        self._t = threading.Thread(target=self._run, name="kv-pool-dir-log", daemon=True)
+        self._t.start()
+
+    def put(self, line: str) -> None:
+        try:
+            self.q.put_nowait(line)
+        except Exception:  # queue.Full: wait for room (the writer is that far behind)
+            self.waited += 1
+            self.q.put(line)
+
+    def _write(self, line: str) -> None:
+        try:
+            print(line, file=self.f, flush=True)
+            self.written += 1
+        except (OSError, ValueError):
+            pass
+
+    def _run(self) -> None:
+        while True:
+            line = self.q.get()
+            if line is not None:
+                self._write(line)
+            self.q.task_done()
+
+    def flush(self, timeout_s: float = 30.0) -> None:
+        """Wait (at most `timeout_s`) until every line queued so far is written."""
+        deadline = time.monotonic() + timeout_s
+        while self.q.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
+
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
@@ -6682,6 +6733,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if record is not None:
             record.close()
             server.log(f"[kv-pool directory] recorded {record.counts} to {args.record}")
+        server.flush_log()
     return 0
 
 
