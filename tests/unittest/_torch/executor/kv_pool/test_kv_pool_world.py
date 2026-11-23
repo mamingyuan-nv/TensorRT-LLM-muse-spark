@@ -1844,7 +1844,9 @@ def test_a_signing_ring_range_reused_before_the_mover_read_it_is_caught():
 
 #: Why an ablation this world does not catch on every seed is expected to pass some (the default: more exposure).
 NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every mover pulls): chains seldom half land; the "
-                         "directory world's tight world catches it on every seed"}
+                         "directory world's tight world catches it on every seed",
+                  "I37": "no device arena here (lever D's data side is not wired into this world yet): the directory "
+                         "world's device world catches it on every seed"}
 
 
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
