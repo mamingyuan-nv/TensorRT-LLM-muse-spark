@@ -41,7 +41,7 @@ import pytest
 xxhash = pytest.importorskip("xxhash")
 from ctx_fakes import (CHECK_GRAINS, FA, RING_GRAINS, TPB, WIN, WINDOW_TOKENS, InProcClient, World,  # noqa: E402
                        page_data, request_transfers)
-from dataplane_fakes import load_kv_pool  # noqa: E402
+from dataplane_fakes import FakeCudart, load_kv_pool  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -63,6 +63,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (  #
     PrefixHit,
 )
 from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState  # noqa: E402
 
 BAD = -1
@@ -996,6 +997,7 @@ def test_the_stats_line_comes_from_every_iteration_and_once_more_at_close_even_w
     monkeypatch.setattr(kc, "_log", lambda level, text: lines.append(f"[kv-pool ctx] {text}"))
     t = [100.0]
     w = World(clock=lambda: t[0])
+    w.save_copier._events = kr.CudaEvents(runtime=FakeCudart(w.save_stream), sleep=lambda s: None)
     try:
         kv = FakeKvManager()
         hashes = hashes_of(list(range(6 * TPB + 2)))
@@ -1015,6 +1017,8 @@ def test_the_stats_line_comes_from_every_iteration_and_once_more_at_close_even_w
     assert first["counts"]["save_pages"] > 0 and first["save_bytes"] > 0 and first["save_pass_ms"]["n"] >= 1
     assert first["hook_ms"]["snapshot"]["n"] >= 1 and first["hook_ms"]["handoff"]["n"] == 1
     assert first["counts"]["slow_hooks"] == 0 and first["counts"]["loads"] == 0
+    events = first["events"]["disable_timing"]  # the save copier's CUDA events: reused, never destroyed
+    assert events["created"] >= 1 and events["destroyed"] == 0 and events["waits"] >= 1
     assert stats[1]["counts"]["kv_readout_errors"] == 1  # the failed readout still reported its line
     w.close()  # a second close writes no second final line
     assert len([line for line in lines if CTX_STATS.match(line)]) == 3

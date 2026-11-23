@@ -2721,8 +2721,15 @@ class GenPool:
                     "bytes": sum(sp[1] for sp in getattr(self.source, "spans", ()) or ())},
                 "copies": {"per_page": self.template.copies_per_page, "batches": counts.get("batches", 0),
                            "total": getattr(self.path, "copies_total", 0), "max": getattr(self.path, "copies_max", 0)},
+                "events": self._event_counts(),
                 "timer_us": {k: [int(v[0]), round(v[1] / max(1, v[0]), 1), round(v[2], 1)]
                              for k, v in self.timer.items()}}
+
+    def _event_counts(self) -> Optional[dict]:
+        """The pre-copy copier's CUDA events (remote.CudaEvents): flags, created, reused, destroyed, free, waits and
+        polls -- `created` stops growing and `destroyed` stays 0 while serving. None without one (a stand-in path)."""
+        stats = getattr(getattr(getattr(self.path, "copier", None), "_events", None), "stats", None)
+        return dict(stats()) if callable(stats) else None
 
     def _lazy_stats_locked(self) -> dict:
         """pull_lazy's part of the stats line: the held finished requests (chains) and what they keep, the window

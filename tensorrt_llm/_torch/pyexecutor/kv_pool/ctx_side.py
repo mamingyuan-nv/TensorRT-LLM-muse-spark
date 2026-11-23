@@ -2580,7 +2580,23 @@ class CtxPool:
                 "recomputed_on_gen_blocks": self.recomputed_on_gen, "kv_pools": kv_pools,
                 "hook_ms": {k: v.quantiles() for k, v in self.hook_ms.items()},
                 "save_bytes": self.counts["save_bytes"], "save_pass_ms": ms["save_pass"],
-                "save_gbps": round(self.counts["save_bytes"] / max(self.wait_s["save"], 1e-9) / 1e9, 3)}
+                "save_gbps": round(self.counts["save_bytes"] / max(self.wait_s["save"], 1e-9) / 1e9, 3),
+                "events": self._event_counts()}
+
+    def _event_counts(self) -> dict:
+        """The save and load copiers' CUDA events (remote.CudaEvents) by flag set: created, reused, destroyed, free,
+        waits and polls. While serving `created` stops growing and `destroyed` stays 0."""
+        out: Dict[str, Dict[str, int]] = {}
+        for copier in (self.save_copier, *self.load_copiers):
+            stats = getattr(getattr(copier, "_events", None), "stats", None)
+            if not callable(stats):
+                continue  # a stand-in's events (the CPU tests' streams)
+            row = dict(stats())
+            flags = row.pop("flags", "?")
+            mine = out.setdefault(flags, {})
+            for k, v in row.items():
+                mine[k] = mine.get(k, 0) + int(v)
+        return out
 
     def _hook_done(self, name: str, started: float) -> None:
         """An executor-thread hook's time (`_hook`): into hook_ms; one over SLOW_HOOK_MS is counted and warned about."""
