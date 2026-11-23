@@ -3119,7 +3119,8 @@ class CtxPool:
         """The save and load copiers' CUDA events (remote.CudaEvents) by flag set: created, reused, destroyed, free,
         waits and polls. While serving `created` stops growing and `destroyed` stays 0."""
         out: Dict[str, Dict[str, int]] = {}
-        lender = (self.lender.copier, ) if self.lender is not None else ()
+        lender = getattr(self, "lender", None)  # a stand-in pool (the device guard's test) has none
+        lender = (lender.copier, ) if lender is not None else ()
         for copier in (self.save_copier, *self.load_copiers, *lender):
             stats = getattr(getattr(copier, "_events", None), "stats", None)
             if not callable(stats):
