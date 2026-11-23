@@ -223,16 +223,24 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "gen_sources",
     },
     "lookup": {
-        "->dir": "rid, max_end (deepest end to resume at; default blocks - 1); payload: the chain, 16 B per block",
+        "->dir": "rid, max_end (deepest end to resume at; default blocks - 1), tail (the rank's rewind tail in "
+                 "blocks: an end's window snapshot holds the window of every point up to this far below it; 0 or "
+                 "absent: exact ends only), window (with tail: the blocks below a point its window reads, sinks "
+                 "aside -- only for the rollback_union_needed readout); payload: the chain, 16 B per block",
         "answer": "rid, blocks, fa (leading blocks with a registered owner), host (leading blocks owned by the "
-                  "host), resume (deepest end with a window whose prefix and window are registered; 0: none), "
-                  "ready (deepest end loadable now: prefix and window host-owned, or FA on a gen rank whose decode "
-                  "ended and whose gen_end named its pages), wait_s (until resume's other parts are due; 0 when "
-                  "ready == resume), segs [[first, count, kind host|gen|ctx, machine, version, wait_s], ...] up to "
-                  "resume (kind gen with wait_s 0: readable from that rank's HBM)",
+                  "host), resume (deepest point to resume at whose prefix and window are registered: an end, or "
+                  "min(fa, max_end) inside the rewind tail of a deeper end that shares the chain up to fa; 0: "
+                  "none), ready (the same, loadable now: prefix and window host-owned, or FA on a gen rank whose "
+                  "decode ended and whose gen_end named its pages), unit / unit_end and ready_unit / "
+                  "ready_unit_end (only for a point inside a deeper end's tail: that end's id and end block, whose "
+                  "window the bind reads), wait_s (until resume's other parts are due; 0 when ready == resume), "
+                  "segs [[first, count, kind host|gen|ctx, machine, version, wait_s], ...] up to resume (kind gen "
+                  "with wait_s 0: readable from that rank's HBM)",
     },
     "bind": {
-        "->dir": "rid, hit (the end to resume from), from (a re-bind: first block not granted yet; default 0), "
+        "->dir": "rid, hit (the end to resume from), unit (a point inside a deeper end's rewind tail: that end's "
+                 "id from the lookup -- the bind grants the chain's blocks up to hit and that end's window, and "
+                 "nothing moves), from (a re-bind: first block not granted yet; default 0), "
                  "win_pages (pages of the new end's window snapshot, rewind tail included; 0: none), mode "
                  "(unique|copy), blocks, max_new (the request's maximum new tokens: in unique mode the directory "
                  "predicts here whether the chain will be exclusive); payload: the chain (only when the lookup "
