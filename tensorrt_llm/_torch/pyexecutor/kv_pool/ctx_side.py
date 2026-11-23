@@ -88,11 +88,17 @@ No line is formatted on the executor thread. Off: no Timeline, no line, the stat
 
 Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4; always on with the pool, read-only): the stats line's
 tree_bytes / tree_win_bytes are the GPU pool groups' evictable pages -- this rank's reuse tree -- at the last
-note_iteration; tree_host_dup_bytes is the share of them the host holds too, from a sample: every DUP_EVERY_S up to
-DUP_CHAINS chain keys of the hand-offs just before (`chain_key`, copied at the hand-off -- and only while the coming
-window still needs one: every other hand-off copies nothing) are walked in the tree, one in the gap after each
-launch (`after_launch`: the C++ image's drop_committed_blocks with no range only walks), and their tree prefixes'
-host-owned prefixes asked of the directory (`host_prefix`) from the directory thread.
+note_iteration; tree_host_dup_bytes / tree_gen_dup_bytes / tree_victim_dup_bytes / tree_private_only_bytes /
+tree_inflight_bytes split the full-attention tree by who else holds each block -- a host arena, a generation rank, a
+victim lender's lent pages, no one (the only real loss), or something on its way to the host -- and
+tree_win_host_dup_bytes / tree_win_gen_dup_bytes /
+tree_win_private_only_bytes / tree_win_inflight_bytes the window tree (the window at the deepest point each sampled
+chain reuses), from a sample: every DUP_EVERY_S up to DUP_CHAINS chain
+keys of the hand-offs just before (`chain_key`, copied at the hand-off -- and only while the coming window still
+needs one: every other hand-off copies nothing) are walked in the tree, one in the gap after each launch
+(`after_launch`: the C++ image's drop_committed_blocks with no range only walks; probe_reuse gives the point whose
+window it holds), and who holds their tree prefixes asked of the directory (`host_prefix`) from the directory
+thread.
 
 CUDA is never imported here: the worker passes the stream orderings (`order_after`, `order_before`, `wait_ready`) as
 callables.
@@ -1118,6 +1124,8 @@ class CtxPool:
         self.tokens_per_block = int(layout.tokens_per_block)
         self.fa_group = int(layout.fa_groups[0])
         self.win_group = int(layout.window_groups[0])
+        #: the blocks below a point its window reads (the tree sample's window split)
+        self._win_reach = int(layout.group(self.win_group).window or 0) // max(1, int(layout.tokens_per_block))
         self._gpp = {g.group_id: grains_for(g.page_bytes) for g in layout.groups}
         self._page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
         hello = directory.hello
@@ -2197,15 +2205,16 @@ class CtxPool:
     # ---- G1b readouts: the GPU pools, read-only ----
 
     @staticmethod
-    def _kv_group_names(metadata: Mapping[Any, Any]) -> Dict[int, str]:
-        """{pool group: name} from the KV cache manager's {life cycle: (pool group, window, kind)}: "fa" for the
-        group whose attention has no window, "window" for the one with a window (pg<k> when a name would repeat)."""
-        windows: Dict[int, Set[Optional[int]]] = {}
-        for pool_group, window, _kind in metadata.values():
-            windows.setdefault(int(pool_group), set()).add(None if window is None else int(window))
-        kinds = {pg: "fa" if ws == {None} else "window" for pg, ws in windows.items()}
-        repeated = {k for k in kinds.values() if list(kinds.values()).count(k) > 1}
-        return {pg: (f"pg{pg}" if kind in repeated else kind) for pg, kind in sorted(kinds.items())}
+    def _kv_group_names(metadata: Mapping[Any, Any], fa_group: int, win_group: int) -> Dict[int, str]:
+        """{pool group: name} from the KV cache manager's {life cycle: (pool group, window, kind)} -- a life cycle is a
+        layer group: "fa" for the pool group of the pool layout's full-attention layer group (`fa_group`), "window"
+        for its window layer group's (`win_group`), pg<k> for any other. By layer group, never by the manager's window
+        sizes: on Muse Spark the full-attention life cycle carries a window too (both groups would be windows)."""
+        groups: Dict[int, Set[int]] = {}
+        for life_cycle, (pool_group, _window, _kind) in metadata.items():
+            groups.setdefault(int(pool_group), set()).add(int(life_cycle))
+        return {pg: ("fa" if fa_group in lcs else "window" if win_group in lcs else f"pg{pg}")
+                for pg, lcs in sorted(groups.items())}
 
     @_hook("note_iteration")
     def note_iteration(self, kv_cache_manager, level, holding: int) -> None:
@@ -2227,7 +2236,8 @@ class CtxPool:
         raised."""
         try:
             if self._kv_groups is None:
-                self._kv_groups = self._kv_group_names(kv_cache_manager._stats_life_cycle_metadata())
+                self._kv_groups = self._kv_group_names(kv_cache_manager._stats_life_cycle_metadata(),
+                                                       self.fa_group, self.win_group)
             stats = kv_cache_manager._get_storage_statistics(level)
             now = {}
             for pg, name in self._kv_groups.items():
@@ -2974,12 +2984,14 @@ class CtxPool:
         scope, tokens, blocks, chain = self._dup_walk.pop()
         impl = getattr(kv_cache_manager, "impl", kv_cache_manager)
         walk, probe = getattr(impl, "drop_committed_blocks", None), getattr(impl, "probe_reuse", None)
-        matched = 0
+        matched = window = 0  # the full-attention blocks the tree holds, the deepest point it holds the window of
         try:
             if callable(walk):
                 matched = int(walk(scope, tokens, [])["matched_blocks"])
+                if callable(probe):  # the reuse point: there every pool group, the window's too, has its pages
+                    window = int(probe(scope, tokens)) // self.tokens_per_block
             elif callable(probe):
-                matched = int(probe(scope, tokens)) // self.tokens_per_block
+                matched = window = int(probe(scope, tokens)) // self.tokens_per_block
             else:  # a manager that cannot say: no sample this window (nothing to scale)
                 self.counts["dup_unsupported"] += 1
                 self._dup_walk, self._dup_got = [], []
@@ -2989,7 +3001,7 @@ class CtxPool:
             _warn(self.counts["dup_walk_errors"], f"rank {self.rank}: the tree sample's walk failed: {exc!r}")
         matched = min(matched, int(blocks), len(chain) // HASH_BYTES)
         if matched > 0:
-            self._dup_got.append((chain[:matched * HASH_BYTES], matched))
+            self._dup_got.append((chain[:matched * HASH_BYTES], matched, max(0, min(window, matched))))
         if self._dup_walk:
             return
         got, self._dup_got = self._dup_got, []
@@ -2998,42 +3010,92 @@ class CtxPool:
                 self._outbox.append(("host_prefix", None, {"got": got}, b""))
                 self._lock.notify_all()
             else:  # nothing of the sample is in the tree: nothing of it is a duplicate
-                self._dup_result = {"chains": 0, "tree_blocks": 0, "dup_blocks": 0, "at": self._clock()}
+                self._dup_result = dict(self._empty_dup(), at=self._clock())
                 self.counts["dup_samples"] += 1
 
+    @staticmethod
+    def _empty_dup() -> dict:
+        return {"chains": 0, "tree_blocks": 0, "dup_blocks": 0, "gen_blocks": 0, "victim_blocks": 0,
+                "inflight_blocks": 0, "none_blocks": 0, "gen_ranks": {}, "win_chains": 0, "win_blocks": 0,
+                "win_host_blocks": 0, "win_gen_blocks": 0, "win_victim_blocks": 0, "win_inflight_blocks": 0,
+                "win_none_blocks": 0}
+
     def _run_host_prefix(self, job: dict) -> None:
-        """The directory thread: the host-owned prefixes of the sample's tree prefixes (`host_prefix`): its result."""
+        """The directory thread: who else holds the sample's tree blocks (`host_prefix`): per block the host, a
+        generation rank, something on its way to the host (in flight) or no one -- and who holds the window at the
+        deepest point the tree holds one; its result. A directory that answers only `host` (no owners) gives the
+        host split alone."""
         got = job["got"]
-        lengths = [n for _, n in got]
-        reply, _ = self.directory.request("host_prefix", b"".join(c for c, _ in got), lengths=lengths)
+        lengths, windows = [n for _, n, _ in got], [w for _, _, w in got]
+        reply, _ = self.directory.request("host_prefix", b"".join(c for c, _, _ in got), lengths=lengths,
+                                          windows=windows, **({"tail": self.rewind_tail} if self.rewind_tail else {}))
         host = reply.get("host") if reply.get("status") == OK else None
         if not isinstance(host, list) or len(host) != len(lengths):
             self.counts["dup_query_failed"] += 1
             _warn(self.counts["dup_query_failed"], f"rank {self.rank}: host_prefix answered "
                   f"{reply.get('status')} {reply.get('error', '')}: no tree duplicate sample this window")
             return
-        dup = sum(min(max(int(h), 0), n) for h, n in zip(host, lengths))
+        res = dict(self._empty_dup(), chains=len(lengths), tree_blocks=sum(lengths))
+        res["dup_blocks"] = sum(min(max(int(h), 0), n) for h, n in zip(host, lengths))
+        owners, win = reply.get("owners"), reply.get("win")
+        if isinstance(owners, list) and len(owners) == len(lengths):
+            for rows in owners:
+                for count, kind, where in rows:
+                    if kind in ("gen", "victim", "inflight", "none"):
+                        res[f"{kind}_blocks"] += int(count)
+                    if kind == "gen":
+                        res["gen_ranks"][str(where)] = res["gen_ranks"].get(str(where), 0) + int(count)
+        else:  # an older directory: the host split alone
+            res.update(gen_blocks=None, victim_blocks=None, inflight_blocks=None, none_blocks=None, gen_ranks=None)
+        if isinstance(win, list) and len(win) == len(lengths):
+            for kind, point in zip(win, windows):
+                blocks = min(self._win_reach, point) if point else 0
+                if blocks:
+                    res["win_chains"] += 1
+                    res["win_blocks"] += blocks
+                    res[f"win_{kind if kind in ('host', 'gen', 'victim', 'inflight') else 'none'}_blocks"] += blocks
+        else:
+            res.update(win_chains=None, win_blocks=None, win_host_blocks=None, win_gen_blocks=None,
+                       win_victim_blocks=None, win_inflight_blocks=None, win_none_blocks=None)
         with self._lock:
-            self._dup_result = {"chains": len(lengths), "tree_blocks": sum(lengths), "dup_blocks": dup,
-                                "at": self._clock()}
+            self._dup_result = dict(res, at=self._clock())
             self.counts["dup_samples"] += 1
 
     def _dup_fields(self) -> dict:
-        """The stats line's increment-2 fields: tree_bytes / tree_win_bytes (the GPU pool groups' evictable pages at
-        the last note_iteration), tree_host_dup_bytes (the last sample's share times tree_bytes; None before one) and
-        the sample behind it."""
+        """The stats line's increment-2 fields (the ledger's owner split, "stored once"): tree_bytes / tree_win_bytes
+        (the GPU pool groups' evictable pages at the last note_iteration); of the full-attention tree, the share the
+        last sample found a host arena also holds (tree_host_dup_bytes), a generation rank owns (tree_gen_dup_bytes),
+        a victim lender holds in lent pages (tree_victim_dup_bytes), held only in this rank's HBM
+        (tree_private_only_bytes: the one real loss, ~0) or on its way to the host (tree_inflight_bytes) -- the five
+        add up to tree_bytes; of the window tree -- the windows at the deepest points
+        its sampled chains reuse -- the same split (tree_win_*); each times its tree's bytes (None before a sample, or
+        when the directory cannot say), and the sample behind them."""
         with self._lock:
             res = None if self._dup_result is None else dict(self._dup_result)
             gib = {name: (values or {}).get("evictable_gib") for name, values in self._kv_now.items()}
         as_bytes = lambda g: None if g is None else int(round(float(g) * (1 << 30)))  # noqa: E731
-        tree = as_bytes(gib.get("fa"))
-        dup = None
-        if res is not None and tree is not None:
-            dup = int(tree * res["dup_blocks"] / res["tree_blocks"]) if res["tree_blocks"] else 0
-        sample = None if res is None else {"chains": res["chains"], "tree_blocks": res["tree_blocks"],
-                                           "dup_blocks": res["dup_blocks"],
-                                           "age_s": round(self._clock() - res["at"], 1)}
-        return {"tree_bytes": tree, "tree_win_bytes": as_bytes(gib.get("window")), "tree_host_dup_bytes": dup,
+        tree, tree_win = as_bytes(gib.get("fa")), as_bytes(gib.get("window"))
+
+        def share(part: str, whole: str, of) -> Optional[int]:
+            if res is None or of is None or res.get(part) is None or res.get(whole) is None:
+                return None
+            return int(of * res[part] / res[whole]) if res[whole] else 0
+
+        sample = None
+        if res is not None:
+            sample = {k: v for k, v in res.items() if k != "at"}
+            sample["age_s"] = round(self._clock() - res["at"], 1)
+        return {"tree_bytes": tree, "tree_win_bytes": tree_win,
+                "tree_host_dup_bytes": share("dup_blocks", "tree_blocks", tree),
+                "tree_gen_dup_bytes": share("gen_blocks", "tree_blocks", tree),
+                "tree_victim_dup_bytes": share("victim_blocks", "tree_blocks", tree),
+                "tree_private_only_bytes": share("none_blocks", "tree_blocks", tree),
+                "tree_inflight_bytes": share("inflight_blocks", "tree_blocks", tree),
+                "tree_win_host_dup_bytes": share("win_host_blocks", "win_blocks", tree_win),
+                "tree_win_gen_dup_bytes": share("win_gen_blocks", "win_blocks", tree_win),
+                "tree_win_victim_dup_bytes": share("win_victim_blocks", "win_blocks", tree_win),
+                "tree_win_private_only_bytes": share("win_none_blocks", "win_blocks", tree_win),
+                "tree_win_inflight_bytes": share("win_inflight_blocks", "win_blocks", tree_win),
                 "tree_host_dup_sample": sample}
 
     def note_end(self, rid: int, reason: str) -> None:

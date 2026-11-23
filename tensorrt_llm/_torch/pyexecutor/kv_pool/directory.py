@@ -4801,27 +4801,108 @@ class Directory:
         self._announce("exports", {a.arena_id: None})
 
     def _on_host_prefix(self, msg: dict, payload: bytes) -> None:
-        """A context rank's question for its reuse-tree duplicate counter: per chain, its leading blocks the pool
-        holds now (rows owned by the host and owned, in a host or device arena). Read-only: no state, no age."""
-        lengths = msg.get("lengths")
+        """A context rank's question for its reuse-tree readout (increment 2, the ledger's owner split): per chain, who
+        else holds each of its blocks now -- `owners`, run-length rows [count, kind, where] over the chain's blocks:
+        host (rows the host owns, OWNED, in a host or device arena; where: its machine), gen (rows a generation rank
+        owns, landing or held; where: "instance/rank"), victim (rows a victim lender holds in its lent pages; where:
+        its machine), inflight (rows on their way to the host: a context rank's pages own them -- copy-mode writes,
+        load-is-move -- or the host's grains still land; where: the owner) or none
+        (no one else: not in the tables, or leaving) -- and `host`, the leading host-owned blocks (the first rows of
+        kind host). With `windows` (per chain the point whose window the rank's tree holds; 0: none), `win`, who else
+        holds that point's window: host (an end whose own rewind tail -- the rank's `tail` at most -- holds the point,
+        its window owned), gen (a generation rank still decodes the request whose chain ends at the point: an upper
+        bound, its window slides past within a window of decode), inflight (such an end's window still landing) or
+        none. Read-only: no state, no age."""
+        lengths, windows = msg.get("lengths"), msg.get("windows")
+        bad_windows = windows is not None and (
+            not isinstance(windows, list) or not isinstance(lengths, list) or len(windows) != len(lengths) or
+            not all(isinstance(w, int) and isinstance(n, int) and 0 <= w <= n for w, n in zip(windows, lengths)))
         if not isinstance(lengths, list) or len(lengths) > HOST_PREFIX_CHAINS or \
-                not all(isinstance(n, int) and n >= 0 for n in lengths) or sum(lengths) * HB != len(payload):
+                not all(isinstance(n, int) and n >= 0 for n in lengths) or sum(lengths) * HB != len(payload) or \
+                bad_windows:
             self._count("host_prefix_refused")
             self._reply(msg, REFUSED, error=f"host_prefix: at most {HOST_PREFIX_CHAINS} chains, lengths [blocks] "
-                                            "summing to the payload's hashes")
+                                            "summing to the payload's hashes, windows a point within each")
             return
-        host, off = [], 0
-        for n in lengths:
-            held = 0
-            for s, k in self._walk(payload[off:off + n * HB], n):
-                if s.owner != HOST or s.state != OWNED or s.host is None:
-                    break
-                held += k
-            host.append(held)
+        tail = max(0, int(msg.get("tail", 0) or 0))
+        decoding = None  # the requests still decoding on a generation rank, by their chain's last block
+        if windows is not None and any(windows):
+            decoding = {r.chain[(r.n - 1) * HB:r.n * HB]: r for r in self.reqs.values()
+                        if r.n and r.handed and r.gen is not None and not r.ended and not r.dead}
+        host, owners, win, off = [], [], [], 0
+        for i, n in enumerate(lengths):
+            chain = payload[off:off + n * HB]
             off += n * HB
+            rows = self._owner_rows(chain, n)
+            owners.append(rows)
+            host.append(rows[0][0] if rows and rows[0][1] == HOST else 0)
+            if windows is not None:
+                win.append(self._window_holder(chain, int(windows[i]), tail, decoding) if windows[i] else "none")
         self._count("host_prefix_queries")
         self._count("host_prefix_chains", len(lengths))
-        self._reply(msg, OK, host=host)
+        self._reply(msg, OK, host=host, owners=owners, **({"win": win} if windows is not None else {}))
+
+    def _owner_rows(self, chain: bytes, n: int) -> List[list]:
+        """Run-length rows [count, kind, where] of who else holds each of the chain's n blocks: host_prefix's
+        `owners`."""
+        rows: List[list] = []
+
+        def add(count: int, kind: str, where: str = "") -> None:
+            if count <= 0:
+                return
+            if rows and rows[-1][1] == kind and rows[-1][2] == where:
+                rows[-1][0] += count
+            else:
+                rows.append([count, kind, where])
+
+        b = 0
+        for s, k in self._walk(chain, n):
+            if s.owner == HOST and s.state == OWNED and s.host is not None:
+                add(k, HOST, s.host.machine)
+            elif s.owner == GEN and s.state != LEAVING:
+                gen = s.gencopy.gen if s.gencopy is not None else s.gen
+                add(k, GEN, f"{gen[0]}/{gen[1]}" if gen else "")
+            elif s.owner == VICTIM and s.state != LEAVING:
+                add(k, VICTIM, self.victims.where(s.key) if self.victims is not None else "")
+            elif s.owner == CTX and s.state != LEAVING:
+                req = self.reqs.get(s.rid) if s.rid is not None else None
+                add(k, "inflight", str(req.peer) if req is not None else "")
+            elif s.owner == HOST and s.state == LANDING:
+                add(k, "inflight", s.host.machine if s.host is not None else "")
+            else:
+                add(k, "none")
+            b += k
+        add(n - b, "none")
+        return rows
+
+    def _window_holder(self, chain: bytes, point: int, tail: int, decoding: Optional[Dict[bytes, _Req]]) -> str:
+        """Who else holds the window of a resume at `point` of the chain (host_prefix's `win`): host (an end at the
+        point, or one whose own tail holds it, its window owned in a host arena), victim (that window in a victim
+        lender's lent pages), gen (a request whose chain ends there still decodes on its generation rank:
+        `decoding`, by chain end), inflight (such an end's window still landing), none."""
+        landing = lent = False
+        walk = self._walk(chain, point)
+        if walk and walk[-1][0].start + walk[-1][1] == point:  # the tables hold the chain up to the point
+            s, k = walk[-1]
+            exact = self.by_end.get(chain[(point - 1) * HB:point * HB]) if k == s.n else None
+            ends = [exact] if exact is not None and exact.live and exact.end == point else []
+            seg = self._seg_at(walk, point) if tail else None
+            if seg is not None:
+                ends.append(self._tail_end(seg, point, tail)[0])
+            for u in ends:
+                if u is None:
+                    continue
+                if u.win.state == OWNED and u.win.host is not None:
+                    return HOST
+                lent = lent or (u.win.state == OWNED and self.victims is not None and
+                                self.victims.held(u.win.key) is not None)
+                landing = landing or u.win.state == LANDING
+        if lent:
+            return VICTIM
+        req = (decoding or {}).get(chain[(point - 1) * HB:point * HB])
+        if req is not None and req.n == point and req.chain[:point * HB] == chain[:point * HB]:
+            return GEN
+        return "inflight" if landing else "none"
 
     def _on_arena_revoke(self, msg: dict, payload: bytes) -> None:
         """Lever D: the owner of a device arena gives it back (its clean shutdown, its own writes into it stopped):

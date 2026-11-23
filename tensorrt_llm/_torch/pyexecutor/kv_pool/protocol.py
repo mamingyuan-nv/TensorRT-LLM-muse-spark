@@ -116,8 +116,11 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
     "moved": ("ctx -> directory", "M4 load-is-move (TRTLLM_KV_POOL_LOAD_IS_MOVE): these grants' loads passed their "
               "whole read-back and the request's first prefill pass ran: the host copies of the private segments it "
               "moves may go, its pages are the one copy until its hand-off (I14)"),
-    "host_prefix": ("ctx -> directory", "how much of each of these chains the pool holds now (a context rank's "
-                    "reuse-tree duplicate counter, tree_host_dup_bytes); read-only"),
+    "host_prefix": ("ctx -> directory", "who else holds each block of these chains now -- the host, a generation "
+                    "rank, a victim lender's lent pages, something on its way to the host, or no one -- and the "
+                    "windows at points of them (a context rank's reuse-tree readout: tree_host_dup_bytes, "
+                    "tree_gen_dup_bytes, tree_victim_dup_bytes, tree_private_only_bytes, tree_inflight_bytes, the "
+                    "window tree's split); read-only"),
     "lend_source": ("lender rank -> directory", "victim pages (TRTLLM_KV_POOL_VICTIM): the rank lends free KV pages; "
                     "its victim_source, once the readers' NIXL registration is done (the hello's victim_source, "
                     "sent later: a context rank's KV pool exists only after its hello)"),
@@ -436,12 +439,24 @@ FIELDS: Dict[str, Dict[str, str]] = {
                                "`revoked`. A rank that leaves meanwhile takes the arena with it (as any owner)"},
     "revoked": {"dir->": "arena_id: nothing references its grains -- no row, write, read or quarantine: the owner may "
                          "unmap it (the exports' push names it gone)"},
-    "host_prefix": {"->dir": "lengths [blocks per chain], at most HOST_PREFIX_CHAINS; payload: the chains' block "
-                             "hashes (HASH_BYTES each) back to back, sum(lengths) of them. No state changes, no age "
-                             "is touched",
+    "host_prefix": {"->dir": "lengths [blocks per chain], at most HOST_PREFIX_CHAINS; windows (optional, per chain "
+                             "a point within it: the deepest one whose window the rank's tree holds; 0: none); tail "
+                             "(optional: the rank's rewind tail, blocks); payload: the chains' block hashes "
+                             "(HASH_BYTES each) back to back, sum(lengths) of them. No state changes, no age is "
+                             "touched",
                     "answer": "status ok | refused (malformed, or too many chains), host [per chain: its leading "
-                              "blocks the pool holds now -- rows owned by the host, in a host or device arena; a "
-                              "row still landing, leaving, or lent to a victim lender ends the count]"},
+                              "blocks the pool holds now -- rows owned by the host, in a host or device arena], "
+                              "owners [per chain: run-length rows [count, kind, where] over its blocks -- host (rows "
+                              "the host owns, OWNED; where: its machine), gen (rows a generation rank owns, landing "
+                              "or held; where: instance/rank), victim (rows a victim lender holds in lent pages; "
+                              "where: the lender's machine), inflight (rows on their way to the host: a context "
+                              "rank's pages own them -- copy-mode writes, load-is-move -- or the host's grains "
+                              "still land), none (no one else: not in the tables, or leaving)], win (with windows: "
+                              "per chain who holds that point's window -- host (an end whose own tail holds the "
+                              "point, its window owned in a host arena), victim (that window in a victim lender's "
+                              "lent pages), gen (a generation rank still decodes the request whose "
+                              "chain ends there: an upper bound), inflight (such an end's window still landing), "
+                              "none)"},
     "lend_source": {"->dir": "victim_source (as in hello): the rank becomes a lender (victim_lender.py)"},
     "lend_offer": {"->dir": "pages {group: count} the rank can lend now (free pages above its admission reserve, "
                             "minus what it lends already), total {group: pages} and inflight_p99 {group: pages} (the "

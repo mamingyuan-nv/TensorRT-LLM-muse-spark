@@ -480,8 +480,8 @@ class ReuseTree:
         return len(self.path(input_tokens)) * self.tokens_per_block
 
     # the GPU pool readout (CtxPool.note_iteration)
-    def _stats_life_cycle_metadata(self):
-        return {0: (self.FA_PG, None, "attention"), 1: (self.WIN_PG, WINDOW_TOKENS, "attention")}
+    def _stats_life_cycle_metadata(self):  # a life cycle is a layer group: the layout's FA and WIN
+        return {FA: (self.FA_PG, None, "attention"), WIN: (self.WIN_PG, WINDOW_TOKENS, "attention")}
 
     def _get_storage_statistics(self, level):
         evictable = sum(1 for b in self.nodes.values() if not b["holds"])

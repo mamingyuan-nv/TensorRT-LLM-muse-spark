@@ -364,3 +364,61 @@ def test_a_bind_that_resumes_a_demoted_end_is_counted():
     assert p.d.counts["demoted_reused"] == 1
     deep = p.unit(chain("s", 12, small), 12)
     assert deep.order == deep.last_use  # (12 blocks, 48 tokens: not small)
+
+
+def test_host_prefix_names_who_else_holds_each_block_and_each_point_s_window():
+    """The ledger's owner split: per chain run-length rows over its blocks -- host (where: its machine), gen (a
+    generation rank's rows: instance/rank), none -- and, per chain at a point, who holds that point's window: host (an
+    end there, its window owned), gen (no window the host owns, the request whose chain ends there still decoding on
+    its generation rank), inflight (an end's window still landing), none."""
+    p = Pool()
+    c = chain("s", 8)
+    p.turn("r1", c)  # landed: the host owns its rows and its end's window
+    g = chain("g", 8)
+    p.lookup("r2", g)
+    answer, _ = p.bind("r2", 0)
+    p.sign("r2", g, 0, 8)  # its window not landed: its end registers with the window still to come
+    p.handoff("r2", g, 0)  # its rows are its generation rank's (not landed); it decodes there
+    c2 = chain("s", 12, c)
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8, 12, 8], "windows": [8, 12, 8]}, c + c2 + g)
+    assert a["status"] == "ok" and a["host"] == [8, 8, 0]
+    # (the pre-copies landed on the generation machine, m1)
+    assert a["owners"] == [[[8, "host", "m1"]], [[8, "host", "m1"], [4, "none", ""]], [[8, "gen", "g/0"]]]
+    assert a["win"] == ["host", "none", "gen"]
+    p.gen_end("r2")  # its decode ended: the gen rank keeps no window -- its end's window is still on its way
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [8]}, g)
+    assert a["owners"] == [[[8, "gen", "g/0"]]] and a["win"] == ["inflight"]
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [4], "windows": [4]}, chain("z", 4))
+    assert a["owners"] == [[[4, "none", ""]]] and a["win"] == ["none"]  # held by no one else
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [9]}, c)  # a point past the chain
+    assert a["status"] == "refused"
+
+
+
+def test_host_prefix_names_a_window_a_victim_lender_holds_victim_not_host():
+    """An end whose window moved into a victim lender's lent pages (its host copy released: OWNED, no host) is held
+    by that lender, not by a host arena: `win` says victim."""
+    p = Pool()
+    c = chain("s", 8)
+    p.turn("r1", c)
+    u = p.unit(c, 8)
+    h, u.win.host = u.win.host, None  # as victim_landed leaves it: its host copy let go
+    p.d._bump(u.win)
+    p.d._let_go(h)
+
+    class Lent:
+        @staticmethod
+        def held(key):
+            return object() if key == u.win.key else None
+
+        @staticmethod
+        def where(key):
+            return ""
+
+        @staticmethod
+        def check():  # the directory's debug invariants: nothing of the lender's own is wrong
+            return []
+
+    p.d.victims = Lent()
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [8]}, c)
+    assert a["status"] == "ok" and a["win"] == ["victim"]

@@ -32,7 +32,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("xxhash")
-from ctx_fakes import ReuseTree, World, chain  # noqa: E402
+from ctx_fakes import FA, WIN, ReuseTree, World, chain  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -41,6 +41,11 @@ from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
 
 H = kp.HASH_BYTES
 MIB = 1 << 20
+
+
+def head(sample):
+    """The host split of a tree sample (the keys it had before the owner split)."""
+    return {k: sample[k] for k in ("chains", "tree_blocks", "dup_blocks", "age_s")}
 
 
 def keyed(hashes, n):
@@ -105,17 +110,20 @@ def test_the_tree_sample_counts_the_tree_blocks_the_host_holds_too():
         t[0] += kc.DUP_EVERY_S
         for _ in range(3):  # one chain walked a gap
             w.pool.after_launch(tree, tree.LEVEL)
-        assert [c[0] for c in tree.calls] == ["walk"] * 3 and all(c[3] == [] for c in tree.calls)
+        # each chain walked (nothing dropped), then probed for the point whose window the tree holds
+        assert [c[0] for c in tree.calls] == ["walk", "probe"] * 3
+        assert all(c[3] == [] for c in tree.calls if c[0] == "walk")
         assert len(tree.nodes) == 12  # a walk drops nothing
         assert asked == []  # queued for the directory thread, not asked on the executor thread
         w.pump()
         assert asked == [[6, 6]]  # a and b (c is gone from the tree: nothing of it is asked)
         line = w.pool.stats()
-        assert line["tree_host_dup_sample"] == {"chains": 2, "tree_blocks": 12, "dup_blocks": 6, "age_s": 0.0}
+        assert head(line["tree_host_dup_sample"]) == {"chains": 2, "tree_blocks": 12, "dup_blocks": 6, "age_s": 0.0}
         assert line["tree_host_dup_bytes"] == 6 * MIB  # half the tree's blocks: a's, whose host copy landed
+        assert line["tree_gen_dup_bytes"] is None  # this stand-in directory answers the host split alone
         assert w.pool.counts["dup_samples"] == 1 and w.pool.hook_ms["dup"].quantiles()["n"] == 3
         w.pool.after_launch(tree, tree.LEVEL)
-        assert len(tree.calls) == 3  # the next window starts DUP_EVERY_S later
+        assert len(tree.calls) == 6  # the next window starts DUP_EVERY_S later
     finally:
         w.close()
 
@@ -136,9 +144,50 @@ def test_the_real_directory_answers_the_tree_sample_s_question():
             w.pool.after_launch(tree, tree.LEVEL)
         w.pump()
         line = w.pool.stats()
-        assert line["tree_host_dup_sample"] == {"chains": 2, "tree_blocks": 12, "dup_blocks": 6, "age_s": 0.0}
+        assert head(line["tree_host_dup_sample"]) == {"chains": 2, "tree_blocks": 12, "dup_blocks": 6, "age_s": 0.0}
         assert line["tree_host_dup_bytes"] == 6 * MIB and w.pool.counts["dup_query_failed"] == 0
         assert (w.d.counts["host_prefix_queries"], w.d.counts["host_prefix_chains"]) == (1, 2)
+    finally:
+        w.close()
+
+
+def test_the_real_directory_splits_the_tree_by_who_else_holds_each_block():
+    """The ledger's owner split, end to end: a landed (the host holds its blocks and its end's window), b not landed
+    (its generation rank holds its blocks; its window the host owns), d whose pool rows went while the tree kept it
+    (no one else holds it: the one real loss) -- tree_host / gen / private_only bytes each a third of the tree, the
+    window tree's windows at a's and b's ends held by the host, d's by no one; nothing in flight."""
+    if "host_prefix" not in kp.MESSAGES:
+        pytest.skip("this directory has no host_prefix")
+    t = [100.0]
+    w = World(clock=lambda: t[0])
+    try:
+        tree = ReuseTree()
+        a, b = chain(6, 1), chain(6, 2)
+        d = chain(6, 4)
+        w.store(a, 6, seed=1, chain_key=keyed(a, 6))
+        w.store(b, 6, seed=2, land=False, chain_key=keyed(b, 6))
+        w.store(d, 6, seed=4, chain_key=keyed(d, 6))
+        w.d._void(w.unit(d, 6), "evicted")  # the pool lost d; the tree still holds it
+        for hashes in (a, b, d):
+            tree.commit([bytes(h) for h in hashes[:6]])
+        w.pool.note_iteration(tree, tree.LEVEL, 1)
+        t[0] += kc.DUP_EVERY_S
+        for _ in range(3):
+            w.pool.after_launch(tree, tree.LEVEL)
+        w.pump()
+        line = w.pool.stats()
+        sample = line["tree_host_dup_sample"]
+        assert (sample["chains"], sample["tree_blocks"], sample["dup_blocks"], sample["gen_blocks"],
+                sample["victim_blocks"], sample["inflight_blocks"], sample["none_blocks"]) == (3, 18, 6, 6, 0, 0, 6)
+        assert sample["gen_ranks"] == {"g/0": 6}
+        third = line["tree_bytes"] // 3
+        assert line["tree_host_dup_bytes"] == line["tree_gen_dup_bytes"] == line["tree_private_only_bytes"] == third
+        assert line["tree_inflight_bytes"] == line["tree_win_inflight_bytes"] == line["tree_victim_dup_bytes"] == 0
+        win = w.pool._win_reach
+        assert (sample["win_chains"], sample["win_blocks"]) == (3, 3 * win)
+        assert (sample["win_host_blocks"], sample["win_gen_blocks"], sample["win_inflight_blocks"],
+                sample["win_none_blocks"]) == (2 * win, 0, 0, win)
+        assert line["tree_win_private_only_bytes"] == line["tree_win_bytes"] // 3
     finally:
         w.close()
 
@@ -325,3 +374,36 @@ def test_the_chain_key_is_none_while_the_manager_commits_nothing(case, scope_typ
     if case == "no_helpers":
         kvm = type("Bare", (), {"enable_block_reuse": True, "tokens_per_block": 4})()
     assert kc.chain_key(kvm, req) is None
+
+
+
+def test_the_readout_names_the_pool_groups_by_layer_group_even_when_both_carry_a_window():
+    """Muse Spark's manager reports a window for both pool groups' life cycles (its full-attention one too): the
+    readout names the pool group of the layout's full-attention layer group "fa" and the window one's "window" all
+    the same -- by layer group, never by window size -- so tree_bytes and tree_win_bytes are there (02d942e688 named
+    them pg0 / pg1, and the ctx line's tree fields were None every time)."""
+    t = [100.0]
+    w = World(clock=lambda: t[0])
+    try:
+        tree = ReuseTree()
+        tree._stats_life_cycle_metadata = lambda: {FA: (tree.FA_PG, 262144, "attention"),
+                                                   WIN: (tree.WIN_PG, 2048, "attention")}
+        a = chain(6, 9)
+        w.store(a, 6, seed=9, chain_key=keyed(a, 6))
+        tree.commit([bytes(h) for h in a[:6]])
+        w.pool.note_iteration(tree, tree.LEVEL, 1)
+        # Muse Spark's shape: the layout's full-attention layer group (FA, window None) is pool group 0, the big pool
+        # of 1 MiB pages; its window layer group (WIN) pool group 1. "fa" lands on pool group 0, whose bytes are its
+        # pages x the FA page size -- never on the window pool (tree_bytes would measure the window tree then).
+        assert w.layout.group(FA).window is None and w.layout.group(WIN).window is not None
+        assert w.pool._kv_groups == {tree.FA_PG: "fa", tree.WIN_PG: "window"} and tree.FA_PG == 0
+        line = w.pool.stats()
+        assert w.pool._kv_now["fa"]["evictable_gib"] * (1 << 30) == 6 * tree.slot_bytes[tree.FA_PG]
+        assert (line["tree_bytes"], line["tree_win_bytes"]) == (6 * MIB, 3 * MIB)
+        t[0] += kc.DUP_EVERY_S
+        w.pool.after_launch(tree, tree.LEVEL)
+        w.pump()
+        line = w.pool.stats()
+        assert line["tree_host_dup_bytes"] == 6 * MIB and line["tree_private_only_bytes"] == 0
+    finally:
+        w.close()
