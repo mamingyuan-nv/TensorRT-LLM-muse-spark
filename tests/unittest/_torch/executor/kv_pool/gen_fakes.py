@@ -98,7 +98,8 @@ class Router:
 class InProcClient:
     """client.DirectoryClient's interface (request / send / hello / on_message) over the Router, as peer `peer`.
     `down`: every request is answered "unknown" (the client's timeout) and nothing is sent. `answer_hook(op, answer)`
-    may rewrite an answer before the caller sees it (a directory field the in-process one does not fill yet)."""
+    may rewrite an answer before the caller sees it (a directory field the in-process one does not fill yet).
+    `request_async` asks at once, unless `hold_async`: then the call (not sent yet) waits for `answer_async`."""
 
     def __init__(self, router: Router, peer: str, machine: str, **hello):
         self.router = router
@@ -107,6 +108,8 @@ class InProcClient:
         self.down = False
         self.answer_hook = None
         self.calls: List[Tuple[str, dict]] = []
+        self.hold_async = False
+        self.async_held: List[tuple] = []
         self._seq = itertools.count(1)
         router.peers[peer] = lambda msg, payload: self.on_message(msg, payload) if self.on_message else None
         self.hello = self.request("hello", role="gen", machine=machine, **hello)
@@ -123,6 +126,21 @@ class InProcClient:
             return {"status": "unknown", "why": "timeout"}
         answer = dict(got[0], payload=got[1])
         return answer if self.answer_hook is None else self.answer_hook(op, answer)
+
+    def request_async(self, op: str, payload: bytes = b"", *, callback, timeout_s: Optional[float] = None,
+                      **fields) -> int:
+        if self.hold_async:
+            self.async_held.append((op, payload, callback, fields))
+        else:
+            callback(self.request(op, payload, timeout_s=timeout_s, **fields))
+        return 0
+
+    def answer_async(self) -> int:
+        """The held `request_async` calls, sent and answered now, in order. Returns how many."""
+        held, self.async_held = self.async_held, []
+        for op, payload, callback, fields in held:
+            callback(self.request(op, payload, **fields))
+        return len(held)
 
     def send(self, op: str, payload: bytes = b"", **fields) -> bool:
         self.calls.append((op, dict(fields)))
@@ -387,7 +405,8 @@ class GenWorld:
     seconds; `close_s_per_block`, what the executor's termination of a released request takes here a block of its
     prompt (`step` hands each step's, those blocks x it, to `note_close_work`, as py_executor times its closes) and,
     unless `close_prediction` says otherwise, what the pools predict a block until they measured; `pool_ablate`: the
-    pools' gen_side.GEN_ABLATIONS; `fit_need`: their FIT_NEED_ENV (test_kv_pool_gen_fit_need.py)."""
+    pools' gen_side.GEN_ABLATIONS; `fit_need`: their FIT_NEED_ENV (test_kv_pool_gen_fit_need.py); `lost_ack`: their
+    LOST_ACK_ENV, `lost_hold_s` its bound (test_kv_pool_gen_lost_ack.py)."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
                  strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None,
@@ -397,7 +416,7 @@ class GenWorld:
                  readable: Optional[bool] = None, engine_for=None, events_for=None, drain: Optional[str] = None,
                  release_budget_s: float = 0.0, close_s_per_block: float = gs.CLOSE_S_PER_BLOCK,
                  close_prediction: Optional[float] = None, pool_ablate=(), fit_need: bool = False,
-                 **directory_options):
+                 lost_ack: bool = False, lost_hold_s: float = 2.0, **directory_options):
         self.t = 100.0
         self.close_s_per_block = float(close_s_per_block)
         self.partial_release = partial_release  # the KV caches have release_block_pages (the M1 C++ image)
@@ -437,7 +456,8 @@ class GenWorld:
         self.arenas = kr.RemoteArenas(GEN_MACHINE, device=None, start=False)  # the generation machine's own only
         self.arenas.set_local(self.m1)
         self.devices, self.kvms, self.clients, self.copiers, self.pools = [], [], [], [], []
-        self.tun = gs.GenTunables(step_s=STEP_S, request_timeout_s=0.05, retry_s=0.05, retry_max_s=0.2)
+        self.tun = gs.GenTunables(step_s=STEP_S, request_timeout_s=0.05, retry_s=0.05, retry_max_s=0.2,
+                                  lost_hold_s=lost_hold_s)
         for r in range(ranks):
             device = Device(slots)
             self.source.hbm[("g", r)] = device
@@ -465,7 +485,7 @@ class GenWorld:
                               release_window=release_window, copy_sync=copy_sync(drain, stream),
                               release_budget_s=release_budget_s,
                               close_s_per_block=close_s_per_block if close_prediction is None else close_prediction,
-                              ablate=pool_ablate, fit_need=fit_need)
+                              ablate=pool_ablate, fit_need=fit_need, lost_ack=lost_ack)
             link.on_landed = pool.on_directory_message
             self.devices.append(device)
             self.kvms.append(kvm)
