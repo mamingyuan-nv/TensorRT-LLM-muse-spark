@@ -229,19 +229,59 @@ def test_the_watchdog_gives_segments_back_under_the_floor_and_all_of_them_past_h
     def memory():
         return state["available"] + sum(dog.released.values()) / GIB, dict(state["free"])
 
-    dog = km.EarlyWatchdog(arena, "m0", 1.0, low_gib=0.5, high_gib=0.75, memory=memory)
+    dog = km.EarlyWatchdog(arena, "m0", 1.0, low_gib=0.5, high_gib=0.75, lead_s=0.0, memory=memory)
     try:
         state["available"] = 2.0
         assert dog.check() == 0  # above the floor + low: nothing
         state["available"] = 1.2  # under 1.5: back to 1.75, a quarter GiB a segment, node 0's first (least free)
         assert dog.check() == 3 * SEG and dog.released == {0: 3 * SEG} and not dog.gave_up
-        assert arena.segments(0) == 1 and arena.segments(1) == 4 and len(dog.events) == 3
+        assert arena.segments(0) == 1 and arena.segments(1) == 4 and len(dog.events) == 1  # the three in one call
         state["available"] = 0.0  # the engines took far more: past half of the early arena, all of it goes
         dog.check()
         assert dog.gave_up and arena.nbytes() == 0 and sum(dog.released.values()) == 2 * GIB
         assert dog.check() == 0 and dog.report()["gave_up"]
     finally:
         arena.close()
+
+
+def test_the_watchdog_gives_back_ahead_of_a_fast_fall_by_its_rate_in_one_call_a_node():
+    """2158965's T04: the engines' memory surged faster than a look a segment at a time could follow. Falling 3 GiB a
+    look of 0.25 s (12 GiB/s), a lead of 0.25 s of it (3 GiB) acts at 4 GiB -- well above the floor + low (1.5) --
+    and gives back the deficit to the floor + high + lead (4.75) at once: three segments in one call of node 0's."""
+    drv = FakeCuMemDriver()
+    arena = cumem({0: GIB, 1: GIB}, drv)
+    state = {"available": 10.0, "t": 0.0}
+    calls = []
+    real = arena.release_top
+    arena.release_top = lambda n, k: calls.append((n, k)) or real(n, k)
+
+    def memory():
+        return state["available"] + sum(dog.released.values()) / GIB, {0: 0.2, 1: 0.6}
+
+    dog = km.EarlyWatchdog(arena, "m0", 1.0, low_gib=0.5, high_gib=0.75, lead_s=0.25, every_s=0.25, memory=memory,
+                           clock=lambda: state["t"])
+    try:
+        assert dog.check() == 0
+        state.update(available=7.0, t=0.25)  # 12 GiB/s: the lead is 3 GiB, 7 is above 4.5
+        assert dog.check() == 0
+        state.update(available=4.0, t=0.5)
+        assert dog.check() == 3 * SEG and calls == [(0, 3)] and dog.events[-1]["falling_gibps"] == 12.0
+        calm = km.EarlyWatchdog(arena, "m0", 1.0, low_gib=0.5, high_gib=0.75, lead_s=0.0, memory=lambda: (4.0, {}))
+        assert calm.check() == 0  # without the lead, 4 GiB is far above the floor + low: it would have waited
+    finally:
+        arena.close()
+
+
+def test_the_memory_available_is_a_cgroups_room_where_that_is_less(monkeypatch):
+    g = GIB
+    levels = [{"path": "/job/step", "max": "max", "current": str(500 * g), "stat": {}},
+              {"path": "/job", "max": str(10 * g), "current": str(9 * g), "stat": {"file": 2 * g}},
+              {"path": "/", "max": str(100 * g), "current": str(g), "stat": {}}]
+    assert km.cgroup_room_gib(levels) == 3.0  # the job's: 10 - 9 + 2 of page cache the kernel reclaims first
+    assert km.cgroup_room_gib(levels[:1]) is None and km.cgroup_room_gib([]) is None
+    monkeypatch.setattr(km, "cgroup_room_gib", lambda: 0.5)
+    available, free = km._available_and_free()
+    assert available == 0.5 and isinstance(free, dict)
 
 
 def test_serve_with_plan_b_makes_the_arena_before_its_engines_and_cuts_it_back_once_they_attached(monkeypatch,
