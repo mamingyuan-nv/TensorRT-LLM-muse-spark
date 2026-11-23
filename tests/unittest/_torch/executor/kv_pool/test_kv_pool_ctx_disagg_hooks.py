@@ -256,7 +256,7 @@ def test_the_hand_off_carries_the_request_s_chain_key_into_the_tree_sample(monke
             c.coordinator.poll_progress_when_idle()
             kc.handoff_table().note(501, "gen0", 2, 501)
             c.coordinator.release_transfer(req)
-            ring = list(w.pool._dup_ring)
+            ring = list(w.pool._dup_keys)
             assert len(ring) == want
             if want:
                 (key_scope, tokens, blocks, chain_bytes), = ring

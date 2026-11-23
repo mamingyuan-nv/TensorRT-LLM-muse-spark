@@ -86,10 +86,11 @@ No line is formatted on the executor thread. Off: no Timeline, no line, the stat
 
 Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4; always on with the pool, read-only): the stats line's
 tree_bytes / tree_win_bytes are the GPU pool groups' evictable pages -- this rank's reuse tree -- at the last
-note_iteration; tree_host_dup_bytes is the share of them the host holds too, from a sample: every DUP_EVERY_S the
-last DUP_CHAINS hand-offs' chain keys (`chain_key`, taken at the hand-off) are walked in the tree, one in the gap
-after each launch (`after_launch`: the C++ image's drop_committed_blocks with no range only walks), and their tree
-prefixes' host-owned prefixes asked of the directory (`host_prefix`) from the directory thread.
+note_iteration; tree_host_dup_bytes is the share of them the host holds too, from a sample: every DUP_EVERY_S up to
+DUP_CHAINS chain keys of the hand-offs just before (`chain_key`, copied at the hand-off -- and only while the coming
+window still needs one: every other hand-off copies nothing) are walked in the tree, one in the gap after each
+launch (`after_launch`: the C++ image's drop_committed_blocks with no range only walks), and their tree prefixes'
+host-owned prefixes asked of the directory (`host_prefix`) from the directory thread.
 
 CUDA is never imported here: the worker passes the stream orderings (`order_after`, `order_before`, `wait_ready`) as
 callables.
@@ -156,10 +157,12 @@ GEN_PIECE_MIB_ENV = "TRTLLM_KV_POOL_GEN_PIECE_MIB"  # one pull of a gen rank's H
 #: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
 GEN_READ_BPS = 24e9
 REPORT_INTERVAL_S = 60.0
-#: Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4): every DUP_EVERY_S the reuse-tree prefixes of this
-#: rank's last DUP_CHAINS handed-off chains are walked -- one a gap after a launch (`after_launch`) -- and their
+#: Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4): every DUP_EVERY_S the reuse-tree prefixes of up to
+#: DUP_CHAINS chains handed off just before are walked -- one a gap after a launch (`after_launch`) -- and their
 #: host-owned prefixes asked of the directory (`host_prefix`, one request, off the executor thread):
 #: tree_host_dup_bytes is the share of their tree blocks the host holds too, times the tree's full-attention bytes.
+#: A hand-off copies its chain's key only while the coming window has room for one: at most DUP_CHAINS copies a
+#: window, from about DUP_CHAINS hand-offs before it at the last window's rate.
 DUP_EVERY_S = 60.0
 DUP_CHAINS = 32
 #: The executor-thread hooks whose time per call the stats line reports (hook_ms); a call over SLOW_HOOK_MS is counted
@@ -795,11 +798,15 @@ def chain_key(kv_cache_manager, request) -> Optional[Tuple[Any, Any, int]]:
     if not (callable(source) and callable(augment) and callable(salt)) or tokens_per_block <= 0:
         return None
     prompt = int(getattr(request, "prompt_len", 0) or 0)
-    tokens = augment(source(request), request, start=0, end=prompt)
+    whole = source(request)
+    tokens = augment(whole, request, start=0, end=prompt)
     blocks = len(tokens) // tokens_per_block
     if blocks <= 0:
         return None
-    tokens = list(tokens) if isinstance(tokens, (list, tuple)) else tokens.copy()
+    if isinstance(tokens, (list, tuple)):  # a list's slice is a copy already; the whole list, or a tuple, is not
+        tokens = tokens if isinstance(tokens, list) and tokens is not whole else list(tokens)
+    else:  # the C++ backend's numpy view (its slice is a view too)
+        tokens = tokens.copy()
     from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope  # the scope type create_kv_cache took
 
     return ReuseScope(lora_id=getattr(request, "lora_task_id", None),
@@ -1127,12 +1134,15 @@ class CtxPool:
         self._kv_iterations = 0
         self._kv_line_at = clock()
         self._stalled: "OrderedDict[int, float]" = OrderedDict()  # request -> first pass that held it
-        #: increment 2's tree sample (DUP_EVERY_S): the last hand-offs' (scope, tokens, blocks, chain), this window's
-        #: chains still to walk and their tree prefixes, and the last sample: {chains, tree_blocks, dup_blocks, at}
-        self._dup_ring: Deque[Tuple[Any, Any, int, bytes]] = deque(maxlen=DUP_CHAINS)
+        #: increment 2's tree sample (DUP_EVERY_S): the coming window's keys -- (scope, tokens, blocks, chain), at most
+        #: DUP_CHAINS, taken from `_dup_from` on -- this window's chains still to walk and their tree prefixes, the
+        #: hand-offs since the last window (its rate), and the last sample: {chains, tree_blocks, dup_blocks, at}
+        self._dup_keys: List[Tuple[Any, Any, int, bytes]] = []
         self._dup_walk: List[Tuple[Any, Any, int, bytes]] = []
         self._dup_got: List[Tuple[bytes, int]] = []
         self._dup_at = clock()
+        self._dup_from = self._dup_at  # the first window takes the first hand-offs (no rate yet)
+        self._dup_handoffs = 0
         self._dup_result: Optional[Dict[str, Any]] = None
         self._stall_waits = Samples()
         self._threads: List[threading.Thread] = []
@@ -2640,9 +2650,11 @@ class CtxPool:
         request was released or lost (I8): nothing is sent. `max_new`: the request's maximum new tokens (the
         directory's short-decode valve, 2.2 rule 5); `isl`: its prompt tokens (the timeline's). `chain_key`: what
         builds the request's chain key (module `chain_key`, while its tokens are still there): the chain joins
-        increment 2's tree sample. Returns whether it was sent."""
+        increment 2's tree sample -- called (its tokens copied) only while the coming window still needs a key.
+        Returns whether it was sent."""
         key = None
-        if chain_key is not None:
+        self._dup_handoffs += 1
+        if chain_key is not None and len(self._dup_keys) < DUP_CHAINS and self._clock() >= self._dup_from:
             try:
                 key = chain_key()
             except Exception:  # noqa: BLE001 - a readout: one chain less in the sample, counted
@@ -2683,22 +2695,26 @@ class CtxPool:
                 st.tl.mark("handoff", self._clock())
                 st.tl.end, st.tl.isl = "handoff", None if isl is None else int(isl)
                 self._outbox.append(("timeline", st.rid, {"st": st}, b""))
-            if key is not None:
-                self._dup_ring.append((key[0], key[1], int(key[2]), st.chain))
+            if key is not None and len(self._dup_keys) < DUP_CHAINS:
+                self._dup_keys.append((key[0], key[1], int(key[2]), st.chain))
         return True
 
     # ---- increment 2: the reuse tree's bytes the host holds too ----
 
     def after_launch(self, kv_cache_manager, level=None) -> None:
         """The gap after a launch (PyExecutor._kv_pool_after_launch, executor thread): every DUP_EVERY_S, increment 2's
-        tree sample -- the last DUP_CHAINS hand-offs, one chain walked a gap (`_dup_step`); nothing otherwise."""
+        tree sample -- the keys the window took, one chain walked a gap (`_dup_step`); nothing otherwise. A window's
+        start sets when the next one's keys start to be taken: about DUP_CHAINS hand-offs before it, at this
+        window's hand-off rate (every hand-off before that copies nothing)."""
         if not self._dup_walk:
             now = self._clock()
             if now - self._dup_at < DUP_EVERY_S:
                 return
-            self._dup_at = now
+            rate = self._dup_handoffs / max(now - self._dup_at, 1e-9)
+            lead = DUP_EVERY_S if rate <= 0 else min(DUP_EVERY_S, DUP_CHAINS / rate)
+            self._dup_at, self._dup_from, self._dup_handoffs = now, now + DUP_EVERY_S - lead, 0
             with self._lock:
-                self._dup_walk, self._dup_got = list(self._dup_ring), []
+                self._dup_walk, self._dup_got, self._dup_keys = self._dup_keys, [], []
             if not self._dup_walk:
                 return
         self._dup_step(kv_cache_manager)

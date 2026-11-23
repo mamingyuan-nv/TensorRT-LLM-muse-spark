@@ -14,12 +14,14 @@
 # limitations under the License.
 """Increment 2's ctx duplicate counter (60_FINAL_CAPACITY_ARCH.md §4) on the real CtxPool and directory
 (ctx_fakes.World), the rank's reuse tree as the C++ image walks it (ctx_fakes.ReuseTree): the stats line's
-tree_bytes / tree_win_bytes (the GPU pool groups' evictable pages), and every DUP_EVERY_S the last DUP_CHAINS hand-offs
-walked in the tree -- one a gap after a launch, drop_committed_blocks with no range (nothing dropped; probe_reuse
-without it) -- and their tree prefixes' host-owned prefixes asked of the directory (`host_prefix`, from the directory
-thread): tree_host_dup_bytes = the share of their tree blocks the host holds too x tree_bytes, with the sample
-behind it. A chain gone from the tree, or one the host does not hold (its generation rank still does), adds no
-duplicate. The chain key is the chain as KVCacheManagerV2 committed it, copied."""
+tree_bytes / tree_win_bytes (the GPU pool groups' evictable pages), and every DUP_EVERY_S up to DUP_CHAINS chains handed
+off just before walked in the tree -- one a gap after a launch, drop_committed_blocks with no range (nothing dropped;
+probe_reuse without it) -- and their tree prefixes' host-owned prefixes asked of the directory (`host_prefix`, from the
+directory thread): tree_host_dup_bytes = the share of their tree blocks the host holds too x tree_bytes, with the
+sample behind it. A chain gone from the tree, or one the host does not hold (its generation rank still does), adds no
+duplicate. A hand-off copies its key only while the coming window needs one (at most DUP_CHAINS a window, from about
+DUP_CHAINS hand-offs before it at the last window's rate). The chain key is the chain as KVCacheManagerV2 committed
+it, copied."""
 
 __extra_import_path__ = ["."]
 
@@ -197,6 +199,42 @@ def test_a_sample_of_chains_all_gone_from_the_tree_is_no_duplicate():
         w.pump()
         assert asked == [] and w.pool.stats()["tree_host_dup_sample"]["tree_blocks"] == 0
         assert w.pool.stats()["tree_host_dup_bytes"] is None  # no G1b readout yet: no tree bytes to scale
+    finally:
+        w.close()
+
+
+def test_a_window_copies_at_most_its_keys_and_the_next_one_copies_only_just_before_it(monkeypatch):
+    """At most DUP_CHAINS key copies a window: the first window (no rate yet) takes the first hand-offs; its start
+    sets the next window's to about DUP_CHAINS hand-offs before it at this window's rate -- every hand-off before that
+    copies nothing, and the window takes no more than DUP_CHAINS."""
+    monkeypatch.setattr(kc, "DUP_CHAINS", 4)
+    t = [100.0]
+    w = World(clock=lambda: t[0])
+    try:
+        built = []
+
+        def counted(hashes, n):
+            build = keyed(hashes, n)
+            return lambda: (built.append(n), build())[1]
+
+        for i in range(10):  # ten hand-offs, one a second
+            hashes = chain(4, 100 + i)
+            w.store(hashes, 4, seed=100 + i, chain_key=counted(hashes, 4))
+            t[0] += 1.0
+        assert len(built) == 4 and len(w.pool._dup_keys) == 4  # four copies, six hand-offs copied nothing
+        t[0] = 100.0 + kc.DUP_EVERY_S
+        tree = ReuseTree()
+        w.pool.after_launch(tree, tree.LEVEL)  # the window starts: 10 hand-offs in 60 s, 4 keys need 24 s of them
+        assert w.pool._dup_from == pytest.approx(t[0] + kc.DUP_EVERY_S - 24.0) and w.pool._dup_keys == []
+        built.clear()
+        early = chain(4, 200)
+        w.store(early, 4, seed=200, chain_key=counted(early, 4))
+        assert built == []  # before the next window's keys start: no copy
+        t[0] = w.pool._dup_from
+        for i in range(6):
+            hashes = chain(4, 300 + i)
+            w.store(hashes, 4, seed=300 + i, chain_key=counted(hashes, 4))
+        assert len(built) == 4 and len(w.pool._dup_keys) == 4  # the last ones before the window, four at most
     finally:
         w.close()
 

@@ -655,7 +655,7 @@ def test_the_tree_sample_costs_a_gap_a_constant_and_never_asks_the_directory_on_
             real = w.directory.request
             w.directory.request = lambda op, payload=b"", **f: (asked.append(op), real(op, payload, **f))[1]
             for i in range(kc.DUP_CHAINS):
-                w.pool._dup_ring.append(("scope", [i] * blocks, blocks, bytes([i % 251]) * 16 * blocks))
+                w.pool._dup_keys.append(("scope", [i] * blocks, blocks, bytes([i % 251]) * 16 * blocks))
             kvm = SimpleNamespace(drop_committed_blocks=lambda scope, tokens, ranges: {"matched_blocks": blocks})
             idle = Ops(count=True)
             idle.run("gap", w.pool.after_launch, kvm, None)
