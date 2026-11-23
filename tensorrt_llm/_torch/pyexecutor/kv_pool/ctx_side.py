@@ -2228,13 +2228,14 @@ class CtxPool:
             """The piece's slice back, once: now if the mover answered, else (`abandon`) with its late answer; never
             when the answer says the read may still write it."""
             with p["lock"]:
-                if abandon and not p["done"].is_set():
+                hold = self._pad_may_still_write(p["done"].is_set(), p["fields"])
+                if abandon and not p["done"].is_set() and hold:
                     p["abandoned"] = True
                     return
                 if p["freed"]:
                     return
                 p["freed"] = True
-                unsafe = (p["fields"] or {}).get("pull") == "unsafe"
+                unsafe = hold and p["done"].is_set()
             if unsafe:
                 with self._lock:
                     self.counts["pad_retired"] += 1
@@ -2284,8 +2285,7 @@ class CtxPool:
             with p["lock"]:
                 p["freed"] = True  # by the H2D copies' end, below
             try:
-                ticket = self._submit(copier, plan_copies(copies, to_host=False),
-                                      then=lambda _t, r=region: self.pad.release(r))
+                ticket = self._submit(copier, plan_copies(copies, to_host=False), then=self._pad_after_h2d(region))
             except BaseException:  # its `then` is dropped: the slice back here (load() fails the load)
                 self._pad_back_after_failed_h2d(region)
                 raise
@@ -2362,6 +2362,18 @@ class CtxPool:
                 p["done"].wait(wait_s)
                 free(p, abandon=True)
         return tickets, failure
+
+    @staticmethod
+    def _pad_may_still_write(answered: bool, fields: Optional[Mapping[str, Any]]) -> bool:
+        """Whether the mover may still write a pull's pad slice: no answer yet (a loader that gave up waiting frees it
+        with the late answer), or an answer saying its read may still land (`pull` "unsafe": retired). The CPU world's
+        ablation patches this: such a slice goes back at once."""
+        return not answered or (fields or {}).get("pull") == "unsafe"
+
+    def _pad_after_h2d(self, region: Any) -> Callable[[Any], None]:
+        """The `then` of a checked piece's H2D copies: its pad slice back once they ran. The CPU world's ablation
+        patches this: the slice back at once, its copies still queued (returning None)."""
+        return lambda _t: self.pad.release(region)
 
     def _pad_back_after_failed_h2d(self, region: Any) -> None:
         """A checked piece whose H2D submit raised: the copier drops a failed ticket's `then`, so its slice goes back

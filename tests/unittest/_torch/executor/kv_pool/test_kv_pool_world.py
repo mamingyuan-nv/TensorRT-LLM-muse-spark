@@ -54,6 +54,9 @@ Checked at the moment it happens:
   copy      no CPU reads or writes bytes a queued copy still reads or writes (I3; a pull writes its pad)
   pad       no copy reads a landing pad page before its pull's check passed: a pad's bytes reach a KV page only
             after their verdict (the pad arms, pad_flips: PAD_FLIP_STEPS' pulls fail their check)
+  pad_reuse no landing pad slice goes back to its pool while a read may still write it: a pull answered late (its
+            loader gave up waiting) or answered unsafe (its read could not be stopped) -- the pad-fault arm,
+            pad_faults: PAD_FAULT_STEPS'; their late bytes land PAD_LATE_STEPS later
   handout   no grain is handed out while a queued copy or check still reads or writes it (I3, I11)
   answer    a lookup's answer is the tables' (an oracle walk): nothing registered is answered absent (I5)
   lru       an evicted end unit was the oldest by last real use of all the units evictable then (I6); the world
@@ -199,6 +202,12 @@ PAD_FLIP_STEPS = (30, 130, 230)
 #: fails at its submit (an injected cudaMemcpyAsync failure): its checked piece's slice must come back all the same --
 #: the drain's `stuck` check counts the slices still out.
 PAD_H2D_FAIL_STEPS = (70, 150, 250)
+#: The pad-fault arm (World pad_faults): the first landing-pad pull of a generation rank's HBM after each of these
+#: steps is answered late -- PAD_LATE_STEPS after its loader gave up waiting, its bytes landing then -- or unsafe -- its
+#: read cannot be stopped (mover.PadUnsafe), its late bytes landing PAD_LATE_STEPS later: neither slice may go back
+#: to its pool before those bytes landed (`pad_reuse`).
+PAD_FAULT_STEPS = ((50, "late"), (110, "unsafe"), (170, "late"), (230, "unsafe"))
+PAD_LATE_STEPS = 30
 SYS_BLOCKS = 3
 CTX_SLOTS, GEN_SLOTS = 64, 96
 TOPOLOGIES = {
@@ -514,8 +523,18 @@ class MoverSim:
         for item in later:
             heapq.heappush(self.q, item)
 
-    def _run(self, header, payload, on_result) -> None:
+    def _run(self, header, payload, on_result, late: bool = False) -> None:
         pad = header["kind"] == "pull" and not header.get("land")  # a context rank's pull into its landing pad
+        fault = None
+        if pad and not late and self.w.pad_fault_due and self.w.step_no >= self.w.pad_fault_due[0][0] and \
+                "instance" in (header.get("source") or {}) and "kind" not in header["source"]:  # a gen rank's HBM
+            fault = self.w.pad_fault_due.pop(0)[1]
+            self.w.count(f"pad_{fault}")
+        if fault == "late":  # answered PAD_LATE_STEPS from now, its bytes landing then: its loader gives up first
+            self.w.pad_late.append((self.w.t + PAD_LATE_STEPS * STEP, self, header, payload, on_result))
+            return
+        if fault == "unsafe":
+            self.w.gen_source.pad_unsafe += 1
         if pad:
             for address, n in self.busy_of(header):
                 self.w.pad_pages[address] = (n, "pending")
@@ -549,6 +568,9 @@ class MoverSim:
                                                int(header["task"]), fields.get("pull") == "unsafe"))
             else:
                 op, fields, out = self.mover.run(header, payload, timeout=30)
+                if pad and self.w.unsafe_reads:  # the pad pull's unstoppable read: its late bytes land later
+                    ended, dsts = self.w.unsafe_reads.pop()
+                    self.w.pad_unsafe.append((self.w.t + PAD_LATE_STEPS * STEP, ended, dsts))
             if pad:
                 state = "passed" if fields.get("ok") and fields.get("pull") == "read" else "refused"
                 for address, n in self.busy_of(header):
@@ -700,9 +722,18 @@ class CtxRank:
             load_is_move=world.m4,
             tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5, check_take_s=0.05,
                                     bind_wait_s=world.bind_wait_s,
-                                    verify_timeout_s=2.0, retry_s=STEP, retry_max_s=4 * STEP, answer_ttl_s=5.0,
-                                    gen_piece_bytes=4 * GRAIN_BYTES, gen_read_timeout_s=1.0,
+                                    verify_timeout_s=0.05 if world.pad_faults else 2.0, retry_s=STEP,
+                                    retry_max_s=4 * STEP, answer_ttl_s=5.0,
+                                    gen_piece_bytes=4 * GRAIN_BYTES,
+                                    gen_read_timeout_s=0.05 if world.pad_faults else 1.0,
                                     pad_inflight=world.pad_inflight))
+        real_release = self.pool.pad.release  # (the pad-fault arm's timeouts are short: a late pull's loader waits)
+
+        def release(region):  # the `pad_reuse` check, as a slice goes back (then any take may hand it out)
+            world.check_pad_release(self.peer, region)
+            real_release(region)
+
+        self.pool.pad.release = release
         if world.tail:  # the rollback arm: its lookups carry the tail (TRTLLM_KV_POOL_REWIND_TAIL=0 leaves it out)
             self.pool.set_rewind_tail(world.tail, WINDOW_BLOCKS)
         self.arenas.import_pending()
@@ -731,9 +762,13 @@ class NicSource(FakeGenSource):
         self.w = world
         self.land = False
         self.land_faults = {"fail": 0, "unsafe": 0, "flip": 0, "err_in_flight": 1}  # the first land pull's: an error
+        self.pad_unsafe = 0  # the pad-fault arm: the next pad reads cannot be stopped (MoverSim._run)
 
     def read(self, instance, rank, generation, pages, dsts, timeout_s):
         fault = next((f for f, n in self.land_faults.items() if n), None) if self.land else None
+        if fault is None and not self.land and self.pad_unsafe:
+            self.pad_unsafe -= 1
+            fault = "unsafe"
         if fault is not None:
             self.land_faults[fault] -= 1
             self.w.count(f"nic_{fault}")
@@ -851,7 +886,7 @@ class World:
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
                  load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False,
-                 pad_h2d_fails: bool = False):
+                 pad_h2d_fails: bool = False, pad_faults: bool = False):
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
@@ -863,7 +898,14 @@ class World:
         self.pad_pages: Dict[int, Tuple[int, str]] = {}
         self.pad_flip_due = list(PAD_FLIP_STEPS) if pad_flips else []
         self.pad_h2d_fail_due = list(PAD_H2D_FAIL_STEPS) if pad_h2d_fails else []
-        self.pad_violation: Optional[str] = None  # a `pad` failure seen inside a copy, raised at the step's start
+        self.pad_faults = bool(pad_faults)
+        self.pad_fault_due = list(PAD_FAULT_STEPS) if pad_faults else []
+        #: pad pulls answered late (due t, its mover, header, payload, on_result) and unsafe reads' late bytes (due t,
+        #: ended, destination spans): until they landed, no slice of theirs may go back (`pad_reuse`)
+        self.pad_late: List[tuple] = []
+        self.pad_unsafe: List[tuple] = []
+        #: a `pad` or `pad_reuse` failure seen inside a copy or a loader: (check, detail), raised at the step's start
+        self.pad_violation: Optional[Tuple[str, str]] = None
         self.rewrite_plan = list(ROLLBACK_PLAN) if self.tail else []
         self.end_tails: Dict[bytes, int] = {}  # the rollback arm: each registered end's own tail, as its writer was told
         self.rng = random.Random(seed)
@@ -918,7 +960,8 @@ class World:
         self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
         self.corrupted: set = set()  # block hashes whose host copy the world flipped a bit of
         self.partial_release = False
-        self.gen_source = NicSource(self) if self.lazy else FakeGenSource()  # every context machine's mover pulls
+        self.gen_source = NicSource(self) if self.lazy or self.pad_faults else FakeGenSource()  # every context
+        #                                                                    machine's mover pulls
         #                                                                    generation HBM through it
         self.unsafe_reads: List[tuple] = []  # pull_lazy: (ended, destination spans) of the unstoppable read just made
         self.unsafe_ends: List[tuple] = []  # ... (when it really ends, ended, spans, its mover, its land pull, whether
@@ -1021,6 +1064,35 @@ class World:
             self.fail("scan", f"a sign of {len(header['pages'])} group {group} pages found {fields.get('nonfinite')} "
                               f"non-finite elements, the true widths {want}")
 
+    def check_pad_release(self, peer: str, region) -> None:
+        """The `pad_reuse` check, as a rank gives a landing pad slice back: no pull answered late or unsafe may still
+        write it (once back, any loader may take it). Seen inside the loader or a reader's callback: raised by the
+        next step (pad_violation)."""
+        lo, hi = int(region.address), int(region.address) + int(region.nbytes)
+        pending = [("late", h.get("rid"), [a for a, _n in mv.busy_of(h)]) for _due, mv, h, _p, _cb in self.pad_late]
+        pending += [("unsafe", None, [int(a) for spans in dsts for a, _n in spans])
+                    for _due, _e, dsts in self.pad_unsafe]
+        for kind, rid, addresses in pending:
+            if any(lo <= a < hi for a in addresses) and self.pad_violation is None:
+                self.pad_violation = ("pad_reuse", f"t={self.t:.2f}: {peer} gives landing pad slice back "
+                                      f"{region.index} while a pull answered {kind} (of {rid}) may still write it")
+
+    def _pad_due(self) -> None:
+        """The pad-fault arm: pulls answered late run now -- their bytes land, their answer reaches the loader that
+        gave up on them --, unsafe reads' late bytes land; each then ends."""
+        for item in [x for x in self.pad_late if x[0] <= self.t + 1e-12]:
+            self.pad_late.remove(item)
+            _due, mv, header, payload, on_result = item
+            mv._run(header, payload, on_result, late=True)
+        for item in [x for x in self.pad_unsafe if x[0] <= self.t + 1e-12]:
+            self.pad_unsafe.remove(item)
+            _due, ended, dsts = item
+            for spans in dsts:
+                for address, n in spans:
+                    self.cpu_writes(address, n)
+                    ctypes.memset(address, 0xDD, n)
+            ended.set()
+
     def check_pad_reads(self, srcs, sizes) -> bool:
         """The `pad` check: a copy out of a landing pad page only once that page's pull passed its check. Seen here,
         inside the copier's submit (whose callers count an exception as a failed load), and raised by the next step.
@@ -1031,7 +1103,7 @@ class World:
             for start, (length, state) in self.pad_pages.items():
                 if start <= src < start + length:
                     if state != "passed" and self.pad_violation is None:
-                        self.pad_violation = (f"t={self.t:.2f}: a copy of {int(n)} B reads landing pad page "
+                        self.pad_violation = ("pad", f"t={self.t:.2f}: a copy of {int(n)} B reads landing pad page "
                                               f"{start:#x}, whose pull is {state}: a pad's bytes reach a KV page "
                                               "before their check passed")
                     self.count("pad_h2d")
@@ -2059,7 +2131,7 @@ class World:
 
     def step(self, live: bool) -> None:
         if self.pad_violation is not None:
-            self.fail("pad", self.pad_violation)
+            self.fail(*self.pad_violation)
         self.step_no += 1
         if self.step_no in LONG_PROMPTS:
             self._new_session(self.sys, self.t, extra=self.rng.randint(18, 26))
@@ -2097,6 +2169,7 @@ class World:
         self.links.due()
         if self.lazy:
             self._unsafe_ended()
+        self._pad_due()  # (the pad-fault arm's late and unsafe pad pulls; nothing otherwise)
         for mv in self.movers.values():
             mv.run_due()
         if self.rng.random() < FAULTS["land_flip"] / 4:
@@ -2158,7 +2231,7 @@ class World:
                     if self.lazy:
                         self._check_lazy_sigs()
             if self.pad_violation is not None:
-                self.fail("pad", self.pad_violation)
+                self.fail(*self.pad_violation)
             self.check()
             stuck = [t.drid for t in self.turns.values() if not t.done]
             if stuck:
@@ -2300,6 +2373,56 @@ def test_a_pad_slice_whose_h2d_submit_failed_left_out_is_caught_on_every_seed(mo
         except Violation as v:
             assert v.check == "stuck" and "landing pad slices still out" in str(v), v
     assert not missed, f"a pad slice left out after its failed H2D submit went uncaught on seeds {missed}"
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_with_late_and_unsafe_pad_pulls_the_world_keeps_every_invariant(seed):
+    """The pad-fault arm (four pieces in flight): PAD_FAULT_STEPS' pulls answered late or unsafe -- no slice of theirs
+    goes back before their bytes landed (`pad_reuse`): a late one comes back with its answer, an unsafe one is
+    retired."""
+    w = World(seed, pad_inflight=4, pad_faults=True).run()
+    print(f"\n[world pad faults {seed}] {w.stats}")
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "pad_late", "pad_unsafe", "ctx_pad_retired")), w.stats
+
+
+def test_a_pad_slice_given_back_while_its_read_may_still_write_it_is_caught_on_every_seed(monkeypatch):
+    """The ablation (ctx_side.CtxPool._pad_may_still_write: never -- a slice whose pull is unanswered goes back when its
+    loader gives up, one answered unsafe goes back too): the pad-fault arm's late and unsafe reads may still write
+    slices given back -- `pad_reuse` catches it on all eight seeds."""
+    monkeypatch.setattr(kc.CtxPool, "_pad_may_still_write", staticmethod(lambda answered, fields: False))
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, pad_inflight=4, pad_faults=True).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check == "pad_reuse", v
+    assert not missed, f"a pad slice given back while its read could still write it went uncaught on seeds {missed}"
+
+
+def test_a_pad_slice_reused_while_its_h2d_copies_are_queued_is_caught_on_every_seed(monkeypatch):
+    """The ablation of both guards of a checked piece's slice: its H2D copies' `then` (ctx_side.CtxPool._pad_after_h2d:
+    back at once) and the pad's own wait for its queued copies at release (RegionPool.release's guard): the load's
+    next pull writes the slice while those copies still read it -- the `copy` check, or the read-back of those bytes
+    (`load`), catches it on all eight seeds.
+    (Either guard alone keeps the world clean.)"""
+    monkeypatch.setattr(kc.CtxPool, "_pad_after_h2d", lambda self, region: self.pad.release(region))
+    real = World.__init__
+
+    def unguarded(self, *a, **kw):
+        real(self, *a, **kw)
+        for c in self.ctx:
+            c.pool.pad._copiers = []
+
+    monkeypatch.setattr(World, "__init__", unguarded)
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed).run()
+            missed.append(seed)
+        except Violation as v:  # the next pull's write over queued copies (`copy`), or their bytes then wrong (`load`)
+            assert v.check in ("copy", "load"), v
+    assert not missed, f"a pad slice reused under its queued H2D copies went uncaught on seeds {missed}"
 
 
 def test_a_pad_piece_copied_whatever_its_check_said_is_caught_on_every_seed(monkeypatch):
