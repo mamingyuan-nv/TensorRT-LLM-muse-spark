@@ -342,18 +342,33 @@ def test_the_readers_rule():
 # a randomized world: turns of a few sessions, reclaims, offers, readers
 
 
-class World:
-    """Sessions take copy-mode turns on m0 (a turn continues its session's chain and resumes from the last end);
-    the lender lends what it has, its allocation takes pages back at random, and every read of lent pages is checked
-    the way the reader checks it (read_usable): a read the rule accepts must hold the victim's own bytes."""
+#: Half the turns continue an older end, and every victim read races one reclaim: with these each ablated invariant
+#: (I27 / I28 / I29) failed the world on 16 of 16 seeds, with this file's lender and with the real one
+#: (test_kv_pool_victim_lender), and every unablated world passed having moved, lost and read victims.
+BRANCH, PROBE = 0.5, 1.0
 
-    def __init__(self, seed: int, ablate=(), steps: int = 300):
+
+class World:
+    """Sessions take copy-mode turns on m0 (a turn continues its session's chain from its last end, or from an
+    older one); the lender lends what it has, its allocation takes pages back at random and while reads run, and
+    every read of lent pages is checked the way the reader checks it (read_usable): a read the rule accepts must hold
+    the victim's own bytes."""
+
+    def __init__(self, seed: int, ablate=(), steps: int = 300, lender=None, branch: float = BRANCH,
+                 probe: float = PROBE):
+        """`lender`: the lender's class (Lender here; test_kv_pool_victim_lender plays the real one through it);
+        `branch`: the share of turns that continue an older end of their session (a retried or branched turn: the
+        old ends are what the host evicts first, so these read victims); `probe`: the share of victim reads that race
+        one reclaim of a slot they read (I29's probe), drawn from an RNG of its own."""
         self.rng = random.Random(seed)
+        self.probe_rng = random.Random(seed + 7919)
         self.p = pool(ablate=set(ablate))
-        self.lend = Lender(self.p, fa=64, win=32, p99=0.25)  # the cap binds before the offer does
+        self.lend = (lender or Lender)(self.p, fa=64, win=32, p99=0.25)  # the cap binds before the offer does
         self.ablate = set(ablate)
         self.steps = steps
+        self.branch, self.probe = float(branch), float(probe)
         self.sessions = {}
+        self.history = {}  # session -> every end it reached
         self.n = 0
         self.violations = []
 
@@ -362,7 +377,8 @@ class World:
         rows = [(r[0], x) for r in b.get("victim_reads") or [] for x in r[4]]
         if b.get("victim_win"):
             rows += [(-1, x) for x in b["victim_win"][3]]
-        reclaim_at = self.rng.randrange(len(rows)) if rows and self.rng.random() < 0.5 else -1
+        race = rows and self.probe_rng.random() < self.probe
+        reclaim_at = self.probe_rng.randrange(len(rows)) if race else -1  # this read races one reclaim (I29's probe)
         for i, (first, (slot, published)) in enumerate(rows):
             g = FA if first >= 0 else WIN
             held = self.lend.data.get((g, slot))
@@ -388,6 +404,9 @@ class World:
         if r < 0.45 or not self.sessions:
             sid = rng.randrange(6)
             base = self.sessions.get(sid)
+            older = self.history.get(sid, [])[:-1]
+            if self.branch and older and rng.random() < self.branch:
+                base = rng.choice(older)  # a retried or branched turn: it continues an older end
             n0 = len(base) // kp.HASH_BYTES if base else 0
             c = chain(f"s{sid}", n0 + 4 * rng.randint(1, 2), base or b"")
             self.n += 1
@@ -412,6 +431,7 @@ class World:
             p.handoff(rid, c, b["hit"])
             p.gen_end(rid)
             self.sessions[sid] = c
+            self.history.setdefault(sid, []).append(c)
         elif r < 0.6:
             self.lend.reclaim(rng.randint(1, 6))
         elif r < 0.7:

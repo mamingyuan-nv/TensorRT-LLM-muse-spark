@@ -117,6 +117,7 @@ from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
                        split_pages, unpack_u64)
+from . import victim_lender
 from .remote import NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, slot_numa
 
 __all__ = [
@@ -467,6 +468,8 @@ class DirectoryLink:
         self.hello: Dict[str, Any] = dict(hello if hello is not None else (getattr(link, "hello", None) or {}))
         self.exports: Dict[str, dict] = {}
         self.on_exports: Optional[Callable[[Mapping[str, dict]], None]] = None
+        #: victim pages (TRTLLM_KV_POOL_VICTIM): the lender's messages, victim_move / victim_free (VictimLender.pushed)
+        self.on_victim: Optional[Callable[[Mapping[str, Any]], bool]] = None
         self.counts = dict.fromkeys(("requests", UNKNOWN, WAIT, GONE, REFUSED, "sent", "send_failed", "pushed"), 0)
         self._take_exports(self.hello)
 
@@ -508,8 +511,11 @@ class DirectoryLink:
                 self.on_exports(exports)
 
     def pushed(self, msg: Mapping[str, Any], payload: bytes = b"") -> None:
-        """A message the directory sent on its own: only the exports of a mover that joined are read."""
+        """A message the directory sent on its own: the exports of a mover that joined, and with victim pages on the
+        lender's victim_move / victim_free."""
         self.counts["pushed"] += 1
+        if self.on_victim is not None and self.on_victim(msg):
+            return
         self._take_exports(msg)
 
     def request(self, op: str, payload: bytes = b"", **fields) -> Tuple[dict, bytes]:
@@ -1024,7 +1030,7 @@ class CtxPool:
                  check: Sequence[Sequence[int]] = (), mode: str = "unique", readback: float = 1.0,
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
-                 pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False):
+                 pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False, lender=None):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -1070,6 +1076,10 @@ class CtxPool:
                              f"this layout's {ours}")
         self.ring = GrainAllocator(self.machine, ring)
         self.limits = limits
+        self.lender = lender  # victim pages (victim_lender.VictimLender), ticked by note_iteration; None: lends nothing
+        if lender is not None:
+            directory.on_victim = lender.pushed
+        self._remote_logged = False
         self._remote_logged = False
         directory.on_exports = self._on_exports
         self._on_exports(dict(directory.exports))
@@ -2090,8 +2100,18 @@ class CtxPool:
 
     @_hook("note_iteration")
     def note_iteration(self, kv_cache_manager, level, holding: int) -> None:
-        """One executor iteration once scheduling allocated its pages (PyExecutor._prepare_and_schedule_batch): each
-        GPU pool group's unavailable / evictable / free pages (`kv_cache_manager._get_storage_statistics(level)`,
+        """One executor iteration once scheduling allocated its pages (PyExecutor._prepare_and_schedule_batch): the GPU
+        pools' readout (`_note_kv`), the victim lender's tick if this rank lends (victim_lender.py), then the stats line
+        on every executor's schedule, whether the rank loads or not -- also when the readout failed."""
+        try:
+            self._note_kv(kv_cache_manager, level, holding)
+        finally:
+            if self.lender is not None:
+                self.lender.tick(kv_cache_manager, level)
+            self._maybe_report()
+
+    def _note_kv(self, kv_cache_manager, level, holding: int) -> None:
+        """Each GPU pool group's unavailable / evictable / free pages (`kv_cache_manager._get_storage_statistics(level)`,
         times the group's slot bytes, in GiB) and `holding`, the requests holding KV (active plus in transfer). The
         peaks are the max over every iteration since the last line -- a prefill chunk's transient window pages
         included, held at this point. Read-only: nothing is drained from the manager; a failure is counted, never
@@ -2109,7 +2129,6 @@ class CtxPool:
         except Exception as exc:  # noqa: BLE001 - a readout must never cost the executor
             self.counts["kv_readout_errors"] += 1
             _warn(self.counts["kv_readout_errors"], f"rank {self.rank}: the GPU pool readout failed: {exc!r}")
-            self._maybe_report()
             return
         line = None
         with self._lock:
@@ -2132,7 +2151,6 @@ class CtxPool:
                 h["peak"] = h["now"]
         if line is not None:
             _log("info", f"rank {self.rank}: kv_pools {line}")
-        self._maybe_report()  # the stats line on every executor's schedule, whether the rank loads or not
 
     @_hook("note_admission")
     def note_admission(self, held: Sequence[int], admitted: Sequence[int],
@@ -3027,7 +3045,8 @@ class CtxPool:
                 "events": self._event_counts(), "cumem_serving": self.cumem_serving(),
                 "rollback_on": self._rewind_tail_on, "rollback_tail_blocks": self.rewind_tail,
                 "rollback_window_blocks": self.rewind_window, "rollback_depth": dict(self._rollback_depth),
-                **self._dup_fields()}
+                **self._dup_fields(),
+                **({"victim_lender": self.lender.stats()} if self.lender is not None else {})}
 
     def _event_counts(self) -> dict:
         """The save and load copiers' CUDA events (remote.CudaEvents) by flag set: created, reused, destroyed, free,
@@ -3231,10 +3250,14 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     limits = ReaderLimits(machine, share=1.0 / slots)
     load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits) for st in load_streams]
     save_copier = BatchCopier(int(save_stream.cuda_stream), max_inflight=64)
+    lender = _make_lender(directory, layout, machine, rank, slot, slots, device_regions) if victim_lender.enabled() \
+        else None
     pool = CtxPool(directory=directory, mover=mover, layout=layout, machine=machine, rank=rank, local_arena=local,
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
                    ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits,
-                   pad=pad, load_is_move=s.load_is_move, timeline=s.timeline)
+                   pad=pad, load_is_move=s.load_is_move, timeline=s.timeline, lender=lender)
+    if lender is not None:
+        lender.host_spans = lambda runs: pool._spans([Grains(machine, *(int(x) for x in r)) for r in runs])
     if at_start:  # every arena this rank reads, mapped here, before it serves; the pool does not start otherwise
         try:
             summary = arenas.import_at_start(
@@ -3252,5 +3275,73 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
          f"{len(load_copiers)} loaders, load-is-move {'on' if pool.load_is_move else 'off'}"
          + (" (inert: a read-back share below 1 moves nothing)" if pool.load_is_move and s.readback < 1.0 else "")
-         + (f", request timelines on ({TIMELINE_ENV})" if pool.timeline else ""))
+         + (f", request timelines on ({TIMELINE_ENV})" if pool.timeline else "")
+         + (f", lends its free KV pages (victim pages, {victim_lender.DEFAULTS['step_bytes'] >> 20} MiB a step at most by "
+            "default)" if lender is not None else ""))
     return pool.register()
+
+
+class _Background:
+    """A victim lender's readers' source made on a thread of its own (the NIXL agent's creation and the KV pool's
+    registration take seconds: never on the executor thread): `ready()` once it is made and registered (or failed),
+    `describe(timeout_s)` its gen_source fields (None if it failed), `error`."""
+
+    def __init__(self, make: Callable[[], Any], name: str):
+        self._source: Any = None
+        self.error: Optional[str] = None
+        self._made = threading.Event()
+        threading.Thread(target=self._run, args=(make, ), name=name, daemon=True).start()
+
+    def _run(self, make: Callable[[], Any]) -> None:
+        try:
+            self._source = make()
+        except Exception as exc:  # noqa: BLE001 - the lender turns lending off on its next tick
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self._made.set()
+
+    def ready(self) -> bool:
+        return self._made.is_set() and (self._source is None or self._source.ready())
+
+    def describe(self, timeout_s: float) -> Optional[dict]:
+        if self._source is None:
+            return None
+        desc = self._source.describe(timeout_s)
+        self.error = self.error or getattr(self._source, "error", None)
+        return desc
+
+
+def _make_lender(directory: DirectoryLink, layout: PoolLayout, machine: str, rank: int, slot: int, slots: int,
+                 device_regions: Callable[[int, int], Sequence[Tuple[int, int]]]):
+    """TRTLLM_KV_POOL_VICTIM=1: this rank's victim lender (victim_lender.py) -- its own copy stream and copier on this
+    rank's GPU (never the compute stream), the readers' NIXL source made at its first tick (the KV pool exists then).
+    Its `host_spans` is the pool's, set once the pool exists."""
+    import torch
+
+    from .gen_side import GEN_SOURCE_DEVICES_ENV, GEN_SOURCE_GID_ENV, VF_RAILS, NixlGenSource, pool_spans
+    from .remote import BatchCopier
+
+    stream = torch.cuda.Stream(device=slot)
+    gpp = {g.group_id: grains_for(g.page_bytes) for g in layout.groups}
+    page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
+    fa = int(layout.fa_groups[0])
+
+    def source(kv_cache_manager, *, regions, dram):
+        spans = pool_spans(kv_cache_manager, slot)  # the KV pool's spans, read here; the agent is made elsewhere
+        return _Background(lambda: NixlGenSource(
+            name=f"kvpool-lend-{machine}-{rank}", rank=rank, world=max(slots, rank + 1), spans=spans, regions=regions,
+            page_bytes=page_bytes[fa], dram=dram, threads=False,
+            net_devices=os.environ.get(GEN_SOURCE_DEVICES_ENV, "").strip() or VF_RAILS,
+            gid_index=os.environ.get(GEN_SOURCE_GID_ENV, "").strip() or "3", on_thread=lambda: torch.cuda.set_device(slot)),
+            f"kvpool-lend-source-{rank}")
+
+    def no_pool(runs):
+        raise RuntimeError("the lender's host spans before its pool exists")
+
+    opts = victim_lender.options_from_env()
+    step_pages = int(opts.get("step_bytes", victim_lender.DEFAULTS["step_bytes"])) // min(page_bytes.values())
+    copier = BatchCopier(int(stream.cuda_stream), batch_pages=max(1024, step_pages + 1), max_inflight=64)
+    return victim_lender.VictimLender(
+        send=lambda op, **fields: directory.send(op, **fields), rank=rank, groups=(fa, int(layout.window_groups[0])),
+        grains_per_page=gpp, page_bytes=page_bytes, copier=copier, stream=int(stream.cuda_stream), host_spans=no_pool,
+        slot_regions=device_regions, source=source, **opts)

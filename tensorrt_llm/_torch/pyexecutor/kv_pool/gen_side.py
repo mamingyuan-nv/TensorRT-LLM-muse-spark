@@ -1161,15 +1161,17 @@ class NixlGenSource:
     the hello's `gen_source` once the registration is done (None if it failed or did not finish in time: this rank's
     pages are then not readable, the pre-copy is unchanged). `binding`: tensorrt_llm's transfer-agent binding (or a
     stand-in with its names); `on_thread`: run first on the registering thread (the engine's CUDA device made current
-    there, as the probes did before registering GPU memory)."""
+    there, as the probes did before registering GPU memory). `dram`: host ranges (address, bytes) registered after the
+    spans with the same agent (a victim lender's generation words, victim_lender.py); none for a generation rank."""
 
     kind = "nixl"
 
     def __init__(self, *, name: str, rank: int, world: int, spans: Sequence[Sequence[int]],
                  regions: Mapping[int, Sequence[Sequence[int]]], page_bytes: int, binding=None,
                  net_devices: str = VF_RAILS, gid_index: str = "3", threads: bool = True,
-                 on_thread: Optional[Callable[[], None]] = None):
+                 on_thread: Optional[Callable[[], None]] = None, dram: Sequence[Sequence[int]] = ()):
         self.name, self.spans = str(name), [[int(x) for x in sp] for sp in spans]
+        self.dram = [(int(a), int(n)) for a, n in dram]
         self.regions = {str(g): [[int(x) for x in r] for r in rs] for g, rs in regions.items()}
         self.page_bytes = int(page_bytes)
         self.env = {"UCX_TLS": "rc,cuda_copy,self", "UCX_IB_GID_INDEX": str(gid_index), "UCX_NET_DEVICES": net_devices}
@@ -1214,6 +1216,9 @@ class NixlGenSource:
             started = time.perf_counter()
             self._agent.register_memory(self._b.MemoryDescs(self._b.MemoryType.VRAM,
                                                             [tuple(sp) for sp in self.spans]))
+            if self.dram:
+                self._agent.register_memory(self._b.MemoryDescs(self._b.MemoryType.DRAM,
+                                                                [(a, n, 0) for a, n in self.dram]))
             self.register_s = round(time.perf_counter() - started, 3)
             self._desc = {"kind": self.kind, "name": self.name,
                           "desc": bytes(self._agent.get_local_agent_desc().serialize()).hex(), "spans": self.spans,
@@ -1224,6 +1229,10 @@ class NixlGenSource:
             self._fail(exc)
         finally:
             self._done.set()
+
+    def ready(self) -> bool:
+        """Whether the registration ended (done or failed): `describe` answers at once then."""
+        return self._done.is_set()
 
     def describe(self, timeout_s: float = GEN_SOURCE_WAIT_S) -> Optional[dict]:
         if not self._done.wait(timeout_s):

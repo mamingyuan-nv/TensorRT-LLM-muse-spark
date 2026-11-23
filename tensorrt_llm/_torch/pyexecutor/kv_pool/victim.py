@@ -117,13 +117,16 @@ class VictimBook:
     # ---- lenders ----
 
     def hello(self, peer: str, info: dict, msg: dict) -> None:
+        """A lender's victim_source: in its hello, or later in lend_source (a context rank, victim_lender.py). A
+        context rank's hello names no instance: its sources are keyed by the hello's name (ctx:<machine>:<rank>)."""
         src = msg.get("victim_source")
         if not src or info["role"] not in ("ctx", "gen"):
             return
-        self.lenders[peer] = {"instance": info["instance"], "rank": info["rank"], "machine": info["machine"],
+        instance = info["instance"] or str(info.get("name") or peer)
+        self.lenders[peer] = {"instance": instance, "rank": info["rank"], "machine": info["machine"],
                               "numa": info["numa"], "source": src, "offer": {}, "asked": {}, "credit": {},
                               "cap": {}, "lent": {}, "keys": set(), "moves": 0}
-        self.d._announce("victim_sources", {f"{info['instance']}/{info['rank']}": src}, peer, ("mover", ))
+        self.d._announce("victim_sources", {f"{instance}/{info['rank']}": src}, peer, ("mover", ))
         self.d._count("victim_lenders")
 
     def sources(self) -> Dict[str, dict]:

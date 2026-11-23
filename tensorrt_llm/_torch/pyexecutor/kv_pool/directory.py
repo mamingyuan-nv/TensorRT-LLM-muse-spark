@@ -3280,6 +3280,16 @@ class Directory:
 
     # ---- victim pages (victim.py; off unless the option `victim` is set) ----
 
+    def _on_lend_source(self, msg: dict, payload: bytes) -> None:
+        if self.victims is None:
+            self._count("victim_off_ignored")
+            return
+        info = self.peers.get(msg.get("peer"))
+        if info is None:
+            self._count("victim_source_unknown")
+            return
+        self.victims.hello(msg.get("peer"), info, msg)
+
     def _on_lend_offer(self, msg: dict, payload: bytes) -> None:
         if self.victims is None:
             self._count("victim_off_ignored")

@@ -1,0 +1,394 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Victim pages, the lender's side: a context rank lends its free KV pages to the directory's victims (victim.py has
+the directory's side; design 50_CTX_HBM_IN_POOL.md option C). Off unless TRTLLM_KV_POOL_VICTIM=1: start_ctx_pool makes
+one then, and CtxPool.note_iteration ticks it once an executor iteration.
+
+The mechanism is the KV cache manager v2's external pages (C++, image b690cpp-25bc5fec23 and later). A borrowed slot is
+HELD -- never revoked -- while this rank copies a victim into it; then it is queued at the lowest priority, so any
+allocation of the rank takes it back at once (no write-out, no wait) and reports it (`take_revoked_external_pages`).
+Every slot has a generation word in host memory that moves (+1) before the slot can hold anything else. A reader on any
+machine reads the word before and after the pages and keeps the bytes only if both equal the value the directory
+answered (and the writer signatures match): a slot taken back reads as a miss, never as other bytes.
+
+Everything runs on the executor thread, in `tick`, and none of it may lengthen a step:
+- the source, once: the NIXL agent for readers (gen_side.NixlGenSource: UCX rc on the VF rails; this rank's KV pool
+  spans as VRAM and the generation words of both pool groups as DRAM; made and registered off the executor thread,
+  start_ctx_pool's factory). When the registration is done, `lend_source` tells the directory (victim_source: the agent, the spans, per group the slot
+  regions -- slot s of region r at base + stride x s --, page bytes and gens). Nothing is lent before;
+- revocations since the last tick: `victim_lost`;
+- the directory's `victim_free`: those slots go back (`release_external_pages`);
+- finished copies: their slots are queued (`unhold_external_pages`) and every move answers `victim_landed` with each
+  page's (slot, generation, tag); copies that failed give their slots back and answer ok false;
+- the directory's `victim_move`s, paced: at most `max_inflight` submissions in flight, and per step ONE batched
+  submission on the lender's own copy stream -- never the compute stream, never waited for -- of at most
+  `step_bytes` (whole moves; one larger move goes alone). A move whose slots cannot all be borrowed from free room
+  answers ok false and keeps nothing; one that waited past half its timeout answers ok false unread (the directory
+  gives up a move at its timeout and unpins the host copies);
+- the offer: per pool group its free pages above an admission reserve, its total, and the p99 of its own in-flight
+  pages (unavailable less what the lender holds) over the last `p99_window` iterations -- until `p99_min` samples the
+  larger of their max and `p99_default` of the total; the directory never lends a group past total - p99. Sent as
+  `lend_offer` when a group moved by `offer_step` of its total, at most every `offer_min_s`, at least every
+  `offer_max_s`.
+A step that submitted copies logs one line: moves, pages, copies, bytes, the tick's time on the executor thread. A
+failure is logged once and turns lending off for this rank (its victims go with the lender's next revocations).
+"""
+
+import collections
+import ctypes
+import os
+import sys
+import time
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .protocol import GRAIN_BYTES, split_pages
+from .remote import plan_copies
+from .victim import VICTIM_ENV
+
+#: the external pages' priority: below every reuse-tree page (35); a borrow takes free room only (its floor)
+P_VICTIM = 1
+STEP_MIB_ENV = "TRTLLM_KV_POOL_VICTIM_STEP_MIB"
+DEFAULTS = {"reserve": 0.02, "p99_window": 4000, "p99_min": 500, "p99_default": 0.655, "offer_step": 0.01,
+            "offer_min_s": 0.1, "offer_max_s": 1.0, "step_bytes": 256 << 20, "max_inflight": 2, "max_moves": 64}
+
+
+def enabled() -> bool:
+    return os.environ.get(VICTIM_ENV, "").strip() == "1"
+
+
+def options_from_env() -> dict:
+    mib = os.environ.get(STEP_MIB_ENV, "").strip()
+    return {"step_bytes": int(float(mib) * (1 << 20))} if mib else {}
+
+
+def _log(msg: str) -> None:
+    print(f"[kv-pool victim lender] {msg}", file=sys.stderr, flush=True)
+
+
+class InflightP99:
+    """The p99 of a pool group's in-flight pages over the last `window` samples (the directory's lending cap)."""
+
+    def __init__(self, window: int, min_samples: int, default_frac: float):
+        self.samples: Deque[int] = collections.deque(maxlen=int(window))
+        self.min_samples, self.default_frac = int(min_samples), float(default_frac)
+
+    def add(self, pages: int) -> None:
+        self.samples.append(int(pages))
+
+    def p99(self, total: int) -> int:
+        if len(self.samples) < self.min_samples:
+            return max(max(self.samples, default=0), int(self.default_frac * total))
+        ordered = sorted(self.samples)
+        return ordered[min(len(ordered) - 1, int(0.99 * (len(ordered) - 1) + 0.5))]
+
+
+class VictimLender:
+    """A context rank's lending (module doc). `send(op, **fields)`: to the directory, never blocking (DirectoryLink.send);
+    `groups`: the full-attention and window layer groups (KVCM life cycles); `grains_per_page` / `page_bytes`: per
+    group; `copier`: a remote.BatchCopier on a stream of the lender's own whose `max_inflight` is at least this
+    lender's and whose `batch_pages` covers one step's pages (a submit then never waits); `stream`: that stream's
+    handle, for the external-page calls (a borrow makes it wait for the slots' previous users); `host_spans(runs)`:
+    (address, bytes) of grain runs [numa, segment, offset, count] of this machine's arena; `slot_regions(group,
+    slot)`: (address, bytes) of a slot's regions in the KV pool, in region order; `source(kv_cache_manager, regions=,
+    dram=)`: makes the readers' source (gen_side.NixlGenSource: `ready()`, `describe(timeout_s)`)."""
+
+    def __init__(self, *, send: Callable[..., Any], rank: int, groups: Sequence[int],
+                 grains_per_page: Mapping[int, int], page_bytes: Mapping[int, int], copier, stream: int,
+                 host_spans: Callable[[Sequence[Sequence[int]]], List[Tuple[int, int]]],
+                 slot_regions: Callable[[int, int], Sequence[Tuple[int, int]]], source: Callable[..., Any],
+                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = _log, **options):
+        unknown = set(options) - set(DEFAULTS)
+        if unknown:
+            raise ValueError(f"unknown victim lender options {sorted(unknown)}")
+        self.send, self.rank, self.groups = send, int(rank), tuple(int(g) for g in groups)
+        self.gpp = {int(g): int(n) for g, n in grains_per_page.items()}
+        self.page_bytes = {int(g): int(n) for g, n in page_bytes.items()}
+        self.copier, self.stream = copier, int(stream)
+        self.host_spans, self.slot_regions, self.source_factory = host_spans, slot_regions, source
+        self.clock, self.log = clock, log
+        self.opt = dict(DEFAULTS, **options)
+        self.state = "new"  # new -> registering -> lending | off
+        self.failed: Optional[str] = None
+        self._source = None
+        self._pg: Dict[int, int] = {}  # layer group -> pool group (the storage statistics' index)
+        self._words: Dict[int, Any] = {}  # layer group -> the generation words (ctypes u64 array)
+        self.lent: Dict[int, int] = {}  # tag -> layer group, landed and queued (revocable)
+        self.held: Dict[int, int] = {}  # tag -> layer group, borrowed for a copy still running
+        self.moves: Deque[Tuple[float, dict]] = collections.deque()  # (when it came, victim_move)
+        self.frees: Deque[List[int]] = collections.deque()
+        self.pending: Deque[dict] = collections.deque()  # submissions whose copies have not all run
+        self.p99 = {g: InflightP99(self.opt["p99_window"], self.opt["p99_min"], self.opt["p99_default"])
+                    for g in self.groups}
+        self._offer_at, self._offer_last = float("-inf"), {}
+        self.steps = 0
+        self.counts = collections.Counter()
+        self.tick_ms: Deque[float] = collections.deque(maxlen=4096)
+
+    # ---- the directory's messages (its link's thread) ----
+
+    def pushed(self, msg: Mapping[str, Any]) -> bool:
+        """A message the directory pushed: queued for the next tick if it is the lender's (victim_move / victim_free)."""
+        op = msg.get("op")
+        if op == "victim_move":
+            self.moves.append((self.clock(), dict(msg)))
+            return True
+        if op == "victim_free":
+            self.frees.append([int(t) for t in msg.get("tags") or ()])
+            return True
+        return False
+
+    # ---- the executor thread ----
+
+    def tick(self, kv_cache_manager, level) -> None:
+        """Once an iteration (CtxPool.note_iteration; `level`: the GPU cache level of the storage statistics): see the
+        module doc. Never raises."""
+        if self.state == "off":
+            return
+        started = time.perf_counter()
+        submitted, impl = None, None
+        try:
+            impl = kv_cache_manager.impl
+            if self.state == "new":
+                self._start(kv_cache_manager, impl)
+            if self.state == "registering":
+                self._registered()
+            if self.state != "lending":
+                return
+            self.steps += 1
+            self._revoked(impl)
+            while self.frees:
+                self._free(impl, self.frees.popleft())
+            self._landed(impl)
+            submitted = self._submit(impl)
+            self._offer(kv_cache_manager, level)
+        except Exception as exc:  # noqa: BLE001 - lending is optional: the executor never pays for it
+            self._off(f"{type(exc).__name__}: {exc}", impl)
+        finally:
+            ms = (time.perf_counter() - started) * 1e3
+            self.tick_ms.append(ms)
+            if submitted is not None:
+                moves, pages, copies, nbytes = submitted
+                self.log(f"rank {self.rank} step {self.steps}: {moves} victim moves, {pages} pages, {copies} copies, "
+                         f"{nbytes / (1 << 20):.1f} MiB on the lender's stream; {ms:.2f} ms on the executor thread, "
+                         f"{len(self.pending)} submissions in flight")
+
+    def _off(self, why: str, impl) -> None:
+        """Lending off for good: every slot goes back (after the lender's stream: a copy still running finishes before
+        the slot's next user writes it), the landed ones reported lost so the directory voids their units."""
+        self.state, self.failed = "off", why
+        self.counts["turned_off"] += 1
+        self.log(f"rank {self.rank}: victim lending off: {why}")
+        lent, tags = sorted(self.lent), sorted(self.lent) + sorted(self.held)
+        self.lent, self.held = {}, {}
+        self.moves.clear()
+        self.pending.clear()
+        try:
+            if impl is not None and tags:
+                impl.release_external_pages(tags, self.stream)
+            if lent:
+                self.send("victim_lost", tags=lent)
+        except Exception as exc:  # noqa: BLE001 - the manager's shutdown gives them back; readers see the words move
+            self.log(f"rank {self.rank}: giving the lent slots back failed too: {type(exc).__name__}: {exc}")
+
+    def _start(self, kv_cache_manager, impl) -> None:
+        meta = kv_cache_manager._stats_life_cycle_metadata()  # life cycle -> (pool group, window, kind)
+        self._pg = {g: int(meta[g][0]) for g in self.groups}
+        gens, dram = {}, []
+        for g in self.groups:
+            address, count = impl.external_page_generations(g)
+            self._words[g] = (ctypes.c_uint64 * int(count)).from_address(int(address))
+            gens[str(g)] = [int(address), int(count)]
+            dram.append((int(address), 8 * int(count)))
+        regions = {}
+        for g in self.groups:
+            first, second = list(self.slot_regions(g, 0)), list(self.slot_regions(g, 1))
+            regions[str(g)] = [[int(a0), int(a1) - int(a0), int(n)] for (a0, n), (a1, _) in zip(first, second)]
+            if any(stride < n for _, stride, n in regions[str(g)]):
+                raise ValueError(f"layer group {g}: slot regions {regions[str(g)]} overlap from one slot to the next")
+        self._gens, self._regions = gens, regions
+        self._source = self.source_factory(kv_cache_manager, regions=regions, dram=dram)
+        self.state = "registering"
+
+    def _registered(self) -> None:
+        if not self._source.ready():
+            return
+        desc = self._source.describe(0.0)
+        if desc is None:
+            raise RuntimeError(f"the readers' source failed: {getattr(self._source, 'error', None)}")
+        source = dict(desc, regions=self._regions, page_bytes={str(g): n for g, n in self.page_bytes.items()},
+                      gens=self._gens)
+        self.send("lend_source", victim_source=source)
+        self.state = "lending"
+        self.log(f"rank {self.rank}: lending; groups {list(self.groups)}, {len(source.get('spans') or ())} KV pool "
+                 f"spans registered in {source.get('register_s')} s")
+
+    def _revoked(self, impl) -> None:
+        tags = [int(t) for t in impl.take_revoked_external_pages() or ()]
+        mine = [t for t in tags if self.lent.pop(t, None) is not None]
+        if mine:
+            self.counts["revoked"] += len(mine)
+            self.send("victim_lost", tags=mine)
+
+    def _free(self, impl, tags: Sequence[int]) -> None:
+        mine = [t for t in tags if t in self.lent]
+        if mine:
+            impl.release_external_pages(mine, self.stream)
+            for t in mine:
+                self.lent.pop(t, None)
+            self.counts["freed"] += len(mine)
+
+    def _landed(self, impl) -> None:
+        while self.pending and self.copier.done(self.pending[0]["ticket"]):
+            p = self.pending.popleft()
+            tags = [t for m in p["moves"] for o in m["objects"] for t in o["tags"]]
+            for t in tags:
+                self.held.pop(t, None)
+            error = getattr(p["ticket"], "error", None)
+            if error:
+                impl.release_external_pages(tags, self.stream)
+                self.counts["copy_failed"] += len(p["moves"])
+                for m in p["moves"]:
+                    self._refuse(m["msg"], f"the copies failed: {error}")
+                continue
+            words = {}
+            for m in p["moves"]:  # the generations before the slots can be taken back (HELD until the unhold below)
+                for o in m["objects"]:
+                    w = self._words[o["group"]]
+                    words[id(o)] = [int(w[s]) for s in o["slots"]]
+            impl.unhold_external_pages(tags, P_VICTIM, self.stream)
+            for m in p["moves"]:
+                objects = []
+                for o in m["objects"]:
+                    for t in o["tags"]:
+                        self.lent[t] = o["group"]
+                    objects.append({"key": o["key"], "version": o["version"],
+                                    "slots": [[s, gen, t] for s, gen, t in zip(o["slots"], words[id(o)], o["tags"])]})
+                self.send("victim_landed", task=m["msg"].get("task"), ok=True, objects=objects)
+                self.counts["landed"] += 1
+
+    def _refuse(self, msg: Mapping[str, Any], error: str) -> None:
+        self.send("victim_landed", task=msg.get("task"), ok=False, objects=[], error=error)
+
+    def _submit(self, impl) -> Optional[Tuple[int, int, int, int]]:
+        """This step's one submission: whole moves up to `step_bytes` (a single larger move alone), their slots borrowed
+        HELD. None when nothing was submitted."""
+        if not self.moves or len(self.pending) >= int(self.opt["max_inflight"]):
+            return None
+        while len(self.moves) > int(self.opt["max_moves"]):  # a backlog the pace cannot take: the oldest go unread
+            self._refuse(self.moves.popleft()[1], "the lender's queue is full")
+            self.counts["refused_backlog"] += 1
+        now, budget = self.clock(), int(self.opt["step_bytes"])
+        batch, rows, nbytes = [], [], 0
+        while self.moves:
+            came, msg = self.moves[0]
+            if now - came > 0.5 * float(msg.get("timeout_s") or 5.0):
+                self.moves.popleft()
+                self.counts["expired"] += 1
+                self._refuse(msg, "it waited past half its timeout for the lender's copy stream")
+                continue
+            objects = msg.get("objects") or ()
+            need = sum(int(o["pages"]) * self.page_bytes[int(o["group"])] for o in objects)
+            if batch and nbytes + need > budget:
+                break
+            self.moves.popleft()
+            move = self._borrow(impl, msg)
+            if move is None:
+                continue
+            batch.append(move)
+            rows += move.pop("rows")
+            nbytes += need
+        if not batch:
+            return None
+        dsts, srcs, sizes, ends = plan_copies(rows, to_host=False)
+        try:
+            ticket = self.copier.submit(dsts, srcs, sizes, page_ends=ends)
+        except Exception:
+            impl.release_external_pages([t for m in batch for o in m["objects"] for t in o["tags"]], self.stream)
+            for m in batch:
+                for o in m["objects"]:
+                    for t in o["tags"]:
+                        self.held.pop(t, None)
+                self._refuse(m["msg"], "the copies could not be submitted")
+            raise
+        self.pending.append({"moves": batch, "ticket": ticket})
+        pages = sum(len(o["tags"]) for m in batch for o in m["objects"])
+        self.counts["moves"] += len(batch)
+        self.counts["pages"] += pages
+        self.counts["bytes"] += nbytes
+        self.counts["submissions"] += 1
+        return len(batch), pages, len(sizes), int(sum(sizes))
+
+    def _borrow(self, impl, msg: Mapping[str, Any]) -> Optional[dict]:
+        """A move's slots borrowed HELD and its copies planned ({msg, objects, rows}); None (answered ok false, nothing
+        kept) when a group has not that many free pages or the object's runs are not its pages."""
+        objects, rows, tags = [], [], []
+        try:
+            for o in msg.get("objects") or ():
+                g, n = int(o["group"]), int(o["pages"])
+                if g not in self._words:
+                    raise ValueError(f"layer group {g} is not lent")
+                pages = split_pages(o["runs"], n, self.gpp[g])
+                got = [int(t) for t in impl.borrow_external_pages(g, n, P_VICTIM, P_VICTIM, self.stream) or ()]
+                tags += got
+                for t in got:
+                    self.held[t] = g
+                if len(got) < n:
+                    self.counts["borrow_short"] += 1
+                    raise LookupError(f"{len(got)} of {n} pages of layer group {g} free")
+                slots = [int(s) for s in impl.external_page_slot_ids(got)]
+                for slot, page in zip(slots, pages):
+                    rows.append((list(self.slot_regions(g, slot)), self.host_spans(page)))
+                objects.append({"key": o["key"], "version": o["version"], "group": g, "tags": got, "slots": slots})
+        except (LookupError, ValueError, KeyError) as exc:
+            if tags:
+                impl.release_external_pages(tags, self.stream)
+                for t in tags:
+                    self.held.pop(t, None)
+            self._refuse(msg, str(exc))
+            return None
+        return {"msg": dict(msg), "objects": objects, "rows": rows}
+
+    def _offer(self, kv_cache_manager, level) -> None:
+        stats = kv_cache_manager._get_storage_statistics(level)
+        held = collections.Counter(self.held.values())
+        pages, total, p99 = {}, {}, {}
+        for g in self.groups:
+            st = stats[self._pg[g]]
+            free, evictable, unavailable = int(st.free), int(st.evictable), int(st.unavailable)
+            t = free + evictable + unavailable
+            self.p99[g].add(max(0, unavailable - held[g]))  # the rank's own in-flight pages
+            total[g], p99[g] = t, self.p99[g].p99(t)
+            pages[g] = max(0, free - int(float(self.opt["reserve"]) * t))
+        now = self.clock()
+        if now - self._offer_at < float(self.opt["offer_min_s"]):
+            return
+        moved = any(abs(pages[g] - self._offer_last.get(g, -(1 << 62))) >= float(self.opt["offer_step"]) * total[g]
+                    for g in self.groups)
+        if not moved and now - self._offer_at < float(self.opt["offer_max_s"]):
+            return
+        self._offer_at, self._offer_last = now, dict(pages)
+        self.send("lend_offer", pages={str(g): n for g, n in pages.items()},
+                  total={str(g): n for g, n in total.items()}, inflight_p99={str(g): n for g, n in p99.items()})
+        self.counts["offers"] += 1
+
+    def stats(self) -> dict:
+        ms = sorted(self.tick_ms)
+        q = (lambda f: round(ms[min(len(ms) - 1, int(f * (len(ms) - 1) + 0.5))], 3)) if ms else (lambda f: None)
+        return dict(self.counts, state=self.state, failed=self.failed, lent=len(self.lent), held=len(self.held),
+                    queued_moves=len(self.moves), in_flight=len(self.pending), tick_ms_p50=q(0.5), tick_ms_p99=q(0.99),
+                    tick_ms_max=round(ms[-1], 3) if ms else None)
+
+
+__all__ = ["VictimLender", "InflightP99", "enabled", "options_from_env", "P_VICTIM", "STEP_MIB_ENV", "DEFAULTS"]

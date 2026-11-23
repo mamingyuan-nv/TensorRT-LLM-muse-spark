@@ -118,6 +118,9 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
               "moves may go, its pages are the one copy until its hand-off (I14)"),
     "host_prefix": ("ctx -> directory", "how much of each of these chains the pool holds now (a context rank's "
                     "reuse-tree duplicate counter, tree_host_dup_bytes); read-only"),
+    "lend_source": ("lender rank -> directory", "victim pages (TRTLLM_KV_POOL_VICTIM): the rank lends free KV pages; "
+                    "its victim_source, once the readers' NIXL registration is done (the hello's victim_source, "
+                    "sent later: a context rank's KV pool exists only after its hello)"),
     "lend_offer": ("lender rank -> directory", "victim pages (TRTLLM_KV_POOL_VICTIM): how many free KV pages per pool "
                    "group this rank can lend now, above its admission reserve"),
     "victim_move": ("directory -> lender rank", "copy these host-owned objects (an end unit's own segments and its "
@@ -220,9 +223,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "unknown, never guessed -- the directory maps each machine to the domain its ranks name, `domains` "
                  "on the stats line, unknown when two of them disagree), "
                  "victim_source (a rank that lends free KV pages as victim pages, victim.py: the gen_source fields "
-                 "for its KV pool, regions for the window group too, plus gens {group: [address, slots]} -- the "
-                 "pool groups' generation words in host memory registered with the same agent, one u64 per slot; "
-                 "absent: lends nothing)",
+                 "for its KV pool, regions for the window group too and page_bytes {group: bytes}, plus gens "
+                 "{group: [address, slots]} -- the pool groups' generation words in host memory registered with the "
+                 "same agent, one u64 per slot; absent: lends nothing; a context rank sends it later, in "
+                 "lend_source)",
         "answer": "status (ok|refused), error, peer, exports {arena_id: export} of every arena so far (a "
                   "machine's host arena by its machine name; a rank's device arena by '<machine>/gpu<d>': kind "
                   "cumem_device, machine, device, location 65536 + device -- what Grains.numa carries --, owner, "
@@ -431,8 +435,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                     "answer": "status ok | refused (malformed, or too many chains), host [per chain: its leading "
                               "blocks the pool holds now -- rows owned by the host, in a host or device arena; a "
                               "row still landing, leaving, or lent to a victim lender ends the count]"},
+    "lend_source": {"->dir": "victim_source (as in hello): the rank becomes a lender (victim_lender.py)"},
     "lend_offer": {"->dir": "pages {group: count} the rank can lend now (free pages above its admission reserve, "
-                            "minus what it lends already), at (its clock); the latest offer replaces the last"},
+                            "minus what it lends already), total {group: pages} and inflight_p99 {group: pages} (the "
+                            "p99 of its own in-flight pages: the directory never lends more than total - "
+                            "inflight_p99 of a group at once, I27); the latest offer replaces the last"},
     "victim_move": {"dir->": "task, version, objects [{kind seg|win, key (hex), version, group, pages, runs [[numa, "
                              "segment, offset, count], ...] in this machine's arena}], timeout_s; the directory "
                              "pins the host copies until the answer or the timeout"},
