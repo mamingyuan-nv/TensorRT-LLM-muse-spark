@@ -65,6 +65,11 @@ _OWNERS = ("none", "loader", "executor", "watchdog")
 IN_PASS_LOADS_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_LOADS"
 #: At most this many in-pass loads per pass on a rank (default 2).
 IN_PASS_MAX_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_MAX"
+#: Set to 1 (default off) to keep new first chunks in their bind pass over their in-flight loads on a rank that has
+#: other context work too -- not only on one that would otherwise idle. Meant for the unified KV pool, whose loads
+#: issue within milliseconds of the pass's start (its host-side work is the bind answer and the copy plan; a Mooncake
+#: get takes 77-122 ms, which a busy pass's forward would wait for at its first layer).
+IN_PASS_WHEN_BUSY_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_WHEN_BUSY"
 #: A load whose claim nobody took this many seconds after its pass opened is failed (default 2.0).
 IN_PASS_WATCHDOG_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_WATCHDOG_S"
 #: A load claimed but not issued this many seconds after its pass opened is a hang: dump, then abort (default 60).

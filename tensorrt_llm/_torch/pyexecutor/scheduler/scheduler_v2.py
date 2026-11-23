@@ -2594,6 +2594,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         #: In-pass prefix loads (connectors/landing_gate.py IN_PASS_LOADS_ENV; `enable_in_pass_loads`): at most this
         #: many requests per pass computed in their bind pass, over their load in flight; 0: off.
         self._in_pass_cap = 0
+        #: IN_PASS_WHEN_BUSY_ENV (`enable_in_pass_loads`): a rank with other context work keeps first chunks too.
+        self._in_pass_when_busy = False
         if os.environ.get(self._BIND_PREFETCH_ENV, "0") != "1":
             return
         connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
@@ -2632,8 +2634,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         still in flight, instead of parking for it -- at most `cap` per pass. Its forward waits for the load to be
         issued, its stream for the copies (connectors/landing_gate.py); until the executor settles that pass (its
         load landed, or it failed and the request restarts) the request is not scheduled again unless the load
-        already landed (`_landing_held`)."""
+        already landed (`_landing_held`). With IN_PASS_WHEN_BUSY_ENV a rank with other context work keeps them too
+        (its whole forward then waits for those loads' issue: meant for the unified pool's loads, which issue within
+        milliseconds)."""
         self._in_pass_cap = max(0, int(cap)) if self._bind_prefetch else 0
+        from ..connectors.landing_gate import IN_PASS_WHEN_BUSY_ENV
+
+        self._in_pass_when_busy = os.environ.get(IN_PASS_WHEN_BUSY_ENV, "0").strip() == "1"
 
     def _landing_held(self, req: LlmRequest) -> bool:
         """Whether `req` computed over an in-pass load whose outcome is not settled well enough to schedule it again."""
@@ -2724,7 +2731,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     and not self._landing_held(r)
                     for r in active_requests
                 )
-                in_pass_left = 0 if busy else self._in_pass_cap
+                in_pass_left = 0 if busy and not self._in_pass_when_busy else self._in_pass_cap
                 if busy:
                     stats["in_pass_busy"] += 1
             self._prefetch_candidates(

@@ -116,3 +116,22 @@ def test_a_request_held_for_its_restart_is_skipped_and_the_others_still_run(penv
     a.py_restart_pending = None
     out = t.s.schedule_request([a, b], set())
     assert 1 in chunks(out)
+
+
+def test_with_the_busy_switch_a_rank_with_other_work_keeps_its_bound_request_too(penv, monkeypatch):  # noqa: F811
+    """TRTLLM_KV_CONNECTOR_IN_PASS_WHEN_BUSY=1 (the unified pool's short issue): the bound request computes in its
+    bind pass next to the rank's other work instead of parking; still at most the cap."""
+    from tensorrt_llm._torch.pyexecutor.connectors.landing_gate import IN_PASS_WHEN_BUSY_ENV
+
+    monkeypatch.setenv(IN_PASS_WHEN_BUSY_ENV, "1")
+    t = in_pass(penv)
+    a, c = req(t, 1, 20000, offer=16000), req(t, 2, 4000)  # C computes from scratch: the rank has work
+    with patch.object(sv2, "logger"):
+        out = t.s.schedule_request([a, c], set())
+    assert t.admits == [(1, True)] and t.kept == [1] and set(chunks(out)) == {1, 2}
+    assert t.s._prefetch_stats["in_pass"] == 1 and t.s._prefetch_stats["in_pass_busy"] == 1
+    monkeypatch.delenv(IN_PASS_WHEN_BUSY_ENV)
+    t = in_pass(penv)  # off (the default): parks as before
+    a, c = req(t, 1, 20000, offer=16000), req(t, 2, 4000)
+    t.s.schedule_request([a, c], set())
+    assert t.admits == [(1, False)] and a.state_value == LOADING

@@ -52,9 +52,11 @@ WATCHDOG_S = 0.15
 class Passes:
     """The executor's side: a pass per round, its in-pass loads, the forward over them, the settle."""
 
-    def __init__(self, r, rng):
+    def __init__(self, r, rng, busy=False):
         self.r = r
         self.rng = rng
+        self.busy = busy  # every pass also computes requests that landed earlier (a busy rank's in-pass loads)
+        self.resident = []  # (rid, pages) of those, two passes each
         self.gate = lg.LandingGate(event_factory=FakeCudaEvent, cap_per_pass=2, watchdog_s=WATCHDOG_S, hard_s=10.0)
         r.worker.set_landing_gate(self.gate)
         self.free = list(range(r.num_pages))
@@ -93,6 +95,7 @@ class Passes:
                 r.device.failed_before_issue.add(rid)  # its forward goes on without it: it must never write
         device, misread = r.device, self.misread
         computed = [(rid, pages) for rid, _res, pages, ticket in loads if ticket.event is not None]
+        computed += [(rid, pages) for rid, pages, _left in self.resident]
 
         def forward():
             for rid, pages in computed:
@@ -103,12 +106,22 @@ class Passes:
 
         r.executor.enqueue(forward)
         r.executor.drain()
-        for _rid, reservation, pages, ticket in loads:
+        kept = []
+        for rid, pages, left in self.resident:
+            if left > 1:
+                kept.append((rid, pages, left - 1))
+            else:
+                self.free.extend(pages)
+        self.resident = kept
+        for rid, reservation, pages, ticket in loads:
             outcome = gate.wait_outcome(ticket, 5.0)
             assert outcome is not None, f"reservation {reservation} never settled"
             self.outcomes[reservation] = outcome
             gate.forget(reservation)
-            self.free.extend(pages)
+            if outcome and self.busy:
+                self.resident.append((rid, pages, 2))
+            else:
+                self.free.extend(pages)
         # The next pass starts with the loader idle: a slow loader of this pass (failed by the watchdog) must not
         # make the next pass's loads late too.
         deadline = time.monotonic() + 10.0
@@ -130,28 +143,31 @@ class Passes:
         return reported
 
 
-def run_world(tmp_path, monkeypatch, seed):
+def run_world(tmp_path, monkeypatch, seed, busy=False):
     with pool_rank(tmp_path, monkeypatch, copy_s=0.004, num_pages=40) as r:
         r.pool.landed_after_h2d = True
-        world = Passes(r, random.Random(seed))
+        world = Passes(r, random.Random(seed), busy=busy)
         reported = world.run()
         return world, reported, list(r.device.late_writes)
 
 
+@pytest.mark.parametrize("busy", [False, True])
 @pytest.mark.parametrize("seed", SEEDS)
-def test_in_pass_pool_loads_keep_the_landing_contract(tmp_path, monkeypatch, seed):
-    world, reported, late = run_world(tmp_path, monkeypatch, seed)
+def test_in_pass_pool_loads_keep_the_landing_contract(tmp_path, monkeypatch, seed, busy):
+    world, reported, late = run_world(tmp_path, monkeypatch, seed, busy=busy)
     assert world.misread == [] and late == []
     assert reported == {reservation: [outcome] for reservation, outcome in world.outcomes.items()}
     assert any(world.outcomes.values()) and not all(world.outcomes.values())  # both kinds in every seed
 
 
+@pytest.mark.parametrize("busy", [False, True])
 @pytest.mark.parametrize("seed", SEEDS)
-def test_ablation_the_issue_event_recorded_off_the_loaders_stream_is_caught(tmp_path, monkeypatch, seed):
-    """The forward reads an in-flight load's pages before their H2D landed."""
+def test_ablation_the_issue_event_recorded_off_the_loaders_stream_is_caught(tmp_path, monkeypatch, seed, busy):
+    """The forward -- on a busy rank, with the other requests it computes -- reads an in-flight load's pages before
+    their H2D landed."""
     original = lg.GateEvent.record
     monkeypatch.setattr(lg.GateEvent, "record", lambda self, stream: original(self, FakeStream()))
-    world, _reported, _late = run_world(tmp_path, monkeypatch, seed)
+    world, _reported, _late = run_world(tmp_path, monkeypatch, seed, busy=busy)
     assert world.misread != []
 
 
