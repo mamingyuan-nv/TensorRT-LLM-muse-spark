@@ -173,18 +173,20 @@ def test_a_pull_read_but_not_matching_voids_the_source():
     assert p.d.counts["void_tail_pull_bad"] == 1 and p.d.orphan_bytes() == 0
 
 
-def test_pulls_failing_max_attempts_give_way_to_the_ranks_pre_copy():
-    """No row about it: the rank asks again while a plan counts blocks it holds as `left`, and its next plan has it."""
+def test_a_pull_that_fails_again_loses_its_chain_and_the_rank_never_writes_it():
+    """Pulled again once: a second failure (max_attempts 2) loses the segment -- its end is void, the next turn
+    recomputes it (pull_lost_after_retry) -- and the rank is told to let it go. No plan ever hands it a pre-copy."""
     p = pool(max_attempts=2)
     c = handed(p)
     p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
     for _ in range(2):
         m = [x for x, _ in pulls(p) if x["source"]["pages"][0] == 50][-1]
         landed(p, m, how="failed", ok=False)
-    assert p.d.counts["pull_gave_way"] == 1 and not [x for d, x, _ in p.box if d == "gen0" and x["op"] == "landed"]
-    plan = p.plan("r1")
-    assert [(t[2], t[3]) for t in plan["tasks"]] == [(0, 4)] and plan["left"] == 4  # its own pre-copy; 4 pulled
-    assert p.seg(c, 0).owner == "gen"
+    assert p.d.counts["pull_lost_after_retry"] == 1 and p.d.counts["pull_lost_after_retry_blocks"] == 4
+    assert p.seg(c, 0) is None and p.unit(c, 8) is None
+    rows = [r for d, x, _ in p.box if d == "gen0" and x["op"] == "landed" for r in x["tasks"]]
+    assert [0, 0, 4, False, False] in rows  # (given up: the rank releases those pages)
+    assert p.plan("r1")["tasks"] == []
 
 
 def test_pulls_yield_to_reads_and_stay_under_the_destinations_cap():
@@ -244,13 +246,19 @@ def test_a_plan_counts_what_is_pulled_until_it_landed():
     assert plan["left"] == 0 and plan["wait_s"] == p.d.plan_wait_s
 
 
-def test_without_a_puller_or_in_d2h_mode_the_rank_pre_copies():
-    """A mover whose export does not say `writeback` reads only into its pads: no pulls land in its grains."""
+def test_without_a_puller_the_chain_is_lost_and_in_d2h_mode_the_rank_pre_copies():
+    """A mover whose export does not say `writeback` reads only into its pads: no pulls land in its grains. Pull mode
+    with no such mover: nothing could write the chain back -- its rank never writes in pull mode --, so it is lost at
+    its gen_end (no_puller); d2h mode: the rank pre-copies."""
     for opts in ({"gen_writeback": "pull"}, {"gen_writeback": "d2h", "pullers": ("m0", )}):
         p = Pool(**opts)
-        handed(p)
+        c = handed(p)
         p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
-        assert pulls(p) == [] and [(t[2], t[3]) for t in p.plan("r1")["tasks"]] == [(0, 8)]
+        tasks = [(t[2], t[3]) for t in p.plan("r1")["tasks"]]
+        if opts["gen_writeback"] == "pull":
+            assert tasks == [] and p.seg(c, 0) is None and p.d.counts["pull_lost_no_puller_blocks"] == 8
+        else:
+            assert pulls(p) == [] and tasks == [(0, 8)]
     with pytest.raises(ValueError, match="gen_writeback"):
         Pool(gen_writeback="push")
 
@@ -261,8 +269,9 @@ def test_a_pulling_mover_that_leaves_gives_its_pulls_back():
     p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
     assert len(pulls(p)) == 2
     p.d.peer_gone("mv:m0")
-    assert p.d.counts["pull_mover_gone"] == 2 and p.seg(c, 0).task is None and p.d.orphan_bytes() == 0
-    assert [(t[2], t[3]) for t in p.plan("r1")["tasks"]] == [(0, 8)]  # no puller left: the rank pre-copies
+    assert p.d.counts["pull_mover_gone"] == 2 and p.seg(c, 0) is None and p.d.orphan_bytes() == 0
+    assert p.d.counts["pull_lost_no_puller_blocks"] == 8  # no puller left, and the rank never writes: lost
+    assert p.plan("r1")["tasks"] == []
 
 
 def test_pulls_go_at_the_instance_budget_p():
@@ -426,3 +435,48 @@ def test_a_cut_that_completes_a_segments_signatures_queues_its_pull():
     p.sign("r1", c1, 5, 3)
     p.tick(0.1)
     assert sorted(m["source"]["pages"][0] for m, _ in pulls(p)) == [0, 4, 5]
+
+
+@pytest.mark.parametrize("mode", ["pull", "pull_lazy"])
+@pytest.mark.parametrize("cause", ["after_retry", "sig_timeout", "unreadable", "unheld", "no_puller"])
+def test_in_pull_modes_no_rank_is_ever_planned_a_write(mode, cause):
+    """The coordinator 11-22: generation ranks never write in pull modes. Whatever no mover can pull is lost, counted
+    by cause, and no plan ever hands its rank a pre-copy: a pull that failed again, a sig that never came, a rank
+    without a gen source, a page its gen_end did not name, no puller left."""
+    p = Pool(gen_writeback=mode, pullers=("m0", ), quiet_s=0.0, max_attempts=2)
+    if cause == "unreadable":  # (rank 0 says hello again, naming no gen source)
+        p.ask({"op": "hello", "peer": "gen0", "role": "gen", "machine": "m1", "instance": "g", "rank": 0, "numa": 0,
+               "fingerprint": FP})
+    c = chain("r1", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0)
+    p.sign("r1", c, 0, 4 if cause == "sig_timeout" else 8)
+    p.win("r1", b["write"])
+    p.handoff("r1", c, 0)
+    pages = list(range(50, 58))
+    if cause == "unheld":
+        pages[5] = -1
+    p.gen_end("r1", generation=3, pages={"1": pages})
+    if mode == "pull_lazy":  # (short of room: its chain selected for its pulls)
+        p.send({"op": "room", "peer": "gen0", "total_pages": 100, "free_pages": 5, "need_pages": 0,
+                "held_finished_pages": 8, "win_total_pages": 0, "win_free_pages": 0, "win_need_pages": 0,
+                "win_held_finished_pages": 0, "held_finished": 1})
+    plans = [p.plan("r1")]
+    if cause == "after_retry":
+        for _ in range(2):
+            m = [x for x, _ in pulls(p) if x["source"]["pages"][0] == 50][-1]
+            landed(p, m, how="failed", ok=False)
+            plans.append(p.plan("r1"))
+    elif cause == "sig_timeout":
+        p.tick(p.d.sig_wait_s + 0.1)
+    elif cause == "no_puller":
+        p.d.peer_gone("mv:m0")
+    plans.append(p.plan("r1"))
+    assert all(not x["tasks"] for x in plans), plans
+    lost = {"after_retry": "pull_lost_after_retry_blocks", "sig_timeout": "pull_lost_sig_timeout_blocks",
+            "unreadable": "pull_lost_unreadable_blocks", "unheld": "pull_lost_unheld_blocks",
+            "no_puller": "pull_lost_no_puller_blocks"}[cause]
+    if mode == "pull_lazy" and cause == "sig_timeout":
+        lost = "lazy_sig_timeout"  # (its held chains: `_lazy_check`)
+    assert p.d.counts.get(lost), p.d.counts
+    assert p.unit(c, 8) is None  # its end is void: the next turn recomputes what was lost

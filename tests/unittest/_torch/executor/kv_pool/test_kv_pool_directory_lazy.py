@@ -162,7 +162,8 @@ def test_need_raises_the_low_mark_and_the_window_group_binds_too():
 def test_a_segment_whose_sig_is_late_is_held_with_its_chain(sig):
     """No pre-copy of a held chain either: a segment whose writer sig is not in yet is held with the rest (counted in
     `left`, no task), and once signed waits for its chain's selection like the rest. Selected and still unsigned --
-    its pull could not be checked -- it is pre-copied by its rank, as in pull (the copy waits for the sig)."""
+    its pull could not be checked -- it waits for the sig (no rank writes in pull modes): given up sig_wait_s after
+    the decode ended."""
     p = pool()
     c = chain("r1", 8)
     p.lookup("r1", c)
@@ -180,8 +181,10 @@ def test_a_segment_whose_sig_is_late_is_held_with_its_chain(sig):
     room(p, free=5, held=1, held_pages=8)
     assert [m["source"]["pages"] for m in pulls(p)] == ([[0, 1, 2, 3], [4, 5, 6, 7]] if sig == "late" else
                                                         [[0, 1, 2, 3]])
-    tasks = p.plan("r1")["tasks"]
-    assert [t[2:4] for t in tasks] == ([] if sig == "late" else [[4, 4]])
+    assert p.plan("r1")["tasks"] == []
+    if sig == "never":
+        p.tick(p.d.sig_wait_s + 0.1)
+        assert p.seg(c, 4) is None and p.d.counts["lazy_sig_timeout"] == 1
 
 
 def test_a_held_segment_whose_sig_never_comes_is_given_up_as_a_pre_copy_check_would():

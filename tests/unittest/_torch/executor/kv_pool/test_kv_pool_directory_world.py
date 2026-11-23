@@ -426,7 +426,9 @@ class World:
                              **lend})
         self.sourced = []  # per rank: whether its hello names a gen source (pulls and gen reads need one)
         for r, peer in enumerate(GEN_PEERS):
-            sourced = every_source or lazy or not (r == 1 and seed % 2 == 1)  # (pull seeds: rank 1 never read)
+            # (odd seeds of a d2h world: rank 1 never read; pull modes read every rank -- what no mover can read is
+            # lost there, no rank writes: test_kv_pool_directory_pull.py)
+            sourced = every_source or self.pull or not (r == 1 and seed % 2 == 1)
             source = {"kind": "nixl", "name": peer, "desc": "00", "spans": [],
                       "regions": {str(FA): [[0, FA_W, FA_W]]}, "page_bytes": FA_W} if sourced else None
             self.sourced.append(source is not None)
@@ -625,6 +627,9 @@ class World:
                                 self.fail("gensig", f"{r.rid}'s gen read of block {b} carries signature {x:#x}, not "
                                                     "its writer's")
                 elif op == "precopy_plan" and m["status"] == "ok":
+                    if self.pull and m["tasks"]:  # pull modes: no generation rank ever writes, failures or not
+                        self.fail("gen_write", f"{m['rid']}'s rank was planned a pre-copy {m['tasks'][0][:4]} in "
+                                               f"{self.d.gen_writeback} mode")
                     for t in m["tasks"]:  # never both: no pre-copy of a block a live pull writes
                         live = [x for b in range(t[2], t[2] + t[3]) for x in [self.pulling.get((m["rid"], b))]
                                 if x is not None and x in self.d.tasks]
@@ -1924,13 +1929,13 @@ COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits"
             "sig_refused", "win_refused", "verified_bad", "moved_segments", "quota_epochs", "sel_release_chains",
             "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down", "gen_copies",
             "gen_read_blocks", "release_held", "lost_resume_points", "miss_pool_eviction", "miss_not_landed",
-            "miss_other", "refused_sig_timeout", "unheld_blocks", "unplanned_tasks", "drop_ok_withheld")
+            "miss_other", "refused_sig_timeout", "unheld_blocks", "drop_ok_withheld")
 #: what the roomy world must exercise on every seed, at least this often
 ROOMY_COVERAGE = {"superseded": 3, "gen_read_wait_sig": 3}
 #: and in each gen write-back mode (d2h: even seeds, the ranks' own copies failing and checked; pull: odd ones --
 #: where reads rarely wait, pulls keep half the bucket for them -- the pulls')
 COVERAGE_MODE = {False: ("gen_egress_waits", "refused_mismatch", "failed_copy_failed", "failed_copy_timeout",
-                         "failed_check_timeout"),
+                         "failed_check_timeout", "unplanned_tasks"),
                  True: ("pull_tasks", "pull_landed", "pull_refused", "pull_failed", "pull_unsafe", "pull_timeout",
                         "pull_bad", "void_tail_pull_bad", "pull_quiet_waits")}
 #: what the lazy world must exercise on every seed: chains selected whole in shortness episodes -- binding by each
@@ -1947,11 +1952,11 @@ LAZY_CAUGHT_BY = {"I23": "lazy_eager", "I24": "release", "I25": "lazy_drop", "I2
 TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_source=True,
              options={"lazy_low": 0.35})
 #: The LRU world of the pool's one LRU (I40) and its pull destinations (I41): M1b on every seed, every rank read through
-#: a gen source, the context machines with two NUMA nodes each -- their windows and the pulls of both choose among
-#: several arenas, the generation machine the pulls' source (last). Evicted by weight and key (I40 ablated), an
-#: arena's younger ends go while another's older ones are evictable (lru); destinations by free grains (I41
-#: ablated), chains land on their source machine though another could take them (source).
-LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 4, "c1": 4})
+#: a gen source, the context machines with two NUMA nodes each, three segments in all -- their windows and the pulls of
+#: both choose among several arenas, the generation machine the pulls' source (last). Evicted by weight and key (I40
+#: ablated), an arena's younger ends go while another's older ones are evictable (lru); destinations by free grains
+#: (I41 ablated), chains land on their source machine though another could take them (source).
+LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3})
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2027,12 +2032,15 @@ def _caught(invariant: str, **world) -> dict:
 #: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real context
 #: side -- this world plays no context rank's read-back or passes.
 CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41")
+#: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
+#: writes there), so these worlds are d2h on every seed
+D2H_ONLY = ("I2", "I12", "I20", "I21", "I22")
 
 
 @pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY and
                                        i not in CAUGHT_ELSEWHERE])
 def test_randomized_world_fails_with_each_invariant_ablated(invariant):
-    _caught(invariant)
+    _caught(invariant, **({"pull": False} if invariant in D2H_ONLY else {}))
 
 
 @pytest.mark.parametrize("seed", SEEDS)

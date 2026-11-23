@@ -82,22 +82,26 @@ banked; 2127844): a gen read the bucket cannot cover is answered wait for that r
 from the host. The same bucket is the hook for M1b's NIC-pull write-back: `egress.take("instance/rank", bytes)`
 returns 0.0 (taken) or the seconds until those bytes may go.
 
-Write-back by pull (M1b, `gen_writeback` pull; shapes settled with the data-plane side). A gen-owned segment its
-writer signed, of a rank whose hello named a gen source, is never that rank's to pre-copy while some mover takes land
-pulls (its hello export said `writeback`: its arena is registered with its NIXL agent). Once the first gen_end named
-the pages, a `pull` order {task, rid, version, group, machine, land, pages, source {instance, rank, generation,
-pages}, timeout_s} goes to such a mover -- of a machine with less than `pull_inflight_bytes` in flight, by the room
-rule below, its source rank's own machine last (NIC loopback costs the gen GPU more than a read from another machine:
-it takes the chain only when no other machine can, even by evicting, and never while another is only busy; counted
-pull_source_fallback; with `pull_near` on, no such rule) -- the writer signatures as payload, at most
+Write-back by pull (M1b, `gen_writeback` pull; shapes settled with the data-plane side). In pull modes no generation
+rank ever writes (no pre-copy, no fallback to one: the coordinator 11-22, gen-side writes are out of every pull arm);
+movers take land pulls (their hello export said `writeback`: their arena is registered with their NIXL agent), and
+what none of them can pull is lost -- its next turn recomputes it --, counted by cause (pull_lost_<cause>_blocks): a
+pull that failed again (after_retry; pull_lost_after_retry counts the segments), a writer sig that has not come
+sig_wait_s after the decode ended (sig_timeout), a rank without a gen source (unreadable; its hand-offs keep their
+prefix on the host), a page its gen_end did not name (unheld), no mover that lands pulls (no_puller). Once the first
+gen_end named the pages, a `pull` order {task, rid, version, group, machine, land, pages, source {instance, rank,
+generation, pages}, timeout_s} goes to such a mover -- of a machine with less than `pull_inflight_bytes` in flight,
+by the room rule below, its source rank's own machine last (NIC loopback costs the gen GPU more than a read from
+another machine: it takes the chain only when no other machine can, even by evicting, and never while another is
+only busy; counted pull_source_fallback; with `pull_near` on, no such rule) -- the writer signatures as payload, at most
 `pull_task_bytes` a task, round-robin
 over the gen ranks, at most the instance's budget P per GPU (a bucket of `pull_task_bytes`), never in the instance's
 quiet part, and only while the gen GPU's egress bucket stays at least half full (reads first). The pull holds
 the copy's read count (I16); its timeout_s is shorter than its deadline. Its `landed` (`pull`): read and ok -> the
 host owns the blocks and the rank releases them on a task-0 row (the task is not the rank's); read and not ok -> the
 source is void; refused / failed -> the grains are free at once; unsafe, or no answer by the deadline -> they stay
-quarantined to that mover until its last word on the task or its link closes. Pulled again, and after `max_attempts`
-pre-copied by the rank. A plan counts the blocks being pulled in `left`: the rank holds them and asks again, after
+quarantined to that mover until its last word on the task or its link closes. Pulled again once: a second failure
+(`max_attempts`) loses it. A plan counts every block the rank owns in `left`: the rank holds them and asks again, after
 the decode's expected end, until they landed. A chain's first pull reserves room for all of the chain still to pull
 in one destination arena (`_resv`; after evicting there, the room valve as for any pull): its segments' pulls take
 their grains from that reservation, and a failed one gives them back -- so a chain never ends half landed, its landed
@@ -108,9 +112,10 @@ parts unevictable (their end is not whole) and its rest with nowhere to go (I31)
 The hold valve (pull mode, `hold_valve`; the coordinator 11-22, on G1b-pull: its ranks held 19.5 % of their FA pool at
 p99). What a generation rank holds for the pool alone -- the pages of its ended decodes it still owns, not landed --
 is bounded per rank by min(hold_share of its FA pool -- its hello's fa_pool_pages, when named --, P x hold_s). While
-some rank holds past its budget, a bind's chain is predicted inclusive (its context rank writes the host copy; the
-generation rank owns nothing of it and frees at decode end): a bind does not know its rank yet. A candidate handed off
-to a rank past its budget is inclusive: nothing of its prefix moves, its delta is the rank's, late. P can be fixed
+the ranks together hold past the sum of their budgets, a bind's chain is predicted inclusive (its context rank writes
+the host copy; the generation rank owns nothing of it and frees at decode end): a bind does not know its rank, and one
+hot rank alone must not make every chain a duplicate. A candidate handed off to a rank past its own budget is
+inclusive: nothing of its prefix moves, its delta is the rank's, late. P can be fixed
 (`pull_gibps_fixed`, TRTLLM_KV_POOL_PULL_GIBPS_FIXED; the gates' 4 GiB/s makes the budget min(10 % of the FA pool,
 8 GiB)): the tax loop then computes and shows its taxes and counts what it would have done, and P stays.
 
@@ -352,9 +357,9 @@ DEFAULTS = {
     #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line).
     #                      Off: the source rank's machine last (`_plan_pulls`)
     "hold_valve": True,  # pull mode: a generation rank holding more than its hold budget -- pages of ended decodes
-    #                      not landed -- gets its next hand-offs inclusive (at the bind: the context rank writes the
-    #                      host copy; else at the hand-off: nothing moves), so it frees at decode end
-    #                      (TRTLLM_KV_POOL_HOLD_VALVE=0: off)
+    #                      not landed -- gets its next hand-offs inclusive (nothing moves), and while the ranks
+    #                      together hold past the sum of their budgets every bind is (the context rank writes the
+    #                      host copy, the rank frees at decode end) (TRTLLM_KV_POOL_HOLD_VALVE=0: off)
     "hold_share": 0.10,  # ... the budget: min(this share of the rank's FA pool -- its hello's fa_pool_pages --,
     "hold_s": 2.0,  # ... its pull rate P x this many seconds)
     "hold_sample_s": 1.0,  # ... its held bytes sampled this often (the stats line's p50 / p99)
@@ -762,12 +767,19 @@ class Directory:
         self._resv_grow_q: set = set()  # rids whose chain's rest grew past its reservation (`_resv_grow`)
         self._held: Dict[Tuple[str, int], int] = {}  # gen (instance, rank) -> pages held: ended decodes, not landed
         self._over: set = set()  # ... the ranks holding past their budget (the hold valve; kept on every change)
+        self._held_total = 0  # ... all of them together (a bind's valve: it does not know its rank)
+        self._hold_budget_total = 0.0  # ... against the sum of their budgets (`_hold_budget_sum`)
+        self._hold_budget_key = None  # ... computed for these ranks and Ps
+        self._gen_v = 0  # the generation ranks' hellos and departures so far
+        self._held_total_series: deque = deque(maxlen=600)  # ... sampled with theirs (bytes)
         self._held_series: Dict[Tuple[str, int], deque] = {}  # ... sampled every hold_sample_s (bytes)
         self._held_at = 0.0
         self._pull_wait_t0: Dict[str, float] = {}  # rid -> when its chain's first segment was queued for a pull
         self._pull_waits: deque = deque(maxlen=4096)  # seconds from that to its first pull task
         self._resv_wait_t0: Dict[str, float] = {}  # rid -> when its chain first found no room for all of it (I31)
         self._resv_waits: deque = deque(maxlen=4096)  # seconds from that to its first pull's placement
+        self._sig_q: deque = deque()  # pull: (decode end, rid) -- its rank's blocks still unsigned by then + sig_wait_s
+        #                               are given up (`_sig_timeouts`): no gen-side write would check them
         self.domains: Dict[str, Optional[str]] = {}  # machine -> its NVLink domain "<cluster>/<clique>" (None: two
         #                                              of its ranks named different ones); absent: unknown
         self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
@@ -1345,6 +1357,8 @@ class Directory:
             if req is not None and req.ended and not s.held:  # (owned after its decode ended: a late hand-off)
                 s.held = True
                 self._hold_add(key, s.n)
+                if self.gen_writeback == "pull" and not s.full():
+                    self._sig_q.append((self.clock(), s.rid))  # (its sig timeout counts from now)
         elif pages < 0 and s.held:
             s.held = False
             self._hold_add(key, -s.n)
@@ -1361,21 +1375,38 @@ class Directory:
 
     def _hold_add(self, key: Tuple[str, int], pages: int) -> None:
         self._held[key] = self._held.get(key, 0) + pages
+        self._held_total += pages
         self._hold_check(key)
+
+    def _hold_budget_sum(self) -> float:
+        """The sum of the generation ranks' hold budgets, computed again only when a rank came or went or a P moved."""
+        key = (self._gen_v, tuple((i, st["B"]) for i, st in self._inst.items()))
+        if key != self._hold_budget_key:
+            self._hold_budget_total = sum(self._hold_budget(k) for k in self.gen_peers)
+            self._hold_budget_key = (self._gen_v, tuple((i, st["B"]) for i, st in self._inst.items()))
+        return self._hold_budget_total
+
+    def _hold_global_over(self) -> bool:
+        """A bind's valve (pull mode): the generation ranks together hold past the sum of their budgets -- the bind
+        does not know its rank, and one hot rank alone must not make every chain a duplicate."""
+        return self.hold_valve and self.gen_writeback == "pull" and self._held_total > 0 and \
+            self._held_total * self.fa_page_bytes > self._hold_budget_sum()
 
     def _hold_budget(self, key: Tuple[str, int]) -> float:
         """A generation rank's hold budget, bytes: min(hold_share of its FA pool -- its hello's fa_pool_pages, when
         it says --, the instance's pull rate P x hold_s)."""
         info = self.peers.get(self.gen_peers.get(key), {})
-        rate = self._state(key[0])["B"] * self.hold_s
+        st = self._inst.get(key[0])  # (never made here: an instance's state starts its quiet schedule)
+        rate = (st["B"] if st is not None else self._fixed_bps() or self.precopy_gibps * (1 << 30)) * self.hold_s
         pool = int(info.get("fa_pool_pages") or 0) * self.fa_page_bytes
         return min(rate, self.hold_share * pool) if pool > 0 else rate
 
     def _hold_over_now(self, key: Tuple[str, int]) -> bool:
         """The hold valve (pull mode; pull_lazy holds by design): the rank holds more than its budget -- its next
         hand-offs go inclusive."""
-        return self.hold_valve and self.gen_writeback == "pull" and \
-            self._held.get(key, 0) * self.fa_page_bytes > self._hold_budget(key)
+        held = self._held.get(key, 0)
+        return self.hold_valve and self.gen_writeback == "pull" and held > 0 and \
+            held * self.fa_page_bytes > self._hold_budget(key)
 
     def _hold_check(self, key: Tuple[str, int]) -> None:
         """`_over` after a change of the rank's held pages or budget (P, its hello's FA pool)."""
@@ -1411,8 +1442,8 @@ class Directory:
             if worst is None or private * expect - theta < worst[0]:
                 worst = (private * expect - theta, inst, expect, theta)
         margin, inst, expect, theta = worst
-        # the hold valve: some rank holding past its budget (a bind does not know its rank yet)
-        held = private > 0 and bool(self._over)
+        # the hold valve: the ranks together holding past their budgets (a bind does not know its rank yet)
+        held = private > 0 and self._hold_global_over()
         side = "inclusive" if margin < 0 or held else "candidate"
         self._count(f"sel_predicted_{side}_chains")
         self._count(f"sel_predicted_{side}_bytes", private)
@@ -1445,6 +1476,9 @@ class Directory:
             exclusive, reason = False, "unscored"
         elif score < st["theta"]:
             exclusive, reason = False, "score"
+        elif private and self.gen_writeback in PULL_MODES and \
+                not self.peers.get(self.gen_peers.get((inst, rank)), {}).get("gen_source"):
+            exclusive, reason = False, "unreadable"  # no mover reads that rank: its prefix stays on the host
         elif private and self._hold_over((inst, rank)):
             exclusive, reason = False, "hold"  # its rank holds past its budget: nothing moves (its delta, late)
         else:
@@ -1457,7 +1491,7 @@ class Directory:
             if reason in ("score", "hold") and delta:
                 self._count("sel_late_delta_chains")
                 self._count("sel_late_delta_bytes", delta)
-            if reason in ("copy", "unscored", "hold"):
+            if reason in ("copy", "unscored", "hold", "unreadable"):
                 self._count(f"sel_{reason}_chains")
         st["demand"].append((now, private if exclusive else delta))
         self._event("selective", rid=req.rid, instance=inst, rank=rank, exclusive=exclusive, reason=reason,
@@ -1619,7 +1653,15 @@ class Directory:
                 old[key] = old.get(key, 0) + 1
         waits, resv = sorted(self._pull_waits), sorted(self._resv_waits)
         waiting = [now - t0 for t0 in self._resv_wait_t0.values()]
-        return {"hold": ranks, "pull_wait_s": {"p50": pct(waits, 0.5), "p99": pct(waits, 0.99), "n": len(waits)},
+        v = sorted(self._held_total_series)
+        total = {"held_bytes": self._held_total * self.fa_page_bytes, "budget_bytes": int(self._hold_budget_sum()),
+                 "over": self._hold_global_over(), "p50": pct(v, 0.5), "p99": pct(v, 0.99)}
+        c = self.counts
+        inclusive = c.get("sel_predicted_inclusive_chains", 0) + c.get("sel_inclusive_chains", 0)
+        chains = inclusive + c.get("sel_release_chains", 0)
+        return {"hold": ranks, "hold_total": total,
+                "sel_inclusive_share": round(inclusive / chains, 4) if chains else None,
+                "pull_wait_s": {"p50": pct(waits, 0.5), "p99": pct(waits, 0.99), "n": len(waits)},
                 "pull_resv_wait_s": {"p50": pct(resv, 0.5), "p99": pct(resv, 0.99), "max": pct(resv, 1.0),
                                      "n": len(resv), "waiting": len(waiting),
                                      "oldest_s": round(max(waiting), 3) if waiting else None},
@@ -2645,6 +2687,7 @@ class Directory:
                                    ("mover", ))
         self.peers[peer] = info
         if role == "gen":
+            self._gen_v += 1
             self._hold_check((info["instance"], info["rank"]))  # (its FA pool: its budget)
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
@@ -3577,7 +3620,10 @@ class Directory:
             due, deadline = self.plan_due_s, now + self.plan_due_s
         else:  # the copies are due when the decode is expected to end; the timeout counts from then
             due, deadline = max(0.0, req.expected_end - now), max(now, req.expected_end) + self.plan_due_s
-        todo = [s for s in self._gen_owned(req) if s.task is None and not self._pull_only(s, True)]
+        # pull modes: never a gen-side write (the coordinator 11-22: gen writes are out of every pull arm) -- what the
+        # movers cannot pull is lost instead (`_requeue`, `_attach_gen`, `_sig_timeouts`)
+        todo = [] if self.gen_writeback in PULL_MODES else \
+            [s for s in self._gen_owned(req) if s.task is None and not self._pull_only(s, True)]
         made: List[_Task] = []
 
         def mine(x: _Seg) -> bool:  # the room valve may give up some of these while they are being planned
@@ -3631,8 +3677,11 @@ class Directory:
         left = sum(s.n for s in todo if mine(s))
         # The rank releases, at a plan with nothing left, every block no task of its covers: its blocks the movers
         # pull or will pull (M1b) count too -- it asks again, after the decode's expected end, until they landed.
-        pulled = sum(s.n for s in self._gen_owned(req) if s.task is None and self._pull_only(s, True)
-                     or s.task is not None and s.task.kind == "pull")
+        if self.gen_writeback in PULL_MODES:  # (all it owns: pulled, waiting for a sig, or about to be given up)
+            pulled = sum(s.n for s in self._gen_owned(req))
+        else:
+            pulled = sum(s.n for s in self._gen_owned(req) if s.task is None and self._pull_only(s, True)
+                         or s.task is not None and s.task.kind == "pull")
         wait_s = self.plan_wait_s if left or not pulled else max(self.plan_eta_s, 0.0 if req.ended else due)
         if pulled and not left and req.ended and self.gen_writeback == "pull_lazy":
             wait_s = self.lazy_recheck_s  # held until its rank needs the room
@@ -3738,6 +3787,8 @@ class Directory:
         if not req.ended:
             req.ended = True
             self._hold_start(req)
+            if self.gen_writeback == "pull":
+                self._sig_q.append((now, rid))
         if req.ended_at is None:
             req.ended_at = now
         if req.gen_pages is None and msg.get("pages") is not None:
@@ -3779,6 +3830,11 @@ class Directory:
         gen = (str(req.gen[0]), int(req.gen[1]))
         if not self.peers.get(self.gen_peers.get(gen), {}).get("gen_source"):
             self._count("gen_unreadable_rank")  # its hello named no gen source: what has not landed waits
+            if self.gen_writeback in PULL_MODES:  # ... for nothing: no mover can read it, and its rank never writes
+                self._lose_unpullable(req, "unreadable")
+            return
+        if self.gen_writeback in PULL_MODES and not self._pullers():
+            self._lose_unpullable(req, "no_puller")  # no mover lands pulls: nothing could write it back
             return
         generation, pages = req.gen_pages
         for s in self._gen_owned(req):
@@ -3793,8 +3849,18 @@ class Directory:
                     self._pull_queue.setdefault("/".join(map(str, gen)), deque()).append(s)
             else:
                 self._count("gen_pages_unheld")
+                if self.gen_writeback in PULL_MODES:  # not readable on its rank: nothing could write it back
+                    self._count("pull_lost_unheld_blocks", s.n)
+                    self._lose(s, "unheld")
         if self.gen_writeback == "pull_lazy" and req.ended:
             self._lazy_hold(req, "/".join(map(str, gen)))
+
+    def _lose_unpullable(self, req: _Req, cause: str) -> None:
+        """Pull modes: what the request's rank holds of it no mover can pull, and the rank never writes: lost -- its
+        next turn recomputes it (pull_lost_<cause>_blocks)."""
+        for s in self._gen_owned(req):
+            self._count(f"pull_lost_{cause}_blocks", s.n)
+            self._lose(s, cause)
 
     def _pullers(self) -> Dict[str, str]:
         """The movers that land pulls from gen HBM in their arena (their hello export said `writeback`: its segments
@@ -4338,11 +4404,26 @@ class Directory:
                                         "n": len(lat)} if lat else None,
                 "lazy_reads": {"blocks": c.get("lazy_read_blocks", 0), "bytes": c.get("lazy_read_bytes", 0)}}
 
+    def _sig_timeouts(self, now: float) -> None:
+        """Pull mode: a request's gen-held blocks whose writer sig has not come sig_wait_s after its decode ended are
+        given up (pull_sig_timeout): no mover pulls what it cannot check, and the rank never writes (pull_lazy's held
+        chains: `_lazy_check`)."""
+        while self._sig_q and now - self._sig_q[0][0] > self.sig_wait_s:
+            req = self.reqs.get(self._sig_q.popleft()[1])
+            if req is None:
+                continue
+            for x in [y for y in self._gen_owned(req) if not y.full() and y.task is None]:
+                self._count("pull_sig_timeout")
+                self._count("pull_lost_sig_timeout_blocks", x.n)
+                self._lose(x, "sig_timeout")
+
     def _requeue(self, s: _Seg) -> None:
-        """A segment pulled again later -- or, its pulls failing `max_attempts` times, pre-copied by its rank: in its
-        next plan (it asks again while the pool needs blocks of it, `left`)."""
+        """A segment pulled again later -- once: its pulls failing `max_attempts` times (2: a retry), it is lost
+        (pull_lost_after_retry; its next turn recomputes it), never written by its rank."""
         if s.attempt >= self.max_attempts:
-            self._count("pull_gave_way")
+            self._count("pull_lost_after_retry")
+            self._count("pull_lost_after_retry_blocks", s.n)
+            self._lose(s, "pull_failed")
         elif s.gencopy is not None and s.gen is not None and self._pull_wanted(s):
             self._pull_queue.setdefault("/".join(map(str, s.gencopy.gen)), deque()).append(s)
 
@@ -4422,6 +4503,7 @@ class Directory:
                 del self.retired[t.tid]  # nothing of it is pending: a late report of it changes nothing
             else:
                 self._clean_q.append((now, t.tid))  # (quarantined, or read: looked at again later)
+        self._sig_timeouts(now)
         self._adapt(now)
         self._theta(now)
         if self._held and now - self._held_at >= self.hold_sample_s:
@@ -4429,6 +4511,7 @@ class Directory:
             for key in self.gen_peers:
                 held = self._held.get(key, 0) * self.fa_page_bytes
                 self._held_series.setdefault(key, deque(maxlen=600)).append(held)
+            self._held_total_series.append(self._held_total * self.fa_page_bytes)
         if self.gen_writeback == "pull_lazy":
             for key in list(self._room):
                 self._lazy_check(key, now)
@@ -4453,6 +4536,9 @@ class Directory:
                 del self.movers[info["machine"]]
                 for t in [t for t in self.tasks.values() if t.kind == "pull" and t.writer == peer]:
                     self._pull_done(t, {"pull": "failed"}, "mover_gone")  # its link is closed: nothing writes
+                if self.gen_writeback in PULL_MODES and not self._pullers():  # the last one: nothing pulls now
+                    for r in [r for r in self.reqs.values() if r.gen_pages is not None]:
+                        self._lose_unpullable(r, "no_puller")
                 for t in [t for t in self.tasks.values() if t.checker == peer]:
                     self._fail(t, "mover_gone", "")
                     self._unquarantine("")
@@ -4471,6 +4557,7 @@ class Directory:
                     self._kill(r, "peer_gone", True, peer)
             if role == "gen":
                 self.gen_peers = {k: v for k, v in self.gen_peers.items() if v != peer}
+                self._gen_v += 1
                 self._hold_check((info["instance"], info["rank"]))  # (its FA pool unknown now: the rate term)
                 if info.get("gen_source"):
                     self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("mover", ))
@@ -4607,13 +4694,16 @@ class Directory:
           not), pull_source_fallback (chains no other machine could take), pull_source_waits.
         - The hold valve (pull mode, `hold_valve`): hold {"instance/rank": {held_bytes (ended decodes' pages the
           rank still owns, not landed), budget_bytes (min(hold_share x its FA pool, P x hold_s)), over, p50, p99
-          (of held_bytes, sampled every hold_sample_s)}}; pull_wait_s {p50, p99, n} (decode end to its chain's first
-          pull); pull_resv_wait_s {p50, p99, max, n, waiting, oldest_s} (a chain no destination had room for, whole:
-          from then to its first pull's placement, the last 4096 such chains; waiting now, and the longest of those);
-          pull_old {"instance/rank": pull tasks in flight longer than pull_old_s}; counts sel_hold_predicted_chains
-          (inclusive at the bind for the budget alone) and sel_hold_chains (at the hand-off), beside
-          sel_release_chains (exclusive) and sel_inclusive_chains. P fixed (`pull_gibps_fixed`): precopy's
-          budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have done).
+          (of held_bytes, sampled every hold_sample_s)}}; hold_total {held_bytes, budget_bytes, over, p50, p99} (all
+          ranks together: a bind's trigger); sel_inclusive_share (chains inclusive -- predicted at their bind, or at
+          their hand-off -- over those and the exclusive ones); pull_wait_s {p50, p99, n} (decode end to its chain's
+          first pull); pull_resv_wait_s {p50, p99, max, n, waiting, oldest_s} (a chain no destination had room for,
+          whole: from then to its first pull's placement, the last 4096 such chains; waiting now, and the longest of
+          those); pull_old {"instance/rank": pull tasks in flight longer than pull_old_s}; counts
+          sel_hold_predicted_chains (inclusive at the bind for the budget alone) and sel_hold_chains (at the
+          hand-off), beside sel_release_chains (exclusive) and sel_inclusive_chains. P fixed (`pull_gibps_fixed`):
+          precopy's budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have
+          done).
         - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, and
           in `tick` ("tick"), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
           by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere);
@@ -4810,6 +4900,10 @@ class Directory:
             assert {k: n for k, n in self._held.items() if n} == held, f"held {self._held} != {held}"
             over = {k for k in self._held if self._hold_over_now(k)}
             assert self._over == over, f"ranks over their hold budget {self._over} != {over}"
+            assert self._held_total == sum(self._held.values()), f"held in all {self._held_total} != {self._held}"
+            budgets = sum(self._hold_budget(k) for k in self.gen_peers)
+            assert math.isclose(self._hold_budget_sum(), budgets, rel_tol=1e-9, abs_tol=1.0), \
+                f"hold budgets {self._hold_budget_total} != {budgets}"
         if "I3" in self.ablate or "I1" in self.ablate:
             return
         for key, a in self.arenas.items():

@@ -30,12 +30,15 @@ GIB = 1 << 30
 
 
 def pool(**options) -> Pool:
-    """Pull mode without a mover that pulls: what a rank owns stays held (nothing lands); P = 1 MiB/s, so the rate
-    term of the budget is 2 MiB (2 FA pages here)."""
-    options.setdefault("quiet_s", 0.0)
+    """Pull mode, m0's mover pulling, the instance quiet the whole time (a wall clock that stands still at the start
+    of its quiet part): no pull goes out, what a rank owns stays held; P = 1 MiB/s, so the rate term of the budget is
+    2 MiB (2 FA pages here)."""
+    options.setdefault("quiet_period_s", 100.0)
+    options.setdefault("quiet_s", 99.0)
     options.setdefault("precopy_gibps", MIB / GIB)
     options.setdefault("gen_writeback", "pull")
-    return Pool(**options)
+    options.setdefault("pullers", ("m0", ))
+    return Pool(wall=lambda: 5000.0, **options)
 
 
 def handed(p: Pool, rid: str, n: int = 8, gen: int = 0, base: bytes = b"") -> bytes:
@@ -103,7 +106,9 @@ def test_a_rank_over_its_budget_at_the_hand_off_moves_nothing(valve):
     r2's resumed prefix moves (sel_hold_chains), its new blocks are the rank's, late. The valve off: it is exclusive."""
     p = pool(hold_valve=valve)
     c1 = chain("s", 8)
-    p.turn("r0", c1)  # [0, 8) on the host: a prefix r2 resumes, and would move
+    p.prefill("r0", c1, mode="copy")  # [0, 8) on the host (its context rank wrote it): a prefix r2 resumes, and
+    p.handoff("r0", c1, 0)  # would move
+    p.gen_end("r0")
     c2 = chain("s", 16, c1)
     p.lookup("r2", c2)
     b, _ = p.bind("r2", 8, max_new=1)
@@ -114,11 +119,11 @@ def test_a_rank_over_its_budget_at_the_hand_off_moves_nothing(valve):
     p.sign("r2", c2, 8, 8)
     p.win("r2", b["write"])
     p.handoff("r2", c2, 8)
-    if valve:  # (r0's and r1's hand-offs were exclusive)
-        assert p.d.counts["sel_hold_chains"] == 1 and p.d.counts.get("sel_release_chains") == 2
+    if valve:  # (r1's hand-off was exclusive)
+        assert p.d.counts["sel_hold_chains"] == 1 and p.d.counts.get("sel_release_chains") == 1
         assert p.seg(c2, 0).owner == kp.HOST  # the resumed prefix stayed on the host
     else:
-        assert not p.d.counts.get("sel_hold_chains") and p.d.counts["sel_release_chains"] == 3
+        assert not p.d.counts.get("sel_hold_chains") and p.d.counts["sel_release_chains"] == 2
 
 
 def test_the_budget_is_the_smaller_of_the_fa_pool_share_and_the_pull_rate():
@@ -135,7 +140,7 @@ def test_the_budget_is_the_smaller_of_the_fa_pool_share_and_the_pull_rate():
 
 
 def test_the_stats_line_shows_held_percentiles_the_first_pull_wait_and_old_pulls():
-    p = pool(pullers=("m0", ), precopy_gibps=1.0, pull_old_s=1.0)
+    p = pool(quiet_s=0.0, precopy_gibps=1.0, pull_old_s=1.0)
     handed(p, "r1")
     p.tick(0.5)
     ended(p, "r1")
@@ -151,7 +156,7 @@ def test_the_stats_line_shows_held_percentiles_the_first_pull_wait_and_old_pulls
 def test_a_chain_that_waits_for_room_for_all_of_it_shows_that_wait():
     """No destination has room for r1's chain, whole (I31): it waits, held, and the stats line shows it waiting and
     for how long; once room comes, its first pull is placed and its wait is one sample of pull_resv_wait_s."""
-    p = pool(pullers=("m0", ), precopy_gibps=1.0)
+    p = pool(quiet_s=0.0, precopy_gibps=1.0)
     handed(p, "r1")
     real = p.d._alloc
     p.d._alloc = lambda *args, **kw: None  # (nowhere: every destination full, nothing evictable)
@@ -180,3 +185,32 @@ def test_a_lower_pull_rate_puts_a_rank_over_a_budget_it_was_under():
     for _ in range(80):
         p.tick(p.d.tax_every_s)
     assert st["B"] == MIB and hold(p)["over"] and p.d._over == {("g", 0)}
+
+
+def test_one_hot_rank_alone_does_not_make_every_bind_inclusive():
+    """Rank 0 holds 3 MiB, past its 2 MiB; all ranks together hold 3 MiB, under their 4 MiB: binds stay candidates
+    (a bind does not know its rank -- one hot rank must not make every chain a duplicate). A hand-off to rank 0 is
+    inclusive (nothing moves), one to rank 1 exclusive; and once the ranks together are over, every bind is
+    inclusive. The stats line: each rank's and all ranks' held bytes, the inclusive share."""
+    p = pool()
+    handed(p, "r1", n=3)
+    ended(p, "r1", n=3)
+    assert hold(p)["over"] and not p.d.stats()["hold_total"]["over"]
+    for rid, gen in (("r2", 0), ("r3", 1)):
+        c = chain(rid, 4)
+        p.lookup(rid, c)
+        b, _ = p.bind(rid, 0, max_new=1)
+        assert not b.get("fa_write")
+        p.sign(rid, c, 0, 4)
+        p.win(rid, b["write"])
+        p.handoff(rid, c, 0, gen=gen)
+    assert p.d.counts["sel_hold_chains"] == 1 and p.d.counts["sel_release_chains"] == 2  # (r1's and r3's)
+    assert not p.d.counts.get("sel_hold_predicted_chains")
+    ended(p, "r3", n=4, gen=1)  # 3 + 4 MiB held now: past the 4 MiB of both
+    st = p.d.stats()
+    assert st["hold_total"]["held_bytes"] == 7 * MIB and st["hold_total"]["budget_bytes"] == 4 * MIB
+    assert st["hold_total"]["over"]
+    p.lookup("r4", chain("r4", 4))
+    b, _ = p.bind("r4", 0, max_new=1)
+    assert b["fa_write"] and p.d.counts["sel_hold_predicted_chains"] == 1
+    assert p.d.stats()["sel_inclusive_share"] == 0.5  # (r2 at its hand-off, r4 at its bind; r1 and r3 exclusive)
