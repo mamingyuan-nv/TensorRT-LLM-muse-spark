@@ -224,6 +224,29 @@ def test_a_reclaimed_page_voids_its_unit_as_a_pool_eviction():
     assert {k: n - before.get(k, 0) for k, n in after.items() if n != before.get(k, 0)} == {"pool_eviction": 8}
 
 
+def test_the_stats_line_counts_how_long_victim_rows_lived_and_whether_a_bind_read_them():
+    """The victims' survival on the stats line (victims.ended; M1 lead 11-22: a gate's victims arm reports the
+    survival median and the re-read share): every row that ends -- taken back by its lender, or given back -- counts
+    once, with its age in lent pages and whether a bind read it first."""
+    p = pool()
+    lend = Lender(p)
+    c = chain("a", 8)
+    copy_turn(p, "r1", c)
+    p.tick(0.1)
+    lend.serve()
+    assert p.d.stats()["victims"]["ended"] == {"n": 0, "age_s_p10": None, "age_s_p50": None, "age_s_p90": None,
+                                                "read": 0, "taken_back": 0}
+    p.lookup("r2", chain("a", 12, c))
+    b, _ = p.bind("r2", 8, mode="copy")
+    p.load_done("r2", b["grant"])  # the read is done: nothing holds the rows
+    p.tick(2.0)
+    lend.reclaim(1)  # one page taken back: its unit's rows end -- that one taken back, the others given back
+    lend.serve()
+    e = p.d.stats()["victims"]["ended"]
+    assert e["n"] == 3 and e["read"] == 3 and e["taken_back"] == 1  # two segments and the window, each once
+    assert e["age_s_p50"] == pytest.approx(2.0)
+
+
 def test_a_superseded_victim_goes_back_to_its_lender():
     p = pool()
     lend = Lender(p)

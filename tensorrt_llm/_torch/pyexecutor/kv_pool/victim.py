@@ -56,8 +56,9 @@ Invariants the tests ablate (Directory(ablate=...)):
   I29 (the reader) a victim read used without reading the generation word again after the pages
 """
 
+import collections
 import heapq
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 from .protocol import GRAIN_BYTES, HOST, LANDING, OWNED, VICTIM
 
@@ -90,14 +91,19 @@ class VictimRow:
     window's its own unit (`VictimBook.units_of`). `readers`: the open grants that read it (a bind answered its
     slots, its load_done not in yet): while there are any, neither an eviction nor a replacement voids it, and a row
     that leaves the tables otherwise (`dropped`) keeps its pages lent until the last of them is done."""
-    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens", "readers", "dropped", "obj")
+    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens", "readers", "dropped", "obj", "born", "read",
+                 "gone")
 
-    def __init__(self, key: bytes, kind: str, peer: str, group: int, slots: List[Tuple[int, int, int]], obj=None):
+    def __init__(self, key: bytes, kind: str, peer: str, group: int, slots: List[Tuple[int, int, int]], obj=None,
+                 born: float = 0.0):
         self.key, self.kind, self.peer, self.group, self.slots = key, kind, peer, group, slots
         self.obj = obj  # the segment or window it holds: a drop of another object with the same key is not its
         self.first_gens = None  # for the I28 ablation: the generations of the slots' first landing
         self.readers = 0
         self.dropped = False
+        self.born = born  # the directory's clock at its landing (a split's tail keeps it)
+        self.read = False  # a bind answered it (its survival line's re-read share)
+        self.gone = False  # its end counted (taken back or given back: the first of them)
 
 
 class _Move:
@@ -118,6 +124,9 @@ class VictimBook:
         self.moves: Dict[int, _Move] = {}
         self.moving_units: Dict[int, int] = {}   # unit uid -> task
         self.seen_gens: Dict[Tuple[str, int, int], int] = {}  # (peer, group, slot) -> first generation (I28 ablation)
+        #: rows that ended (taken back, given back): (age s, read by a bind, how), the last 4096 -- the stats line's
+        #: survival median and re-read share
+        self.ended: Deque[Tuple[float, bool, str]] = collections.deque(maxlen=4096)
         self._task = 0
 
     # ---- lenders ----
@@ -348,7 +357,7 @@ class VictimBook:
         for kind, key, row, o, _ in current:
             slots = [(int(t[0]), int(t[1]), int(t[2])) for t in o["slots"]]
             group = d.fa_group if kind == "seg" else d.win_group
-            vr = VictimRow(key, kind, peer, group, slots, row)
+            vr = VictimRow(key, kind, peer, group, slots, row, born=d.clock())
             vr.first_gens = [self.seen_gens.setdefault((peer, group, sl), gen) for sl, gen, _ in slots]
             self.rows[key] = vr
             lender = self.lenders.get(peer)
@@ -386,6 +395,7 @@ class VictimBook:
             if lender is not None:  # taken back: no longer lent, whatever becomes of its row
                 lender["lent"][row.group] = lender["lent"].get(row.group, 0) - 1
             if not row.dropped and self.rows.get(row.key) is row:
+                self._ended(row, "taken_back")
                 uids |= self.units_of(row)
         for uid in uids:
             u = d.units.get(uid)
@@ -429,7 +439,14 @@ class VictimBook:
         lender = self.lenders.get(row.peer)
         if lender is not None:
             lender["lent"][row.group] = lender["lent"].get(row.group, 0) - len(tags)
+        if tags:
+            self._ended(row, "given_back")
         self._free(row.peer, tags)
+
+    def _ended(self, row: VictimRow, how: str) -> None:
+        if not row.gone:
+            row.gone = True
+            self.ended.append((self.d.clock() - row.born, row.read, how))
 
     def split(self, s, t, k: int) -> None:
         """`Directory._split` cut the victim segment `s` after its first `k` blocks into `t`: the tail's pages go
@@ -437,7 +454,8 @@ class VictimBook:
         row = self.rows.get(s.key)
         if row is None:
             return
-        tail = VictimRow(t.key, "seg", row.peer, row.group, row.slots[k:], t)
+        tail = VictimRow(t.key, "seg", row.peer, row.group, row.slots[k:], t, born=row.born)
+        tail.read = row.read
         tail.first_gens = row.first_gens[k:] if row.first_gens is not None else None
         tail.readers = row.readers  # every grant reading the row reads both halves (Directory._split lists them)
         row.slots = row.slots[:k]
@@ -504,6 +522,7 @@ class VictimBook:
         segments of one lender go in one victim_reads row."""
         row = self.rows[s.key]
         row.readers += 1
+        row.read = True
         g.victim_rows.append(row)
         x = self.lenders[row.peer]
         last = rows[-1] if rows else None
@@ -517,6 +536,7 @@ class VictimBook:
     def win_read(self, end: int, w, g) -> list:
         row = self.rows[w.key]
         row.readers += 1
+        row.read = True
         g.victim_rows.append(row)
         x = self.lenders[row.peer]
         self.d._count("victim_read_windows")
@@ -588,9 +608,15 @@ class VictimBook:
         return bad
 
     def stats(self) -> dict:
+        ages = sorted(a for a, _, _ in self.ended)
+        q = (lambda f: round(ages[min(len(ages) - 1, int(f * (len(ages) - 1) + 0.5))], 3)) if ages else (lambda f: None)
         return {"lenders": len(self.lenders), "rows": len(self.rows), "moves": len(self.moves),
                 "pages": sum(len(r.slots) for r in self.rows.values()),
-                "offers": {p: x["offer"] for p, x in self.lenders.items()}}
+                "offers": {p: x["offer"] for p, x in self.lenders.items()},
+                # rows that ended (the last 4096): how long they lived in lent pages, and how many a bind read first
+                "ended": {"n": len(self.ended), "age_s_p10": q(0.1), "age_s_p50": q(0.5), "age_s_p90": q(0.9),
+                          "read": sum(1 for _, rd, _ in self.ended if rd),
+                          "taken_back": sum(1 for _, _, how in self.ended if how == "taken_back")}}
 
 
 __all__ = ["VICTIM_ENV", "OPTIONS", "INVARIANTS", "VictimBook", "VictimRow", "read_usable", "HOST", "LANDING", "OWNED", "VICTIM"]
