@@ -140,6 +140,7 @@ def test_off_the_load_is_as_before_and_after_readback_hears_none_once():
     w = World()
     try:
         assert not w.pool.landed_after_h2d and "landed_early" not in w.pool.counts
+        assert not set(kc.GUARD_COUNTERS) & set(w.pool.counts) and "readback_mismatch" not in w.pool.counts
         hashes = chain(10, 1)
         w.store(hashes, 6)
         hooks = Hooks(w)
@@ -283,6 +284,7 @@ def test_a_bad_read_back_after_landing_reaches_the_executor_once_and_its_objects
             return
         assert w.pool.take_bad_verdicts() == [5] and w.pool.take_bad_verdicts() == []
         assert w.pool.counts["bad_verdicts"] == 1 and w.pool.take_good_verdicts() == []
+        assert w.pool.counts["readback_mismatch"] == 1 and not any(w.pool.counts[k] for k in kc.GUARD_COUNTERS)
         w.pump()
         assert [f["why"] for f in w.sent("lost")] == ["readback_mismatch"]
         assert [f["ok"] for f in w.sent("verified")] == [False] and w.unit(hashes, 6) is None
@@ -322,7 +324,7 @@ def test_what_a_pass_publishes_before_the_verdict_is_held_and_goes_out_once_it_i
         signs = w.pool.counts["sign_tasks"]
         save_pass(w, 7, hashes, range(6, 9), seed=7)
         if ablate:
-            assert w.pool.counts["sign_tasks"] > signs
+            assert w.pool.counts["sign_tasks"] > signs and w.pool.counts["guard_published_before_verdict"] == 1
             return
         assert w.pool.counts["sign_tasks"] == signs and w.pool.counts["deferred_publications"] == 1
         w.mover.run_held()  # the verdict: good
@@ -331,6 +333,7 @@ def test_what_a_pass_publishes_before_the_verdict_is_held_and_goes_out_once_it_i
         assert w.pool.counts["sign_tasks"] == signs + 1 and set(range(6, 9)) <= set(signed_blocks(w))
         w.pool.complete_saves()
         assert w.pool.counts["sign_tasks"] == signs + 1  # once
+        assert w.pool.counts["guard_published_before_verdict"] == 0
     finally:
         w.close()
 
@@ -437,9 +440,17 @@ def test_a_hand_off_publishes_what_may_go_out_and_drops_the_rest(on, landed):
         w.close()
 
 
-def test_load_is_move_frees_host_copies_only_after_the_verdict(on):
+@pytest.mark.parametrize("ablate", [False, True], ids=["guarded", "ablated"])
+def test_load_is_move_frees_host_copies_only_after_the_verdict(on, monkeypatch, ablate):
     """M4: the request's first pass ran over a landed load whose verdict is pending: no `moved` (its host copies
-    stay) until the verdict comes in good."""
+    stay) until the verdict comes in good. Ablated (`moved` whatever the verdict): guard 3's tripwire counts it."""
+    if ablate:
+        def moved_now(self, st):
+            if st.move_blocks and not st.moved_sent and st.computed:
+                st.moved_sent = True
+                self._send_locked(st.rid, "moved", rid=st.drid, grants=list(st.grants))
+
+        monkeypatch.setattr(kc.CtxPool, "_maybe_moved_locked", moved_now)
     w = World(load_is_move=True)
     try:
         hashes = chain(12, 12)
@@ -448,11 +459,14 @@ def test_load_is_move_frees_host_copies_only_after_the_verdict(on):
         assert turn(w, 12, hashes, 6, Hooks(w), urid=112)[0].ok
         save_pass(w, 12, hashes, range(6, 9), seed=12)
         w.pump()
+        if ablate:
+            assert w.sent("moved") and w.pool.counts["guard_moved_before_verdict"] == 1
+            return
         assert not w.sent("moved") and w.pool._state(12).computed
         w.mover.run_held()
         w.pump()
         moved, = w.sent("moved")
-        assert moved["rid"] == "112"
+        assert moved["rid"] == "112" and w.pool.counts["guard_moved_before_verdict"] == 0
     finally:
         w.close()
 
@@ -569,5 +583,48 @@ def test_a_page_the_read_back_reads_is_rewritten_only_once_it_ran(on, ablate):
             assert not verdict.ok and "mismatch" in verdict.reason
             return
         assert verdict.ok and w.pool.take_bad_verdicts() == []
+    finally:
+        w.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the guards' tripwires (stage 2b judges them 0)
+
+
+@pytest.mark.parametrize("gated", [True, False], ids=["gated", "ungated"])
+def test_a_hand_off_before_the_verdict_trips_guard_4(on, gated):
+    """Through the send gate the hand-off waits for the verdict: 0. A hand-off sent around it while the read-back is
+    unanswered is counted guard_handoff_before_verdict."""
+    w = World()
+    try:
+        hashes = chain(10, 18)
+        w.store(hashes, 6, seed=18)
+        w.mover.holding = True
+        assert turn(w, 18, hashes, 6, Hooks(w), urid=118)[0].ok and w.pool.verdict(18) is None
+        if gated:
+            w.mover.run_held()
+            assert w.pool.verdict(18).ok
+        assert w.pool.handoff(18, [("g", 0, 118)])
+        assert w.pool.counts["guard_handoff_before_verdict"] == (0 if gated else 1)
+    finally:
+        w.close()
+
+
+def test_the_executor_adds_its_guard_counters_and_nothing_else():
+    w = World(tunables=tun())
+    try:
+        w.pool.note_executor("verdict_restarts")  # the switch off: inert
+        assert "verdict_restarts" not in w.pool.counts
+    finally:
+        w.close()
+    w = World(tunables=tun())
+    try:
+        w.pool.landed_after_h2d = True
+        w.pool.counts.update({k: 0 for k in kc.GUARD_COUNTERS})
+        w.pool.note_executor("verdict_restarts")
+        w.pool.note_executor("page_read_joins", 3)
+        assert (w.pool.counts["verdict_restarts"], w.pool.counts["page_read_joins"]) == (1, 3)
+        with pytest.raises(KeyError):
+            w.pool.note_executor("guard_handoff_before_verdict")  # ctx's own
     finally:
         w.close()
