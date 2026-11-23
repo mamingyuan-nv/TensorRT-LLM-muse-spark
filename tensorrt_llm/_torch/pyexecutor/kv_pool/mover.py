@@ -158,6 +158,9 @@ RESULT_OPS = ("sig", "win_landed", "landed", "verified")
 CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
 PULL_MISMATCH_LOGS = 32  # pulls with pages not their signatures said in full on stderr, then every power of two
+#: A NIXL pull source's scratch for a mismatch's second read away from its destination (NixlPullSource.read_scratch):
+#: one small registration of its own (DMA regions of 2^32 bytes and more wrap at 4 GiB-aligned addresses: 11-19)
+SCRATCH_BYTES = 256 << 20
 #: A pull's latency on the stats line (pulls / pulls.land `latency_ms`), from its arrival to its answer -- queued for
 #: a pull thread, read, checked: a cumulative histogram on these edges (ms; the last bucket is everything above the
 #: last edge), so a readout takes any window's p50 / p99 from two lines' counts, beside the run's own p50 / p99 / max.
@@ -569,8 +572,12 @@ class NixlPullSource(GenSource):
         self._lock = threading.Lock()
         self.agent = mod.nixl_agent(self.name, mod.nixl_agent_config(enable_prog_thread=True, backends=["UCX"],
                                                                      num_threads=int(threads)))
+        self.registered = [(int(a), int(n)) for a, n in pads]  # this agent's DRAM registrations, in order
         if pads:
             self.agent.register_memory([(int(a), int(n), 0, "") for a, n in pads], "DRAM")
+        self._scratch: Optional[np.ndarray] = None  # made and registered at the first scratch read
+        self._scratch_base = 0
+        self._scratch_lock = threading.Lock()
         # victim pulls: the generation words land in blocks of a host buffer (2 x VICTIM_MAX_SLOTS words each), made
         # and registered at the first victim read
         self._words: Optional[np.ndarray] = None
@@ -618,6 +625,42 @@ class NixlPullSource(GenSource):
         local, remote = self._page_descs(peer, peer.regions, pages, dsts, self.merge)
         self._transfer(key, peer, local, remote, self.remote_mem, f"a NIXL read of {len(pages)} pages of {key}",
                        time.monotonic() + float(timeout_s), float(timeout_s))
+
+    def read_scratch(self, instance: str, rank: int, generation: int, pages: Sequence[int], page_bytes: int,
+                     timeout_s: float, check: Callable[[List[int]], List[Any]]) -> List[Any]:
+        """A mismatch's evidence (Mover.mismatch_evidence): `pages` read again, as many as fit, into a scratch of this
+        source's own -- SCRATCH_BYTES, registered DRAM apart from every arena segment and pad --, and `check`ed there
+        (its addresses, a page each) under the scratch's lock. Returns check's results."""
+        with self._scratch_lock:
+            if self._scratch is None:
+                buf = np.zeros(SCRATCH_BYTES + 4096, dtype=np.uint8)
+                base = -int(buf.ctypes.data) % 4096
+                with self._lock:
+                    self.agent.register_memory([(int(buf.ctypes.data) + base, SCRATCH_BYTES, 0, "")], "DRAM")
+                self._scratch, self._scratch_base = buf, int(buf.ctypes.data) + base
+            fit = [int(p) for p in pages][:max(0, SCRATCH_BYTES // int(page_bytes))]
+            addresses = [self._scratch_base + i * int(page_bytes) for i in range(len(fit))]
+            self.read(instance, rank, generation, fit, [[(a, int(page_bytes))] for a in addresses], timeout_s)
+            return check(addresses)
+
+    def where(self, address: int, instance: Optional[str] = None, rank: Optional[int] = None,
+              page: Optional[int] = None) -> dict:
+        """Where a page sits in what NIXL registered: `address` in this agent's DRAM registrations (destination) and,
+        with `instance`/`rank`/`page`, the source page's first region in that rank's registered spans -- index,
+        offset and size of each (a mismatch's evidence: DMA regions of 2^32 bytes and more, 11-19)."""
+        out: Dict[str, Any] = {"dest": None, "source": None}
+        for i, (base, n) in enumerate(self.registered):
+            if base <= int(address) < base + n:
+                out["dest"] = [i, int(address) - base, n]
+                break
+        peer = self.peers.get(f"{instance}/{int(rank)}") if instance is not None and rank is not None else None
+        if peer is not None and peer.regions and page is not None:
+            src = peer.regions[0][0] + peer.regions[0][1] * int(page)
+            for i, (base, n, _device) in enumerate(peer.spans):
+                if base <= src < base + n:
+                    out["source"] = [i, src - base, n]
+                    break
+        return out
 
     def read_victim(self, instance: str, rank: int, group: int, slots: Sequence[int],
                     dsts: Sequence[Sequence[Tuple[int, int]]], timeout_s: float) -> Tuple[List[int], List[int]]:
@@ -905,7 +948,8 @@ class Mover:
         #: those of land pulls, pages whose bytes are another page's of the task (a shifted mapping), and of a
         #: second read of the mismatching pages, the pages it read right (transient) or wrong again (persistent)
         self._mismatch = {"tasks": 0, "pages": 0, "land_pages": 0, "shifted_pages": 0, "reread_ok_pages": 0,
-                          "reread_bad_pages": 0, "reread_failed": 0}
+                          "reread_bad_pages": 0, "reread_failed": 0, "scratch_ok_pages": 0, "scratch_bad_pages": 0,
+                          "scratch_failed": 0}
         #: work not started yet, per kind: {key: (when queued, bytes)} -- jobs on the node pools, pulls waiting for a
         #: reader -- for the queue depth in stats()
         self._queued: Dict[str, Dict[int, Tuple[float, int]]] = {k: {} for k in TASK_KINDS}
@@ -1222,8 +1266,12 @@ class Mover:
         -- the most common offset to another page of the task whose signature a mismatching page carries (a page
         read from the wrong place) -- and, for a generation rank's pages, a second read of the mismatching ones into
         the same places, checked again: right now (`reread_ok`: the first read brought wrong bytes, the source holds
-        the right ones) or wrong again (`reread_bad`: the source's bytes are not what was signed). The task's answer
-        stays a mismatch either way. Returns the answer's fields: mismatch_shift, mismatch_shifted, reread."""
+        the right ones) or wrong again (`reread_bad`: the source's bytes are not what was signed) -- and, a NIXL
+        source's, once more into a scratch of its own registration (`scratch`: a destination region's fault reads
+        wrong into the same places but right there), with where each page sits in what both sides registered
+        (`where`: [index, offset, bytes] of the destination's and the source's region). The task's answer stays a
+        mismatch either way. Returns the answer's fields: mismatch_shift, mismatch_shifted, reread, scratch,
+        where."""
         want_at = {w: i for i, w in enumerate(task.want)}
         offsets = [want_at[sigs[i]] - i for i in mismatch if sigs[i] in want_at]
         shift = max(set(offsets), key=offsets.count) if offsets else None
@@ -1240,6 +1288,24 @@ class Mover:
                 reread = {"ok": good, "bad": len(mismatch) - good}
             except Exception as exc:  # noqa: BLE001 - evidence only: the answer is a mismatch whatever this says
                 reread = {"error": f"{type(exc).__name__}: {exc}"}
+        scratch, where = None, None
+        source = self.gen_source if task.source and task.source[0] != "victim" else None
+        if source is not None and hasattr(source, "read_scratch"):  # away from the destination: whose bytes are wrong
+            instance, rank, generation, pages = task.source
+            plan = task.plan
+
+            def sig_at(addresses: List[int]) -> List[int]:
+                scr = _Scratch()
+                return [page_pass([(a, plan.page_bytes)], plan, scr, self._hasher)[0] for a in addresses]
+
+            try:
+                got = source.read_scratch(instance, rank, generation, [pages[i] for i in mismatch], plan.page_bytes,
+                                          float(task.header.get("timeout_s") or PULL_TIMEOUT_S), sig_at)
+                good = sum(1 for i, sig in zip(mismatch, got) if sig == task.want[i])
+                scratch = {"ok": good, "bad": len(got) - good}
+            except Exception as exc:  # noqa: BLE001 - evidence only
+                scratch = {"error": f"{type(exc).__name__}: {exc}"}
+            where = [source.where(task.pieces[i][0][0], instance, rank, pages[i]) for i in mismatch[:8]]
         land = bool(task.header.get("land"))
         with self._lock:
             m = self._mismatch
@@ -1252,6 +1318,11 @@ class Mover:
                 m["reread_bad_pages"] += reread["bad"]
             elif reread is not None:
                 m["reread_failed"] += 1
+            if scratch is not None and "error" not in scratch:
+                m["scratch_ok_pages"] += scratch["ok"]
+                m["scratch_bad_pages"] += scratch["bad"]
+            elif scratch is not None:
+                m["scratch_failed"] += 1
             told = m["tasks"]
         if told <= PULL_MISMATCH_LOGS or not told & (told - 1):
             h = task.header
@@ -1262,8 +1333,10 @@ class Mover:
             _log(self.machine, f"pull task {h.get('task')} of {h.get('rid')} ({'land' if land else 'pad'}) from "
                  f"{src}: {len(mismatch)} of {len(task.want)} pages not their signatures (pages {list(mismatch[:8])}, "
                  f"source pages {at}; {len(offsets)} carry another page's of the task, shift {shift}); re-read "
-                 f"{reread}; read {task.read_s:.3f} s; first {first}")
-        return {"mismatch_shift": shift, "mismatch_shifted": len(offsets), "reread": reread}
+                 f"{reread}, into its scratch {scratch}; read {task.read_s:.3f} s; first {first}; registered "
+                 f"[index, offset, bytes] {where}")
+        return {"mismatch_shift": shift, "mismatch_shifted": len(offsets), "reread": reread, "scratch": scratch,
+                "where": where}
 
     def stats(self) -> dict:
         with self._lock:
