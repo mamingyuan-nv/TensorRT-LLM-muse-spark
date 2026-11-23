@@ -44,12 +44,22 @@ COST = 1.1e-4  # what the executor's close of a released request takes here a bl
 REQ_MS = BLOCKS * COST * 1e3  # one request's close (0.44 ms)
 
 
+def still_clock() -> float:
+    """The pools' partial / post-hold release timer here: it never moves. Their real microseconds -- a few, tens or
+    more on a loaded machine -- would eat these tests' budgets (as small as 12 us at the 0.85 floor: one flake had a
+    loaded run release 1 / 1 / 3 / 3 / 2 for 3 / 3 / 3 / 1). The tests that time those releases inject their own
+    clock; the closes' cost is the world's model (GenWorld `close_s_per_block`), never measured."""
+    return 0.0
+
+
 @pytest.fixture
 def world():
     worlds = []
 
     def make(**kw):
         w = GenWorld(**kw)
+        for pool in w.pools:
+            pool._perf = still_clock
         worlds.append(w)
         return w
 
