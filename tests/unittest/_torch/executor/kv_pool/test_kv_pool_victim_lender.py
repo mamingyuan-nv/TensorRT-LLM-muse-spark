@@ -389,6 +389,21 @@ def test_the_offer_counts_tree_pages_below_the_floor_and_a_borrow_evicts_them_ne
     assert not refused["ok"] and r.lender.stats()["victim_offer_miss"] == 1 and len(r.kvcm.queue) == 20
 
 
+def test_with_the_managers_count_the_offer_is_exact_even_beside_other_pages_at_the_floor():
+    """b690cpp-b329cb72aa exports num_evictable_pages_below: the offer is free + exactly that, so another owner's
+    page queued at >= 80 (here 6 of them) is never offered."""
+    r = lending(p99_min=1)
+    r.kvcm.state[FA] = ["rank"] * 40 + ["tree"] * 10 + ["other80"] * 6 + ["free"] * 8
+    r.kvcm.num_evictable_pages_below = lambda g, bound: r.kvcm.state[g].count("tree") if bound == 80 else None
+    stats = r.kvcm.stats
+    r.kvcm.stats = lambda: [SimpleNamespace(free=x.free, evictable=x.evictable + (6 if pg == PG[FA] else 0),
+                                            unavailable=x.unavailable, slot_sizes=x.slot_sizes)
+                            for pg, x in enumerate(stats())]
+    r.lender._offer_at = float("-inf")
+    r.tick()
+    assert r.ops("lend_offer")[-1]["pages"][str(FA)] == 8 + 10 - 1  # not + 6
+
+
 def test_revocations_are_reported_lost_frees_give_slots_back_and_both_move_the_generation_words():
     r = lending()
     r.move(1, [("aa", FA, 4, 0)])

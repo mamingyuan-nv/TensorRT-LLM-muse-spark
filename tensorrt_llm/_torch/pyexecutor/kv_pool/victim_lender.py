@@ -419,6 +419,7 @@ class VictimLender:
         stats = kv_cache_manager._get_storage_statistics(level)
         held = collections.Counter(self.held.values())
         queued = collections.Counter(self.lent.values())
+        count_below = getattr(kv_cache_manager.impl, "num_evictable_pages_below", None)
         pages, total, p99 = {}, {}, {}
         for g in self.groups:
             st = stats[self._pg[g]]
@@ -426,10 +427,11 @@ class VictimLender:
             t = free + evictable + unavailable
             self.p99[g].add(max(0, unavailable - held[g]))  # the rank's own in-flight pages
             total[g], p99[g] = t, self.p99[g].p99(t)
-            # what a borrow at floor P_VICTIM may take: free slots and the evictable pages below it -- the evictable
-            # pages less this rank's own queued victims (at P_VICTIM; any other page at >= P_VICTIM would be counted
-            # too: its borrow comes back empty, victim_offer_miss)
-            below = max(0, evictable - queued[g])
+            # what a borrow at floor P_VICTIM may take: free slots and the evictable pages below it -- exactly, from
+            # the manager (b690cpp-b329cb72aa and later); else the evictable pages less this rank's own queued victims
+            # (a page at >= P_VICTIM other than ours would be counted too: its borrow comes back empty,
+            # victim_offer_miss)
+            below = int(count_below(g, P_VICTIM)) if count_below is not None else max(0, evictable - queued[g])
             pages[g] = max(0, free + below - int(float(self.opt["reserve"]) * t))
         now = self.clock()
         if now - self._offer_at < float(self.opt["offer_min_s"]):
