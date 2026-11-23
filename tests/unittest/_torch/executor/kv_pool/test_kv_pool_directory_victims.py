@@ -330,6 +330,125 @@ def test_reads_carry_the_generation_of_their_landing():
         assert (answered != current) == stale, (ablate, answered, current)
 
 
+def test_replace_oldest_never_voids_a_victim_an_open_bind_reads():
+    """(the directory helper's review of a06f272df4, repro A) A bind's grant reads u1's victim blocks; until its
+    load_done, the next unit's placement may not replace u1 -- its reader would find every slot moved on."""
+    p = pool(victim_policy="fresh")
+    lend = Lender(p, fa=8, win=8)
+    c1 = chain("a", 8)
+    copy_turn(p, "r1", c1)
+    p.tick(0.1)
+    lend.serve()
+    assert all(s.owner == kp.VICTIM for s in p.unit(c1, 8).path)
+    p.lookup("rb", chain("a", 12, c1))
+    b, _ = p.bind("rb", 8, mode="copy")
+    published = [tuple(x) for r in b["victim_reads"] for x in r[4]]
+    assert b["grant"] and len(published) == 8
+    copy_turn(p, "r2", chain("b", 8))  # needs the lender's room: only u1's could make it
+    p.tick(0.1)
+    lend.serve()
+    assert p.unit(c1, 8) is not None and not p.d.counts.get("void_victim_replaced")
+    assert all(kv.read_usable(g0, g0, lend.gen.get((FA, sl), 0), True) for sl, g0 in published)
+    p.load_done("rb", b["grant"])  # read: from now on u1 may make way
+    copy_turn(p, "r3", chain("c", 8))
+    p.tick(0.1)
+    lend.serve()
+    assert p.d.counts.get("void_victim_replaced") == 1 and p.unit(c1, 8) is None
+
+
+def test_replace_oldest_takes_only_what_an_eviction_may_take():
+    """(review repro B) u1's victim chain is continued by r2, whose unit u2 is still landing: neither the
+    predecessor (not a leaf, I17) nor the landing successor is replaced."""
+    p = pool(victim_policy="fresh")
+    lend = Lender(p, fa=8, win=8)
+    c1 = chain("a", 8)
+    copy_turn(p, "r1", c1)
+    p.tick(0.1)
+    lend.serve()
+    c2 = chain("a", 16, c1)
+    p.lookup("r2", c2)
+    b2, _ = p.bind("r2", 8)
+    if b2.get("grant"):
+        p.load_done("r2", b2["grant"])
+    p.handoff("r2", c2, 8)
+    assert p.unit(c2, 16) is not None and p.unit(c2, 16).pending and p.unit(c1, 8).kids
+    copy_turn(p, "r3", chain("b", 8))
+    p.tick(0.1)
+    lend.serve()
+    assert p.unit(c1, 8) is not None and p.unit(c2, 16) is not None
+    assert not p.d.counts.get("void_victim_replaced")
+
+
+def test_a_segment_cut_while_its_unit_moves_leaves_no_pin_and_a_stale_landing():
+    """(review repro C) c2 branches inside u1's second segment while u1 moves: the cut's tail host copy carries the
+    move's pin, which the move's end lets go of; the landing names the head's old size, so it is stale (the pages go
+    back) -- never a victim row with more slots than blocks."""
+    p = pool()
+    lend = Lender(p, fa=64, win=32)
+    c1 = chain("a", 8)
+    copy_turn(p, "r1", c1)
+    p.tick(0.1)
+    assert p.d.victims.moves
+    c2 = chain("b", 10, c1[:6 * kp.HASH_BYTES])
+    p.lookup("r2", c2)
+    b2, _ = p.bind("r2", 6, mode="copy")
+    tail = p.seg(c1, 6)
+    assert tail is not None and tail.host is not None and tail.host.readers >= 1  # the move's pin, copied
+    if b2.get("grant"):
+        p.load_done("r2", b2["grant"])
+    lend.serve()
+    head = p.seg(c1, 4)
+    row = p.d.victims.rows.get(head.key)
+    assert not p.d.victims.moves and (tail.host is None or tail.host.readers == 0)
+    assert row is None or len(row.slots) == head.n
+    assert p.d.counts.get("victim_landed_stale") == 1
+
+
+def test_a_victim_move_leaves_a_chains_reservation_alone():
+    """(review repro D) A victim moves out of the arena that holds a pulled chain's reservation: the reservation is
+    the same, the chain lands whole into it, nothing reserved or orphaned after."""
+    import test_kv_pool_directory_pull as tp
+
+    p = tp.pool(pull_inflight_bytes=4 * tp.MIB, victim=True, victim_watermark=1.0)
+    lend = Lender(p, fa=64, win=32)
+    c0 = chain("z", 8)
+    copy_turn(p, "r0", c0)
+    tp.handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    first = tp.pulls(p)
+    assert len(first) == 1 and tp.reserved(p) == 4
+    resv = p.d._resv["r1"]
+    runs = list(resv.runs)
+    p.tick(0.1)
+    lend.serve()
+    assert all(s.owner == kp.VICTIM for s in p.unit(c0, 8).path)
+    assert tp.reserved(p) == 4 and p.d._resv["r1"] is resv and list(resv.runs) == runs
+    tp.landed(p, first[0][0])
+    tp.landed(p, tp.pulls(p)[1][0])
+    assert tp.reserved(p) == 0 and p.d.orphan_bytes() == 0
+
+
+def test_a_unit_with_device_rows_and_a_lent_window_goes_whole_when_its_arena_is_revoked():
+    """(review repro E) Lever D: a unit's FA rows in ctx1's device arena, its window lent; ctx1 revokes the arena: the
+    unit is void, the window goes back to its lender, ctx1 hears revoked, nothing is orphaned."""
+    import test_kv_pool_directory_genread as tg
+
+    p = Pool(gps=8, device_fa=True, victim=True, victim_watermark=1.0)
+    aid = tg.lent(p)
+    lend = Lender(p, fa=64, win=32)
+    c = tg.device_row(p)
+    assert p.seg(c, 0).host.arena.arena_id == aid
+    p.tick(0.1)
+    lend.serve()
+    u = p.unit(c, 8)
+    assert u is not None and u.win.host is None and p.d.victims.rows  # only the window moved: never a device row
+    n0 = len(p.box)
+    p.ask({"op": "arena_revoke", "peer": "ctx1", "arena_id": aid})
+    lend.serve()
+    assert p.unit(c, 8) is None and not p.d.victims.rows and not lend.lent
+    assert [m for _d, m, _ in p.box[n0:] if m["op"] == "revoked"] and p.d.orphan_bytes() == 0
+
+
 def test_the_readers_rule():
     assert kv.read_usable(3, 3, 3, True)
     assert not kv.read_usable(3, 3, 4, True)  # taken back during the read

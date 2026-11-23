@@ -684,7 +684,8 @@ class _Req:
 
 
 class _Grant:
-    __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer", "gen_reads", "ctx")
+    __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer", "gen_reads", "ctx",
+                 "victim_rows")
 
 
 class _GenCopy:
@@ -1793,16 +1794,19 @@ class Directory:
 
     def _evictable(self, u: _Unit) -> bool:
         """A whole leaf unit (I17: nothing registered descends from it on its chain) nobody reads and nothing lands
-        into. With victim pages, a part a lender holds is no obstacle: evicting the unit gives those pages back."""
+        into. With victim pages, a part a lender holds is no obstacle unless a grant reads it: evicting the unit gives
+        those pages back."""
         if not u.live or (u.kids and "I17" not in self.ablate) or u.pending:
             return False
         if u.win.host is None:
-            if self.victims is None or self.victims.held(u.win.key) is None:
+            if self.victims is None or self.victims.held(u.win.key) is None or self.victims.reading(u.win.key):
                 return False
         elif u.win.host.readers:
             return False
         for s in self._own(u):
             if s.owner == VICTIM and self.victims is not None:
+                if self.victims.reading(s.key):
+                    return False
                 continue
             if s.host is None or s.host.readers or s.move_by is not None or s.state != OWNED:
                 return False
@@ -2180,6 +2184,9 @@ class Directory:
                 self._pull_queue.setdefault("/".join(map(str, tc.gen)), deque()).append(t)
         if s.owner == VICTIM and self.victims is not None:
             self.victims.split(s, t, k)  # the tail's lent pages go with the tail
+            for g in self.grants.values():
+                if s.key in g.victim_rows:
+                    g.victim_rows.append(t.key)  # its reader reads both halves
         for uid in s.units:
             u = self.units[uid]
             u.path.insert(u.path.index(s) + 1, t)
@@ -2189,6 +2196,8 @@ class Directory:
             h1, h2 = self._split_host(s.host, k)
             s.host, t.host = h1, h2
             h2.obj = t
+            if self.victims is not None:
+                self.victims.split_host(h1, h2)  # a move pinning the host lets go of both halves
             for g in self.grants.values():
                 if any(h is h1 for h in g.reads):
                     g.reads.append(h2)
@@ -2984,7 +2993,7 @@ class Directory:
         g = _Grant()
         g.gid, g.rid, g.reads, g.moves, g.pinned, g.loaded, g.handed, g.dead, g.peer = (
             next(self._ids), rid, [], [], True, False, False, False, peer)
-        g.gen_reads, g.ctx = [], set()
+        g.gen_reads, g.ctx, g.victim_rows = [], set(), []
         reads, sigs, pages = [], [], []
         greads, gsigs, gpages = [], [], []  # gen_reads: from a gen rank's HBM, after the host reads and the window
         vreads, vsigs, vpages, vwin = [], [], [], None  # victim pages: from a lender's lent pages, after the gen reads
@@ -3001,7 +3010,7 @@ class Directory:
                     continue
                 owned = s.owner == HOST and s.state == OWNED and s.host is not None
                 if not owned and self.victims is not None and s.owner == VICTIM and self.victims.readable(s.key):
-                    self.victims.seg_read(s, vreads)  # no read count: the reader checks the slots' generations
+                    self.victims.seg_read(s, vreads, g)  # the reader checks the slots' generations; g reads the row
                     vsigs.append(s.sigs)
                     vpages.append((s, s.n))
                     req.sigs[s.start * SIG_BYTES:(s.start + s.n) * SIG_BYTES] = s.sigs
@@ -3069,7 +3078,7 @@ class Directory:
                     sigs.append(w.sigs)
                     pages.append((w, w.pages))
                 elif self.victims is not None and w.state == OWNED and self.victims.readable(w.key):
-                    vwin = self.victims.win_read(want, w)
+                    vwin = self.victims.win_read(want, w, g)
                     vpages.append((w, w.pages))
                 elif "I5" not in self.ablate:
                     wait = [want, self.win_eta_s]
@@ -3271,6 +3280,8 @@ class Directory:
         gens, g.gen_reads = g.gen_reads, []
         for cp in gens:
             self._gen_unread(cp)
+        if self.victims is not None:
+            self.victims.unread(g)
         req = self.reqs.get(g.rid)
         if req is not None and req.resume is not None and req.resume.live:
             self._touch(req.resume, self.clock())  # read: not old
@@ -4641,6 +4652,8 @@ class Directory:
                 gens, g.gen_reads = g.gen_reads, []
                 for cp in gens:  # nothing of a closed connection reads any more
                     self._gen_unread(cp)
+                if self.victims is not None:
+                    self.victims.unread(g)
                 g.dead = True
                 self._unpin(g)
             for r in list(self.reqs.values()):

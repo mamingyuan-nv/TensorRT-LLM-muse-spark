@@ -87,12 +87,14 @@ def read_usable(published: int, before: int, after: int, sigs_ok: bool, ablate=(
 class VictimRow:
     """A row (segment or window) the lender `peer` holds in lent pages: per page (slot, generation, tag). Its units
     are the directory's: a segment's every unit that uses it (a successor unit shares its predecessor's segments), a
-    window's its own unit (`VictimBook.units_of`)."""
-    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens")
+    window's its own unit (`VictimBook.units_of`). `readers`: the open grants that read it (a bind answered its
+    slots, its load_done not in yet): while there are any, neither an eviction nor a replacement voids it."""
+    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens", "readers")
 
     def __init__(self, key: bytes, kind: str, peer: str, group: int, slots: List[Tuple[int, int, int]]):
         self.key, self.kind, self.peer, self.group, self.slots = key, kind, peer, group, slots
         self.first_gens = None  # for the I28 ablation: the generations of the slots' first landing
+        self.readers = 0
 
 
 class _Move:
@@ -223,7 +225,11 @@ class VictimBook:
             if row is not None:
                 uids |= self.units_of(row)
         uids.discard(keep_uid)
-        order = sorted((d.units[uid].last_use, uid) for uid in uids if uid in d.units and uid not in self.moving_units)
+        # what an eviction may take (a leaf, not landing, nobody reading any of it: d._evictable, which counts the
+        # victim rows' readers too) and whose voiding gives pages of this lender back (an own segment or its window)
+        order = sorted((d.units[uid].last_use, uid) for uid in uids
+                       if uid in d.units and uid not in self.moving_units and d._evictable(d.units[uid])
+                       and self._frees(d.units[uid], peer))
         for _, uid in order[:int(d.cfg["victim_replace_units"])]:
             if all(self._room(peer, lender, g) >= n for g, n in want.items()):
                 break
@@ -236,6 +242,24 @@ class VictimBook:
                     lender["credit"][g] = lender["credit"].get(g, 0) + freed
                     d._count("victim_replaced_pages", freed)
         return all(self._room(peer, lender, g) >= n for g, n in want.items())
+
+    def _frees(self, u, peer: str) -> bool:
+        """Whether voiding `u` gives lent pages of `peer` back: one of its own segments, or its window, is a row there."""
+        rows = [self.rows.get(s.key) for s in self.d._own(u)] + [self.rows.get(u.win.key)]
+        return any(row is not None and row.peer == peer for row in rows)
+
+    def reading(self, key: bytes) -> bool:
+        """Whether an open grant reads the victim row `key`."""
+        row = self.rows.get(key)
+        return row is not None and row.readers > 0
+
+    def unread(self, g) -> None:
+        """Grant `g`'s reads of victim rows are over (its load_done, or its connection went)."""
+        keys, g.victim_rows = list(getattr(g, "victim_rows", None) or ()), []
+        for key in keys:
+            row = self.rows.get(key)
+            if row is not None and row.readers > 0:
+                row.readers -= 1
 
     def _order(self, peer: str, lender: dict, u, parts, now: float) -> None:
         d = self.d
@@ -304,8 +328,9 @@ class VictimBook:
         for kind, key, version, pages in m.objects:
             row = d.segs.get(key) if kind == "seg" else (u.win if u is not None and u.win.key == key else None)
             o = answered.get(key.hex())
+            size = None if row is None else (row.n if kind == "seg" else row.pages)  # now: a split cut it since
             ok = row is not None and u is not None and u.live and row.version == version and o is not None and \
-                len(o.get("slots") or []) == pages and row.state == OWNED and row.host is not None
+                len(o.get("slots") or []) == pages == size and row.state == OWNED and row.host is not None
             current.append((kind, key, row, o, ok))
         if not all(c[4] for c in current):  # the unit changed under the move: keep the host, give the pages back
             for _, _, _, o, _ in current:
@@ -387,6 +412,7 @@ class VictimBook:
             return
         tail = VictimRow(t.key, "seg", row.peer, row.group, row.slots[k:])
         tail.first_gens = row.first_gens[k:] if row.first_gens is not None else None
+        tail.readers = row.readers  # every grant reading the row reads both halves (Directory._split lists them)
         row.slots = row.slots[:k]
         if row.first_gens is not None:
             row.first_gens = row.first_gens[:k]
@@ -396,6 +422,13 @@ class VictimBook:
             lender["keys"].add(t.key)
         for _, _, tag in tail.slots:
             self.by_tag[(row.peer, tag)] = t.key
+
+    def split_host(self, h1, h2) -> None:
+        """`Directory._split` cut a host copy a move pins into `h1` and `h2` (h2 got the pin with the reader count):
+        the move lets go of both when it ends."""
+        for m in self.moves.values():
+            if any(h is h1 for h in m.hosts):
+                m.hosts.append(h2)
 
     def _free(self, peer: str, tags: List[int]) -> None:
         if tags and peer in self.lenders:
@@ -435,9 +468,12 @@ class VictimBook:
             return [[sl, g0] for (sl, _, _), g0 in zip(row.slots, row.first_gens)]
         return [[sl, gen] for sl, gen, _ in row.slots]
 
-    def seg_read(self, s, rows: list) -> None:
-        """`s` read from its lender's lent pages: consecutive segments of one lender go in one victim_reads row."""
+    def seg_read(self, s, rows: list, g) -> None:
+        """`s` read from its lender's lent pages by grant `g` (a reader of the row until its load_done): consecutive
+        segments of one lender go in one victim_reads row."""
         row = self.rows[s.key]
+        row.readers += 1
+        g.victim_rows.append(s.key)
         x = self.lenders[row.peer]
         last = rows[-1] if rows else None
         if last is not None and last[2:4] == [x["instance"], x["rank"]] and last[0] + last[1] == s.start:
@@ -447,8 +483,10 @@ class VictimBook:
             rows.append([s.start, s.n, x["instance"], x["rank"], self._slots(row)])
         self.d._count("victim_read_blocks", s.n)
 
-    def win_read(self, end: int, w) -> list:
+    def win_read(self, end: int, w, g) -> list:
         row = self.rows[w.key]
+        row.readers += 1
+        g.victim_rows.append(w.key)
         x = self.lenders[row.peer]
         self.d._count("victim_read_windows")
         return [end, x["instance"], x["rank"], self._slots(row)]
@@ -467,17 +505,28 @@ class VictimBook:
     def check(self) -> List[str]:
         """Violations of the book's own invariants (the directory's check_invariants raises on any)."""
         d, bad = self.d, []
+        readers: Dict[bytes, int] = {}
+        for g in d.grants.values():
+            for key in getattr(g, "victim_rows", None) or ():
+                readers[key] = readers.get(key, 0) + 1
         for key, row in self.rows.items():
+            if row.readers != readers.get(key, 0):
+                bad.append(f"victim row {key.hex()[:12]}: {row.readers} readers, {readers.get(key, 0)} open grants "
+                           "read it")
             if row.kind == "seg":
                 obj = d.segs.get(key)
                 if obj is None or obj.owner != VICTIM or obj.host is not None:
                     bad.append(f"victim row {key.hex()[:12]} without a VICTIM segment")
                 elif not self.units_of(row):
                     bad.append(f"victim segment {key.hex()[:12]} that no live unit uses")
+                elif len(row.slots) != obj.n:
+                    bad.append(f"victim segment {key.hex()[:12]}: {len(row.slots)} slots for {obj.n} blocks")
             else:
                 u = d.by_end.get(key)
                 if u is None or not u.live or u.win.key != key or u.win.host is not None or u.win.state != OWNED:
                     bad.append(f"victim window {key.hex()[:12]} not a live unit's held window")
+                elif len(row.slots) != u.win.pages:
+                    bad.append(f"victim window {key.hex()[:12]}: {len(row.slots)} slots for {u.win.pages} pages")
         for s in d.segs.values():
             if s.owner == VICTIM and s.key not in self.rows:
                 bad.append(f"VICTIM segment {s.key.hex()[:12]} without a row")
