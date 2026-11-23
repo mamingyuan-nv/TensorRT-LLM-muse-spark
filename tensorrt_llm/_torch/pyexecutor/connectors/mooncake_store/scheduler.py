@@ -362,6 +362,7 @@ class _RequestState:
         "peer_tokens",
         "peer_donor",
         "pool_noted",
+        "pool_unit",
         "bind_at",
     )
 
@@ -432,6 +433,9 @@ class _RequestState:
         self.peer_donor = -1
         #: TRTLLM_KV_POOL: whether the pool knows the request's new end unit and its window snapshot (`note_unit`).
         self.pool_noted = False
+        #: TRTLLM_KV_POOL: (the end whose window its resume reads, that end's block, the resume point) when the point is
+        #: inside a deeper end's rewind tail (LookupAnswer.end_unit); None at an exact end
+        self.pool_unit: Optional[Tuple[int, int, int]] = None
         #: (monotonic s, pass) when its prefix load was confirmed: `bind_to_start_ms` once it computes a later pass.
         self.bind_at: Optional[Tuple[float, int]] = None
 
@@ -667,13 +671,33 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         )
 
     def _pool(self):
-        """This rank's context pool (kv_pool/ctx_side.CtxPool), which the worker starts at layout registration."""
+        """This rank's context pool (kv_pool/ctx_side.CtxPool), which the worker starts at layout registration. The
+        first time it is used it learns this connector's rewind tail (its lookups carry it: a resume may land inside
+        a deeper end's tail, as mainline's lookup does)."""
         pool = getattr(self._require_worker(), "kv_pool", None)
         if pool is None:
             raise RuntimeError(
                 f"TRTLLM_KV_POOL={self._kv_pool}, but this rank's worker has no pool (its layout is not registered)"
             )
+        if getattr(self, "_pool_tail_told", None) is not pool:
+            tell = getattr(pool, "set_rewind_tail", None)
+            if tell is not None:
+                tell(int(getattr(self, "_tail_blocks", 0) or 0), self._pool_window_below())
+            self._pool_tail_told = pool
         return pool
+
+    def _pool_window_below(self) -> int:
+        """TRTLLM_KV_POOL: the blocks below a point its window reads, sinks aside, far from the chain's start (the
+        pool's rollback_union_needed readout; 0 when that cannot be told)."""
+        windowed = self._windowed_groups() if getattr(self, "_tail_blocks", 0) else ()
+        if not windowed:
+            return 0
+        far = 1 << 20
+        try:
+            _, stale_from = self._require_worker().stale_blocks(windowed[0], far * self._tokens_per_block)
+        except Exception:  # noqa: BLE001 - a readout only
+            return 0
+        return max(0, far - int(stale_from))
 
     def note_prefix_load_applied(self, request: LlmRequest) -> None:
         """The connector resumed `request` after its prefix load (KvCacheConnectorManager.finish_prefix_loads): with
@@ -730,9 +754,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     def _pool_hit(self, answer, first_block: int, last_block: int):
         """(hit blocks, windows' first stored blocks, outcome, full-attention end, end window) from the directory's
-        answer: it resumes only at whole end units (kv_pool/ctx_side.pool_resume: mainline's window rule, an end at
-        most swa_endpoint_rewind_tokens below the full-attention reach, an earlier one only with the fallback), and an
-        end unit's window snapshot holds that end's sinks and the run from `_unit_from` (endpoint_unit_blocks)."""
+        answer: it resumes at whole end units, or (the rewind tail on) at a point inside a deeper end's tail
+        (kv_pool/ctx_side.pool_resume: mainline's window rule, an end at most swa_endpoint_rewind_tokens below the
+        full-attention reach, an earlier one only with the fallback), and an end unit's window snapshot holds that
+        end's sinks and the run from `_unit_from` (endpoint_unit_blocks) -- the windows of every point of its tail."""
         from ...kv_pool.ctx_side import pool_resume
 
         fa_end = min(int(answer.fa_blocks), last_block)
@@ -788,6 +813,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         hit, present, outcome, fa_end, end_window = self._pool_hit(answer, first_block, last_block)
         state.found = PrefixHit(hit, dict(present), outcome=outcome, fa_end=fa_end, end_window=end_window)
         end = max(first_block + hit, first_block)
+        unit, unit_end = answer.end_unit(end) if hit else (None, end)
+        state.pool_unit = (unit, unit_end, end) if unit is not None else None  # a point inside a deeper end's tail
         if fa_end > end:  # owned blocks it computes anyway, by why (G1b): no end unit there, a late landing, the rule
             resume = min(int(answer.resume), last_block)
             if end < resume:
@@ -1693,8 +1720,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # Queued, not waited for (the loader thread takes the answer): read counts on the grains, move or copy,
             # and the new end's write target (its window snapshot's pages are known first).
             self._pool_note_unit(state, load.request_id, bind=False)
+            # A point inside a deeper end's rewind tail reads that end's window snapshot (its own window, a subset).
+            unit, unit_end, point = state.pool_unit or (None, end, end)
+            if point != end:
+                unit, unit_end = None, end
             self._pool().bind(
-                load.request_id, first, end, bound_windows, snapshot=self._pool_window_blocks(end)
+                load.request_id, first, end, bound_windows, snapshot=self._pool_window_blocks(unit_end), unit=unit,
+                unit_end=unit_end if unit is not None else None,
             )
         # The store already has what it supplies, so none of it is written back.
         state.saved_upto = max(state.saved_upto, end)

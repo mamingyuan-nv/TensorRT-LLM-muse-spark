@@ -52,6 +52,11 @@ LOAD_IS_MOVE_ENV = "TRTLLM_KV_POOL_LOAD_IS_MOVE"
 #: A context rank's per-request timeline, off unless 1: one JSON line a request when its pool life ends (hand-off or
 #: release), written by the pool's directory thread; the executor thread only notes times (ctx_side.Timeline).
 TIMELINE_ENV = "TRTLLM_KV_POOL_REQ_TIMELINE"
+#: The rewind (mainline's TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL): on unless 0. A context rank's lookups carry its
+#: connector's rewind tail, so a request resumes at the point where its chain leaves the tables when an end at most
+#: that far deeper holds that point's window in its snapshot (directory._on_lookup `tail`), as mainline's lookup does;
+#: 0 is the ablation -- exact ends only.
+REWIND_TAIL_ENV = "TRTLLM_KV_POOL_REWIND_TAIL"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")

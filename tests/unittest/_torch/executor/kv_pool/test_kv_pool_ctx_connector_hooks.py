@@ -230,6 +230,56 @@ def test_a_request_goes_gate_reservation_bind_load_saves_without_a_store_probe(s
         w.close()
 
 
+def test_with_the_rewind_tail_the_leader_binds_a_point_inside_a_deeper_end_s_tail_with_that_end_s_snapshot(
+        store_config, monkeypatch):
+    """TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL=1 (3 blocks): the leader tells its pool the tail and the window below a
+    point; a request that rewrote the last two blocks of an earlier prompt resumes at the point where it leaves that
+    prompt's end (the directory: inside that end's tail), its load takes the runtime's window pages at the point, and
+    the bind names that end with that end's snapshot -- the load is that end's turn's bytes."""
+    tail = 3
+    monkeypatch.setenv("TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL", "1")
+    monkeypatch.setenv("TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL_TOKENS", str(tail * TPB))
+    monkeypatch.delenv("TRTLLM_KV_POOL_REWIND_TAIL", raising=False)
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args(rewind_tokens=16))
+        scheduler._worker = PoolWorker(w.pool)
+        old = list(range(12 * TPB))
+        a = hashes_of(old)
+        unit_blocks = scheduler._pool_window_blocks(12)
+        assert scheduler._tail_blocks == tail and unit_blocks == list(range(5, 12))  # window 8-11, tail 5-7
+        data = w.store(a, 12, win=unit_blocks)
+        tokens = old[:10 * TPB] + [1000 + i for i in range(3 * TPB + 2)]  # blocks 10, 11 rewritten, then more
+        b = hashes_of(tokens)
+        request = make_request(1, tokens, urid=501)
+        assert scheduler.pool_pending_answers([request]) == [request]
+        assert (w.pool.rewind_tail, w.pool.rewind_window) == (tail, WINDOW_TOKENS // TPB)
+        w.pump()
+        lookup, = [f for f in w.sent("lookup") if f["rid"] == "501"]
+        assert (lookup["tail"], lookup["window"]) == (tail, WINDOW_TOKENS // TPB)
+        assert scheduler.pool_pending_answers([request]) == []
+        assert scheduler.estimate_prefix_tokens(request, 0) == 10 * TPB
+        assert scheduler.reserve_prefix(request, 0, 7) == (10 * TPB, True)
+        windows = [BAD] * 6 + [30 + x for x in range(6, 14)]  # the runtime's window pages at the point: 6-9
+        output = SchedulerOutput(prefix_loads=[PrefixLoad(7, 1, 0, 10 * TPB, True, [windows, list(range(14))],
+                                                          tokens, None)])
+        pages = scheduler.build_connector_meta(output).prefix_loads[0].transfers.pages
+        assert sorted((p.layer_group_id, p.page_index) for p in pages) == sorted(
+            [(FA, x) for x in range(10)] + [(WIN, 30 + x) for x in range(6, 10)])
+        w.pump()
+        bind, = [f for f in w.sent("bind") if f["rid"] == "501"]
+        assert (bind["hit"], bind["unit"]) == (10, w.unit(a, 12).uid)
+        assert w.pool._state(1).snapshot == tuple(unit_blocks)  # the deeper end's snapshot order
+        result = w.pool.load(1, [(p.layer_group_id, p.block_hash, p.page_index) for p in pages], w.load_copier)
+        assert result.ok and w.pool.verdict(1).ok
+        for p in pages:
+            assert w.device.read(p.layer_group_id, p.page_index) == data[(p.layer_group_id,
+                                                                          b.index(bytes(p.block_hash)))]
+        assert w.pool.counts["rollback_resumes"] == 1 and w.pool.stats()["rollback_depth"]["le_2"] == 1
+    finally:
+        w.close()
+
+
 def test_with_the_pool_off_the_leader_probes_the_store_and_never_touches_a_pool(store_config):
     worker = PoolWorker(pool=None)
     scheduler = MooncakeStoreConnectorScheduler(llm_args())

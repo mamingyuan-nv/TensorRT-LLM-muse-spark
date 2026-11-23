@@ -23,8 +23,10 @@ and at the directory by the disaggregated request id, a string (`rid` on the wir
 A request, stage by stage (spec 2.6):
 1. Lookup-ahead. The first time the connector sees a request (the V2 scheduler's gate, an estimate, a reservation)
    `lookup_ahead` queues one `lookup` with the prompt's chain (16 B per full block, from block 0) and `max_end`, the
-   deepest end the request may resume at; the lookup thread sends it and caches the answer: `fa` (leading blocks
-   with an owner), `resume` (the deepest end unit whose prefix and window are registered), `ready` (the deepest one
+   deepest end the request may resume at, and the connector's rewind tail (`set_rewind_tail`); the lookup thread
+   sends it and caches the answer: `fa` (leading blocks with an owner), `resume` (the deepest end unit whose prefix
+   and window are registered -- or the point where the chain leaves the tables, inside the rewind tail of a deeper
+   end that shares it up to there: `unit`, whose window snapshot holds that point's window), `ready` (the deepest one
    loadable now), `wait_s`. The directory refreshes ages and takes no read count. An unanswered lookup (the client's
    "unknown") or "wait" leaves the request pending and is asked again: never "absent" (I5); "gone" and "refused"
    are the directory's definitive "nothing for this request id".
@@ -109,7 +111,7 @@ import weakref
 from collections import OrderedDict, deque
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from . import TIMELINE_ENV, check_pool_only
+from . import REWIND_TAIL_ENV, TIMELINE_ENV, check_pool_only
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
@@ -165,6 +167,9 @@ REPORT_INTERVAL_S = 60.0
 #: window, from about DUP_CHAINS hand-offs before it at the last window's rate.
 DUP_EVERY_S = 60.0
 DUP_CHAINS = 32
+#: The rewind's resumes on the stats line (rollback_depth): how many blocks below the deeper end whose window they
+#: read, bucketed (0: at that end's own block, e.g. a prompt whose end is stored resumed one block short)
+ROLLBACK_BUCKETS = (0, 2, 4, 8, 12, 16, 20)
 #: The executor-thread hooks whose time per call the stats line reports (hook_ms); a call over SLOW_HOOK_MS is counted
 #: (slow_hooks) and warned about with its time.
 HOOKS = ("pending", "answer_now", "note_unit", "bind", "snapshot", "verdict", "handoff", "release", "note_iteration",
@@ -282,12 +287,27 @@ class LookupAnswer:
 
     fa_blocks: int  # leading blocks with a registered owner (host grains, or a generation rank landing them)
     host_blocks: int = 0  # leading blocks the host owns
-    resume: int = 0  # the deepest end unit (prefix and window registered) at most max_end; 0: none
-    ready: int = 0  # the deepest end loadable now (prefix and window host-owned)
+    resume: int = 0  # the deepest point (prefix and window registered) at most max_end: an end or a tail point
+    ready: int = 0  # the deepest point loadable now (prefix and window host-owned)
     wait_s: float = 0.0  # until resume's landing parts are due (0 when ready == resume)
     status: str = OK  # ok; gone / refused: the directory's definitive "nothing for this request id"
     at: float = 0.0  # when it arrived (this process's monotonic clock)
     segs: Tuple[Tuple[int, int, str], ...] = ()  # (first, count, kind host | gen | ctx) up to resume
+    #: a resume / ready point inside a deeper end's rewind tail: that end (its id, its end block), whose window
+    #: snapshot holds the point's window (the bind names it); None / 0 at an exact end
+    unit: Optional[int] = None
+    unit_end: int = 0
+    ready_unit: Optional[int] = None
+    ready_unit_end: int = 0
+
+    def end_unit(self, point: int) -> Tuple[Optional[int], int]:
+        """(the end whose window a resume at `point` reads, its end block): a deeper end's id when `point` is this
+        answer's tail point, else (None, point) -- an exact end."""
+        if self.unit is not None and point == self.resume:
+            return self.unit, self.unit_end
+        if self.ready_unit is not None and point == self.ready:
+            return self.ready_unit, self.ready_unit_end
+        return None, point
 
     def on_gen(self, lo: int, hi: int) -> int:
         """Blocks of [lo, hi) the answer places on a generation rank (its HBM)."""
@@ -296,10 +316,11 @@ class LookupAnswer:
 
 def pool_resume(answer: LookupAnswer, last_block: int, *, rewind_blocks: int, fallback: bool = True,
                 wait_budget_s: float = 2.0) -> Tuple[int, str]:
-    """(end block, outcome): the end unit a request resumes at, from the directory's answer. The directory resumes only
-    at exact end units: `resume`, or `ready` when the parts of `resume` still landing are due later than the bind
-    would wait for them. Mainline's rule on the window (`_find_prefix_hit`): an end at most `rewind_blocks` below the
-    full-attention reach is "full" / "rewound"; an earlier one is taken only with `fallback` ("recovered")."""
+    """(end block, outcome): the point a request resumes at, from the directory's answer: `resume`, or `ready` when the
+    parts of `resume` still landing are due later than the bind would wait for them -- an exact end unit, or a point
+    inside a deeper end's rewind tail (`LookupAnswer.end_unit`). Mainline's rule on the window (`_find_prefix_hit`):
+    an end at most `rewind_blocks` below the full-attention reach is "full" / "rewound"; an earlier one is taken only
+    with `fallback` ("recovered")."""
     fa_end = min(int(answer.fa_blocks), int(last_block))
     end = int(answer.resume)
     if int(answer.ready) < end and float(answer.wait_s) > float(wait_budget_s):
@@ -517,9 +538,12 @@ class DirectoryLink:
     @staticmethod
     def parse_lookup(reply: Mapping[str, Any], now: float) -> LookupAnswer:
         segs = tuple((int(x[0]), int(x[1]), str(x[2])) for x in reply.get("segs") or ())
+        unit = lambda k: None if reply.get(k) is None else int(reply[k])  # noqa: E731
         return LookupAnswer(max(0, int(reply.get("fa") or 0)), max(0, int(reply.get("host") or 0)),
                             max(0, int(reply.get("resume") or 0)), max(0, int(reply.get("ready") or 0)),
-                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs)
+                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs,
+                            unit("unit"), int(reply.get("unit_end") or 0), unit("ready_unit"),
+                            int(reply.get("ready_unit_end") or 0))
 
     @staticmethod
     def parse_bind(reply: Mapping[str, Any], payload: bytes, groups: Tuple[int, int],
@@ -1029,6 +1053,12 @@ class CtxPool:
         self.readback = float(readback)
         self.load_is_move = bool(load_is_move) and mode == "unique"  # M4 (LOAD_IS_MOVE_ENV): `moved`, see the doc
         self.timeline = bool(timeline)  # TIMELINE_ENV: each request's Timeline, its line at its end
+        #: the rewind tail its lookups carry and the window below a point (blocks; `set_rewind_tail`, from the
+        #: connector), 0 with REWIND_TAIL_ENV=0; binds of a point inside a deeper end's tail, by how far below that end
+        self.rewind_tail = self.rewind_window = 0
+        self._rewind_tail_on = os.environ.get(REWIND_TAIL_ENV, "1").strip() != "0"
+        self._rollback_depth = dict.fromkeys([f"le_{b}" for b in ROLLBACK_BUCKETS] + [f"over_{ROLLBACK_BUCKETS[-1]}"],
+                                             0)
         self.tun = tunables or CtxTunables()
         self._clock = clock
         self.tokens_per_block = int(layout.tokens_per_block)
@@ -1109,6 +1139,7 @@ class CtxPool:
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
             "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable",
+            "rollback_resumes", "rollback_blocks",
             "dup_samples", "dup_key_errors", "dup_walk_errors", "dup_query_failed", "dup_unsupported"), 0)
         if self.timeline:
             self.counts.update(timelines=0, timeline_errors=0)
@@ -1154,6 +1185,21 @@ class CtxPool:
                 t = threading.Thread(target=target, name=f"kvpool-ctx-{name}-{rank}", daemon=True)
                 t.start()
                 self._threads.append(t)
+
+    def set_rewind_tail(self, blocks: int, window: int = 0) -> None:
+        """The connector's rewind tail (its endpoint units hold the window of every point up to `blocks` below their
+        end) and its window (the blocks below a point it reads, sinks aside): every lookup from now on carries them,
+        so the directory may resume a request inside a deeper end's tail (and counts the points two ends' snapshots
+        would cover together, rollback_union_needed). REWIND_TAIL_ENV=0 keeps the tail 0 (exact ends only, the
+        ablation)."""
+        self.rewind_tail = max(0, int(blocks)) if self._rewind_tail_on else 0
+        self.rewind_window = max(0, int(window)) if self.rewind_tail else 0
+
+    def _rewind_fields(self) -> dict:
+        """A lookup's rewind fields (protocol.FIELDS lookup): none with the tail off."""
+        if not self.rewind_tail:
+            return {}
+        return {"tail": self.rewind_tail, **({"window": self.rewind_window} if self.rewind_window else {})}
 
     def _on_exports(self, exports: Mapping[str, dict]) -> None:
         """Machines' arena exports (the hello reply, the directory's pushes): their roles first, then their arenas."""
@@ -1312,7 +1358,7 @@ class CtxPool:
                     st.tl.mark("lookup_sent", self._clock())
             self.counts["lookups"] += 1
             started = time.perf_counter()
-            reply, _ = self.directory.request("lookup", chain, rid=drid, max_end=max_end)
+            reply, _ = self.directory.request("lookup", chain, rid=drid, max_end=max_end, **self._rewind_fields())
             self.ms["lookup"].add((time.perf_counter() - started) * 1e3)
             sent += 1
             status = reply.get("status")
@@ -1389,13 +1435,16 @@ class CtxPool:
 
     @_hook("bind")
     def bind(self, rid: int, first: int, end: int, windows: Optional[Mapping[int, Sequence[int]]] = None, *,
-             snapshot: Sequence[int] = (), max_new: Optional[int] = None) -> int:
+             snapshot: Sequence[int] = (), max_new: Optional[int] = None, unit: Optional[int] = None,
+             unit_end: Optional[int] = None) -> int:
         """Queue the bind of a confirmed reservation: resume at end unit `end`, loading full-attention blocks [first,
         end) and the window blocks `windows` reads; `snapshot`: that end's window snapshot blocks in snapshot order;
-        `max_new`: the request's maximum new tokens. Returns the bind id (0: the request is unknown here, nothing is
-        bound)."""
+        `max_new`: the request's maximum new tokens. `unit` / `unit_end` (the lookup's, LookupAnswer.end_unit): `end`
+        is a point inside that deeper end's rewind tail -- `snapshot` is that end's, `windows` the point's own window,
+        a subset of it (counted on the stats line's rollback_*). Returns the bind id (0: the request is unknown here,
+        nothing is bound)."""
         key = (int(first), int(end), {str(int(g)): sorted(int(b) for b in blocks)
-                                      for g, blocks in (windows or {}).items()})
+                                      for g, blocks in (windows or {}).items()}, unit)
         with self._lock:
             st = self._state(rid)
             if st is None:
@@ -1411,9 +1460,16 @@ class CtxPool:
                 self._return_grants_locked(st)  # another range: the old bind's load never ran, its grants go back
             st.snapshot = tuple(int(b) for b in snapshot)
             st.snapshot_slot = {b: i for i, b in enumerate(st.snapshot)}
-            return self._queue_bind_locked(st, int(end), key)
+            bind_id = self._queue_bind_locked(st, int(end), key, unit)
+            if unit is not None:
+                depth = max(0, int(unit_end if unit_end is not None else end) - int(end))
+                self.counts["rollback_resumes"] += 1
+                self.counts["rollback_blocks"] += depth
+                self._rollback_depth[next((f"le_{b}" for b in ROLLBACK_BUCKETS if depth <= b),
+                                          f"over_{ROLLBACK_BUCKETS[-1]}")] += 1
+            return bind_id
 
-    def _queue_bind_locked(self, st: _Req, hit: int, key=None) -> int:
+    def _queue_bind_locked(self, st: _Req, hit: int, key=None, unit: Optional[int] = None) -> int:
         st.bind_id = next(self._binds)
         if st.tl is not None:
             st.tl.binds += 1
@@ -1429,7 +1485,7 @@ class CtxPool:
             st.write_event.clear()
         st.bind_job = {"bind": st.bind_id, "key": key, "rid": st.drid, "hit": int(hit), "from": 0,
                        "win_pages": len(st.win_blocks), "mode": self.mode, "blocks": st.blocks, "chain": False,
-                       "max_new": st.max_new}
+                       "max_new": st.max_new, "unit": None if unit is None else int(unit)}
         self.counts["binds" if hit > 0 else "write_binds"] += 1
         self._outbox.append(("bind", st.rid, dict(st.bind_job), b""))
         self._lock.notify_all()
@@ -1485,6 +1541,8 @@ class CtxPool:
         fields = {k: job[k] for k in ("rid", "hit", "from", "win_pages", "mode", "blocks")}
         if job["max_new"] is not None:
             fields["max_new"] = job["max_new"]
+        if job.get("unit") is not None:
+            fields["unit"] = job["unit"]
         reply, body = self.directory.request("bind", payload, **fields)
         status = reply.get("status")
         now = self._clock()
@@ -2971,7 +3029,10 @@ class CtxPool:
                 "hook_ms": {k: v.quantiles() for k, v in self.hook_ms.items()},
                 "save_bytes": self.counts["save_bytes"], "save_pass_ms": ms["save_pass"],
                 "save_gbps": round(self.counts["save_bytes"] / max(self.wait_s["save"], 1e-9) / 1e9, 3),
-                "events": self._event_counts(), "cumem_serving": self.cumem_serving(), **self._dup_fields()}
+                "events": self._event_counts(), "cumem_serving": self.cumem_serving(),
+                "rollback_on": self._rewind_tail_on, "rollback_tail_blocks": self.rewind_tail,
+                "rollback_window_blocks": self.rewind_window, "rollback_depth": dict(self._rollback_depth),
+                **self._dup_fields()}
 
     def _event_counts(self) -> dict:
         """The save and load copiers' CUDA events (remote.CudaEvents) by flag set: created, reused, destroyed, free,
