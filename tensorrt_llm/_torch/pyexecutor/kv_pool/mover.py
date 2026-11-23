@@ -92,7 +92,7 @@ import threading
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -112,6 +112,7 @@ from . import arena as pool_arena  # noqa: E402
 from . import fastpass  # noqa: E402
 from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
 from .protocol import GRAIN_BYTES, Grains, encode  # noqa: E402
+from .victim import read_usable  # noqa: E402
 
 __all__ = [
     "CHUNK_BYTES",
@@ -155,8 +156,13 @@ CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
 #: A pull's answer says how its read went: "read" (then checked: ok / mismatch as any check), "refused" (the task
 #: was not attempted), "failed" (the read ended without every byte; nothing writes the pad any more), "unsafe" (it
-#: may still write the pad: that slice is never reused).
-PULL_STATES = ("read", "refused", "failed", "unsafe")
+#: may still write the pad: that slice is never reused), "void" (victim pages: a lent slot's generation word was not
+#: the answered one before or after the pages -- its lender took it back -- so nothing of it is checked or used).
+PULL_STATES = ("read", "refused", "failed", "unsafe", "void")
+#: victim pulls: the generation words of at most this many slots per read, in blocks of the source's own registered
+#: host memory (before and after each)
+VICTIM_MAX_SLOTS = 1024
+VICTIM_WORD_BLOCKS = 16
 PULL_TIMEOUT_S = 10.0  # a pull whose header names no timeout_s
 #: M1b: generation blocks go to the host by the destination mover's pull ("pull") or the gen's own D2H ("d2h", the
 #: default). With "pull" the mover registers its arena's segments with its NIXL agent and takes land pulls.
@@ -486,6 +492,8 @@ class _Peer:
     regions: List[Tuple[int, int, int]]  # the full-attention group's (base, stride, size) per region
     spans: List[Tuple[int, int, int]]  # (base, bytes, device) the rank registered
     chunks: List[Tuple[int, int, int]]  # (base, bytes, chunk bytes) of its registrations
+    groups: Dict[int, List[Tuple[int, int, int]]] = field(default_factory=dict)  # every group's regions (a lender's)
+    gens: Dict[int, Tuple[int, int]] = field(default_factory=dict)  # group -> (address, slots) of its generation words
 
     def device_of(self, address: int) -> int:
         for base, nbytes, device in self.spans:
@@ -524,6 +532,11 @@ class NixlPullSource(GenSource):
                                                                      num_threads=int(threads)))
         if pads:
             self.agent.register_memory([(int(a), int(n), 0, "") for a, n in pads], "DRAM")
+        # victim pulls: the generation words land in blocks of a host buffer (2 x VICTIM_MAX_SLOTS words each), made
+        # and registered at the first victim read
+        self._words: Optional[np.ndarray] = None
+        self._word_blocks: List[int] = list(range(VICTIM_WORD_BLOCKS))
+        self._word_cv = threading.Condition()
         self.peers: Dict[str, _Peer] = {}
         self.counts = {"connected": 0, "connect_errors": 0, "reads": 0, "read_errors": 0, "timeouts": 0, "unsafe": 0,
                        "endpoint_resets": 0}
@@ -544,10 +557,12 @@ class NixlPullSource(GenSource):
                     name = self.agent.add_remote_agent(blob)
                     with contextlib.suppress(Exception):  # ahead of the first read; else that read connects
                         self.agent.make_connection(name)
-                regions = [(int(b), int(st), int(n))
-                           for b, st, n in (src.get("regions") or {}).get(str(self.fa_group)) or ()]
+                groups = {int(g): [(int(b), int(st), int(n)) for b, st, n in rs or ()]
+                          for g, rs in (src.get("regions") or {}).items()}
+                gens = {int(g): (int(a), int(c)) for g, (a, c) in (src.get("gens") or {}).items()}
                 spans = [(int(b), int(n), int(d)) for b, n, d in src.get("spans") or ()]
-                self.peers[key] = _Peer(name, str(src["desc"]), regions, spans, list(chunks))
+                self.peers[key] = _Peer(name, str(src["desc"]), groups.get(self.fa_group, []), spans, list(chunks),
+                                        groups, gens)
                 self.counts["connected"] += 1
             except Exception as exc:  # noqa: BLE001 - that rank's pages are not readable here; the rest are
                 self.counts["connect_errors"] += 1
@@ -561,23 +576,89 @@ class NixlPullSource(GenSource):
             raise LookupError(f"no NIXL source of generation rank {key} (not published or not connected)")
         if not peer.regions:
             raise LookupError(f"generation rank {key} published no regions of layer group {self.fa_group}")
+        local, remote = self._page_descs(peer, peer.regions, pages, dsts)
+        self._transfer(key, peer, local, remote, self.remote_mem, f"a NIXL read of {len(pages)} pages of {key}",
+                       time.monotonic() + float(timeout_s), float(timeout_s))
+
+    def read_victim(self, instance: str, rank: int, group: int, slots: Sequence[int],
+                    dsts: Sequence[Sequence[Tuple[int, int]]], timeout_s: float) -> Tuple[List[int], List[int]]:
+        """Victim pages (victim.py): slot `slots[i]` of a lender's layer group `group` into `dsts[i]`, between two reads
+        of the slots' generation words -- (words before, words after), each read only once the read before it ended.
+        The caller keeps the pages only if both equal the answered generations (I29). Raises as `read`."""
+        key = f"{instance}/{int(rank)}"
+        peer = self.peers.get(key)
+        if peer is None:
+            raise LookupError(f"no NIXL source of lender {key} (not published or not connected)")
+        regions, gens = peer.groups.get(int(group)), peer.gens.get(int(group))
+        if not regions or gens is None:
+            raise LookupError(f"lender {key} published no regions or generation words of layer group {group}")
+        n = len(slots)
+        if not 0 < n <= VICTIM_MAX_SLOTS or len(dsts) != n:
+            raise ValueError(f"a victim read of {n} slots into {len(dsts)} pages (1 to {VICTIM_MAX_SLOTS})")
+        if any(not 0 <= int(x) < gens[1] for x in slots):
+            raise ValueError(f"a slot of {list(slots)[:8]} is not one of lender {key}'s {gens[1]} in group {group}")
+        deadline = time.monotonic() + float(timeout_s)
+        with self._word_cv:
+            if self._words is None:
+                words = np.zeros(VICTIM_WORD_BLOCKS * 2 * VICTIM_MAX_SLOTS, dtype=np.uint64)
+                with self._lock:
+                    self.agent.register_memory([(int(words.ctypes.data), int(words.nbytes), 0, "")], "DRAM")
+                self._words = words
+            if not self._word_cv.wait_for(lambda: self._word_blocks, timeout=float(timeout_s)):
+                raise TimeoutError("no free generation-word block for a victim read")
+            block = self._word_blocks.pop()
+        words = self._words[block * 2 * VICTIM_MAX_SLOTS:(block + 1) * 2 * VICTIM_MAX_SLOTS]
+        base = int(words.ctypes.data)
+        remote_words = [(gens[0] + 8 * int(x), 8, 0) for x in slots]
+        retire = False
+        try:
+            what = f"a NIXL read of {n} lent slots of {key}"
+            words[:2 * n] = _U64
+            try:
+                self._transfer(key, peer, [(base + 8 * i, 8, 0) for i in range(n)], remote_words, "DRAM",
+                               what + " (generation words before)", deadline, float(timeout_s))
+                local, remote = self._page_descs(peer, regions, slots, dsts)
+                self._transfer(key, peer, local, remote, self.remote_mem, what, deadline, float(timeout_s))
+                self._transfer(key, peer, [(base + 8 * (n + i), 8, 0) for i in range(n)], remote_words, "DRAM",
+                               what + " (generation words after)", deadline, float(timeout_s))
+            except PadUnsafe:
+                retire = True  # a read that may still write the word block: never handed out again
+                raise
+            self.counts["victim_reads"] = self.counts.get("victim_reads", 0) + 1
+            return [int(x) for x in words[:n]], [int(x) for x in words[n:2 * n]]
+        finally:
+            if not retire:
+                with self._word_cv:
+                    self._word_blocks.append(block)
+                    self._word_cv.notify()
+
+    @staticmethod
+    def _page_descs(peer: _Peer, regions: Sequence[Tuple[int, int, int]], pages: Sequence[int],
+                    dsts: Sequence[Sequence[Tuple[int, int]]]):
         local, remote = [], []
         for page, spans in zip(pages, dsts):
-            pieces = [(base + stride * int(page), size) for base, stride, size in peer.regions]
+            pieces = [(base + stride * int(page), size) for base, stride, size in regions]
             for da, sa, n in _pair([(int(a), int(m)) for a, m in spans], pieces):
                 for address, m in _chunks(sa, n, peer.chunks):
                     local.append((da + address - sa, m, 0))
                     remote.append((address, m, peer.device_of(address)))
+        return local, remote
+
+    def _transfer(self, key: str, peer: _Peer, local, remote, remote_mem: str, what: str, deadline: float,
+                  timeout_s: float) -> None:
+        """One READ of `remote` (`remote_mem`) of source `key` into `local` (DRAM), waited for until `deadline`; a
+        timed-out one is never cancelled under the NIC's feet -- polled until it ended (`hard_s`) --, and one that may
+        still write (PROC, ERR) is PadUnsafe: its peer's endpoints are closed before its destination is free again."""
         with self._lock:
             handle = self.agent.initialize_xfer("READ", self.agent.get_xfer_descs(local, "DRAM"),
-                                                self.agent.get_xfer_descs(remote, self.remote_mem), peer.name)
+                                                self.agent.get_xfer_descs(remote, remote_mem), peer.name)
             try:
                 state = self.agent.transfer(handle)
             except Exception:  # noqa: BLE001 - posted in part or not at all: as an error, which may still write
                 state = "ERR"
         self.counts["reads"] += 1
         started = time.monotonic()
-        state = self._poll(handle, state, started + float(timeout_s))
+        state = self._poll(handle, state, deadline)
         if state == "DONE":
             self._release(handle)
             return
@@ -588,10 +669,10 @@ class NixlPullSource(GenSource):
             self.counts["read_errors"] += 1
         if not read_may_still_write(state) and self._release(handle):  # nothing of it writes any more
             if state == "DONE":  # it completed late: every byte is in
-                raise TimeoutError(f"a NIXL read of {len(pages)} pages of {key} took over {float(timeout_s):g} s")
-            raise RuntimeError(f"a NIXL read of {len(pages)} pages of {key} failed ({state})")
+                raise TimeoutError(f"{what} took over {float(timeout_s):g} s")
+            raise RuntimeError(f"{what} failed ({state})")
         self.counts["unsafe"] += 1
-        raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} "
+        raise PadUnsafe(f"{what} "
                         + (f"still runs after {time.monotonic() - started:.1f} s" if state == "PROC" else
                            f"failed ({state}) and may still write")
                         + ": its peer's endpoints are closed before its destination is free again",
@@ -647,7 +728,7 @@ class NixlPullSource(GenSource):
                 name = self.agent.add_remote_agent(blob)
                 with contextlib.suppress(Exception):
                     self.agent.make_connection(name)
-                self.peers[key] = _Peer(name, posted.desc, posted.regions, posted.spans, posted.chunks)
+                self.peers[key] = replace(posted, name=name)  # a lender's groups and words too
             except Exception as exc:  # noqa: BLE001 - not readable here until it is published again
                 self.counts["connect_errors"] += 1
                 print(f"[kv-pool mover] adding gen source {key} back failed: {exc!r}", file=sys.stderr, flush=True)
@@ -700,7 +781,8 @@ class _Task:
     error: str = ""
     done: threading.Event = field(default_factory=threading.Event)
     answer: Optional[Tuple[str, dict, bytes]] = None
-    source: Optional[Tuple[str, int, int, List[int]]] = None  # a pull's (instance, rank, generation, pages)
+    source: Optional[tuple] = None  # a pull's (instance, rank, generation, pages); a victim's ("victim", instance,
+    # rank, group, [(slot, generation), ...])
     pull: str = "refused"  # a pull's PULL_STATES
     read_s: float = 0.0
     trusted: bool = False  # submitted by the directory (a land pull is taken from it alone)
@@ -816,13 +898,27 @@ class Mover:
     def _pull(self, task: _Task, jobs: List[Tuple[int, List[int]]], key: int = -1) -> None:
         """A pull's read into its pad pages, then the same check as a read-back; a read that failed is answered."""
         self._dequeue("pull", key)
-        instance, rank, generation, pages = task.source
         timeout = float(task.header.get("timeout_s") or PULL_TIMEOUT_S)
         started = time.perf_counter()
         ended: Optional[threading.Event] = None
         try:
-            self.gen_source.read(instance, rank, generation, pages, task.pieces, timeout)
-            task.pull = "read"
+            if task.source[0] == "victim":
+                _, instance, rank, group, slots = task.source
+                before, after = self.gen_source.read_victim(instance, rank, group, [x for x, _ in slots], task.pieces,
+                                                            timeout)
+                moved = [i for i, ((_, want), b, a) in enumerate(zip(slots, before, after))
+                         if not read_usable(want, b, a, True)]
+                if moved:  # a slot its lender took back (or lent again): nothing of this read is checked or used
+                    i = moved[0]
+                    task.pull = "void"
+                    task.error = (f"pull: {len(moved)} of {len(slots)} lent slots moved on (slot {slots[i][0]}: "
+                                  f"answered generation {slots[i][1]}, read {before[i]} before / {after[i]} after)")
+                else:
+                    task.pull = "read"
+            else:
+                instance, rank, generation, pages = task.source
+                self.gen_source.read(instance, rank, generation, pages, task.pieces, timeout)
+                task.pull = "read"
         except PadUnsafe as exc:
             task.pull, task.error = "unsafe", f"pull: {exc}"
             ended = getattr(exc, "ended", None)
@@ -831,10 +927,10 @@ class Mover:
         task.read_s = time.perf_counter() - started
         with self._lock:
             counts = self._pull_counts(task)
-            counts[task.pull] += 1
+            counts[task.pull] = counts.get(task.pull, 0) + 1  # "void" only once a victim pull was void
             counts["read_s"] += task.read_s
             if task.pull == "read":
-                counts["bytes"] += len(pages) * task.plan.page_bytes
+                counts["bytes"] += len(task.pieces) * task.plan.page_bytes
         if task.pull != "read":
             self._finish(task)
             if ended is not None and task.header.get("land") and task.trusted:
@@ -927,6 +1023,16 @@ class Mover:
             if self.gen_source is None:
                 raise MoverError("this mover reads no generation HBM (no gen_source in its config)")
             src = h["source"]
+            if src.get("kind") == "victim":  # victim pages: a lender's lent slots into a rank's pad (victim.py)
+                slots = [(int(a), int(b)) for a, b in src["slots"]]
+                if len(slots) != len(pages):
+                    raise MoverError(f"a pull of {len(slots)} lent slots into {len(pages)} pad pages")
+                if int(src["group"]) != int(h["group"]):
+                    raise MoverError(f"lent slots of layer group {src['group']} checked as group {h['group']}")
+                if h.get("land") or not all(self._in_pads(runs) for runs in pages):
+                    raise MoverError("a victim pull writes only into a rank's landing pad")
+                task.source = ("victim", str(src["instance"]), int(src["rank"]), int(src["group"]), slots)
+                return
             gen_pages = [int(x) for x in src["pages"]]
             if len(gen_pages) != len(pages):
                 raise MoverError(f"a pull of {len(gen_pages)} generation pages into {len(pages)} pad pages")
@@ -1489,11 +1595,15 @@ class MoverServer:
     def on_directory(self, msg: dict, payload: bytes = b"") -> None:
         """A message from the directory: `copied` becomes a landing check answered `landed` to the directory, `pull`
         a write-back (a land pull, answered `landed` to it); the generation ranks' sources it forwards (`gen_sources`,
-        at hello and when one joins) are connected for pulls."""
+        at hello and when one joins) and the victim lenders' (`victim_sources`) are connected for pulls."""
         sources = {str(k): v for k, v in (msg.get("gen_sources") or {}).items() if v}
+        lenders = {str(k): v for k, v in (msg.get("victim_sources") or {}).items() if v}  # victim pages' lenders
         if sources:
             self.counts["gen_sources"] = self.counts.get("gen_sources", 0) + len(sources)
-            self.mover.connect_gen_sources(sources)
+        if lenders:
+            self.counts["victim_sources"] = self.counts.get("victim_sources", 0) + len(lenders)
+        if sources or lenders:
+            self.mover.connect_gen_sources({**sources, **lenders})
         if msg.get("op") == "pull":
             self.counts["pulls"] = self.counts.get("pulls", 0) + 1
             task = {k: v for k, v in msg.items() if k != "op"}
@@ -1502,7 +1612,7 @@ class MoverServer:
             self.mover.submit(task, payload, replies=self._to_directory(), trusted=True)
             return
         if msg.get("op") != "copied":
-            if not sources:
+            if not (sources or lenders):
                 self.counts["ignored"] += 1
             return
         self.counts["copied"] += 1
@@ -2714,7 +2824,9 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
                                    fingerprint=mover.fingerprint)
         answered = server.start(mover, directory=link)
         # the generation ranks' sources in the hello's answer, connected ahead of the first pull from them
-        server.on_directory({"op": "hello", "gen_sources": (getattr(link, "hello", None) or {}).get("gen_sources")})
+        hello = getattr(link, "hello", None) or {}
+        server.on_directory({"op": "hello", "gen_sources": hello.get("gen_sources"),
+                             "victim_sources": hello.get("victim_sources")})
         print(json.dumps({"mover": machine, "serving": cfg["socket"], "answered": answered,
                           "tensorrt_llm": _tensorrt_llm_imported(), "machine_role": cfg.get("machine_role"),
                           "rank_areas": cfg.get("rank_areas"), "pulls": pulls.get("kind"), "pad_runs": len(pads),

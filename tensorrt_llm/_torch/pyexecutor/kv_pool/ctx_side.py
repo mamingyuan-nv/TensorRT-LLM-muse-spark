@@ -361,6 +361,24 @@ class GenRead:
 
 
 @dataclasses.dataclass(frozen=True)
+class VictimRead:
+    """Victim pages of a bind answer (victim.py): a `victim_reads` row -- full-attention blocks [first, first + count)
+    -- or the `victim_win` -- the resumed end's window snapshot, page k at k (first 0) -- in lent KV pages of the
+    context rank (instance, rank): page k in slot slots[k][0] of its layer group `group`, landed at generation
+    slots[k][1]. Pulled through the landing pad like a GenRead; the mover reads every slot's generation word before and
+    after the pages and keeps them only if both equal the answered one (I29): a slot its lender took back is a miss."""
+
+    group: int
+    first: int
+    count: int
+    instance: str
+    rank: int
+    slots: Tuple[Tuple[int, int], ...]
+    sigs: Tuple[int, ...]
+    grant: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
 class WriteTarget:
     """Where something new of the request goes (the bind answer's `write` / `fa_write`): the directory's task and
     version, the end (window) or first block (full attention), and per page its grains."""
@@ -404,7 +422,8 @@ class BindAnswer:
     grants: Tuple[int, ...] = ()
     detail: str = ""
     waited_s: float = 0.0
-    gen: Dict[int, Tuple[GenRead, int]] = dataclasses.field(default_factory=dict)  # block -> (its row, k)
+    gen: Dict[int, Tuple[Any, int]] = dataclasses.field(default_factory=dict)  # block -> (GenRead | VictimRead, k)
+    vwin: Optional[VictimRead] = None  # the window snapshot in a lender's lent pages
 
 
 @dataclasses.dataclass(frozen=True)
@@ -433,6 +452,8 @@ class _BindReply:
     write: Optional[WriteTarget]
     fa_write: Tuple[WriteTarget, ...]
     gen: Tuple[GenRead, ...] = ()
+    victim: Tuple[VictimRead, ...] = ()
+    vwin: Optional[VictimRead] = None
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -553,8 +574,11 @@ class DirectoryLink:
         runs], ...], the runs covering the segment's pages back to back), the window snapshot's pages (`win` [end,
         machine, numa, pages, runs]), the blocks a generation rank's HBM holds (`gen_reads` [[first, count, instance,
         rank, generation, pages], ...], pages {group: page indices} as its gen_end named them: the full-attention
-        group's are read), the signatures payload (8 B per granted FA block in `reads` order, then one per window
-        page, then one per FA block in `gen_reads` order), the write targets. `groups` / `grains_per_page`: (full
+        group's are read), with victim pages on the blocks and window in lenders' lent pages (`victim_reads` [[first,
+        count, instance, rank, [[slot, generation], ...]], ...], `victim_win` [end, instance, rank, [[slot,
+        generation], ...]]), the signatures payload (8 B per granted FA block in `reads` order, then one per window
+        page, then one per FA block in `gen_reads` order, then the victims': FA blocks, window pages), the write
+        targets. `groups` / `grains_per_page`: (full
         attention, window). Raises ValueError on an answer that does not add up."""
         (fa_group, win_group), (fa_gpp, win_gpp) = groups, grains_per_page
         sigs = unpack_u64(payload)
@@ -581,13 +605,28 @@ class DirectoryLink:
             gen.append(GenRead(first, count, str(instance), int(rank), int(generation),
                                tuple(int(x) for x in pages), tuple(sigs[i:i + count]), grant))
             i += count
+        victim = []
+        for first, count, instance, rank, slots in reply.get("victim_reads") or ():
+            first, count = int(first), int(count)
+            if len(slots) != count:
+                raise ValueError(f"a victim_reads row of {count} blocks names {len(slots)} slots")
+            victim.append(VictimRead(fa_group, first, count, str(instance), int(rank),
+                                     tuple((int(a), int(b)) for a, b in slots), tuple(sigs[i:i + count]), grant))
+            i += count
+        vwin = None
+        if reply.get("victim_win"):
+            _end, instance, rank, slots = reply["victim_win"]
+            n = len(slots)
+            vwin = VictimRead(win_group, 0, n, str(instance), int(rank), tuple((int(a), int(b)) for a, b in slots),
+                              tuple(sigs[i:i + n]), grant)
+            i += n
         if i != len(sigs):
             raise ValueError(f"{len(sigs)} signatures for {i} granted pages")
         wait = reply.get("wait")
         write = WriteTarget.of_window(reply["write"], win_gpp) if reply.get("write") else None
         fa_write = tuple(WriteTarget.of_blocks(row, fa_gpp) for row in reply.get("fa_write") or ())
         return _BindReply(grant, int(reply.get("hit") or 0), fa, win, (int(wait[0]), float(wait[1])) if wait else None,
-                          write, fa_write, tuple(gen))
+                          write, fa_write, tuple(gen), tuple(victim), vwin)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -925,7 +964,8 @@ class _Req:
     bind_started: float = 0.0
     fa_pages: Dict[int, BoundPage] = dataclasses.field(default_factory=dict)
     win_pages: Tuple[BoundPage, ...] = ()
-    gen_reads: List[GenRead] = dataclasses.field(default_factory=list)
+    gen_reads: List[Any] = dataclasses.field(default_factory=list)  # GenRead and full-attention VictimRead rows
+    vwin: Optional[VictimRead] = None  # the window snapshot in a lender's lent pages (victim pages)
     snapshot: Tuple[int, ...] = ()  # the resumed end's window snapshot blocks, in snapshot order
     snapshot_slot: Dict[int, int] = dataclasses.field(default_factory=dict)
     grants: List[int] = dataclasses.field(default_factory=list)  # each goes back once, with load_done
@@ -1080,7 +1120,6 @@ class CtxPool:
         if lender is not None:
             directory.on_victim = lender.pushed
         self._remote_logged = False
-        self._remote_logged = False
         directory.on_exports = self._on_exports
         self._on_exports(dict(directory.exports))
         self._check_rows: Dict[int, Tuple[int, int, int]] = {}  # region index -> (numa, segment, first grain)
@@ -1113,7 +1152,7 @@ class CtxPool:
                     pad_regions.append((local_arena.address(Grains(self.machine, int(numa), int(seg), first, n)),
                                         n * GRAIN_BYTES))
         self.pad = RegionPool(pad_regions, self.load_copiers)
-        self._pad_fits = min((n for _a, n in pad_regions), default=0) // (fa_gpp * GRAIN_BYTES)
+        self._pad_bytes = min((n for _a, n in pad_regions), default=0)  # the smallest slice: what a piece may hold
         self._lock = threading.Condition()
         self._req: "OrderedDict[int, _Req]" = OrderedDict()
         self._tombstones: "OrderedDict[int, None]" = OrderedDict()
@@ -1481,7 +1520,7 @@ class CtxPool:
         st.bind_load = hit > 0
         st.bind_answer = None
         st.bind_event.clear()
-        st.fa_pages, st.win_pages, st.gen_reads = {}, (), []
+        st.fa_pages, st.win_pages, st.gen_reads, st.vwin = {}, (), [], None
         st.load_started = st.loaded = False
         st.loaded_end, st.verdict, st.readbacks = 0, None, 0
         st.bind_started = self._clock()
@@ -1585,9 +1624,11 @@ class CtxPool:
                 st.fa_pages.update(got.fa)
                 if self.load_is_move:  # (off: nothing of M4 runs, not even this count)
                     st.move_blocks += sum(1 for p in got.fa.values() if p.move)
-                st.gen_reads.extend(got.gen)
+                st.gen_reads.extend(got.gen + got.victim)
                 if got.win:
                     st.win_pages = got.win
+                if got.vwin is not None:
+                    st.vwin = got.vwin
                 if got.hit < job["hit"]:
                     self.counts["bind_short"] += 1
                     self._finish_bind_locked(st, "short", f"granted end {got.hit} below {job['hit']}: gone since the "
@@ -1695,7 +1736,7 @@ class CtxPool:
         """Under self._lock: the bind's answer is final (the loader's, and the write target's)."""
         gen = {row.first + k: (row, k) for row in st.gen_reads for k in range(row.count)}
         st.bind_answer = BindAnswer(st.bind_id, status, dict(st.fa_pages), tuple(st.win_pages), tuple(st.grants),
-                                    detail, self._clock() - st.bind_started, gen)
+                                    detail, self._clock() - st.bind_started, gen, st.vwin)
         st.bind_event.set()
         if st.write is None:
             st.write_final = True
@@ -1779,12 +1820,13 @@ class CtxPool:
         bind_ready = self._clock() if tl is not None else 0.0
         if answer.status != OK:
             return self._load_failed(st, f"bind {answer.status}: {answer.detail}", reoffer=answer.status != REFUSED)
-        if st.snapshot and answer.win and len(answer.win) != len(st.snapshot):
-            return self._load_failed(st, f"the end's window snapshot has {len(answer.win)} pages, this rank reads "
+        win_pages = len(answer.win) if answer.win else answer.vwin.count if answer.vwin is not None else 0
+        if st.snapshot and win_pages and win_pages != len(st.snapshot):
+            return self._load_failed(st, f"the end's window snapshot has {win_pages} pages, this rank reads "
                                      f"{len(st.snapshot)} (another rewind tail?)", reoffer=False)
         planned: Dict[Any, List[Tuple[Sequence[Tuple[int, int]], List[Tuple[int, int]]]]] = {}
         loaded: List[Tuple[int, int, BoundPage]] = []  # (group, page index, bound page)
-        gen_items: List[Tuple[GenRead, int, List[Tuple[int, int]]]] = []  # (row, k, device regions)
+        gen_items: List[Tuple[Any, int, List[Tuple[int, int]]]] = []  # (GenRead | VictimRead, k, device regions)
         nbytes = 0
         bound = None
         try:
@@ -1804,6 +1846,13 @@ class CtxPool:
                 elif block is not None and group == self.win_group:
                     slot = st.snapshot_slot.get(block)
                     bound = answer.win[slot] if slot is not None and slot < len(answer.win) else None
+                    vw = answer.vwin
+                    if bound is None and vw is not None and slot is not None and slot < vw.count:  # a lent window
+                        regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
+                        gen_items.append((vw, slot, regions))
+                        loaded.append((group, int(page_index), BoundPage(group, slot, (), vw.sigs[slot])))
+                        nbytes += sum(n for _, n in regions)
+                        continue
                 if bound is None:
                     self.counts["bind_short"] += 1
                     return self._load_failed(st, f"layer group {group} block {block} is not in the bind", True)
@@ -1922,13 +1971,17 @@ class CtxPool:
         if not self._pad_rows:
             self.counts["gen_reads_unreadable"] += 1
             return [], ("no landing pad on this rank for pulls of generation HBM", False)
-        gpp, page_bytes = self._gpp[self.fa_group], self._page_bytes[self.fa_group]
-        fits = max(1, self._pad_fits)
         wait_s = float(self.tun.gen_read_timeout_s) + float(self.tun.verify_timeout_s)
-        pieces: List[Tuple[Tuple[str, int, int], list]] = []
-        for item in items:  # one generation rank per piece, at most a slice's pages
+        pieces: List[Tuple[tuple, list]] = []
+        for item in items:  # one source per piece (a generation rank, or a lender's layer group), at most a slice's pages
             row = item[0]
-            key = (row.instance, row.rank, row.generation)
+            victim = isinstance(row, VictimRead)
+            group = row.group if victim else self.fa_group
+            key = ("victim", row.instance, row.rank, group) if victim else (row.instance, row.rank, row.generation)
+            fits = self._pad_bytes // (self._gpp[group] * GRAIN_BYTES)
+            if fits < 1:
+                self.counts["gen_reads_unreadable"] += 1
+                return [], (f"no landing pad slice holds a page of layer group {group}", False)
             if pieces and pieces[-1][0] == key and len(pieces[-1][1]) < fits:
                 pieces[-1][1].append(item)
             else:
@@ -1952,7 +2005,7 @@ class CtxPool:
             if unsafe:
                 with self._lock:
                     self.counts["pad_retired"] += 1
-                _warn(self.counts["pad_retired"], f"rank {self.rank}: a pull of {p['key'][0]}/{p['key'][1]}'s HBM "
+                _warn(self.counts["pad_retired"], f"rank {self.rank}: a pull of {p['source']}'s HBM "
                       "may still write its landing pad slice: that slice is retired")
             else:
                 self.pad.release(p["region"])
@@ -1961,7 +2014,9 @@ class CtxPool:
             started = self._clock()
             answered = p["done"].wait(wait_s)
             self.wait_s["gen_pull"] += self._clock() - started
-            source = f"{p['key'][0]}/{p['key'][1]}"
+            source, group = p["source"], p["group"]
+            gpp, page_bytes = self._gpp[group], self._page_bytes[group]
+            victim = p["key"][0] == "victim"
             if not answered:
                 free(p, abandon=True)  # the mover may still write the slice: freed by its late answer
                 self.counts["gen_read_errors"] += 1
@@ -1971,14 +2026,17 @@ class CtxPool:
             self.wait_s["gen_read"] += float(fields.get("read_s") or 0.0)
             if how != "read":  # nothing was checked, nothing of it is used; the source's bytes are not suspect
                 free(p)
+                if how == "void":  # a lent slot taken back (or re-lent) since the answer: a miss (I29)
+                    self.counts["victim_read_void"] = self.counts.get("victim_read_void", 0) + 1
+                    return f"victim_read_void: {source}'s lender took slots back: {fields.get('error')}", True
                 if how == "refused":
                     self.counts["gen_reads_unreadable"] += 1
                     return f"the mover refused a pull of {source}'s HBM: {fields.get('error')}", False
                 self.counts["gen_read_errors"] += 1
                 return f"a read of {source}'s HBM failed: {fields.get('error')}", True
-            self.counts["gen_read_pieces"] += 1
-            self.counts["gen_read_pages"] += len(p["piece"])
-            self.counts["gen_read_bytes"] += len(p["piece"]) * page_bytes
+            kind = "victim_read" if victim else "gen_read"  # victim counters only once there are victim reads
+            for k, n in (("pieces", 1), ("pages", len(p["piece"])), ("bytes", len(p["piece"]) * page_bytes)):
+                self.counts[f"{kind}_{k}"] = self.counts.get(f"{kind}_{k}", 0) + n
             if not fields.get("ok"):
                 free(p)
                 bad = bool(fields.get("mismatch_pages") or fields.get("bad_pages"))
@@ -2024,8 +2082,11 @@ class CtxPool:
                     failure = ("no free landing pad slice", True)
                     break
                 numa, seg, first = self._pad_rows[region.index]
+                victim = key[0] == "victim"
+                group = key[3] if victim else self.fa_group
+                source = f"{key[1]}/{key[2]}" if victim else f"{key[0]}/{key[1]}"
                 p = {"piece": piece, "key": key, "region": region, "done": threading.Event(), "fields": None,
-                     "abandoned": False, "freed": False, "lock": threading.Lock()}
+                     "abandoned": False, "freed": False, "lock": threading.Lock(), "group": group, "source": source}
 
                 def on_result(op, fields, _payload, p=p):
                     with p["lock"]:
@@ -2035,17 +2096,22 @@ class CtxPool:
                     if late:
                         free(p)
 
-                header = {"kind": "pull", "group": self.fa_group, "rid": st.drid, "version": 0,
-                          "pages": [[[numa, seg, first + j * gpp, gpp]] for j in range(len(piece))],
-                          "source": {"instance": key[0], "rank": key[1], "generation": key[2],
-                                     "pages": [int(row.pages[k]) for row, k, _r in piece]},
+                gpp = self._gpp[group]
+                if victim:  # a lender's lent slots, each with the generation it landed at (I29: checked by the mover)
+                    src = {"kind": "victim", "instance": key[1], "rank": key[2], "group": group,
+                           "slots": [list(row.slots[k]) for row, k, _r in piece]}
+                else:
+                    src = {"instance": key[0], "rank": key[1], "generation": key[2],
+                           "pages": [int(row.pages[k]) for row, k, _r in piece]}
+                header = {"kind": "pull", "group": group, "rid": st.drid, "version": 0,
+                          "pages": [[[numa, seg, first + j * gpp, gpp]] for j in range(len(piece))], "source": src,
                           "timeout_s": float(self.tun.gen_read_timeout_s),
                           "meta": {"grants": sorted({row.grant for row, _k, _r in piece}), "stage": "pad"}}
                 try:
                     self.mover.post(header, pack_u64([row.sigs[k] for row, k, _r in piece]), on_result)
                 except Exception as exc:  # noqa: BLE001 - never read, never used
                     self.pad.release(region)
-                    failure = (f"a pull of {key[0]}/{key[1]}'s HBM could not be posted: {exc}", True)
+                    failure = (f"a pull of {source}'s HBM could not be posted: {exc}", True)
                     break
                 pending.append(p)
                 if len(pending) > 1:  # one piece checked while the next one is read
@@ -2949,6 +3015,7 @@ class CtxPool:
             st.move_blocks, st.computed, st.moved_sent = 0, False, False
             st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
             st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot, st.gen_reads = {}, (), (), {}, []
+            st.vwin = None
             st.grants, st.grants_done = [], set()
             st.load_started = st.loaded = False
             st.loaded_end, st.verdict, st.readbacks, st.end_reason = 0, None, 0, ""
