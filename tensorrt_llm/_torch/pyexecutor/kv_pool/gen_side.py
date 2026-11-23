@@ -125,19 +125,24 @@ which leaves out (counted) a request some of whose pages went back -- KVCacheMan
 binding takes the manager's exclusive lock and releases the GIL.
 
 The close budget (RELEASE_BUDGET_ENV, integrator 11-22; off unless set). A released request's KVCacheManagerV2 close
-costs this rank's executor thread ~0.8 us a block (3.4 ms at 131k tokens, 7-16 ms at GL19's 10-23k blocks, growing
-over a run), at the iteration's end: under DEP16 lockstep one rank's burst of them -- many pulls landing together, a
-room-driven pull of many holds -- stalls all 16 ranks. With a budget, `release_ready` hands back the requests whose
-holds ended oldest first while their predicted close (the cache's blocks x this rank's close time a block) fits the
-step's budget with what the step's partial releases took, at least one a step; partial releases stop at the budget
-too (a range is cut to what the budget still covers, at least PARTIAL_MIN_BLOCKS blocks; at least one call a step).
+costs this rank's executor thread ~0.65 us a block at the start of a run and ~0.85 at its plateau (3.5 ms for 4,100
+blocks, 8-20 ms at GL19's 10-23k), at the iteration's end: under DEP16 lockstep one rank's burst of them -- many pulls
+landing together, a watermark crossing's pulls of many keepers, M4 moves of keepers -- stalls all 16 ranks. With a
+budget, `release_ready` hands back the requests whose holds ended, whatever ended them, oldest first while their
+predicted close (the cache's blocks x this rank's close time a block: the median of its measured steps, never under
+CLOSE_S_PER_BLOCK, the plateau) fits the step's budget with what the step's other release work took, at least one a
+step; partial releases stop at the budget too (a range is cut to what the budget still covers, at least
+PARTIAL_MIN_BLOCKS blocks; at least one call a step), and so do post-hold releases (a held request's window pages
+and IndexMapper slot; at least one a step).
 What waits stays held -- its pages count as coming back -- and goes at a later step, counted
-(release_budget_deferred: request-steps; _requests, _steps; release_budget_partial_cut / _deferred). Budget on or
-off, the partial release calls are timed (the most a step, the time a page) and the executor times how long
-terminating what was handed back took (`note_close_work`): the most, the mean and a histogram of the ms a step on
-the stats line (`release_close`), and each step's time a block -- unless TRTLLM_KV_DEFER_CLOSE moved the closes past
-the next launch -- goes into the prediction (the median of the last CLOSE_SAMPLES steps). One request above the
-budget still closes in its step (release_close_over_budget).
+(release_budget_deferred: request-steps; _requests, _steps; release_budget_partial_cut / _deferred;
+release_budget_post_hold_deferred). Budget on or off, the partial and post-hold release calls are timed and the
+executor times how long terminating what was handed back took (`note_close_work`): the stats line's `release_close`
+has every step's release work (its closes, partial and post-hold releases) as a histogram of 0.1 ms bins with its
+p50 / p99 / most -- steps without any included --, the blocks closed (in all, the most a step), the most deferred a
+step, the closing steps' most / mean ms, and each inline step's close time a block goes into the prediction (the
+median of the last CLOSE_SAMPLES steps; TRTLLM_KV_DEFER_CLOSE moves closes past the next launch: not measured). One
+request above the budget still closes in its step (release_close_over_budget).
 
 Reads from this rank's HBM (protocol 3d1bb3c9ae / ed6f85a013; P1CAL 2125845: the inter-turn gap p50 was 2.5 s and
 17.5 % of the pre-copied bytes had not landed at decode end, so next turns recomputed KV that was intact here). A
@@ -328,8 +333,14 @@ RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
 #: whose holds ended (their KVCacheManagerV2 closes) and for partial releases. Off unless set (0: every such request
 #: goes in its step, as before).
 RELEASE_BUDGET_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_BUDGET_MS"
-CLOSE_S_PER_BLOCK = 0.8e-6  # a close's time a block until this rank measured its own (the integrator's, on gen)
-CLOSE_SAMPLES = 16  # the measured steps whose median close time a block the budget predicts with
+#: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
+#: 21:51-22:52: ~0.65 us a block at the start, ~0.85 after 20-30 min; 3.5 ms for a 4,100-block request). A rank's
+#: cheaper early closes do not loosen the budget; its measured median above it tightens it.
+CLOSE_S_PER_BLOCK = 0.85e-6
+CLOSE_SAMPLES = 16  # the measured steps whose median close time a block the budget predicts with (above the floor)
+#: The per-step release work histogram: bin 0 the steps without any, bin k in 1..STEP_MS_BINS - 1 [(k - 1) / 10,
+#: k / 10) ms, bin STEP_MS_BINS the steps of 25.5 ms or more.
+STEP_MS_BINS = 256
 #: The cause a task-0 `landed` row may carry (its 6th element, the directory's): a pull of the blocks landed, a next
 #: turn's load took them along (gen moves, M4), or the pool gave them up -- counted released_blocks_<cause>.
 RELEASE_CAUSES = {"pull": "pull", "moved": "moved", "lost": "lost"}
@@ -1490,7 +1501,16 @@ class GenPool:
         # (0: off), the close time a block it predicts with (the median of the measured steps once there are some),
         # what this step's partial releases took, and the blocks the last `release_ready` handed back
         self.release_budget_s = max(0.0, float(release_budget_s))
-        self._close_s_per_block = max(1e-9, float(close_s_per_block))  # (never 0: a partial release's fit divides)
+        self._close_floor = max(1e-9, float(close_s_per_block))  # (never 0: a partial release's fit divides by it)
+        self._close_s_per_block = self._close_floor
+        self._step_close_s = 0.0  # the step's closes, as the executor measured them (`note_close_work`)
+        self._step_open = False  # a step's release work is being counted (recorded at the next tick)
+        self._work_hist = np.zeros(STEP_MS_BINS + 1, dtype=np.int64)  # steps by their release work (0.1 ms bins)
+        self._work_ms_max = 0.0
+        self._blocks_closed = 0  # blocks handed back for their closes, in all and the most a step
+        self._blocks_closed_step_max = 0
+        self._partial_pages_step_max = 0
+        self._deferred_step_max = 0
         self._close_samples: Deque[float] = deque(maxlen=CLOSE_SAMPLES)
         self._step_spent_s = 0.0
         self._handed_blocks = 0
@@ -1815,9 +1835,13 @@ class GenPool:
     def _post_hold_releases(self) -> None:
         """pull / pull_lazy, every step (executor thread): the held requests whose take is RELEASE_AFTER_TICKS ticks
         old and that no unprocessed batch holds -- their caches' last update_resources is past -- give back their window
-        pages (RELEASE_WINDOW_ENV) and their IndexMapper slot, oldest first, at most MAX_RELEASES requests a step."""
-        done, busy = 0, None
+        pages (RELEASE_WINDOW_ENV) and their IndexMapper slot, oldest first, at most MAX_RELEASES requests a step --
+        with the close budget at least one, then only while the step's release work is under it (each one timed)."""
+        done, busy, budget = 0, None, self.release_budget_s
         while done < MAX_RELEASES:
+            if budget and done and self._step_spent_s >= budget:
+                self._count("release_budget_post_hold_deferred")  # the step's budget is used: the rest next step
+                return
             with self._lock:
                 if not self._post_hold or self._ticks - self._post_hold[0].ended_tick < RELEASE_AFTER_TICKS:
                     return
@@ -1837,9 +1861,11 @@ class GenPool:
                 windows, st.windows = st.windows, None
             done += 1
             extra = dict(st.extra or {})
+            started = self._perf()
             if windows and self._window_release_ok:
                 self._release_windows(st, windows, extra)
             self._release_slot(st)
+            self._step_spent_s += self._perf() - started
             with self._lock:
                 if self._held.get(st.rid) is st and st.extra is not None:
                     for pg, n in st.extra.items():
@@ -1909,7 +1935,7 @@ class GenPool:
         started = time.perf_counter()
         now = self._clock()
         self._tick(now)
-        self._step_spent_s = 0.0
+        self._end_step()
         if self._release_q:
             self._partial_releases()
         if self._post_hold:
@@ -1941,6 +1967,8 @@ class GenPool:
                 self._count("released")
                 out.append(st.request)
             self._handed_blocks = handed
+            self._blocks_closed += handed
+            self._blocks_closed_step_max = max(self._blocks_closed_step_max, handed)
             if self._ready:
                 self._defer_ready_locked()
             self._held_samples.append(self._held_blocks)
@@ -1980,11 +2008,31 @@ class GenPool:
             return
         self._count("release_budget_steps")
         self._count("release_budget_deferred", len(waiting))
+        self._deferred_step_max = max(self._deferred_step_max, len(waiting))
         first = [st for st in waiting if not st.budget_deferred]
         for st in first:
             st.budget_deferred = True
         if first:
             self._count("release_budget_deferred_requests", len(first))
+
+    def _end_step(self) -> None:
+        """At a tick: the step that ended's release work -- its partial and post-hold releases and its closes as the
+        executor measured them -- into the per-step histogram (steps without any too); the new step starts at 0."""
+        if self._step_open:
+            work = self._step_spent_s + self._step_close_s
+            self._work_hist[0 if work <= 0 else min(STEP_MS_BINS, 1 + int(work * 1e4))] += 1
+            self._work_ms_max = max(self._work_ms_max, work * 1e3)
+        self._step_open = True
+        self._step_spent_s = self._step_close_s = 0.0
+
+    def _work_pct(self, q: float) -> float:
+        """The q-th share of the steps' release work, ms: 0 for a step without any, else its 0.1 ms bin's upper edge
+        (the most measured past the last bin; 0 before a step ended)."""
+        n = int(self._work_hist.sum())
+        if not n:
+            return 0.0
+        b = int(np.searchsorted(np.cumsum(self._work_hist), max(1, math.ceil(q * n))))
+        return round(b / 10, 1) if b < STEP_MS_BINS else round(self._work_ms_max, 3)
 
     def note_close_work(self, seconds: float, deferred: bool = False) -> None:
         """py_executor's `_gen_relay_release` (executor thread): how long terminating the requests the last
@@ -2001,6 +2049,7 @@ class GenPool:
             return
         seconds = max(0.0, float(seconds))
         ms = seconds * 1e3
+        self._step_close_s += seconds
         self._count("release_close_steps")
         self._close_ms_sum += ms
         self._close_ms_max = max(self._close_ms_max, ms)
@@ -2008,7 +2057,7 @@ class GenPool:
         if self.release_budget_s and seconds + self._step_spent_s > self.release_budget_s:
             self._count("release_close_over_budget")  # the step's closes and partial releases took more
         self._close_samples.append(seconds / blocks)
-        self._close_s_per_block = max(1e-9, float(np.median(self._close_samples)))
+        self._close_s_per_block = max(self._close_floor, float(np.median(self._close_samples)))
 
     def _tick(self, now: float) -> None:
         was_quiet = self._step_quiet  # the step that just ended
@@ -2327,7 +2376,7 @@ class GenPool:
         at most MAX_RELEASES calls; with the close budget at least one, each cut to what the step's budget still
         covers (predicted as a close of its blocks, at least PARTIAL_MIN_BLOCKS or the whole range; each call's time
         is the step's), the rest at the next steps; a request with copies in flight waits for the next step."""
-        calls, later, spent_out = 0, [], False
+        calls, later, spent_out, step_pages = 0, [], False, 0
         busy = self._busy_rids()
         budget = self.release_budget_s
         while calls < MAX_RELEASES and not spent_out:
@@ -2388,6 +2437,7 @@ class GenPool:
                 self._count("partial_release_calls")
                 self._count("partial_release_pages", pages)
                 self._partial_pages += pages
+                step_pages += pages
                 with self._lock:
                     self._released_rids.add(st.rid)
                     if not st.partial:
@@ -2401,6 +2451,7 @@ class GenPool:
                     break
         if calls:
             self._partial_ms_max = max(self._partial_ms_max, self._step_spent_s * 1e3)
+            self._partial_pages_step_max = max(self._partial_pages_step_max, step_pages)
         if later:
             with self._lock:
                 for st in later:
@@ -3122,6 +3173,14 @@ class GenPool:
                                   "ms_hist": sparse(self._close_hist), "ready_now": ready_now,
                                   "deferred": counts.get("release_budget_deferred", 0),
                                   "deferred_requests": counts.get("release_budget_deferred_requests", 0),
+                                  "step_ms_p50": self._work_pct(0.5), "step_ms_p99": self._work_pct(0.99),
+                                  "step_ms_max": round(self._work_ms_max, 3),
+                                  "step_ms_hist": [[int(i), int(self._work_hist[i])]
+                                                   for i in np.flatnonzero(self._work_hist)],
+                                  "blocks_closed": self._blocks_closed,
+                                  "blocks_closed_step_max": self._blocks_closed_step_max,
+                                  "deferred_step_max": self._deferred_step_max,
+                                  "partial_pages_step_max": self._partial_pages_step_max,
                                   "partial_ms_max": round(self._partial_ms_max, 3),
                                   "partial_us_per_page": round(self._partial_s * 1e6 / max(1, self._partial_pages),
                                                                4)},

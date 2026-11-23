@@ -122,6 +122,17 @@ def test_a_burst_of_landed_pulls_is_spread_over_steps_within_the_close_budget(wo
     assert line["steps"] == 4 and line["deferred"] == 12 and line["deferred_requests"] == 7 and line["ready_now"] == 0
     assert line["ms_max"] == pytest.approx(3 * REQ_MS) and line["ms_mean"] == pytest.approx(2.5 * REQ_MS)
     assert line["budget_ms"] == pytest.approx(3.5 * REQ_MS) and line["us_per_block"] == pytest.approx(COST * 1e6)
+    assert line["blocks_closed"] == 10 * BLOCKS and line["blocks_closed_step_max"] == 3 * BLOCKS
+    assert line["deferred_step_max"] == 7
+    # every step's release work, steps without any included: 3 steps of 3 closes (1.32 ms: the 1.3-1.4 ms bin), 1 of
+    # one (0.44 ms), the others none or under 0.1 ms (the post-hold releases, timed); the last step's work is counted
+    # at the next tick
+    w.step(1)
+    line = w.pool.stats()["release_close"]
+    hist = dict((k, n) for k, n in line["step_ms_hist"])
+    assert hist.pop(14) == 3 and hist.pop(5) == 1 and set(hist) <= {0, 1} and hist[0] > 0
+    assert line["step_ms_max"] == pytest.approx(3 * REQ_MS) and line["step_ms_p50"] <= 0.1
+    assert line["step_ms_p99"] == pytest.approx(1.4)  # p99 over every step: the 3-close steps' bin edge
 
 
 def test_while_deferred_a_landed_request_still_counts_as_held_and_goes_at_a_later_step(world):
@@ -150,6 +161,54 @@ def test_the_measured_close_time_a_block_drives_the_prediction(world):
     assert w.pool.counts["release_close_over_budget"] == 1  # the first step's 8 closes took 4x their prediction
 
 
+def test_a_rank_s_cheaper_early_closes_do_not_loosen_the_budget(world):
+    """The integrator's plateau (2150059: ~0.65 us a block at a run's start, ~0.85 after 20-30 min) is the floor: a
+    rank measuring 0.65 keeps predicting CLOSE_S_PER_BLOCK, so the same budget hands back as many as at the plateau."""
+    assert gs.CLOSE_S_PER_BLOCK == pytest.approx(0.85e-6)
+    per_req = BLOCKS * gs.CLOSE_S_PER_BLOCK
+    w, reqs, order = held_burst(world, 10, release_budget_s=3.5 * per_req, close_s_per_block=0.65e-6,
+                                close_prediction=gs.CLOSE_S_PER_BLOCK)
+    assert [len(s) for s in drain(w)] == [3, 3, 3, 1]  # at 0.65 a block it would be 4 a step after the first
+    assert w.pool.stats()["release_close"]["us_per_block"] == pytest.approx(0.85)
+
+
+def test_post_hold_releases_share_the_step_s_budget(world):
+    """pull: six requests held at once give back their window pages and IndexMapper slots RELEASE_AFTER_TICKS later;
+    with a budget of 2.5 such releases (each timed) a step takes three, the next the rest -- off, all six at once."""
+    def held_six(**kw):
+        w = world(writeback="pull", pages_per_step=4, lead_s=0.0, partial_release=True, window_release=True,
+                  release_window=True, win_slots=32, win_pages=2, slots=64, **kw)
+        for mover in w.movers.values():
+            mover.hold = True
+        reqs = [w.request(200 + i, blocks=BLOCKS, max_new=1) for i in range(6)]
+        for req in reqs:
+            w.receive(req)
+        w.step(1)
+        for req in reqs:
+            assert not w.terminate(req)
+        clock = [0.0]
+
+        def perf():  # a release's two reads are one unit apart: each release takes one unit
+            clock[0] += 1.0
+            return clock[0]
+
+        w.pool._perf = perf
+        return w
+
+    def slots_per_step(w):
+        out, before = [], 0
+        for _ in range(gs.RELEASE_AFTER_TICKS + 3):
+            w.step(1)
+            now = w.pool.counts.get("held_index_slots_released", 0)
+            out.append(now - before)
+            before = now
+        return [n for n in out if n]
+
+    assert slots_per_step(held_six(release_budget_s=2.5)) == [3, 3]
+    off = held_six()
+    assert slots_per_step(off) == [6] and "release_budget_post_hold_deferred" not in off.pool.counts
+
+
 def test_closes_deferred_past_the_launch_are_counted_and_not_measured(world):
     w, reqs, order = held_burst(world, 2)
     pool = w.pool
@@ -171,7 +230,7 @@ def bare_pool(budget_s: float, per_block: float, **state):
     pool.__dict__.update(_lock=threading.Lock(), _count_lock=threading.Lock(), counts={}, _closed=False, _ticks=10,
                          _released_rids=set(), _partial_ok=True, fa_group=0, gen=("g", 0), _in_flight=None,
                          release_budget_s=budget_s, _close_s_per_block=per_block, _step_spent_s=0.0,
-                         _partial_s=0.0, _partial_pages=0, _partial_ms_max=0.0, **state)
+                         _partial_s=0.0, _partial_pages=0, _partial_ms_max=0.0, _partial_pages_step_max=0, **state)
     return pool
 
 
