@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """What a finished request the generation pool holds keeps, on CPU (bundle 2144819):
-- the executor (py_executor `_terminate_request`): a held request keeps only its KV pages -- its sequence slot, its
-  drafter's and its PEFT resources go at its hold, once; its release frees the pages alone. Before, held requests kept
-  their slots: with the real SeqSlotManager, the next completed receive raised NoFreeSlotsError (G1c-lazy's crash);
+- the executor (py_executor `_terminate_request`): a held request keeps only its KV pages -- its sequence slot and
+  its drafter's, spec and PEFT resources go at its hold, once; its release frees the pages alone. Before, held
+  requests kept their slots: with the real SeqSlotManager, the next completed receive raised NoFreeSlotsError
+  (G1c-lazy's crash);
 - the pool, in pull as in pull_lazy: a held request's window pages (RELEASE_WINDOW_ENV) and IndexMapper slot go back
   once its cache's last resize is past, while the full-attention pages the directory's hold list names stay until
   they land; held requests now / at most and the gen-init admissions held while held pages filled a group are on the
@@ -132,15 +133,16 @@ def real_resource_types(monkeypatch):
 def executor(slots: int, pool=None):
     from tensorrt_llm._torch.pyexecutor import py_executor  # noqa: F401 - the module under test
 
-    kv, spec, draft = Freer(), Freer(), Freer()
+    kv, spec, draft, peft = Freer(), Freer(), Freer(), Freer()
     seq = SeqSlotManager(slots)
     managers = {ResourceManagerType.KV_CACHE_MANAGER: kv, ResourceManagerType.SEQ_SLOT_MANAGER: seq,
-                ResourceManagerType.SPEC_RESOURCE_MANAGER: spec, ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft}
+                ResourceManagerType.SPEC_RESOURCE_MANAGER: spec, ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft,
+                ResourceManagerType.PEFT_CACHE_MANAGER: peft}
     ex = SimpleNamespace(resource_manager=ResourceManager(managers), kv_cache_manager=kv, _kv_pool_gen=pool,
                          _gen_relay=None, kv_connector_manager=None, _disagg_pp_termination_handler=None,
                          _kv_defer_close_armed=False, _prefetched_request_ids=set(), gather_all_responses=True,
                          result_wait_queues={}, disagg=SimpleNamespace(forget_request=lambda rid: None),
-                         dist=SimpleNamespace(rank=0))
+                         dist=SimpleNamespace(rank=0), peft=peft)  # (`peft`: the test's handle on it)
     for name in ("_free_held_request_extras", "_free_request_resources", "_do_terminate_request"):
         setattr(ex, name, getattr(py_executor.PyExecutor, name).__get__(ex))
     return ex, seq, kv, spec, draft
@@ -159,13 +161,14 @@ def test_held_requests_give_their_sequence_slots_back_at_their_hold():
     for r in first:
         receive(seq, r)
         py_executor.PyExecutor._terminate_request(ex, r)  # decode end: held by the pool
-    assert kv.freed == [] and spec.freed == [1, 2] and draft.freed == [1, 2]  # only its pages stay
+    peft = ex.peft
+    assert kv.freed == [] and spec.freed == draft.freed == peft.freed == [1, 2]  # only its pages stay
     later = request(3)
     receive(seq, later)  # its slot is one a held request gave back: no NoFreeSlotsError
     assert later.seq_slot is not None
     for r in first:
         py_executor.PyExecutor._terminate_request(ex, r)  # the pool releases it: its pages alone go now
-    assert kv.freed == [1, 2] and spec.freed == [1, 2] and draft.freed == [1, 2]  # nothing twice
+    assert kv.freed == [1, 2] and spec.freed == draft.freed == peft.freed == [1, 2]  # nothing twice
     receive(seq, request(4))  # (one slot each: 3 and 4 hold the two)
 
 

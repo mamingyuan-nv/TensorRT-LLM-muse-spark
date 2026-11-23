@@ -177,7 +177,10 @@ first, through a release_block_pages that takes window groups: they are never th
 the context rank's bind write. The first refusal turns it off for the process. A separate draft KV cache manager is
 not supported (a held request is held in the target manager only: its draft cache would keep its pages and its slot
 unaccounted while it is held): the pool refuses to start with one (`lazy_refusal`); Muse Spark's drafter layers are
-in the target's manager.
+in the target's manager. The stats line's lazy block has `util_pct`: each GPU pool group's used share over the room
+samples (p50, p99, histogram). A task-0 `landed` row may carry why the blocks go (the directory's: a pull landed, a
+next turn's load took them along -- gen moves, M4 --, or the pool gave them up): counted released_blocks_<cause>,
+`released_blocks_by_cause` on the stats line.
 
 Two seams keep how bytes move apart from the schedule, the quota, the holds and the landings:
 - the push (`D2HPush`, the only one written): `prepare` a planned task, `submit` a step's pieces, `report` what is in
@@ -212,6 +215,7 @@ import heapq
 import importlib
 import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -326,6 +330,9 @@ RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
 RELEASE_BUDGET_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_BUDGET_MS"
 CLOSE_S_PER_BLOCK = 0.8e-6  # a close's time a block until this rank measured its own (the integrator's, on gen)
 CLOSE_SAMPLES = 16  # the measured steps whose median close time a block the budget predicts with
+#: The cause a task-0 `landed` row may carry (its 6th element, the directory's): a pull of the blocks landed, a next
+#: turn's load took them along (gen moves, M4), or the pool gave them up -- counted released_blocks_<cause>.
+RELEASE_CAUSES = {"pull": "pull", "moved": "moved", "lost": "lost"}
 #: With the close budget, a partial release call takes what the step's budget still covers of its range, at least this
 #: many blocks (or the whole range): a range the budget does not cover is cut, the rest goes at the next steps.
 PARTIAL_MIN_BLOCKS = 64
@@ -1511,6 +1518,7 @@ class GenPool:
         self.room = Room(groups) if self.lazy else None
         self._room_at = float("-inf")
         self._room_free: Dict[int, int] = {}  # pool group -> free pages at the last sample
+        self._util_hist: Dict[int, np.ndarray] = {}  # pool group -> room samples by its used share (%, 101 bins)
         self._held_extra: Dict[int, int] = {}  # pool group -> what held requests keep besides prompt blocks (_Req)
         self._held_win_max = 0
         self._held_peak = 0  # held requests at once, the most seen
@@ -2083,6 +2091,12 @@ class GenPool:
                   f"{type(exc).__name__}: {exc}")
             return
         self._room_free = {int(pg): int(free) for pg, (_, free) in stats.items()}
+        for pg, (total, free) in stats.items():
+            if int(total) > 0:
+                hist = self._util_hist.get(int(pg))
+                if hist is None:
+                    hist = self._util_hist[int(pg)] = np.zeros(101, dtype=np.int64)
+                hist[min(100, max(0, (int(total) - int(free)) * 100 // int(total)))] += 1
         with self._lock:
             held = dict(self._held_extra)
             held[self.groups.fa] = held.get(self.groups.fa, 0) + self._held_blocks
@@ -2600,6 +2614,8 @@ class GenPool:
                         continue
                     st.blocks_state[lo:hi] = DONE
                     self._count("given_up_blocks", max(0, hi - lo))
+                    if len(row) > 5:  # why (protocol.FIELDS landed): pull | moved (a next turn's load) | lost
+                        self._count(f"released_blocks_{RELEASE_CAUSES.get(str(row[5]), 'other')}", max(0, hi - lo))
                     continue
                 t = st.tasks.get(tid)
                 if t is None or t.state == "dead":
@@ -3092,11 +3108,13 @@ class GenPool:
             ready_now = sum(1 for st in self._ready if st.state != "released")
         closes = counts.get("release_close_steps", 0)
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
-                "writeback": self.writeback, "lazy": lazy,
+                "ticks": self._ticks, "writeback": self.writeback, "lazy": lazy,
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "copy_path_broken": self._copy_broken,
                 "window_release": {"on": self.release_window, "ok": self._window_release_ok,
                                    "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
+                "released_blocks_by_cause": {c: counts.get(f"released_blocks_{c}", 0)
+                                             for c in (*RELEASE_CAUSES, "other")},
                 "release_close": {"budget_ms": round(self.release_budget_s * 1e3, 3),
                                   "us_per_block": round(self._close_s_per_block * 1e6, 4),
                                   "steps": closes, "ms_max": round(self._close_ms_max, 3),
@@ -3138,6 +3156,19 @@ class GenPool:
         stats = getattr(getattr(getattr(self.path, "copier", None), "_events", None), "stats", None)
         return dict(stats()) if callable(stats) else None
 
+    def _util_row(self, pg: int, hist: np.ndarray) -> dict:
+        """A pool group's used share over the room samples (pull_lazy, every ROOM_GAP_S at most): the kind, the
+        samples, p50 / p99 (%) and the sparse histogram [[%, samples], ...]."""
+        n = int(hist.sum())
+        cum = np.cumsum(hist)
+
+        def pct(q: float) -> int:
+            return int(np.searchsorted(cum, max(1, math.ceil(q * n)))) if n else 0
+
+        kind = "fa" if pg == self.groups.fa else "win" if pg in self.groups.win else "other"
+        return {"kind": kind, "samples": n, "p50": pct(0.5), "p99": pct(0.99),
+                "hist": [[int(i), int(hist[i])] for i in np.flatnonzero(hist)]}
+
     def _lazy_stats_locked(self) -> dict:
         """pull_lazy's part of the stats line: the held finished requests (chains) and what they keep, the window
         pages among it (now and the most seen), the oldest hold, the admission waits for pulls (their seconds include
@@ -3151,6 +3182,7 @@ class GenPool:
                 "held_window_pages_max": self._held_win_max,
                 "oldest_hold_s": None if oldest is None else round(now - oldest, 3),
                 "lazy_admission_wait_s": round(waited, 3),
+                "util_pct": {str(pg): self._util_row(pg, hist) for pg, hist in sorted(self._util_hist.items())},
                 "window_release": {"on": self.release_window, "ok": self._window_release_ok,
                                    "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
                 "groups": {"fa": self.groups.fa, "win": list(self.groups.win),
