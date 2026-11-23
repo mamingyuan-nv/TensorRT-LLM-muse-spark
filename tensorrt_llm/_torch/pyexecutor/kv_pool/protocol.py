@@ -116,7 +116,12 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
     "moved": ("ctx -> directory", "M4 load-is-move (TRTLLM_KV_POOL_LOAD_IS_MOVE): these grants' loads passed their "
               "whole read-back and the request's first prefill pass ran: the host copies of the private segments it "
               "moves may go, its pages are the one copy until its hand-off (I14)"),
+    "host_prefix": ("ctx -> directory", "how much of each of these chains the pool holds now (a context rank's "
+                    "reuse-tree duplicate counter, tree_host_dup_bytes); read-only"),
 }
+
+#: at most this many chains in one host_prefix
+HOST_PREFIX_CHAINS = 64
 
 
 @dataclasses.dataclass(frozen=True)
@@ -275,7 +280,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                          "host copies stay, the gen owns only the delta: the turn's new FA blocks, none when the bind "
                          "had them written through by the context rank; window pages are always the context rank's "
                          "bind write)"},
-    "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
+    "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop, and only "
+                         "when the hand-off registered the request's end (its unit live) -- never for one whose "
+                         "signature was refused or conflicted, whose window is gone, whose prefix is unsigned, or "
+                         "whose end another request registered first (drop_ok_withheld): its copy may be the only "
+                         "one"},
     "precopy_plan": {
         "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all), step_s "
                  "(the gen's measured decode-step EMA in seconds), tok_per_step (its measured tokens-per-step EMA: "
@@ -384,6 +393,12 @@ FIELDS: Dict[str, Dict[str, str]] = {
                                "`revoked`. A rank that leaves meanwhile takes the arena with it (as any owner)"},
     "revoked": {"dir->": "arena_id: nothing references its grains -- no row, write, read or quarantine: the owner may "
                          "unmap it (the exports' push names it gone)"},
+    "host_prefix": {"->dir": "lengths [blocks per chain], at most HOST_PREFIX_CHAINS; payload: the chains' block "
+                             "hashes (HASH_BYTES each) back to back, sum(lengths) of them. No state changes, no age "
+                             "is touched",
+                    "answer": "status ok | refused (malformed, or too many chains), host [per chain: its leading "
+                              "blocks the pool holds now -- rows owned by the host, in a host or device arena; a "
+                              "row still landing, leaving, or lent to a victim lender ends the count]"},
 }
 
 

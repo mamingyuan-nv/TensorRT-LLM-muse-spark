@@ -39,7 +39,7 @@ __extra_import_path__ = ["."]
 import time
 
 import pytest
-from directory_fakes import Pool, chain, kp, sig_of
+from directory_fakes import FP, Pool, chain, kp, sig_of
 
 pytestmark = pytest.mark.cpu_only
 
@@ -312,7 +312,8 @@ def test_the_stats_line_shows_the_time_and_every_arenas_fill():
     p = pool()
     st = p.d.stats()
     assert abs(st["t"] - time.time()) < 60 and set(st["arenas"]) == {"m0/0", "m1/0"}
-    assert st["arenas"]["m0/0"] == {"free": 128, "total": 128, "reserved": 0}
+    assert st["arenas"]["m0/0"] == {"free": 128, "total": 128, "reserved": 0, "fill": 0.0, "inflow_Bps": 0,
+                                    "evict_p10_s": None, "evict_p50_s": None}
     handed(p)
     assert p.d.stats()["arenas"]["m0/0"]["free"] < 128  # the window
 
@@ -363,3 +364,40 @@ def test_a_chain_that_went_keeps_nothing_reserved():
     p.lost("r1")
     p.tick(0.0)
     assert reserved(p) == 0 and p.d.orphan_bytes() == 0
+
+
+@pytest.mark.parametrize("near", (False, True))
+def test_with_pull_near_a_pull_lands_on_its_source_ranks_own_machine_first(near):
+    """Both machines' movers pull; a first chain landed on m0. Off, the next one lands on m0 too, though m1 -- its
+    source rank's own machine, NIC loopback -- has more free grains (a source machine only when no other can take
+    it, I41). pull_near: on m1, its own machine (weight 4), counted per tier."""
+    p = Pool(gen_writeback="pull", pullers=("m0", "m1"), quiet_s=0.0, pull_near=near)
+    handed(p, "r0", n=16)
+    p.gen_end("r0", generation=3, pages={"1": list(range(50, 66))})
+    for peer in ("mv:m0", "mv:m1"):
+        for m, _ in pulls(p, peer):
+            landed(p, m, peer=peer)
+    p.box.clear()
+    handed(p, "r1")
+    assert near or p.d.arenas[("m1", 0)].free > p.d.arenas[("m0", 0)].free  # (off: the first chain is m0's)
+    p.gen_end("r1", generation=3, pages={"1": list(range(70, 78))})
+    dest = {m["machine"] for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1")}
+    assert dest == ({"m1"} if near else {"m0"}), dest
+    stats = p.d.stats()
+    assert stats["pull_near"] == ({"own": 6, "domain": 0, "elsewhere": 0} if near else None), stats["pull_near"]
+    assert stats["counts"].get("pull_on_source", 0) == (6 if near else 0)
+
+
+def test_pull_near_weighs_the_source_ranks_nvlink_domain_over_elsewhere():
+    """With the machines' domains known (their ranks' hello `fabric`): 4 its own machine, 2 one of its domain, 1 the
+    rest; a machine of unknown domain is never near."""
+    p = Pool(gen_writeback="pull", pullers=("m0", ), quiet_s=0.0, pull_near=True)
+    hello = {"op": "hello", "role": "ctx", "numa": 0, "fingerprint": FP}
+    p.ask(dict(hello, peer="x0", machine="m0", fabric={"cluster": "aa", "clique": 1}))
+    p.ask(dict(hello, peer="x1", machine="m1", fabric={"cluster": "aa", "clique": 1}))
+    p.ask(dict(hello, peer="x2", machine="m2", fabric={"cluster": "aa", "clique": 2}))
+    c = handed(p)
+    s = p.seg(c, 0)
+    assert p.d._pull_near(s) == {}  # no gen copy yet: no source rank, nothing is near
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    assert p.d._pull_near(s) == {"m0": 2.0, "m1": 4.0}  # (m2: another domain -- 1)

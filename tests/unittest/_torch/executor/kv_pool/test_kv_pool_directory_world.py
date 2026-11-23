@@ -55,7 +55,9 @@ Checked at the moment it happens:
   handout   grains are never handed to a writer while a copy or a check still reads or writes them (I3, I11)
   answer    a lookup's answer is the tables' (an oracle walk): nothing registered is answered absent (I5)
   lru       an evicted end unit's age was its last touch, and it was the oldest by last touch of all the units
-            evictable then (I6, I7)
+            evictable then in every arena the allocation could use -- the pool's one LRU (I6, I7, I40)
+  source    no chain lands on its source rank's machine while another machine could take it, even by evicting, or
+            was only busy: that machine only when no other can (I41)
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
@@ -99,9 +101,13 @@ Checked at the moment it happens:
             there, read or written (I37)
   halfland  a chain that began landing by pull never waits for room for the rest of it: its room was reserved whole
             at its first pull (I31; but a chain larger than every destination arena, or one an unsafe pull left
-            short: its quarantined grains)
+            short: its quarantined grains, or one whose arena had no room for a failed pre-copy's blocks coming back
+            to it: pull_resv_short)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
+  drop      M3: every hand-off asks to drop its chain (want_drop); drop_ok goes out only when that hand-off registered
+            the request's end, live -- never for one that registered none (a refused or conflicting signature, its
+            window gone, an unsigned prefix, a duplicate), whose context rank's copy may be the only one
 At the end (after a drain without new turns):
   hold      no generation rank holds a block the directory does not list in its hold, nor anything at all (I19)
   quarantine no grain is still quarantined: every writer that may still have written drained (I11, I20)
@@ -164,6 +170,9 @@ NUMAS = {"c0": 1, "c1": 1, "g0": 2}
 #: machines full of windows whose ends are still landing, gets to now and then only (supersedes, binds waiting for a
 #: late writer sig on a rank's copy)
 ROOMY_SEGMENTS = {"c0": 8, "c1": 8, "g0": 30}
+#: ... and on the pull seeds: every chain lands on a context machine now (a pull's source machine last, I41), so they
+#: hold twice the d2h seeds' (the windows and every pull)
+PULL_SEGMENTS = {"c0": 4, "c1": 4, "g0": 12}
 #: ... and in the lazy world (pull_lazy): the pulled chains land on the context machines, the held ones sit on the
 #: ranks -- each with LAZY_FA pages of full attention and LAZY_WIN of window, a request taking its blocks + 1 and
 #: LAZY_WIN_REQ window pages until it is released whole (the window group binds first, as on Muse Spark)
@@ -332,13 +341,18 @@ class World:
 
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
-                 pullers: str = "all", segments=None, every_source: bool = False, device: bool = False):
+                 pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
+                 pull=None, numas=None):
+        """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
+        (NUMAS by default)."""
         self.rng = random.Random(seed)
+        self.numas = dict(NUMAS, **(numas or {}))
         self.device = device  # lever D: each context rank lends its GPU's spare HBM (device_fa), and gives it back
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.t = 0.0
         self.lazy = lazy  # pull_lazy: finished chains held on their ranks until a rank is short of room
-        self.pull = lazy or seed % 2 == 1  # odd seeds: M1b -- the context machines' movers pull from gen HBM
+        self.pull = lazy or (seed % 2 == 1 if pull is None else bool(pull))  # odd seeds: M1b -- the movers pull
+        #                                                                        from gen HBM
         mode = "pull_lazy" if lazy else "pull" if self.pull else "d2h"
         self.d = kd.Directory(FP, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
                               **dict(OPTS, gen_writeback=mode, **{**(LAZY_OPTS if lazy else {}),
@@ -347,8 +361,9 @@ class World:
         if not predict:  # every unique chain a candidate at its bind (the counter check)
             self.d._predict = lambda *args, **kw: "candidate"
         self.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}
-        self.segments = dict(ROOMY_SEGMENTS if roomy else LAZY_SEGMENTS if lazy else SEGMENTS, **(segments or {}))
-        self.per = {m: self.segments[m] // NUMAS[m] for m in MACHINES}  # segments per NUMA node
+        self.segments = dict(ROOMY_SEGMENTS if roomy else LAZY_SEGMENTS if lazy else
+                             PULL_SEGMENTS if self.pull else SEGMENTS, **(segments or {}))
+        self.per = {m: self.segments[m] // self.numas[m] for m in MACHINES}  # segments per NUMA node
         # (lever D: a context machine's device arena -- its rank's GPU -- after its host nodes, a node's size)
         lent = {m: self.per[m] if device and m in CTX_PEERS else 0 for m in MACHINES}
         self.arena = {m: np.zeros((self.segments[m] + lent[m]) * GPS * GW, np.uint8) for m in MACHINES}
@@ -393,6 +408,7 @@ class World:
         self.selected = set()
         self.pulled = set()  # rids a pull order went out for (their chains began landing)
         self.quarantined = set()  # rids a pull of which could still write (unsafe, slow): a reservation's shortfall
+        self.resv_short = set()  # rids whose reservation could not take a failed pre-copy's blocks back (counted)
         self.sel_under = {}  # rank -> (the room report the directory last heard from it, chains selected under it)
         self.ask_seq = 0
         self.stats = {}
@@ -400,7 +416,7 @@ class World:
         self.sys = sys_chain
         for m in MACHINES:
             self._dir(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": FP,
-                                  "export": dict(export(m, self.per[m], GPS, numas=NUMAS[m]),
+                                  "export": dict(export(m, self.per[m], GPS, numas=self.numas[m]),
                                                  writeback=pullers == "all" or (m in CTX_PEERS) == (
                                                      pullers == "ctx"))})
         for m, peer in CTX_PEERS.items():
@@ -476,10 +492,16 @@ class World:
         task = self.d.tasks.get(int(msg.get("task") or (msg.get("meta") or {}).get("task") or 0)) \
             if op in ("landed", "win_landed") else None
         parts = list(task.parts) if task is not None else []
+        owners = [self.d.units[uid].key for o, _ in parts if isinstance(o, kd._Seg) for uid in o.units
+                  if uid in self.d.units] + [o.unit.key for o, _ in parts if isinstance(o, kd._Win) and o.unit]
         out = self.d.handle(msg, payload)
         if before is not None:
             self._check_exclusive(rid, before)
         now = self.t
+        evicted = {e["key"] for k, e in self.d.events if k == "evict"}
+        for key in owners:  # landed and evicted in this one message (the room for the next pull): touched first
+            if key in evicted:
+                self.use[key] = now
         for o, h in parts:  # a part that landed: every unit it is part of was touched (its age is its last touch)
             if isinstance(o, kd._Win):
                 if o.state == kp.OWNED and o.unit is not None and o.unit.live:
@@ -628,6 +650,14 @@ class World:
                         if (t[4], t[5]) != ("g0", GEN_NUMA[GEN_PEERS.index(dest)]):
                             self.fail("local", f"pre-copy task {t[0]} of {dest} (NUMA {GEN_NUMA[GEN_PEERS.index(dest)]}"
                                                f") writes into {t[4]} NUMA {t[5]}")
+            elif op == "drop_ok":  # M3: the context rank drops its chain -- the pool must hold it, registered
+                r = self.reqs.get(m["rid"])
+                u = self.d.by_end.get(r.chain[(r.n - 1) * H:r.n * H]) if r is not None else None
+                if u is None or not u.live or u.rid != m["rid"]:
+                    self.fail("drop", f"drop_ok to {m['rid']}, whose hand-off registered no end: its context rank's "
+                                      "copy may be the only one")
+                self.count("drop_ok")
+                continue  # (checked here, never delivered: this world's context ranks keep their chains)
             elif op == "pull":
                 if self.lazy and m["rid"] not in self.selected:
                     self.fail("lazy_eager", f"a pull of {m['rid']}, a chain never selected: pull_lazy pulls only a "
@@ -700,10 +730,23 @@ class World:
     def _event(self, kind: str, e: dict) -> None:
         if kind == "lazy_select":
             return self._lazy_selected(e)
+        if kind == "pull_resv_short":  # a failed pre-copy's blocks came back to a chain whose arena had no room
+            self.resv_short.add(e["rid"])
         if kind == "pull_no_room" and e["rid"] in self.pulled and e["rid"] not in self.quarantined and \
-                not e["oversize"]:  # (a chain larger than every destination arena goes segment by segment)
+                e["rid"] not in self.resv_short and not e["oversize"]:  # (a chain larger than every destination
+            #                                                             arena goes segment by segment)
             self.fail("halfland", f"{e['rid']}'s chain began landing and has no room for blocks [{e['start']}, "
                                   f"{e['start'] + e['n']}): its landed parts and its held rest wait for each other")
+        if kind == "pull_place" and e["dest"] == e["source"] and not self.d.pull_near:
+            room = [o for o in e["others"] if o["room"] >= e["need"]]
+            if e["held_back"] or room:  # its source rank's own machine only when no other can take the chain (I41)
+                why = (f"{room[0]['arena']} could take it ({room[0]['room']} free and evictable grains of the "
+                       f"{e['need']} it needs)" if room else "another machine was only busy")
+                self.fail("source", f"{e['rid']}'s chain from block {e['start']} landed on {e['source']}, its source "
+                                    f"rank's machine, though {why}")
+            self.count("pulls_on_source")
+        elif kind == "pull_place":
+            self.count("pulls_off_source")
         if kind == "lazy_drop" and any(x in e["cause"] for x in ("room", "evicted", "lazy_lag")):
             self.fail("lazy_drop", f"{e['rid']}'s held finished chain lost blocks [{e['start']}, "
                                    f"{e['start'] + e['n']}) for {e['cause']}: never dropped while held")
@@ -719,10 +762,12 @@ class World:
                     if seg is not None and seg.hashes[i * H:(i + 1) * H] == e["key"]:
                         self.fail("leaf", f"evicted the end at {e['end']} while the end at {x.end} descends from it")
             mine = self.use.get(e["key"], -1.0)
-            others = [self.use.get(k, -1.0) for k in e["alts"]]
-            if others and mine > min(others) + 1e-9:
+            others = [self.use.get(k, -1.0) for k in e["alts"]]  # (in every arena the allocation could use: the
+            if others and mine > min(others) + 1e-9:  # pool's one LRU, I40)
                 self.fail("lru", f"evicted an end last used at {mine:.2f} while one last used at {min(others):.2f} "
-                                 f"was evictable ({e['how']})")
+                                 f"was evictable ({e['how']}, {e['among']} candidate arenas)")
+            if e["among"] > 1:
+                self.count("evictions_among")
             for rid, rows in self.pinned.items():
                 if any(x is y for x in rows for y in e["rows"]):
                     self.fail("pin", f"evicted a segment {rid} moves at its hand-off, before the hand-off")
@@ -783,7 +828,7 @@ class World:
     def _gi(self, m: str, numa: int, seg: int, off: int) -> int:
         """A grain's index in machine `m`'s arrays: its NUMA nodes one after the other, then its device arena (lever
         D: location 65536 + its GPU)."""
-        node = int(numa) if int(numa) < DEVICE_LOCATION else NUMAS[m] + int(numa) - DEVICE_LOCATION
+        node = int(numa) if int(numa) < DEVICE_LOCATION else self.numas[m] + int(numa) - DEVICE_LOCATION
         if (m, int(numa)) in self.unmapped:
             self.fail("revoked", f"grains of {m}'s device arena {numa} in use after its owner unmapped it")
         return (node * self.per[m] + int(seg)) * GPS + int(off)
@@ -1147,7 +1192,8 @@ class World:
         # its writer signs every block it computed from signed_from on: above what it loaded and its dropped saves
         signed_from = next(b for b in range(r.n, -1, -1) if b == 0 or b - 1 < r.hit or b - 1 not in r.signed)
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
-               "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new}
+               "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new,
+               "want_drop": True}  # (M3: it would drop its chain once the pool registered it -- `drop`)
         if self.rng.random() < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True
@@ -1868,7 +1914,7 @@ COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits"
             "sig_refused", "win_refused", "verified_bad", "moved_segments", "quota_epochs", "sel_release_chains",
             "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down", "gen_copies",
             "gen_read_blocks", "release_held", "lost_resume_points", "miss_pool_eviction", "miss_not_landed",
-            "miss_other", "refused_sig_timeout", "unheld_blocks", "unplanned_tasks")
+            "miss_other", "refused_sig_timeout", "unheld_blocks", "unplanned_tasks", "drop_ok_withheld")
 #: what the roomy world must exercise on every seed, at least this often
 ROOMY_COVERAGE = {"superseded": 3, "gen_read_wait_sig": 3}
 #: and in each gen write-back mode (d2h: even seeds, the ranks' own copies failing and checked; pull: odd ones --
@@ -1890,6 +1936,12 @@ LAZY_CAUGHT_BY = {"I23": "lazy_eager", "I24": "release", "I25": "lazy_drop", "I2
 #: whole, every one lands.
 TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_source=True,
              options={"lazy_low": 0.35})
+#: The LRU world of the pool's one LRU (I40) and its pull destinations (I41): M1b on every seed, every rank read through
+#: a gen source, the context machines with two NUMA nodes each -- their windows and the pulls of both choose among
+#: several arenas, the generation machine the pulls' source (last). Evicted by weight and key (I40 ablated), an
+#: arena's younger ends go while another's older ones are evictable (lru); destinations by free grains (I41
+#: ablated), chains land on their source machine though another could take them (source).
+LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 4, "c1": 4})
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1898,7 +1950,7 @@ def test_randomized_world_keeps_every_invariant(seed):
     missing = [k for k in COVERAGE + COVERAGE_MODE[w.pull] if not w.d.counts.get(k)]
     assert not missing, f"seed {seed} did not exercise {missing}: {w.d.counts} {w.stats}"
     assert w.stats.get("evictions", 0) and w.stats.get("supersedes", 0) and w.stats.get("moves", 0)
-    assert w.stats.get("exclusive_chains", 0)
+    assert w.stats.get("exclusive_chains", 0) and w.stats.get("drop_ok", 0)
     budget = w.d._inst[GEN_INSTANCE]["B"]  # B (d2h) or P (pull): the step model is the same
     assert STEP_TAX * budget / GIB <= kd.TAX_HIGH + 1e-9, f"seed {seed}: the budget ended at {budget / GIB:.3f} GiB/s"
     assert STEP_TAX_P99 * budget / GIB <= kd.TAX_P99_HIGH + 1e-9 and w.d._inst[GEN_INSTANCE]["tax_p99"] is not None
@@ -1961,10 +2013,10 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-#: Not in this generic ablation: I31 and I37 have worlds of their own here; load-is-move's I32 and I33 (M4: the context
-#: side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real context side --
-#: this world plays no context rank's read-back or passes.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33")
+#: Not in this generic ablation: I31, I37, I40 and I41 have worlds of their own here; load-is-move's I32 and I33 (M4:
+#: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real context
+#: side -- this world plays no context rank's read-back or passes.
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41")
 
 
 @pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY and
@@ -2010,3 +2062,25 @@ def test_a_lazy_world_fails_with_each_lazy_invariant_ablated(invariant):
     report in hand older than its release) by lazy_count: on every seed."""
     seen = _caught(invariant, lazy=True)
     assert set(seen.values()) == {LAZY_CAUGHT_BY[invariant]}, seen
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_an_lru_world_evicts_the_pools_oldest_and_lands_pulls_off_their_source(seed):
+    """The LRU world (LRU): every check holds -- each eviction takes the oldest evictable end of every arena the
+    allocation could use (lru), no chain lands on its source rank's machine while another could take it (source)
+    --, evictions chose among arenas, and pulls landed off their source machine."""
+    w = World(seed, **LRU).run()
+    assert w.stats.get("evictions_among") and w.d.counts.get("evict_lru_choices"), (w.stats, w.d.counts)
+    assert w.stats.get("pulls_off_source") and w.d.counts.get("pull_off_source"), w.stats
+
+
+def test_without_the_pools_one_lru_an_lru_world_evicts_younger_ends():
+    """I40 ablated -- the candidate first by weight and key evicts until it fits --: an end goes while an older one
+    is evictable in another candidate arena, on every seed (lru)."""
+    assert set(_caught("I40", **LRU).values()) == {"lru"}
+
+
+def test_without_source_last_an_lru_world_lands_chains_on_their_source():
+    """I41 ablated -- destinations by free grains alone --: chains land on their source rank's machine though
+    another machine could take them, on every seed (source)."""
+    assert set(_caught("I41", **LRU).values()) == {"source"}

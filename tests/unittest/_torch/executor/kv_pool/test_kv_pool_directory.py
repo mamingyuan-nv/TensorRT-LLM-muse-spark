@@ -412,6 +412,31 @@ def test_a_second_writer_must_match_the_first_writers_signatures():
     assert p.seg(c2, 0).sigs[3 * 8:4 * 8] == kp.pack_u64([sig_of(c2[3 * H:4 * H])])  # the first writer's stays
 
 
+def test_drop_ok_goes_only_to_a_hand_off_that_registered_its_end():
+    """M3: a context rank that would drop its chain (want_drop) hears drop_ok only once the pool registered the
+    request's end -- never after a hand-off that registered none (here its writer's signature conflicted): the rank's
+    copy may be the only one; counted (drop_ok_withheld)."""
+    p = Pool()
+    c1 = chain("s", 8)
+    p.prefill("r1", c1)
+    p.box.clear()
+    p.handoff("r1", c1, 0, want_drop=True)
+    assert [m for _, m, _ in p.box if m["op"] == "drop_ok"] == [{"op": "drop_ok", "rid": "r1"}]
+    assert p.unit(c1, 8) is not None
+    c2 = chain("s", 12, c1)
+    p.lookup("r2", c2)
+    b, _ = p.bind("r2", 0)
+    sigs = [sig_of(c2[i * H:(i + 1) * H]) for i in range(12)]
+    sigs[3] ^= 1
+    p.send({"op": "sig", "peer": "mv:m0", "rid": "r2", "group": FA, "pages": 12, "meta": {"first": 0}, "ok": True,
+            "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0}, kp.pack_u64(sigs))
+    p.win("r2", b["write"])
+    p.box.clear()
+    p.handoff("r2", c2, 0, want_drop=True)
+    assert p.unit(c2, 12) is None and not [m for _, m, _ in p.box if m["op"] == "drop_ok"]
+    assert p.d.counts["drop_ok_withheld"] == 1
+
+
 @pytest.mark.parametrize("ablate", [(), ("I10", )])
 def test_non_finite_or_wrong_width_pages_are_never_owned(ablate):
     p = Pool(ablate)
