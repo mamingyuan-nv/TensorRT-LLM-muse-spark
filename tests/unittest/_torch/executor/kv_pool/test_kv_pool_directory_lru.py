@@ -94,6 +94,43 @@ def test_the_pools_oldest_goes_first_and_pull_near_only_breaks_a_near_tie(gap, n
     assert d.counts["evict_lru_choices"] == len(order)
 
 
+class _Host:
+    def __init__(self, arena: _Arena):
+        self.arena = arena
+
+
+class _Seg:  # (one end's own: what `_own` returns of its unit)
+    def __init__(self, arena: _Arena, uid: int):
+        self.host, self.units = _Host(arena), {uid}
+
+
+def test_a_parent_an_eviction_left_a_leaf_is_the_next_to_go():
+    """C (m0) is the oldest top; evicting it leaves its parent P -- older still, its grains in m1 -- a leaf, pushed
+    into m1's heap, m1's top now. The next eviction takes P, not X (m1's top before, younger): the tops are taken again
+    in every arena an eviction pushed into, not only the evicted unit's."""
+    d = kd.Directory(FP)
+    m0, m1 = _Arena("m0"), _Arena("m1")
+    parent, child, x = _Unit(90.0), _Unit(100.0), _Unit(120.0)
+    parent.path, parent.end, parent.seq = [_Seg(m1, parent.uid)], 4, 1
+    tops = {m0.key: [child], m1.key: [x]}
+    order = []
+    d._heap_top = lambda a: tops[a.key][0] if tops[a.key] else None
+
+    def evict(a, cands=(), unit=None):
+        assert unit is tops[a.key][0]
+        order.append(unit)
+        tops[a.key].pop(0)
+        if unit is child:  # (as `_void` does: the parent is a leaf now, back in its arenas' heaps)
+            tops[m1.key].insert(0, parent)
+            d._push(parent)
+        a.free += 4
+        return True
+
+    d._evict_one = evict
+    d._evict_oldest([(m0, 1.0), (m1, 1.0)], 8, False)
+    assert order[:2] == [child, parent], [u.last_use for u in order]
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # 2. a pull's source machine last (I41)
 

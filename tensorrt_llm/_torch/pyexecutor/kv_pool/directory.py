@@ -728,6 +728,7 @@ class Directory:
         self.retired: Dict[int, _Task] = {}
         self._retired_q: deque = deque()
         self._clean_q: deque = deque()  # (retired at, tid): a clean retired task goes after retired_clean_s
+        self._pushed: Optional[set] = None  # `_evict_oldest`: the arenas whose heaps its eviction pushed into
         self._lat: Dict[str, list] = {}  # op -> [the last 4096 times in handle (s), the most since the start]
         self.tombs: Dict[str, Tuple[float, str]] = {}
         self._tomb_q: deque = deque()
@@ -1125,7 +1126,13 @@ class Directory:
                 self._count("evict_lru_choices")  # an eviction that chose among candidate arenas
             u = pick[4]
             touched = {h.arena.key for h in [u.win.host] + [x.host for x in self._own(u)] if h is not None} | {pick[2]}
-            if not self._evict_one(pick[3], cands, u):
+            self._pushed = set()  # (and those it pushed into: a parent it left a leaf, older perhaps than any top)
+            try:
+                evicted = self._evict_one(pick[3], cands, u)
+            finally:
+                touched |= self._pushed
+                self._pushed = None
+            if not evicted:
                 return None
             a = self._fit(cands, need)
             if a is not None:
@@ -1706,6 +1713,8 @@ class Directory:
         for k in keys:
             heapq.heappush(self._heaps.setdefault(k, []), item)
         self._entries += len(keys)
+        if self._pushed is not None:
+            self._pushed |= keys
         if self._entries > self._entries_cap:
             n = 0
             for k, heap in self._heaps.items():
