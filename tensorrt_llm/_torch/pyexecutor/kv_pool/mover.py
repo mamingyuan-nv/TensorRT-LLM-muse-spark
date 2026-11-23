@@ -585,7 +585,8 @@ class NixlPullSource(GenSource):
         self._word_cv = threading.Condition()
         self.peers: Dict[str, _Peer] = {}
         self.counts = {"connected": 0, "connect_errors": 0, "reads": 0, "read_errors": 0, "timeouts": 0, "unsafe": 0,
-                       "endpoint_resets": 0, "lock_wait_s": 0.0, "lock_wait_max_ms": 0.0, "lock_held_s": 0.0}
+                       "endpoint_resets": 0, "scratch_retired": 0, "lock_wait_s": 0.0, "lock_wait_max_ms": 0.0,
+                       "lock_held_s": 0.0}
 
     def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
         for key, src in sources.items():
@@ -630,8 +631,12 @@ class NixlPullSource(GenSource):
                      timeout_s: float, check: Callable[[List[int]], List[Any]]) -> List[Any]:
         """A mismatch's evidence (Mover.mismatch_evidence): `pages` read again, as many as fit, into a scratch of this
         source's own -- SCRATCH_BYTES, registered DRAM apart from every arena segment and pad --, and `check`ed there
-        (its addresses, a page each) under the scratch's lock. Returns check's results."""
+        (its addresses, a page each) under the scratch's lock. Returns check's results. A read into it that may still
+        write it (PadUnsafe) retires the scratch for the run (counted `scratch_retired`): never read into, nor
+        checked, again -- its buffer kept, as registered."""
         with self._scratch_lock:
+            if self.counts["scratch_retired"]:
+                raise MoverError("the scratch is retired: a read into it may still write it")
             if self._scratch is None:
                 buf = np.zeros(SCRATCH_BYTES + 4096, dtype=np.uint8)
                 base = -int(buf.ctypes.data) % 4096
@@ -640,7 +645,11 @@ class NixlPullSource(GenSource):
                 self._scratch, self._scratch_base = buf, int(buf.ctypes.data) + base
             fit = [int(p) for p in pages][:max(0, SCRATCH_BYTES // int(page_bytes))]
             addresses = [self._scratch_base + i * int(page_bytes) for i in range(len(fit))]
-            self.read(instance, rank, generation, fit, [[(a, int(page_bytes))] for a in addresses], timeout_s)
+            try:
+                self.read(instance, rank, generation, fit, [[(a, int(page_bytes))] for a in addresses], timeout_s)
+            except PadUnsafe:
+                self.counts["scratch_retired"] = 1
+                raise
             return check(addresses)
 
     def where(self, address: int, instance: Optional[str] = None, rank: Optional[int] = None,
@@ -946,10 +955,13 @@ class Mover:
                             for k in TASK_KINDS}
         #: pulls whose bytes were not their signatures (mismatch_evidence), by what the mover can tell: tasks, pages,
         #: those of land pulls, pages whose bytes are another page's of the task (a shifted mapping), and of a
-        #: second read of the mismatching pages, the pages it read right (transient) or wrong again (persistent)
-        self._mismatch = {"tasks": 0, "pages": 0, "land_pages": 0, "shifted_pages": 0, "reread_ok_pages": 0,
-                          "reread_bad_pages": 0, "reread_failed": 0, "scratch_ok_pages": 0, "scratch_bad_pages": 0,
-                          "scratch_failed": 0}
+        #: second read of the mismatching pages into the source's own scratch, the pages it read right (the first
+        #: read brought wrong bytes) or wrong again (the source's bytes are not what was signed)
+        self._mismatch = {"tasks": 0, "pages": 0, "land_pages": 0, "shifted_pages": 0, "scratch_ok_pages": 0,
+                          "scratch_bad_pages": 0, "scratch_failed": 0}
+        #: pulls answered unsafe (their read may still write), by path: a rank's landing pad (gen HBM), its pad for
+        #: a lender's victim pages, a land pull's grains (the write-back)
+        self._unsafe = {"pad": 0, "victim": 0, "land": 0}
         #: work not started yet, per kind: {key: (when queued, bytes)} -- jobs on the node pools, pulls waiting for a
         #: reader -- for the queue depth in stats()
         self._queued: Dict[str, Dict[int, Tuple[float, int]]] = {k: {} for k in TASK_KINDS}
@@ -1047,15 +1059,17 @@ class Mover:
                 instance, rank, generation, pages = task.source
                 self.gen_source.read(instance, rank, generation, pages, task.pieces, timeout)
                 task.pull = "read"
-        except PadUnsafe as exc:
-            task.pull, task.error = "unsafe", f"pull: {exc}"
-            ended = getattr(exc, "ended", None)
         except Exception as exc:  # noqa: BLE001 - a read that failed: answered, never checked
-            task.pull, task.error = "failed", f"pull: {type(exc).__name__}: {exc}"
+            task.pull = self._pull_state(exc)
+            task.error = f"pull: {exc}" if task.pull == "unsafe" else f"pull: {type(exc).__name__}: {exc}"
+            ended = getattr(exc, "ended", None) if task.pull == "unsafe" else None
         task.read_s = time.perf_counter() - started
         with self._lock:
             counts = self._pull_counts(task)
             counts[task.pull] = counts.get(task.pull, 0) + 1  # "void" only once a victim pull was void
+            if task.pull == "unsafe":
+                path = "land" if task.header.get("land") else "victim" if task.source[0] == "victim" else "pad"
+                self._unsafe[path] += 1
             counts["read_s"] += task.read_s
             counts["queue_s"] += queued_s
             if task.pull == "read":
@@ -1070,6 +1084,15 @@ class Mover:
         except Exception as exc:  # noqa: BLE001 - a pool that is shut down: the pull is answered failed
             task.pull, task.error = "failed", f"pull: the check could not start: {exc}"
             self._finish(task)
+
+    @staticmethod
+    def _pull_state(exc: BaseException) -> str:
+        """A pull's read that raised, as its answer -- the one place a read's error becomes one: "unsafe" when the
+        read may still write its destination (PadUnsafe: an error with a request of it possibly in flight, or a read
+        still running), so the directory keeps a land pull's grains quarantined and the rank a pad slice out until the
+        mover says it ended; "failed" only when nothing of it writes any more. The CPU world's ablation patches this:
+        every error "failed"."""
+        return "unsafe" if isinstance(exc, PadUnsafe) else "failed"
 
     def _after_unsafe(self, task: _Task, ended: threading.Event, limit_s: float = 3600.0) -> None:
         """A land pull answered unsafe: once its read has really ended (`ended`), one more `landed` for the task --
@@ -1264,30 +1287,18 @@ class Mover:
         """A pull's pages that are not their signatures, what the mover can tell of them (counted, `pull_mismatch` on
         the stats line; said on stderr, the first PULL_MISMATCH_LOGS tasks and then every power of two): the shift
         -- the most common offset to another page of the task whose signature a mismatching page carries (a page
-        read from the wrong place) -- and, for a generation rank's pages, a second read of the mismatching ones into
-        the same places, checked again: right now (`reread_ok`: the first read brought wrong bytes, the source holds
-        the right ones) or wrong again (`reread_bad`: the source's bytes are not what was signed) -- and, a NIXL
-        source's, once more into a scratch of its own registration (`scratch`: a destination region's fault reads
-        wrong into the same places but right there), with where each page sits in what both sides registered
-        (`where`: [index, offset, bytes] of the destination's and the source's region). The task's answer stays a
-        mismatch either way. Returns the answer's fields: mismatch_shift, mismatch_shifted, reread, scratch,
+        read from the wrong place) -- and, for a generation rank's pages through a NIXL source, a second read of the
+        mismatching ones into a scratch of the source's own registration, checked there (`scratch`: right -- the
+        first read brought wrong bytes, a destination region's fault say -- or wrong again -- the source's bytes are
+        not what was signed), with where each page sits in what both sides registered (`where`: [index, offset,
+        bytes] of the destination's and the source's region). Never a read into the task's own pages: the answer
+        hands them back (a pad slice, a land pull's grains), and a read the protocol does not track could still
+        write them then (11-23, 0116ef057a's same-place re-read: the world's `late_landing` and `freed`). The task's
+        answer stays a mismatch either way. Returns the answer's fields: mismatch_shift, mismatch_shifted, scratch,
         where."""
         want_at = {w: i for i, w in enumerate(task.want)}
         offsets = [want_at[sigs[i]] - i for i in mismatch if sigs[i] in want_at]
         shift = max(set(offsets), key=offsets.count) if offsets else None
-        reread = None
-        if task.source and task.source[0] != "victim" and self.gen_source is not None:
-            instance, rank, generation, pages = task.source
-            try:
-                self.gen_source.read(instance, rank, generation, [pages[i] for i in mismatch],
-                                     [task.pieces[i] for i in mismatch],
-                                     float(task.header.get("timeout_s") or PULL_TIMEOUT_S))
-                scratch = getattr(self._tls, "scratch", None) or _Scratch()
-                again = [page_pass(task.pieces[i], task.plan, scratch, self._hasher)[0] for i in mismatch]
-                good = sum(1 for i, sig in zip(mismatch, again) if sig == task.want[i])
-                reread = {"ok": good, "bad": len(mismatch) - good}
-            except Exception as exc:  # noqa: BLE001 - evidence only: the answer is a mismatch whatever this says
-                reread = {"error": f"{type(exc).__name__}: {exc}"}
         scratch, where = None, None
         source = self.gen_source if task.source and task.source[0] != "victim" else None
         if source is not None and hasattr(source, "read_scratch"):  # away from the destination: whose bytes are wrong
@@ -1313,11 +1324,6 @@ class Mover:
             m["pages"] += len(mismatch)
             m["land_pages"] += len(mismatch) if land else 0
             m["shifted_pages"] += len(offsets)
-            if reread is not None and "error" not in reread:
-                m["reread_ok_pages"] += reread["ok"]
-                m["reread_bad_pages"] += reread["bad"]
-            elif reread is not None:
-                m["reread_failed"] += 1
             if scratch is not None and "error" not in scratch:
                 m["scratch_ok_pages"] += scratch["ok"]
                 m["scratch_bad_pages"] += scratch["bad"]
@@ -1332,11 +1338,10 @@ class Mover:
             first = [[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:2]]
             _log(self.machine, f"pull task {h.get('task')} of {h.get('rid')} ({'land' if land else 'pad'}) from "
                  f"{src}: {len(mismatch)} of {len(task.want)} pages not their signatures (pages {list(mismatch[:8])}, "
-                 f"source pages {at}; {len(offsets)} carry another page's of the task, shift {shift}); re-read "
-                 f"{reread}, into its scratch {scratch}; read {task.read_s:.3f} s; first {first}; registered "
+                 f"source pages {at}; {len(offsets)} carry another page's of the task, shift {shift}); re-read into "
+                 f"the source's scratch {scratch}; read {task.read_s:.3f} s; first {first}; registered "
                  f"[index, offset, bytes] {where}")
-        return {"mismatch_shift": shift, "mismatch_shifted": len(offsets), "reread": reread, "scratch": scratch,
-                "where": where}
+        return {"mismatch_shift": shift, "mismatch_shifted": len(offsets), "scratch": scratch, "where": where}
 
     def stats(self) -> dict:
         with self._lock:
@@ -1349,11 +1354,13 @@ class Mover:
             out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
                    "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
                    "pull_mismatch": dict(self._mismatch),
+                   "unsafe": dict(self._unsafe),
                    "pulls": dict(self._pull_stats, latency_ms=self._latency[False].stats(),
                                  land=dict(self._land_stats, latency_ms=self._latency[True].stats())),
                    "pass": self.pass_info["impl"]}
         if self.gen_source is not None:
             out["gen_source"] = dict(getattr(self.gen_source, "counts", {}) or {})
+            out["unsafe"]["scratch_retired"] = int(out["gen_source"].get("scratch_retired", 0))
         return out
 
     def close(self) -> None:

@@ -2178,6 +2178,9 @@ class World:
             reach = self.d.reachability()
             if any(reach.values()):
                 self.fail("reach", f"after the drain: {reach}")
+            for mv in self.movers.values():  # reads that may still write, answered unsafe, by path (Mover.stats)
+                for key, n in mv.mover.stats()["unsafe"].items():
+                    self.count(f"mover_unsafe_{key}", n)
             for c in self.ctx:
                 for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "remote_task_refused",
                             "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted"):
@@ -2344,6 +2347,8 @@ def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
     exercised = ("loads", "handoffs", "gen_done", "admission_waits", "lazy_burst_waits",  # (LAZY_BURST_STEP)
                  "nic_err_in_flight", "unsafe_follow_ups")  # (NicSource.err_in_flight: the first land pull's)
     assert all(w.stats.get(k) for k in exercised), w.stats
+    unsafe = w.stats.get("mover_unsafe_land", 0)  # every land read that may still write, answered so
+    assert unsafe == w.stats.get("nic_unsafe", 0) + w.stats["nic_err_in_flight"], w.stats
 
 
 def test_with_an_errored_pull_answered_drained_while_its_read_is_in_flight_the_world_fails_on_every_seed(monkeypatch):
@@ -2360,6 +2365,23 @@ def test_with_an_errored_pull_answered_drained_while_its_read_is_in_flight_the_w
         except Violation:
             pass
     assert not missed, f"an errored pull answered drained, the world passed seeds {missed}"
+
+
+def test_a_read_that_may_still_write_answered_failed_is_caught_on_every_seed(monkeypatch):
+    """The ablation of the mover's one classification of a read's error (mover.Mover._pull_state: every error
+    "failed" -- a PadUnsafe swallowed into a plain failure): a land pull whose read may still write -- unstoppable, or
+    an error with a request of it in flight -- is answered failed, the directory gives its grains back, and its late
+    bytes land in them (`late_landing`) or they sit on the free list while it is in flight (`freed`): the pull_lazy
+    arm, on every seed. Without it the same reads are answered unsafe, counted per path (Mover.stats unsafe)."""
+    monkeypatch.setattr(km.Mover, "_pull_state", staticmethod(lambda exc: "failed"))
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, gen_writeback="pull_lazy").run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check in ("freed", "late_landing"), v
+    assert not missed, f"a read that may still write answered failed went uncaught on seeds {missed}"
 
 
 #: What the load-is-move arm exercises on every seed (the world's and the directory's counters).
@@ -2384,6 +2406,39 @@ def test_the_load_is_move_world_keeps_every_invariant(seed, topology, writeback)
         assert not missing, f"{topology} {writeback} seed {seed} did not exercise {missing}"
         assert w.d.stats()["load_move"]["bytes_peak"] > 0
         assert w.stats.get("m4_probe_turn2") == 2 and w.stats.get("m4_probe_cancelled") == 1, w.stats  # M4_PROBE_STEP's
+
+
+def test_a_mismatch_evidence_read_into_the_tasks_own_pages_is_caught_on_every_seed(monkeypatch):
+    """The ablation (0116ef057a's same-place re-read back: Mover.mismatch_evidence reads a mismatching pull's pages
+    again into the task's own pages, a NIC read the unsafe-read protocol does not track -- an error with a request of
+    it in flight, or one that cannot be stopped, still writes them later): the task's answer gives those grains back
+    -- `freed` while the read is in flight, `late_landing` once its late bytes land -- caught on all eight seeds (the
+    first pull_lazy arm of the seed that draws it; 11-23 on main: dep16, then M4 on dep16, then g1)."""
+    real = km.Mover.mismatch_evidence
+
+    def reread_in_place(self, task, sigs, mismatch):
+        if task.source and task.source[0] != "victim" and self.gen_source is not None:
+            instance, rank, generation, pages = task.source
+            try:  # (evidence only, as it was: whatever it raised, the answer went out a mismatch)
+                self.gen_source.read(instance, rank, generation, [pages[i] for i in mismatch],
+                                     [task.pieces[i] for i in mismatch],
+                                     float(task.header.get("timeout_s") or km.PULL_TIMEOUT_S))
+            except Exception:  # noqa: BLE001
+                pass
+        return real(self, task, sigs, mismatch)
+
+    monkeypatch.setattr(km.Mover, "mismatch_evidence", reread_in_place)
+    missed = []
+    for seed in SEEDS:
+        for topology, m4 in (("dep16", False), ("dep16", True), ("g1", False), ("g1", True)):
+            try:
+                World(seed, topology=topology, gen_writeback="pull_lazy", load_is_move=m4).run()
+            except Violation as v:
+                assert v.check in ("freed", "late_landing"), v
+                break
+        else:
+            missed.append(seed)
+    assert not missed, f"a mismatch's re-read into the task's own pages went uncaught on seeds {missed}"
 
 
 def test_the_load_is_move_world_frees_moved_pages_on_every_path():

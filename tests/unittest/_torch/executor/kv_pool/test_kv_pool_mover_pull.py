@@ -145,25 +145,25 @@ def test_a_pulled_page_that_differs_from_its_writer_is_a_mismatch_of_the_pull():
         arena.close()
 
 
-def test_a_mismatching_pull_says_whether_a_second_read_of_its_pages_is_right(capsys):
-    """2159715: a pull's pages not their signatures -- the mover reads the mismatching ones again into the same
-    places and checks them again. One bit broken on its way (FakeGenSource.flip): right the second time (reread ok,
-    the source holds what was signed); the rank's bytes not what was signed: wrong again (reread bad). The answer
-    stays a mismatch either way; counted (pull_mismatch) and said on stderr with the task, rid, source and pages."""
+def test_a_mismatching_pull_is_counted_and_said_and_never_read_again_into_its_own_pages(capsys):
+    """2159715: a pull's pages not their signatures -- counted (pull_mismatch) and said on stderr with the task, rid,
+    source and pages; the answer a mismatch. Never read again into the task's own pages (0116ef057a did: that read,
+    one the unsafe-read protocol does not track, could still write them after the answer gave them back -- the
+    world's `late_landing` and `freed`, 11-23): a source without a scratch of its own says nothing more."""
     source = FakeGenSource()
     arena, export, mover = rig(source)
     try:
         _data, sigs = held(source, (2, 4))
         source.flip = 1
         _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
-        assert not fields["ok"] and fields["mismatch"] == [0] and fields["reread"] == {"ok": 1, "bad": 0}
+        assert not fields["ok"] and fields["mismatch"] == [0] and "reread" not in fields and fields["scratch"] is None
         assert fields["mismatch_shift"] is None and fields["mismatch_shifted"] == 0
-        assert source.reads[-1] == ("g", 0, 3, [2])  # the second read: the mismatching page alone
+        assert source.reads == [("g", 0, 3, [2, 4])]  # the task's read alone
         source.hbm[("g", 0)].write(FA, 4, page_data(FA, 99))  # the rank's page 4 is not what was signed
         _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
-        assert fields["mismatch"] == [1] and fields["reread"] == {"ok": 0, "bad": 1}
+        assert fields["mismatch"] == [1] and len(source.reads) == 2
         m = mover.stats()["pull_mismatch"]
-        assert (m["tasks"], m["pages"], m["land_pages"], m["reread_ok_pages"], m["reread_bad_pages"]) == (2, 2, 0, 1, 1)
+        assert (m["tasks"], m["pages"], m["land_pages"]) == (2, 2, 0) and not any(k.startswith("reread") for k in m)
         err = capsys.readouterr().err
         assert "pages not their signatures" in err and "of r1 (pad) from ('g', 0, 3)" in err
         assert "source pages [4]" in err
@@ -182,7 +182,7 @@ def test_a_pull_whose_pages_carry_each_others_signatures_is_a_shifted_mismatch()
         swapped = sigs[8:16] + sigs[:8]
         _, fields, _ = mover.run(pull(export, [2, 4]), swapped, timeout=10)
         assert fields["mismatch"] == [0, 1] and fields["mismatch_shifted"] == 2 and fields["mismatch_shift"] in (1, -1)
-        assert fields["reread"] == {"ok": 0, "bad": 2} and mover.stats()["pull_mismatch"]["shifted_pages"] == 2
+        assert mover.stats()["pull_mismatch"]["shifted_pages"] == 2 and len(source.reads) == 1
     finally:
         mover.close()
         arena.close()
@@ -218,8 +218,9 @@ class DestFaultSource(FakeGenSource):
 
 def test_a_destination_regions_fault_reads_wrong_into_its_places_but_right_into_the_sources_scratch():
     """The lead's 11-23 suspect (DMA regions of 2^32 bytes wrap at 4 GiB-aligned addresses, 11-19): a destination's
-    fault reads wrong again into the same places (reread bad) -- which alone blames the source --, right into the
-    source's own scratch (scratch ok); the answer carries where each page sits in what both sides registered."""
+    fault reads wrong into its places, right into the source's own scratch (scratch ok: not the source's bytes);
+    the rank's page not what was signed reads wrong there too (scratch bad). The answer carries where each page sits
+    in what both sides registered; the task's pages are read once, by the task."""
     source = DestFaultSource()
     arena, export, mover = rig(source)
     try:
@@ -227,11 +228,15 @@ def test_a_destination_regions_fault_reads_wrong_into_its_places_but_right_into_
         numa, seg, off, _count = km.pad_areas(export)[0]
         source.bad.add(arena.address(Grains("m0", numa, seg, off, 1)))  # the pad's first page
         _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
-        assert fields["mismatch"] == [0] and fields["reread"] == {"ok": 0, "bad": 1}
+        assert fields["mismatch"] == [0] and "reread" not in fields and len(source.reads) == 2  # the task's, scratch
         assert fields["scratch"] == {"ok": 1, "bad": 0} and source.scratch_reads == [[2]]
         assert fields["where"][0]["dest"][2] == 1 << 32 and fields["where"][0]["source"] == [0, 2 * PAGE, 8 * PAGE]
+        source.bad.clear()
+        source.hbm[("g", 0)].write(FA, 4, page_data(FA, 99))  # the rank's page 4 is not what was signed
+        _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
+        assert fields["mismatch"] == [1] and fields["scratch"] == {"ok": 0, "bad": 1}
         m = mover.stats()["pull_mismatch"]
-        assert (m["reread_bad_pages"], m["scratch_ok_pages"], m["scratch_bad_pages"]) == (1, 1, 0)
+        assert (m["scratch_ok_pages"], m["scratch_bad_pages"], m["scratch_failed"]) == (1, 1, 0)
     finally:
         mover.close()
         arena.close()
@@ -253,6 +258,58 @@ def test_a_nixl_sources_scratch_is_one_small_registration_of_its_own_read_into_a
     assert src.where(0x9000_0000) == {"dest": None, "source": None}
 
 
+class UnsafeScratchSource(FakeGenSource):
+    """A source whose scratch read cannot be stopped (PadUnsafe): it may still write that scratch, never the task's
+    pages."""
+
+    def read_scratch(self, instance, rank, generation, pages, page_bytes, timeout_s, check):
+        raise km.PadUnsafe("an injected scratch read that could not be stopped", ended=threading.Event())
+
+    def where(self, address, instance=None, rank=None, page=None):
+        return {"dest": None, "source": None}
+
+
+def test_a_scratch_read_that_went_unsafe_leaves_the_tasks_answer_and_pages_as_without_evidence():
+    """The task's answer says what its own read did: a scratch read that may still write (the scratch only, the
+    source's own) changes neither the answer -- a mismatch, pull "read", no `ends` -- nor the task's pages, against
+    the same task with a source that has no scratch (no evidence read at all)."""
+    seen = {}
+    for name, source in (("none", FakeGenSource()), ("unsafe", UnsafeScratchSource())):
+        arena, export, mover = rig(source)
+        try:
+            _data, sigs = held(source, (2, 4))
+            source.flip = 1
+            _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
+            seen[name] = ({k: v for k, v in fields.items() if k not in ("read_s", "busy_s", "elapsed_s", "scratch",
+                                                                         "where")},
+                          [pad_bytes(arena, export, i) for i in range(2)], fields["scratch"], list(source.reads))
+        finally:
+            mover.close()
+            arena.close()
+    (plain, plain_pages, plain_scratch, plain_reads), (unsafe, unsafe_pages, scratch, reads) = seen["none"], \
+        seen["unsafe"]
+    assert unsafe == plain and unsafe["pull"] == "read" and not unsafe["ok"] and "ends" not in unsafe
+    assert unsafe_pages == plain_pages and reads == plain_reads == [("g", 0, 3, [2, 4])]
+    assert plain_scratch is None and "PadUnsafe" in scratch["error"]
+
+
+def test_a_scratch_read_that_may_still_write_retires_the_scratch_for_the_run():
+    """A read into the scratch that did not end cleanly (PadUnsafe: it may still write the scratch) retires it,
+    counted: no later mismatch reads into it or checks it -- its evidence would be the late bytes'."""
+    mod, box = fake_nixl(states=("ERR", ))
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05, flush_s=0.0)
+    src.connect({"g/0": gen_published([[1 << 40, PAGE, PAGE]], [[1 << 40, 16 * PAGE, 4]])})
+    checked = []
+    with pytest.raises(km.PadUnsafe):
+        src.read_scratch("g", 0, 9, [3], PAGE, 5.0, lambda addrs: checked.append(addrs) or [None])
+    assert src.counts["scratch_retired"] == 1 and not checked and len(box[0].xfers) == 1
+    box[0].states = ["DONE"]
+    with pytest.raises(km.MoverError, match="scratch is retired"):
+        src.read_scratch("g", 0, 9, [3], PAGE, 5.0, lambda addrs: checked.append(addrs) or [None])
+    assert not checked and len(box[0].xfers) == 1  # never read into again
+    src.close()
+
+
 def test_a_read_that_fails_or_may_still_write_is_answered_without_a_check():
     source = FakeGenSource()
     arena, export, mover = rig(source)
@@ -267,6 +324,7 @@ def test_a_read_that_fails_or_may_still_write_is_answered_without_a_check():
             assert "mismatch_pages" not in fields  # nothing was checked
         stats = mover.stats()["pulls"]
         assert (stats["failed"], stats["unsafe"], stats["read"]) == (1, 1, 0)
+        assert mover.stats()["unsafe"] == {"pad": 1, "victim": 0, "land": 0, "scratch_retired": 0}  # by path
     finally:
         mover.close()
         arena.close()
