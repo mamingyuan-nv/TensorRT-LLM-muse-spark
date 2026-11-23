@@ -372,6 +372,15 @@ RELEASE_CAUSES = {"pull": "pull", "moved": "moved", "lost": "lost"}
 #: With the close budget, a partial release call takes what the step's budget still covers of its range, at least this
 #: many blocks (or the whole range): a range the budget does not cover is cut, the rest goes at the next steps.
 PARTIAL_MIN_BLOCKS = 64
+#: The release lag's readout (always on, readout only; M1 lead 11-23): a held request's page is freeable once the
+#: pool has it elsewhere -- its landing (an ok `landed` row, or a task-0 one whose cause is pull) or its move (cause
+#: moved) -- and not before the request's take; from then to its release (a partial release while held, or the
+#: request's own) it is held twice. landed_release_ms {landed, moved}: page-weighted, in LAG_BINS bins (0: under
+#: 1 ms; k: up to 2^k ms), p50 / p99 their bins' upper edges; landed_unreleased_pages: such pages held now, and over
+#: the last UNRELEASED_SAMPLES iterations (p50, p99, max).
+LAG_BINS = 20
+LAG_KINDS = ("landed", "moved")
+UNRELEASED_SAMPLES = 4096
 #: Tests only (GenPool's `ablate`): the close budget's admission side switched off -- admission_override_off: a
 #: deferral never yields to a refused admission or to the recent need; room_deferred_held: the room reports count the
 #: requests whose holds ended and whose closes wait as held finished chains, their pages as not free;
@@ -1445,6 +1454,9 @@ class _Req:
     #: the copy path broke while it was held with named (readable) pages: given up (`lost` sent) but kept until the
     #: directory's release rows come (they wait for its gen readers, I16) -- when, by this rank's clock
     break_kept_at: Optional[float] = None
+    #: per block, when the pool came to have it elsewhere (NaN: not yet) and how: 1 landed, 2 moved (LAG_KINDS)
+    freeable_at: Optional[np.ndarray] = None
+    freeable_kind: Optional[np.ndarray] = None
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -1613,6 +1625,11 @@ class GenPool:
         self._close_hist = np.zeros(65, dtype=np.int64)  # steps by their measured close ms (1 ms bins, 64: more)
         self._partial_s = 0.0  # the partial release calls' time, and their pages, in all
         self._partial_pages = 0
+        #: the release lag's readout: page-weighted histograms per kind; the freeable pages held now, and samples
+        self._lag_hist = {kind: np.zeros(LAG_BINS, dtype=np.int64) for kind in LAG_KINDS}
+        self._unreleased = 0
+        self._unreleased_max = 0
+        self._unreleased_samples: Deque[int] = deque(maxlen=UNRELEASED_SAMPLES)
         self._partial_ms_max = 0.0  # one step's partial release calls, the most
         self._perf = time.perf_counter  # what times the partial releases (a test's fake)
         self._held_samples: Deque[int] = deque(maxlen=8192)
@@ -1847,6 +1864,7 @@ class GenPool:
             st.taken = True
             st.ended_at = self._clock()
             st.ended_tick = self._ticks
+            self._unreleased += self._freeable_unreleased(st)  # (landed while it decoded: freeable from now)
             st.landed_at_end = st.landed if lost is None else -1
             st.generation = next(self._generations)
             self._count("taken")
@@ -2117,6 +2135,7 @@ class GenPool:
                                                                                  if n > 0}):
                     self._count("admission_deferred_steps")  # an admission refused and its pages still deferred
             self._held_samples.append(self._held_blocks)
+            self._unreleased_samples.append(self._unreleased)
             if self.pool_pages > 0:
                 self._held_hist[min(1000, self._held_blocks * 1000 // self.pool_pages)] += 1
             if not self._step_quiet:
@@ -2524,12 +2543,79 @@ class GenPool:
         elif st.state == "lost" and not st.taken and st.inflight == 0:
             self._forget_locked(st)
 
+    def _mark_freeable_locked(self, st: _Req, lo: int, hi: int, kind: int) -> None:
+        """Blocks [lo, hi) of `st` the pool has elsewhere now (kind 1 landed, 2 moved): freeable from now -- from its
+        take, if it still decodes -- until their release (the release lag's readout)."""
+        if hi <= lo:
+            return
+        if st.freeable_at is None:
+            st.freeable_at = np.full(st.blocks, np.nan)
+            st.freeable_kind = np.zeros(st.blocks, dtype=np.int8)
+        new = np.isnan(st.freeable_at[lo:hi])
+        if st.released is not None:
+            new &= ~st.released[lo:hi]
+        if not new.any():
+            return
+        idx = np.flatnonzero(new) + lo
+        st.freeable_at[idx] = self._clock()
+        st.freeable_kind[idx] = kind
+        if st.taken and st.state != "released":
+            self._unreleased += len(idx)
+            self._unreleased_max = max(self._unreleased_max, self._unreleased)
+
+    @staticmethod
+    def _freeable_unreleased(st: _Req, lo: int = 0, hi: Optional[int] = None) -> int:
+        if st.freeable_at is None:
+            return 0
+        sel = ~np.isnan(st.freeable_at[lo:hi])
+        if st.released is not None:
+            sel &= ~st.released[lo:hi]
+        return int(np.count_nonzero(sel))
+
+    def _note_released_locked(self, st: _Req, lo: int, hi: int) -> None:
+        """Blocks [lo, hi) of taken request `st` are released now: the freeable ones' lag, page-weighted, from when
+        they became freeable (not before its take) to now; and they leave landed_unreleased_pages."""
+        if getattr(st, "freeable_at", None) is None or not st.taken:
+            return  # (a stand-in without the readout's fields: nothing to note)
+        at = st.freeable_at[lo:hi]
+        sel = ~np.isnan(at)
+        if st.released is not None:
+            sel &= ~st.released[lo:hi]
+        if not sel.any():
+            return
+        start = np.maximum(at[sel], float(st.ended_at if st.ended_at is not None else 0.0))
+        lag_ms = np.maximum((self._clock() - start) * 1e3, 0.0)
+        bins = np.clip(np.ceil(np.log2(np.maximum(lag_ms, 1e-9))), 0, LAG_BINS - 1).astype(np.int64)
+        kinds = st.freeable_kind[lo:hi][sel]
+        for k, kind in enumerate(LAG_KINDS, start=1):
+            mine = kinds == k
+            if mine.any():
+                np.add.at(self._lag_hist[kind], bins[mine], 1)
+        self._unreleased = max(0, self._unreleased - int(np.count_nonzero(sel)))
+        st.freeable_at[lo:hi][sel] = np.nan
+
+    def _lag_stats(self) -> dict:
+        def edge(hist: np.ndarray, q: float) -> Optional[int]:
+            n = int(hist.sum())
+            if not n:
+                return None
+            return 1 << int(np.searchsorted(np.cumsum(hist), q * n))
+
+        out = {}
+        for kind in LAG_KINDS:
+            hist = self._lag_hist[kind]
+            out[kind] = {"p50": edge(hist, 0.5), "p99": edge(hist, 0.99), "n": int(hist.sum()),
+                         "hist": [[int(i), int(hist[i])] for i in np.flatnonzero(hist)]}
+        return out
+
     def _forget_locked(self, st: _Req) -> None:
         """The request leaves this rank (released, freed at its end, lost, shut down). Its tasks that were never
         retired -- planned and never issued, partly issued, copied and never landed (e.g. every block given up by
         tid-0 rows: the directory would time such a task out and quarantine its grains to this rank for good) --
         are reported drained: nothing of them can still write (no batch reads the request's pages any more). A lost
         request's `lost` carries its drained already."""
+        if st.taken and getattr(st, "freeable_at", None) is not None and st.state != "released":
+            self._note_released_locked(st, 0, st.blocks)  # its pages go now: what was freeable, its lag
         if st.state != "lost":
             undrained = [t.tid for t in st.tasks.values() if t.state not in ("done", "dead")]
             if undrained:
@@ -2674,6 +2760,7 @@ class GenPool:
                     if not st.partial:
                         st.partial = True
                         self._count("partial_release_requests")
+                    self._note_released_locked(st, lo, hi)
                     st.released[lo:hi] = True
                     if self._held.get(st.rid) is st:
                         st.held_now -= hi - lo
@@ -2911,7 +2998,10 @@ class GenPool:
                     st.blocks_state[lo:hi] = DONE
                     self._count("given_up_blocks", max(0, hi - lo))
                     if len(row) > 5:  # why (protocol.FIELDS landed): pull | moved (a next turn's load) | lost
-                        self._count(f"released_blocks_{RELEASE_CAUSES.get(str(row[5]), 'other')}", max(0, hi - lo))
+                        cause = RELEASE_CAUSES.get(str(row[5]), "other")
+                        self._count(f"released_blocks_{cause}", max(0, hi - lo))
+                        if cause in ("pull", "moved"):
+                            self._mark_freeable_locked(st, lo, hi, 1 if cause == "pull" else 2)
                     continue
                 t = st.tasks.get(tid)
                 if t is not None and t.state == "dead" and st.break_kept_at is not None and not retry:
@@ -2933,6 +3023,7 @@ class GenPool:
                     st.landed += int(np.count_nonzero(st.blocks_state[lo:hi] != DONE))
                     st.blocks_state[lo:hi] = DONE
                     self._count("landed_ok_blocks", max(0, hi - lo))
+                    self._mark_freeable_locked(st, lo, hi, 1)
                     if (st.blocks_state[t.first:t.first + t.count] == DONE).all():
                         t.state = "done"
                         st.tasks.pop(t.tid, None)
@@ -3479,6 +3570,11 @@ class GenPool:
             ready_now = sum(1 for st in self._ready if st.state != "released")
             lost_waiting = len(self._lost_wait)
             lost_held = sum(1 for w in self._lost_wait.values() if w.request is not None)
+            lag = self._lag_stats()
+            u = sorted(self._unreleased_samples)
+            unreleased = {"now": self._unreleased, "max": self._unreleased_max,
+                          "p50": u[min(len(u) - 1, int(0.5 * len(u)))] if u else 0,
+                          "p99": u[min(len(u) - 1, int(0.99 * len(u)))] if u else 0}
         closes = counts.get("release_close_steps", 0)
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
                 "ticks": self._ticks, "writeback": self.writeback, "lazy": lazy,
@@ -3520,6 +3616,7 @@ class GenPool:
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "requests_peak": self._held_peak,
                          "permille_hist": sparse(self._held_hist)},
+                "landed_release_ms": lag, "landed_unreleased_pages": unreleased,
                 "quota": {"epoch": self._quota_epoch, "bytes": int(self._quota_bytes), "pages": self._step_pages,
                           "bps": round(self._quota_bps), "quiet": list(self._quiet) if self._quiet else None,
                           "use_pct_hist": sparse(self._use_hist)},
