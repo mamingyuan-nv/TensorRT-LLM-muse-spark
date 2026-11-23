@@ -188,6 +188,71 @@ def test_a_pull_whose_pages_carry_each_others_signatures_is_a_shifted_mismatch()
         arena.close()
 
 
+class DestFaultSource(FakeGenSource):
+    """Bytes read into destination addresses in `bad` come out one bit off (a fault of that destination region), the
+    source's own scratch is read right (NixlPullSource.read_scratch as a stand-in)."""
+
+    def __init__(self):
+        super().__init__()
+        self.bad = set()
+        self.scratch_reads = []
+
+    def read(self, instance, rank, generation, pages, dsts, timeout_s):
+        super().read(instance, rank, generation, pages, dsts, timeout_s)
+        for spans in dsts:
+            if int(spans[0][0]) in self.bad:
+                byte = ctypes.c_ubyte.from_address(int(spans[0][0]) + 11)
+                byte.value ^= 0x10
+
+    def read_scratch(self, instance, rank, generation, pages, page_bytes, timeout_s, check):
+        buf = ctypes.create_string_buffer(int(page_bytes) * len(pages))
+        addresses = [ctypes.addressof(buf) + i * int(page_bytes) for i in range(len(pages))]
+        self.scratch_reads.append(list(pages))
+        FakeGenSource.read(self, instance, rank, generation, pages, [[(a, int(page_bytes))] for a in addresses],
+                           timeout_s)
+        return check(addresses)
+
+    def where(self, address, instance=None, rank=None, page=None):
+        return {"dest": [0, int(address) % 4096, 1 << 32], "source": [0, int(page) * PAGE, 8 * PAGE]}
+
+
+def test_a_destination_regions_fault_reads_wrong_into_its_places_but_right_into_the_sources_scratch():
+    """The lead's 11-23 suspect (DMA regions of 2^32 bytes wrap at 4 GiB-aligned addresses, 11-19): a destination's
+    fault reads wrong again into the same places (reread bad) -- which alone blames the source --, right into the
+    source's own scratch (scratch ok); the answer carries where each page sits in what both sides registered."""
+    source = DestFaultSource()
+    arena, export, mover = rig(source)
+    try:
+        _data, sigs = held(source, (2, 4))
+        numa, seg, off, _count = km.pad_areas(export)[0]
+        source.bad.add(arena.address(Grains("m0", numa, seg, off, 1)))  # the pad's first page
+        _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
+        assert fields["mismatch"] == [0] and fields["reread"] == {"ok": 0, "bad": 1}
+        assert fields["scratch"] == {"ok": 1, "bad": 0} and source.scratch_reads == [[2]]
+        assert fields["where"][0]["dest"][2] == 1 << 32 and fields["where"][0]["source"] == [0, 2 * PAGE, 8 * PAGE]
+        m = mover.stats()["pull_mismatch"]
+        assert (m["reread_bad_pages"], m["scratch_ok_pages"], m["scratch_bad_pages"]) == (1, 1, 0)
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_nixl_sources_scratch_is_one_small_registration_of_its_own_read_into_and_checked_there():
+    base0 = 1 << 40
+    mod, box = fake_nixl()
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod)
+    agent = box[0]
+    src.connect({"g/0": gen_published([[base0, PAGE, PAGE]], [[base0, 16 * PAGE, 4]])})
+    seen = []
+    assert src.read_scratch("g", 0, 9, [3, 5], PAGE, 5.0, lambda addrs: seen.extend(addrs) or ["a", "b"]) == ["a", "b"]
+    src.read_scratch("g", 0, 9, [6], PAGE, 5.0, lambda addrs: [None])
+    scratch = [d for mem, descs in agent.registered for d in descs if d[1] == km.SCRATCH_BYTES]
+    assert len(scratch) == 1 and km.SCRATCH_BYTES < 1 << 31 and scratch[0][0] % 4096 == 0  # once, under 2 GiB
+    assert seen == [scratch[0][0], scratch[0][0] + PAGE] and agent.xfers[0].local[1][0][0] == scratch[0][0]
+    assert src.where(0x1000 + 5, "g", 0, 3) == {"dest": [0, 5, 1 << 20], "source": [0, 3 * PAGE, 16 * PAGE]}
+    assert src.where(0x9000_0000) == {"dest": None, "source": None}
+
+
 def test_a_read_that_fails_or_may_still_write_is_answered_without_a_check():
     source = FakeGenSource()
     arena, export, mover = rig(source)
