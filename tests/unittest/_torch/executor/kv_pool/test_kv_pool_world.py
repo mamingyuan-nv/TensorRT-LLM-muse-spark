@@ -223,6 +223,9 @@ LAZY_INVARIANTS = ("I23", "I24", "I25", "I26", "I30")
 #: restart is the "restart" fault), at random; the M4 arm also takes each twice on requests owning what they moved.
 CANCEL_PATHS = ("cancelled", "send_failed", "timeout", "error")
 M4_INVARIANTS = ("I32", "I33")
+#: ... and the directory's gen moves' (a keeper a next turn's load takes along is let go by its old rank): pull_lazy
+#: with M4 -- the stage-2 arm --, where keepers wait on their ranks for the next turn
+KEEPER_INVARIANTS = ("I43", )
 #: The M4 arm with d2h (`_m4_probe_step`): from this drain step a client of its own -- on context ranks with no request
 #: and a signing ring free for its chain, no fault, no M4 cancel -- turns twice: a short answer whose chain lands on
 #: the host, then, once every block of it is the host's, a long one that continues it. Its bind moves the private
@@ -2163,7 +2166,8 @@ SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
 CAUGHT_EVERY_SEED = ("I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15",
-                     "I16", "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS + M4_INVARIANTS  # (their arms)
+                     "I16", "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS + M4_INVARIANTS + \
+    KEEPER_INVARIANTS  # (their arms)
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
@@ -2429,7 +2433,9 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                          "world's device world catches it on every seed",
                   "I40": "few allocations here choose among arenas (a context machine's one NUMA node, pre-copies on "
                          "their GPU's): the directory world's LRU world catches it on every seed",
-                  "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed"}
+                  "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed",
+                  "I51": "an end and the one it continued seldom complete on one landing here, and this world has no "
+                         "check of its own for it: the directory world's chase world catches it on every seed"}
 
 
 def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_seed():
@@ -2456,8 +2462,9 @@ def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
     missed = []
     for seed in SEEDS:
         try:
-            World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) else {}),
-                  **({"load_is_move": True} if inv in M4_INVARIANTS else {})).run()
+            World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) +
+                                         KEEPER_INVARIANTS else {}),
+                  **({"load_is_move": True} if inv in M4_INVARIANTS + KEEPER_INVARIANTS else {})).run()
             missed.append(seed)
         except Violation:
             pass

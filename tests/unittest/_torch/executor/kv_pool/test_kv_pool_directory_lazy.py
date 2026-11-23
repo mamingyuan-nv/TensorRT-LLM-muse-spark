@@ -89,7 +89,8 @@ def test_a_finished_chain_stays_on_its_rank_until_the_rank_is_short():
     for m in orders:
         landed(p, m)
     rows = [r for d, m, _ in p.box if d == "gen0" and m["op"] == "landed" for r in m["tasks"]]
-    assert sorted(rows) == [[0, 0, 4, False, False], [0, 4, 4, False, False]]  # released once landed
+    assert sorted(rows) == [[0, 0, 4, False, False, "pull"], [0, 4, 4, False, False, "pull"]]  # released once
+    #                                                                                             landed
     stats = p.d.stats()
     assert stats["lazy_held_bytes"] == {} and stats["lazy_pull_latency_s"] == {"p50": 0.5, "p99": 0.5, "n": 1}
     assert stats["held_finished"] == {"g/0": 1} and stats["lazy_pulls"] == 2 and stats["lazy_pull_bytes"] == 8 * PAGE

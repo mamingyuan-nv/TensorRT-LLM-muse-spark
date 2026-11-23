@@ -110,7 +110,8 @@ def test_a_given_up_segment_still_read_is_released_after_its_readers():
     assert notes(p, "r1") == [] and p.unit(c, 8) is None
     assert p.gen_end("r1")["hold"] == [[0, 4], [4, 4]]
     p.load_done("r2", b["grant"])  # the first row names the refused task, a task-0 row follows it (see `_note`)
-    assert notes(p, "r1") == [[t[0], 0, 4, False, False], [0, 0, 4, False, False], [0, 4, 4, False, False]]
+    assert notes(p, "r1") == [[t[0], 0, 4, False, False], [0, 0, 4, False, False, "lost"],
+                              [0, 4, 4, False, False, "lost"]]
 
 
 def test_a_writer_sig_not_in_yet_makes_the_bind_wait_never_read():

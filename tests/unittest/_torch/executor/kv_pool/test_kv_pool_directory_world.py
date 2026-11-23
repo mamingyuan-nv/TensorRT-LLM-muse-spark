@@ -63,6 +63,8 @@ Checked at the moment it happens:
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
+  strand    an end whose line a landed end continued -- the end it continued, and on while those never completed --
+            is gone once that one landed whole, up to a branch point (I51)
   quota     one per-step quota and one budget per instance epoch; an epoch a rank holds never goes back (I9)
   local     every write lands on its writer's machine: a pre-copy on the generation rank's, on its GPU's NUMA node
             (the generation machine has two, its ranks one each: the node its hello names, I21), a window write on
@@ -87,7 +89,8 @@ Checked at the moment it happens:
             sign -- one it loaded, or whose save it dropped -- unless it moved there with its signatures (I22)
   pull      a pull order carries its blocks' writer signatures; no block is planned a pre-copy while a live pull of
             it writes (never both)
-  leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17)
+  leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17) -- but a
+            stranded one (one end below it, evict_stranded), which no live end that has not landed continues
   stranded  no window without its end's rows, no end without its window, no row no end reaches (I18)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
   lazy_eager pull_lazy: a chain is pulled -- or pre-copied by a rank with a gen source -- only once selected, and
@@ -133,9 +136,11 @@ What the directory alone cannot exercise, and what is tested instead:
 With nothing ablated the world must pass on 8 seeds; with any one of I1..I22 ablated it must fail on all 8. A roomy
 world (ROOMY_SEGMENTS, 8 sessions and four paced ones, PROBES) runs every check too, and must supersede ends and make
 binds wait for late writer sigs a few times on every seed (ROOMY_COVERAGE): the stressed world gets there now and
-then only. The lazy world (LAZY_SEGMENTS) runs every check as well, must select and land chains in shortness
-episodes of both pool groups and serve next turns from held chains on every seed (LAZY_COVERAGE), ends with nothing
-held, and fails on all 8 seeds with any one of I23..I26 and I30 ablated, each by its own check (LAZY_CAUGHT_BY).
+then only. The chase world (CHASE) runs every check too: on every seed a turn's end and the end it continued land
+on one message (landed_together), and with I51 ablated it fails on all 8 (strand). The lazy world (LAZY_SEGMENTS)
+runs every check as well, must select and land chains in shortness episodes of both pool groups and serve next turns
+from held chains on every seed (LAZY_COVERAGE), ends with nothing held, and fails on all 8 seeds with any one of
+I23..I26 and I30 ablated, each by its own check (LAZY_CAUGHT_BY).
 """
 
 __extra_import_path__ = ["."]
@@ -284,7 +289,9 @@ class Session:
     def __init__(self, sid: int, chain: bytes, turns: int, at: float, parent=None, probe: str = ""):
         self.sid, self.chain, self.turns, self.next_at, self.busy, self.parent = sid, chain, turns, at, False, parent
         #: the roomy world's paced sessions: "land" -- the next turn once the end the last one registered landed
-        #: whole (its successor supersedes it); "fast" -- at once, every writer sig late (the bind waits for it)
+        #: whole (its successor supersedes it); "fast" -- at once, every writer sig late (the bind waits for it);
+        #: "chase" -- at once, on the other generation rank: it reads its last turn's blocks there, before they
+        #: landed, and the two ends often land on one landing (I51)
         self.probe = probe
         self.after = None  # "land": the request whose end the next turn waits for
 
@@ -347,9 +354,10 @@ class World:
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
                  pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
-                 pull=None, numas=None):
+                 pull=None, numas=None, chase: int = 0):
         """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
-        (NUMAS by default)."""
+        (NUMAS by default); `chase`: sessions of their own whose next turn starts at its last one's decode end, on
+        the other generation rank (`Session.probe` "chase")."""
         self.rng = random.Random(seed)
         self.numas = dict(NUMAS, **(numas or {}))
         self.device = device  # lever D: each context rank lends its GPU's spare HBM (device_fa), and gives it back
@@ -417,6 +425,7 @@ class World:
         self.sel_under = {}  # rank -> (the room report the directory last heard from it, chains selected under it)
         self.ask_seq = 0
         self.stats = {}
+        self.done_now = set()  # the ends that completed on the message in hand (I51's `landed_together`)
         sys_chain = self._chain(b"sys", SYS_BLOCKS)
         self.sys = sys_chain
         for m in MACHINES:
@@ -442,6 +451,8 @@ class World:
             self._new_session(sys_chain, 0.0)
         for i, kind in enumerate(PROBES if roomy else SMALL_PROBES):  # chains of their own: nobody else lands
             self._new_session(b"", (50 + 100 * i) * STEP, probe=kind)  # their rows
+        for i in range(chase):  # (turning all along)
+            self._new_session(b"", (20 + 30 * i) * STEP, probe="chase").turns = 255
 
     # ---- plumbing ----
 
@@ -595,6 +606,7 @@ class World:
                 x = base + int(busy[0])
                 self.fail("freed", f"grain {x} of {m} is on the free list while {self.ops.get((m, x))} still read "
                                    "or write it")
+        self.done_now = set()
         for kind, e in self.d.events:
             self._event(kind, e)
         self.d.events.clear()
@@ -785,8 +797,12 @@ class World:
             if mine > e["last_use"] + 1e-9:  # its age is its last touch: registration, landing, lookup, bind, ...
                 self.fail("lru", f"evicted the end at {e['end']} as last used at {e['last_use']:.2f}; it was used at "
                                  f"{mine:.2f}")
-            for x in self.d.units.values():  # I17: nothing registered descends from it on its chain
-                if x.live and x.end > e["end"]:
+            for x in self.d.units.values():  # a stranded end (evict_stranded): no live end continues it
+                if e["stranded"] and x.live and x.source is not None and x.source.uid == e["uid"]:
+                    self.fail("leaf", f"evicted the end at {e['end']} as stranded, which the end at {x.end} "
+                                      "continues (not landed yet)")
+            for x in () if e["stranded"] else self.d.units.values():  # I17: nothing registered descends from it on
+                if x.live and x.end > e["end"]:  # its chain
                     seg = next((s for s in x.path if s.start < e["end"] <= s.start + s.n), None)
                     i = e["end"] - 1 - seg.start if seg is not None else -1
                     if seg is not None and seg.hashes[i * H:(i + 1) * H] == e["key"]:
@@ -802,6 +818,17 @@ class World:
                 if any(x is y for x in rows for y in e["rows"]):
                     self.fail("pin", f"evicted a segment {rid} moves at its hand-off, before the hand-off")
             self.count("evictions")
+        elif kind == "complete":
+            if e["line"] and e["line"][0][0] in self.done_now:
+                self.count("landed_together")  # it and the end it continued completed on this one message
+            self.done_now.add(e["uid"])
+            for uid, branch in e["line"]:
+                if branch:
+                    break  # other ends hang from it: it stays, and so does the line above it
+                x = self.d.units.get(uid)
+                if x is not None and x.live:
+                    self.fail("strand", f"the end at {x.end} stays, neither superseded nor a leaf, though the end at "
+                                        f"{e['end']} that continued its line landed whole")
         elif kind == "supersede":
             if e["by_pending"]:
                 self.fail("supersede", f"the end at {e['end']} was deleted for one with {e['by_pending']} parts "
@@ -911,6 +938,8 @@ class World:
         r = Req(rid, s, s.chain, self.rng.choice(sorted(CTX_PEERS)))
         r.decode_steps = self.rng.randint(4, 60)  # one token a step; half run to max_new, the rest stop early
         r.max_new = r.decode_steps * (1 if self.rng.random() < 0.5 else self.rng.randint(2, 4))
+        if s.probe == "chase":  # a short decode: its next turn binds while its blocks are still on its rank (and
+            r.decode_steps = self.rng.randint(2, 8)  # few blocks of its own: they land before those it reads there)
         if s.probe:  # a long expected decode: a candidate at its bind (its rank's copies, read where they are)
             r.max_new = r.decode_steps * 4
         self.reqs[rid] = r
@@ -1217,7 +1246,9 @@ class World:
         if r.cancelled or r.done_ctx:
             return
         r.handed = True
-        rank = self.rng.randrange(len(GEN_PEERS)) if r.sess.probe != "fast" else 0  # (rank 0: always a gen source)
+        rank = self.rng.randrange(len(GEN_PEERS)) if r.sess.probe not in ("fast", "chase") else 0  # (rank 0: always
+        if r.sess.probe == "chase":  # a gen source) -- a chase session alternates
+            rank = r.sess.turns % len(GEN_PEERS)
         r.gen = GEN_PEERS[rank]
         # its writer signs every block it computed from signed_from on: above what it loaded and its dropped saves
         signed_from = next(b for b in range(r.n, -1, -1) if b == 0 or b - 1 < r.hit or b - 1 not in r.signed)
@@ -1418,7 +1449,7 @@ class World:
                 self._gen_maybe_finish(r)
         elif op == "landed":
             replan = False
-            for tid, first, count, ok, retry in m["tasks"]:
+            for tid, first, count, ok, retry, *_ in m["tasks"]:  # (a task-0 row's cause: pull, moved, lost)
                 if tid == 0:  # blocks outside any task of the rank: given up (an ok or retry one is stale)
                     if ok or retry:
                         self.count("gen_landed_stale")
@@ -1770,12 +1801,12 @@ class World:
         s.turns -= 1
         if s.turns <= 0:
             return
-        grow = self.rng.randint(2, 8)
+        grow = self.rng.randint(2, 8) if s.probe != "chase" else self.rng.randint(1, 2)  # (chase: few blocks of its
         s.chain = self._chain(f"s{self.seed}-{s.sid}".encode() + bytes([s.turns]), len(s.chain) // H + grow, s.chain)
         if s.probe == "land":  # once its end landed whole (`_probe_poll`)
             s.next_at, s.after = float("inf"), r
             return
-        if s.probe == "fast":
+        if s.probe in ("fast", "chase"):
             idle = 0
         else:
             idle = self.rng.randint(150, 400) if self.rng.random() < FAULTS["idle"] else self.rng.randint(0, 40)
@@ -1971,12 +2002,17 @@ TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_so
 #: both choose among several arenas, the generation machine the pulls' source (last). Evicted by weight and key (I40
 #: ablated), an arena's younger ends go while another's older ones are evictable (lru); destinations by free grains
 #: (I41 ablated), chains land on their source machine though another could take them (source).
-LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3})
-#: ... and its I40 ablation's: 32 sessions, every option the default. With 12, the I40 ablation shows on 6-7 of 8 seeds
-#: only since pulls take the generation machine's free room before any eviction (pull_source_rule room: fewer
-#: evictions choose among arenas), also under the old rule and the old pacing; with 32 on all 8. That is no weaker
-#: coverage: the `lru` check depends on neither, and the LRU world and the I41 ablation (8 of 8) run with 12.
-LRU_I40 = dict(LRU, sessions=32)
+LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3},
+           options={"gen_move": False})  # (its exposure tuned without gen moves: the random worlds have them)
+#: ... and its I40 ablation's: 32 sessions, every option the default (gen moves too). With 12, the I40 ablation shows
+#: on 6-7 of 8 seeds only since pulls take the generation machine's free room before any eviction (pull_source_rule
+#: room: fewer evictions choose among arenas), also under the old rule and the old pacing; with 32 on all 8. That is no
+#: weaker coverage: the `lru` check depends on neither, and the LRU world and the I41 ablation (8 of 8) run with 12.
+LRU_I40 = dict(LRU, sessions=32, options={})
+#: The chase world (I51): 10 sessions of their own, each turn at once on the other rank, reading its last turn's
+#: blocks there; pre-copies slow (d2h): an end and the one it continued often complete on one landing (2-9 times a
+#: seed)
+CHASE = dict(roomy=True, every_source=True, chase=10, pull=False, options={"precopy_gibps": 0.1})
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2048,10 +2084,11 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-#: Not in this generic ablation: I31, I37, I40 and I41 have worlds of their own here; load-is-move's I32 and I33 (M4:
-#: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real context
-#: side -- this world plays no context rank's read-back or passes.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41")
+#: Not in this generic ablation: I31, I37, I40, I41 and I51 have worlds of their own here; load-is-move's I32 and I33
+#: (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real
+#: context side -- this world plays no context rank's read-back or passes.
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51")  # (I43: gen moves of keepers,
+#                                         pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
 #: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
 #: writes there), so these worlds are d2h on every seed
 D2H_ONLY = ("I2", "I12", "I20", "I21", "I22")
@@ -2077,6 +2114,20 @@ def test_without_the_revoke_a_device_world_uses_memory_its_owner_unmapped():
     """I37 ablated -- `revoked` at once, the arena as it was --: its rows are read, checked or written after their
     owner unmapped them, on every seed (revoked)."""
     assert set(_caught("I37", device=True).values()) == {"revoked"}
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_chase_world_supersedes_ends_that_land_together_in_order(seed):
+    """The chase world (CHASE): every check holds, and on every seed a turn's end and the end it continued complete
+    on one message (landed_together) -- the older first, so the end before both goes too (strand)."""
+    w = World(seed, **CHASE).run()
+    assert w.stats.get("landed_together") and w.d.counts.get("superseded"), (w.stats, w.d.counts)
+
+
+def test_successor_first_strands_ends_in_a_chase_world():
+    """I51 ablated -- ends completing together taken successor first, no walk up the line --: the end two turns
+    back stays under the newest, neither superseded nor a leaf, on every seed (strand)."""
+    assert set(_caught("I51", **CHASE).values()) == {"strand"}
 
 
 @pytest.mark.parametrize("seed", SEEDS)

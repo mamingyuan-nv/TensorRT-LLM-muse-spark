@@ -532,7 +532,8 @@ def test_gen_end_before_the_hand_off_holds_everything():
 
 
 def gen_rows(p: Pool, peer: str = "gen0"):
-    return [r for d, m, _ in p.box if d == peer and m["op"] == "landed" for r in m["tasks"]]
+    """Its `landed` rows, without a task-0 row's cause (pull / moved / lost)."""
+    return [r[:5] for d, m, _ in p.box if d == peer and m["op"] == "landed" for r in m["tasks"]]
 
 
 def test_what_a_decoding_rank_holds_that_the_host_owns_too_is_a_duplicate():
@@ -779,7 +780,8 @@ def test_the_room_valve_gives_up_the_oldest_landing_unit_when_nothing_is_evictab
     assert p.d.counts.get("void_room") == 1 and p.unit(chain("a", 8), 8) is None
     assert got["status"] == "ok" and got["tasks"] and p.unit(chain("b", 8), 8) is not None
     assert {t[4] for t in got["tasks"]} == {"m1"}
-    assert notes and all(not ok and not retry for _, _, _, ok, retry in notes)  # ra's rank: release, given up
+    assert notes and all(not ok and not retry and cause == "lost" for _, _, _, ok, retry, cause in notes)  # ra's
+    #                                                                                    rank: release, given up
 
 
 def test_a_branch_point_is_not_evicted_while_an_end_hangs_from_it():
@@ -799,15 +801,18 @@ def test_a_branch_point_is_not_evicted_while_an_end_hangs_from_it():
     assert all(p.unit(c, 8).parent is parent for c in kids.values())
 
 
-def test_an_end_registered_after_one_below_it_adopts_it_leaf_first():
+@pytest.mark.parametrize("stranded", [False, True])
+def test_an_end_registered_after_one_below_it_adopts_it_leaf_first(stranded):
     """I17: the end at 12 registers first, the end at 8 of its chain later (a shorter request): the end at 12 hangs
-    from it now, so the end at 8 is no victim while the end at 12 lives."""
-    p = Pool()
+    from it now, so the end at 8 is no victim while the end at 12 lives -- unless stranded ends are the LRU's
+    (evict_stranded: nothing continues it; its eviction leaves the end at 12 its rows)."""
+    p = Pool(evict_stranded=stranded)
     long = chain("l", 12)
     p.turn("r12", long)
     p.turn("r8", long[:8 * H])
     end8, end12 = p.unit(long, 8), p.unit(long, 12)
-    assert end8 is not None and end12.parent is end8 and end12.uid in end8.kids and not p.d._evictable(end8)
+    assert end8 is not None and end12.parent is end8 and end12.uid in end8.kids
+    assert p.d._evictable(end8) == stranded and p.d.stranded_by_reason()["registered_below"] == 1
 
 
 @pytest.mark.parametrize("ablate", [(), ("I17", ), ("I18", )])
