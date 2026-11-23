@@ -317,10 +317,21 @@ GEN_UNDRAINED_STEP = 10
 BREAK_PROBE_STEP = 120
 BREAK_PROBE_BLOCKS = 2 * SB
 BREAK_PROBE_LOAD_DONE_STEPS = 25
+#: ... and once that rank broke, a client of its own (a chain nobody else writes, its hand-off exclusive) is handed to
+#: it: not pooled, given up at its receipt (`lost` at once, slowed BREAK_PROBE_LOST_STEPS on its way), it decodes
+#: BREAK_PROBE_GIVEN_UP_DECODE steps -- past its hand-off reaching the directory, short of that `lost`. Freed at its
+#: end before the directory heard (`gen_lost_frees_before_ack`), its pages are ones the directory counts as that
+#: rank's: the `release` check catches it on every seed; with the lost ack (LOST_ACK_ENV, on in the world) they wait
+#: for the directory's answer to that `lost` (`lost_ack_hit`).
+BREAK_PROBE_GIVEN_UP_DECODE = 40
+BREAK_PROBE_LOST_STEPS = 100
+#: The generation ranks' bound on that wait (GenTunables.lost_hold_s): past the slowed `lost` and its answer.
+WORLD_LOST_HOLD_S = 150 * STEP
 #: The world's own ablations, beside the directory's invariants: `gen_unconfirmed_drain` -- the generation ranks'
 #: pools' copy_sync claims the drain without running the stream, so a failed batch is reported drained with its piece
-#: still queued (as every failed batch was before 6df373caee).
-WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named")
+#: still queued (as every failed batch was before 6df373caee); gen_break_frees_named and gen_lost_frees_before_ack,
+#: the generation ranks' (gen_side.GEN_ABLATIONS).
+WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named", "gen_lost_frees_before_ack")
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
 #: Steps a returning session starts: an earlier session's whole chain again, looked up long after its ends were made
@@ -437,6 +448,7 @@ class Client:
         self.w, self.peer = world, peer
         self.on_message = on_message
         self._seq = itertools.count(1)
+        self._async: Dict[int, object] = {}  # seq -> the callback of a request_async not answered yet
         world.peers[peer] = self
         self.hello = self.request("hello", role=role, machine=machine, **hello)
         assert self.hello["status"] == "ok", self.hello
@@ -452,6 +464,18 @@ class Client:
             return {"status": "unknown", "why": "timeout"}
         return dict(got[0], payload=got[1])
 
+    def request_async(self, op: str, payload: bytes = b"", *, callback, timeout: Optional[float] = None,
+                      timeout_s: Optional[float] = None, **fields) -> int:
+        """Over the links as a message (delayed, in order), answered when the directory's answer comes back; no
+        timeout here (a muted op, or one the directory never answers, waits for good: its caller's bound applies)."""
+        seq = next(self._seq)
+        if self.w.muted(self.peer, op):
+            return seq
+        self._async[seq] = callback
+        self.w.links.send(self.peer, "dir", dict(fields, op=op, seq=seq), payload,
+                          extra=self.w.extra_delay(self.peer, op, fields))
+        return seq
+
     def send(self, op: str, payload: bytes = b"", **fields) -> bool:
         if op in ("lost", "handoff") and self.peer.startswith("ctx:"):
             self.w.ctx_said.setdefault(str(fields.get("rid")), set()).add(op)
@@ -460,7 +484,10 @@ class Client:
         return True
 
     def pushed(self, msg: dict, payload: bytes) -> None:
-        if self.on_message is not None:
+        callback = self._async.pop(msg["re"], None) if "re" in msg else None
+        if callback is not None:
+            callback(dict(msg, payload=payload))
+        elif self.on_message is not None:
             self.on_message(msg, payload)
 
     def close(self) -> None:
@@ -671,7 +698,7 @@ class MoverSim:
 
 class Session:
     __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe",
-                 "m4_cancel", "lazy_burst", "undrained", "short_left", "break_probe")
+                 "m4_cancel", "lazy_burst", "undrained", "short_left", "break_probe", "given_up")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -685,6 +712,7 @@ class Session:
         self.lazy_burst = False  # LAZY_BURST_STEP's clients: handed off to generation rank 0
         self.undrained = False  # GEN_UNDRAINED_STEP's client: its rank's batch after its plan fails, undrainable
         self.break_probe = False  # BREAK_PROBE_STEP's client: its chain read from its rank as its copy path breaks
+        self.given_up = False  # ... and the one handed to that rank once it broke (given up at its receipt)
 
 
 class Turn:
@@ -880,12 +908,13 @@ class GenRank:
         self.pool = gs.GenPool(directory=link, layout=world.layout, fa_regions=regions, machine=machine,
                                gen=("g", rank), arenas=arenas, copier=copier, quota_gibps=world.gibps, lead_s=0.05,
                                tunables=gs.GenTunables(step_s=STEP * (1 + 0.1 * (rank % 4)), request_timeout_s=0.05,
-                                                       retry_s=STEP,
-                                                       retry_max_s=4 * STEP),
+                                                       retry_s=STEP, retry_max_s=4 * STEP,
+                                                       lost_hold_s=WORLD_LOST_HOLD_S),
                                threads=False, clock=lambda: world.t, wall=lambda: world.t, strict=False,
                                pool_pages=GEN_SLOTS, source=Readable(), **(lazy if world.lazy else {}),
                                copy_sync=self.claim_drain if "gen_unconfirmed_drain" in world.ablate
-                               else self.drain_stream, ablate=world.ablate & {"gen_break_frees_named"})
+                               else self.drain_stream, lost_ack=world.gen_lost_ack,
+                               ablate=world.ablate & {"gen_break_frees_named", "gen_lost_frees_before_ack"})
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
         self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
@@ -933,10 +962,13 @@ class World:
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
                  load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False,
-                 pad_h2d_fails: bool = False, pad_faults: bool = False):
+                 pad_h2d_fails: bool = False, pad_faults: bool = False, gen_lost_ack: Optional[bool] = None):
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
+        #: the generation ranks' LOST_ACK_ENV: on in the d2h arms (the break probe's); the pull_lazy arms' exposure
+        #: counters were tuned without it, so it is off there unless asked (the pull_lazy lost-ack arm)
+        self.gen_lost_ack = (not self.lazy) if gen_lost_ack is None else bool(gen_lost_ack)
         self.m4 = bool(load_is_move)  # M4: a continuing request's verified pages are its moved segments' one copy
         self.tail = int(tail)  # the rollback arm: the rewind tail of every end's window snapshot (blocks)
         self.pad_inflight = int(pad_inflight)  # a load's landing pad pieces in flight (TRTLLM_KV_POOL_PAD_INFLIGHT)
@@ -1004,6 +1036,8 @@ class World:
         self.break_probe: Optional[Session] = None  # BREAK_PROBE_STEP's client
         self.break_hold: set = set()  # its first turn's rid while its landing checks wait (its chain stays on its rank)
         self.break_rank: Optional["GenRank"] = None  # its first turn's generation rank, once that turn was taken
+        self.break_target: Optional["GenRank"] = None  # the rank that broke, until the given-up client is handed to it
+        self.given_up: Optional[Session] = None  # that client, until it started
         self.m4_probes: List[Session] = []  # M4_PROBE_STEP's clients (the M4 arm with d2h)
         self.nan_heard: set = set()  # ... whose refusal reached the directory
         #: (rid, grant) -> the host grains a bind gave a context rank to read, until its load_done (or its lost)
@@ -1014,9 +1048,7 @@ class World:
         self.lease_check = True  # the release check; off, a pull's check in the landing pad is the only line left
         self.quotas: Dict[int, int] = {}
         self.ended: set = set()  # generation request ids whose decode ended (FakeKvManager's ReleasingKvCache)
-        #: requests a generation rank gave up at their receipt (never received; or not pooled, its copy path broken):
-        #: nothing of them is held
-        self.gen_lost: set = set()
+        self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
         self.corrupted: set = set()  # block hashes whose host copy the world flipped a bit of
         self.partial_release = False
         self.gen_source = NicSource(self) if self.lazy or self.pad_faults else FakeGenSource()  # every context
@@ -1724,6 +1756,8 @@ class World:
         elif s.undrained:
             t.max_new = 2  # its decode ends at once: its pre-copy is planned right after its hand-off
             self.undrained_rid = t.drid
+        elif s.given_up:
+            t.max_new = BREAK_PROBE_GIVEN_UP_DECODE
         elif s.break_probe:
             t.max_new = 2  # its decode ends at once
             if s.turns == 2:
@@ -1774,7 +1808,8 @@ class World:
     def _break_probe_step(self) -> None:
         """BREAK_PROBE_STEP's client: its first turn at that drain step (once a context rank is free; the instance's
         threshold held at 0 until its hand-off, so its chain is exclusive -- its rank's -- and its landing checks
-        held, `break_hold`), its second once the first one is held on its generation rank."""
+        held, `break_hold`), its second once the first one is held on its generation rank; once that rank broke, the
+        given-up client (the threshold held at 0 until its hand-off)."""
         if self.step_no == self.steps + BREAK_PROBE_STEP:
             s = self._new_session([], self.t, extra=BREAK_PROBE_BLOCKS)  # a chain nobody else writes
             s.turns, s.break_probe = 2, True
@@ -1786,8 +1821,13 @@ class World:
             # its second turn ended without a gen read of the first one's chain from that rank: no break -- the
             # landing checks it held run now (held for good, their grains would stay quarantined to the mover)
             self._break_probe_missed()
-        if self.break_hold and self.break_rank is None:
-            self.d._state("g")["theta"] = 0.0  # (its bind and hand-off: exclusive, whatever the load so far)
+        if (self.break_hold and self.break_rank is None) or self.break_target is not None:
+            self.d._state("g")["theta"] = 0.0  # (its binds and hand-offs: exclusive, whatever the load so far)
+        if self.given_up is not None:
+            c = self._free_ctx(len(self.given_up.hashes))
+            if c is not None:
+                self._start(self.given_up, ctx=c)
+                self.given_up = None
         if s.busy or s.turns <= 0 or (s.turns == 1 and self.break_rank is None):
             return
         c = self._free_ctx(len(s.hashes))
@@ -1809,14 +1849,13 @@ class World:
             return
         self.slow[("load_done", str(m["rid"]))] = BREAK_PROBE_LOAD_DONE_STEPS
         with g.pool._lock:
-            pooled = [st for st in g.pool._reqs.values() if st.state in ("live", "held")]
             g.pool._break_copy_path_locked("the world's break probe")
             g.pool._cv.notify_all()
-        # What the break gave up (`lost`, its unit void; a live one freed at its end) holds nothing for the pool any
-        # more: its free may come before the directory heard that `lost`. A break-kept one is not among them.
-        self.gen_lost.update(int(st.rid) for st in pooled if st.state == "lost" and st.reason == "copy_path_broken")
         self.break_hold.clear()  # (its checks may run now: stale, its unit void)
         self.break_rank = None
+        self.break_target = g  # the given-up client's hand-off goes there
+        self.given_up = self._new_session([], self.t, extra=SB)  # a chain nobody else writes
+        self.given_up.turns, self.given_up.given_up = 1, True
         self.count("break_probe_breaks")
 
     def _break_probe_missed(self) -> None:
@@ -2081,6 +2120,8 @@ class World:
 
     def _hand_off(self, c: CtxRank, t: Turn) -> None:
         g = self.gen[0] if t.sess.lazy_burst else self.rng.choice(self.gen)
+        if t.sess.given_up and self.break_target is not None:
+            g = self.break_target
         need = t.n + 2
         if self.lazy:  # the headroom gate over both pool groups: its refusal's need goes into the rank's room
             short = g.kvm.fits(need)
@@ -2111,14 +2152,13 @@ class World:
                                  py_decoding_iter=1, is_generation_only_request=True,
                                  py_disaggregated_params=SimpleNamespace(disagg_request_id=t.rid))
         t.decode_left = t.max_new if t.fault != "late_handoff" else 2
+        if t.sess.given_up and g is self.break_target:
+            # the given-up client on the rank that broke: given up at its receipt, its `lost` slowed
+            self.slow[("lost", str(t.rid))] = BREAK_PROBE_LOST_STEPS
+            self.break_target = None
+            self.count("break_probe_given_up_handoffs")
         if t.fault != "not_received":
-            refused = g.pool.counts.get("not_pooled_copy_path_broken", 0)
             g.pool.on_received(t.greq, g.kvm)
-            if g.pool.counts.get("not_pooled_copy_path_broken", 0) > refused:
-                # its rank's copy path broke (`_break_probe_step`): given up at its receipt -- `lost`, its unit void
-                # -- and never held, as one never received
-                self.gen_lost.add(t.rid)
-                self.count("break_not_pooled")
         g.reqs[t.rid] = t
         self.count("handoffs")
 
@@ -2410,6 +2450,9 @@ class World:
             for mv in self.movers.values():  # reads that may still write, answered unsafe, by path (Mover.stats)
                 for key, n in mv.mover.stats()["unsafe"].items():
                     self.count(f"mover_unsafe_{key}", n)
+            for g in self.gen:
+                for key in ("lost_asked", "lost_answered", "gen_lost_held", "gen_lost_held_timeout"):
+                    self.count(key, g.pool.counts.get(key, 0))
             for c in self.ctx:
                 for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "pad_recovered", "remote_task_refused",
                             "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted"):
@@ -2496,12 +2539,20 @@ def nan_after_plan_hit(w: "World") -> bool:
             and w.stats.get("gen_undrained_faults") == 1)
 
 
+def lost_ack_hit(w: "World") -> bool:
+    """BREAK_PROBE_GIVEN_UP_DECODE's construction held: the given-up client was handed to the rank that broke, and its
+    pages waited there for the directory's answer to its `lost` -- the answer came, never the timeout."""
+    return (w.stats.get("break_probe_given_up_handoffs") == 1 and w.stats.get("gen_lost_held", 0) >= 1
+            and w.stats.get("lost_answered", 0) >= 1 and not w.stats.get("gen_lost_held_timeout"))
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_g1_world_keeps_every_invariant(seed):
     w = World(seed).run()
     print(f"\n[world g1 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
     assert nan_after_plan_hit(w), w.stats
+    assert lost_ack_hit(w), w.stats
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2634,6 +2685,17 @@ def test_the_clean_world_exercises_every_rule():
 #: What the pull_lazy arm exercises on every seed of each topology (the directory's counters).
 LAZY_EXERCISED = ("lazy_pull_chains", "lazy_chains_landed", "lazy_short_episodes", "lazy_read_blocks", "room_reports",
                   "pull_landed", "lazy_pull_binding_fa", "lazy_pull_binding_win")
+
+
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_pull_lazy_world_with_the_lost_ack_keeps_every_invariant(seed, topology):
+    """LOST_ACK_ENV in the pull_lazy arm (its exposure arms below run without it): every check holds, and every
+    `lost` the ranks asked was answered -- none of their pages went on the timeout."""
+    w = World(seed, topology=topology, gen_writeback="pull_lazy", gen_lost_ack=True).run()
+    print(f"\n[world {topology} pull_lazy lost ack {seed}] {w.stats}")
+    assert w.stats.get("lost_asked", 0) == w.stats.get("lost_answered", 0) > 0, w.stats
+    assert not w.stats.get("gen_lost_held_timeout"), w.stats
 
 
 @pytest.mark.parametrize("topology", ("g1", "dep16"))
@@ -2943,6 +3005,22 @@ def test_a_gen_rank_whose_copy_path_breaks_frees_no_page_an_open_gen_read_still_
         except Violation as v:
             assert v.check == "gen_read", v
     assert not missed, f"a breaker freeing named pages went uncaught on seeds {missed}"
+
+
+def test_a_rank_freeing_a_given_up_request_before_the_directory_answered_its_lost_is_caught_on_every_seed():
+    """`gen_lost_frees_before_ack` -- a request the rank gave up freed at its end, the directory's answer to its
+    `lost` not come (as without LOST_ACK_ENV) -- is caught by the `release` check on all eight seeds: the given-up
+    client, handed to the rank that broke, its `lost` slowed (BREAK_PROBE_GIVEN_UP_DECODE); with the ack its pages
+    wait for the answer (the g1 test's lost_ack_hit)."""
+    missed = []
+    for seed in SEEDS:
+        try:
+            w = World(seed, ablate={"gen_lost_frees_before_ack"})
+            w.run()
+            missed.append((seed, w.stats.get("break_probe_given_up_handoffs", 0)))
+        except Violation as v:
+            assert v.check == "release", v
+    assert not missed, f"a given-up request freed before the directory's answer went uncaught on seeds {missed}"
 
 
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
