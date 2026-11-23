@@ -90,6 +90,8 @@ def bare_executor(pool, kvm):
 
     executor._do_terminate_request = do_terminate
     executor._terminate_request = lambda request: PyExecutor._terminate_request(executor, request)
+    executor.extras_freed = []  # held: everything but its pages goes at once (test_kv_pool_gen_held_slots.py)
+    executor._free_held_request_extras = lambda request: executor.extras_freed.append(request.py_request_id)
     return executor
 
 
@@ -107,7 +109,7 @@ def test_terminate_request_holds_through_the_pool_and_the_release_path_ends_it_o
     if not on:
         assert executor.terminated == [41]  # the old path: freed at once
         return
-    assert executor.terminated == [] and w.pool.holds_pages()
+    assert executor.terminated == [] and w.pool.holds_pages() and executor.extras_freed == [41]
     for _ in range(40):
         w.t += 0.05
         PyExecutor._gen_relay_release(executor)  # once per iteration: the step tick and the releases

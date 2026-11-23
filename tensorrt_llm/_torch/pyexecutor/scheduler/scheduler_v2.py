@@ -3220,6 +3220,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"[V2Scheduler] gen-init headroom: holding request {req.py_request_id} ({why}); "
                 f"{self._gen_init_holds} hold(s) so far"
             )
+        if getattr(self, "_kv_pool_gate", False):
+            note = getattr(self._kv_pool_gen(), "note_gen_init_hold", None)  # TRTLLM_KV_POOL: on its stats line
+            if note is not None:
+                note(why)
 
     def _try_schedule_disagg_gen_init(
         self, req: LlmRequest, budget: BudgetTracker

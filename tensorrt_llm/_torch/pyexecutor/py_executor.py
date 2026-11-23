@@ -9940,7 +9940,10 @@ class PyExecutor:
             return
         pool_gen = getattr(self, "_kv_pool_gen", None)
         if pool_gen is not None and pool_gen.take(request, self.kv_cache_manager):
-            # TRTLLM_KV_POOL: held until every pre-copied block of it landed; `_gen_relay_release` ends it.
+            # TRTLLM_KV_POOL: held until every pre-copied block of it landed; `_gen_relay_release` ends it. Only its
+            # KV pages stay: its sequence slot, drafter and PEFT resources go now (2144819: held finished requests
+            # kept their slots, and a completed receive then raised NoFreeSlotsError).
+            self._free_held_request_extras(request)
             return
         connector = getattr(self, "kv_connector_manager", None)
         if connector is not None:
@@ -9961,9 +9964,28 @@ class PyExecutor:
         else:
             self._do_terminate_request(request)
 
+    def _free_held_request_extras(self, request: LlmRequest) -> None:
+        """TRTLLM_KV_POOL: a request the generation pool holds keeps only its KV cache pages. Every other resource
+        manager frees it now, in free_resources' order -- as a context hand-off's start_transfer does -- and once: its
+        release (`_free_request_resources`) then frees the pages alone. A manager that is the KV cache manager under
+        another name (a drafter sharing it) is left to that release."""
+        if getattr(request, "py_kv_pool_extras_freed", False):
+            return
+        kv_cache_manager = self.resource_manager.resource_managers.get(ResourceManagerType.KV_CACHE_MANAGER)
+        for resource_type, resource_manager in reversed(self.resource_manager.resource_managers.items()):
+            if (resource_type == ResourceManagerType.KV_CACHE_MANAGER or resource_manager is None
+                    or resource_manager is kv_cache_manager or not hasattr(resource_manager, "free_resources")):
+                continue
+            resource_manager.free_resources(request)
+        request.py_kv_pool_extras_freed = True
+
     def _free_request_resources(self, request: LlmRequest) -> None:
         """Release execution resources without removing response routing."""
-        self.resource_manager.free_resources(request)
+        if getattr(request, "py_kv_pool_extras_freed", False):
+            # TRTLLM_KV_POOL: released by the generation pool -- its hold freed everything else already.
+            self.resource_manager.resource_managers[ResourceManagerType.KV_CACHE_MANAGER].free_resources(request)
+        else:
+            self.resource_manager.free_resources(request)
         self._prefetched_request_ids.discard(request.py_request_id)
         self.disagg.forget_request(request.py_request_id)
 
