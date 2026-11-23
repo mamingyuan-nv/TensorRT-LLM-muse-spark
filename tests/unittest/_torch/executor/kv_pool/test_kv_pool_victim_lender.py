@@ -481,6 +481,7 @@ def test_a_kv_pool_overlapping_device_memory_the_rank_lends_otherwise_lends_noth
     ok.lender.exclude = lambda: [(3, 10)]  # beside it
     ok.tick()
     assert ok.lender.state == "lending" and ok.ops("lend_source")
+    assert ok.lender.source["spans"] == [[1, 2, 0]]  # what D's start checks its arena against
 
 
 def test_a_source_that_failed_lends_nothing():

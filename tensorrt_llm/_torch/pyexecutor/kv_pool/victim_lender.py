@@ -148,6 +148,7 @@ class VictimLender:
         self.state = "new"  # new -> registering -> lending | off
         self.failed: Optional[str] = None
         self._source = None
+        self.source: Optional[dict] = None  # the published victim_source, once lending
         self._pg: Dict[int, int] = {}  # layer group -> pool group (the storage statistics' index)
         self._words: Dict[int, Any] = {}  # layer group -> the generation words (ctypes u64 array)
         self.lent: Dict[int, int] = {}  # tag -> layer group, landed and queued (revocable)
@@ -261,6 +262,7 @@ class VictimLender:
             if hit is not None:
                 raise RuntimeError(f"the KV pool span [{hit[0]:#x}, +{hit[1]}) overlaps device memory this rank "
                                    f"lends otherwise [{int(a):#x}, +{int(n)}): no victim pages from it")
+        self.source = source  # what readers see: lever D's start checks its arena against these spans
         self.send("lend_source", victim_source=source)
         self.state = "lending"
         self.log(f"rank {self.rank}: lending; groups {list(self.groups)}, {len(source.get('spans') or ())} KV pool "
