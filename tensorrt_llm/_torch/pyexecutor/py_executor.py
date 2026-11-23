@@ -445,6 +445,18 @@ class ScheduledBatchStats:
     num_paused_requests: Optional[int] = None
 
 
+#: The no-op context of an untimed hook (``_host_sub`` with the host phase timer off).
+_NO_SUB = nullcontext()
+
+
+def _host_sub(executor, name: str):
+    """TLLM_HOST_PHASE_TIMING: a sub-timer of the current iteration's phase (host_phase_timer.HostPhaseTimer.sub) for
+    one of the executor's hooks; a shared no-op context otherwise. A module function, so the loop stand-ins of the
+    unit tests, which replace every ``self.<method>`` the loop calls, leave it alone."""
+    ht = getattr(executor, "_ht_cur", None)
+    return ht.sub(name) if ht is not None else _NO_SUB
+
+
 def _join_pending_page_reads(executor, requests) -> None:
     """The unified KV pool's landed-after-H2D mode: before `executor`'s thread frees or slides pages of `requests`,
     the KV cache manager's stream waits for their page reads still running on a pool loader stream (a load's
@@ -1206,6 +1218,12 @@ class PyExecutor:
             #: TLLM_HOST_STALL_SAMPLE_MS=<ms> (diagnostic): executor-thread stack samples of slow critical windows.
             self._host_timer.stall_sampler = _host_stall_sampler.from_env()
             self._host_timer.format_stall = _host_stall_sampler.format_samples
+        #: The host timer of the current overlap-loop iteration (None outside one, in warm-up, or with it off): the
+        #: KV connector's and the unified pool's hooks are timed as its sub-timers (``_host_sub``).
+        self._ht_cur = None
+        if self._host_timer is not None and kv_connector_manager is not None and hasattr(
+                kv_connector_manager, "host_timer"):
+            kv_connector_manager.host_timer = self._host_timer  # its per-layer hooks, timed in forward
         #: NATIVE_WATCHDOG_ENV (ROUND3, 1717185): seconds without an executor
         #: iteration after which faulthandler prints every thread's stack,
         #: including threads frozen inside a native call with the GIL held,
@@ -6567,8 +6585,11 @@ class PyExecutor:
                 ht = getattr(self, "_host_timer", None)
                 if ht is not None and self.is_warmup:
                     ht = None
+                self._ht_cur = ht  # (the sub-timers of the hooks this iteration calls: _host_sub)
                 if ht is not None:
                     ht.begin(self.iter_counter)
+                    with ht.sub("gil_probe"):
+                        time.sleep(0)  # how long the executor thread waits to get the GIL back
 
                 if self._resource_governor_enabled:
                     self._sync_and_process_resource_governor_queue()
@@ -6577,16 +6598,20 @@ class PyExecutor:
                     self._maybe_rebalance_kv_pools()
 
                 self.disagg.handle_errors_synced()
-                self._kv_connector_l1_presave()
-                self._dispatch_parked_prefix_loads()
-                self._kv_pool_restart_bad_verdicts()
+                with _host_sub(self, "l1_presave"):
+                    self._kv_connector_l1_presave()
+                with _host_sub(self, "parked_dispatch"):
+                    self._dispatch_parked_prefix_loads()
+                with _host_sub(self, "verdicts"):
+                    self._kv_pool_restart_bad_verdicts()
 
                 # Need to wait for the copy of previous iteration before
                 # modifying any host memory copied to GPU. Scheduler V2
                 # modifies the host page table, so wait before scheduling.
                 # This wait is also needed for legacy scheduler, but it can
                 # be pushed later, e.g. before DecoderRunner._prepare_inputs().
-                self._wait_for_model_engine_input_copy()
+                with _host_sub(self, "input_copy_wait"):
+                    self._wait_for_model_engine_input_copy()
                 if ht is not None:
                     ht.mark("head")
                 scheduled_batch, iter_stats = self._prepare_and_schedule_batch()
@@ -6664,14 +6689,17 @@ class PyExecutor:
 
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
-                    self.resource_manager.prepare_resources(scheduled_batch)
+                    with _host_sub(self, "prepare_resources"):
+                        self.resource_manager.prepare_resources(scheduled_batch)
                     self._l1_scheduling_gate(False)
 
                 if self._kv_connector_moves_kv:
-                    self.kv_connector_manager.handle_metadata()
+                    with _host_sub(self, "handle_metadata"):
+                        self.kv_connector_manager.handle_metadata()
 
                 if can_queue:
-                    self._kv_connector_start_batch(scheduled_batch)
+                    with _host_sub(self, "start_batch"):
+                        self._kv_connector_start_batch(scheduled_batch)
 
                 # if using a kv connector, we need to call can_queue again since scheduled_batch might have changed
                 if self._kv_connector_moves_kv:
@@ -6718,8 +6746,9 @@ class PyExecutor:
                     if self.kv_cache_transceiver:
                         # Return the first token to the client (held for the iteration's response gather under
                         # TLLM_ADP_CTX_ONE_RESPONSE_GATHER)
-                        self._call_holding_responses(
-                            self._handle_first_token_response, scheduled_batch)
+                        with _host_sub(self, "ctx_gate"):
+                            self._call_holding_responses(
+                                self._handle_first_token_response, scheduled_batch)
 
                     # init_disagg_gen_requests must be before engine forward, where the prev_seq_slot is updated.
                     if self.guided_decoder is not None and self.kv_cache_transceiver:
@@ -6919,7 +6948,8 @@ class PyExecutor:
                     # Only applies to KV cache manager V2 + scheduler V2.
                     if (self._is_kv_manager_v2
                             and scheduled_batch.context_requests):
-                        self._update_v2_context_resources(scheduled_batch)
+                        with _host_sub(self, "context_update"):
+                            self._update_v2_context_resources(scheduled_batch)
 
                 if ht is not None:
                     ht.mark("sample")
@@ -6979,7 +7009,8 @@ class PyExecutor:
                 self.disagg.check_transfer_timeouts(
                     only_with_context_sends=True)
 
-                self._kv_connector_terminate_requests()
+                with _host_sub(self, "connector_terminate"):
+                    self._kv_connector_terminate_requests()
 
                 if not can_queue:
                     self.disagg.pace_idle()
@@ -7375,7 +7406,9 @@ class PyExecutor:
             # rank 0 broadcasts none (its ids name nothing on other ranks).
             if connector.prefix_reservations_enabled and connector.has_pending_loads():
                 self._defer_connector_load_cancellations()
-                if connector.apply_local_prefix_load_completions():
+                with _host_sub(self, "landing_poll"):
+                    landed = connector.apply_local_prefix_load_completions()
+                if landed:
                     self._restart_failed_connector_loads()
         control_pending = len(self.control_requests) != 0
         # A draining control request must still receive transfer completions.
@@ -10094,7 +10127,8 @@ class PyExecutor:
             # before downstream operations use the outputs.
             torch.cuda.current_stream().wait_stream(self.execution_stream)
 
-            self._kv_connector_wait_for_save()
+            with _host_sub(self, "wait_for_save"):
+                self._kv_connector_wait_for_save()
             if route_capture is not None:
                 route_capture.finish_forward()  # R3: disarm between forwards
 
