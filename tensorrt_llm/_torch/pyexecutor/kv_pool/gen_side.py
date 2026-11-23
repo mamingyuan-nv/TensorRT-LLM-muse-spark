@@ -203,7 +203,7 @@ import numpy as np
 
 from . import check_pool_only
 from . import settings as pool_settings
-from .arena import ArenaError
+from .arena import ArenaError, cumem_calls, cumem_since
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
 from .layout import PoolLayout
 from .protocol import GRAIN_BYTES, Grains, grains_for
@@ -2628,6 +2628,12 @@ class GenPool:
             except Exception as exc:  # noqa: BLE001
                 _log("warning", f"rank {self.gen[1]}: close: {type(exc).__name__}: {exc}")
 
+    def cumem_serving(self) -> Optional[Dict[str, int]]:
+        """This process's cuMem calls through its arenas since its pool started serving (arena.cumem_calls: a gen rank
+        maps its own machine's arena at the start, nothing after); None before `create_for_executor` took the
+        counts."""
+        return cumem_since(getattr(self, "cumem_at_start", None))
+
     def stats(self) -> dict:
         """Cumulative, for the gates' readout (the JSON stats line): counts, the held-pages and quota-use histograms
         (sparse [bin, steps]: held per mille of the full-attention pool, quota use in % of the step quota), the
@@ -2657,7 +2663,7 @@ class GenPool:
                                                                 "dropped": self.step_log.dropped},
                 "model": {"step_s": round(self.model.step_s, 6), "tok_per_step": round(self.model.tok_per_step, 4),
                           "measured": self.model.measured},
-                "path": getattr(self.path, "kind", "?"),
+                "path": getattr(self.path, "kind", "?"), "cumem_serving": self.cumem_serving(),
                 "gen_source": None if self.source is None and not self.source_error else {
                     "kind": getattr(self.source, "kind", None), "readable": self.readable,
                     "register_s": getattr(self.source, "register_s", None), "error": self.source_error,
@@ -2878,6 +2884,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     if groups is not None and described is None:
         _log("warning", f"rank {rank}: write-back pull_lazy without a readable gen source: no mover can pull this "
              "rank's blocks, the directory has it pre-copy them")
+    pool.cumem_at_start = cumem_calls()  # what it maps from now on is counted on its stats line (cumem_serving)
     return pool.register()
 
 

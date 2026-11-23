@@ -1192,6 +1192,21 @@ def test_one_hello_with_the_layout_and_the_directorys_groups_must_be_the_layouts
                    save_copier=w.save_copier, ring=w.ring, check=w.check, threads=False)
 
 
+def test_the_stats_line_counts_the_cumem_calls_made_since_the_pool_started_serving(world):
+    """start_ctx_pool takes the process's cuMem counts as the pool starts serving (arena.cumem_calls); its stats line
+    then carries every call since -- none, with TRTLLM_KV_POOL_IMPORT_AT_START: serving never maps."""
+    from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka
+
+    w = world
+    assert w.pool.stats()["cumem_serving"] is None  # not started by start_ctx_pool
+    w.pool.cumem_at_start = ka.cumem_calls()
+    assert set(w.pool.stats()["cumem_serving"].values()) == {0}
+    ka.tally("map", 2)
+    ka.tally("set_access")
+    got = w.pool.stats()["cumem_serving"]
+    assert (got["map"], got["set_access"], got["import_handle"]) == (2, 1, 0)
+
+
 def test_check_slices_too_small_for_a_page_are_never_used():
     """A check run whose tail cannot hold one page of every group leaves that tail unused (a read-back there would
     overrun into the next slice); with read-backs on and no slice at all the pool refuses to start."""
