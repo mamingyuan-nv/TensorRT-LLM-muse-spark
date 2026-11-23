@@ -194,7 +194,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "gen_source (a generation rank whose KV pool other machines may read, the data-path seam: kind "
                  "nixl -- its own NIXL agent over rc, not the cache transceiver's --, name, desc (hex agent "
                  "description), spans [[base, bytes, device], ...], regions {fa group: [[base, stride, size], "
-                 "...]} (page p of region r at base + stride x p), page_bytes, register_s; absent: not readable)",
+                 "...]} (page p of region r at base + stride x p), page_bytes, register_s; absent: not readable), "
+                 "fabric (a rank's NVLink domain, remote.fabric_of from NVML's nvmlDeviceGetGpuFabricInfo: {cluster: "
+                 "its clusterUuid in hex, clique: its cliqueId}, the GPUs of one NVL72 rack sharing both; absent: "
+                 "unknown, never guessed -- the directory maps each machine to the domain its ranks name, `domains` "
+                 "on the stats line, unknown when two of them disagree)",
         "answer": "status (ok|refused), error, peer, exports {arena_id: export} of every arena so far (a "
                   "machine's host arena by its machine name; a rank's device arena by '<machine>/gpu<d>': kind "
                   "cumem_device, machine, device, location 65536 + device -- what Grains.numa carries --, owner, "

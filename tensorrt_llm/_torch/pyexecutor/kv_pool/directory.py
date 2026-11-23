@@ -625,6 +625,8 @@ class Directory:
         self._pull_queue: Dict[str, deque] = {}  # gen "instance/rank" -> its segments waiting for a pull (M1b)
         self._pull_reads: Dict[int, List[_GenCopy]] = {}  # a pull task -> the gen copies it reads
         self._resv: Dict[str, _Host] = {}  # rid -> the room reserved for the rest of its chain's pulls (I31)
+        self.domains: Dict[str, Optional[str]] = {}  # machine -> its NVLink domain "<cluster>/<clique>" (None: two
+        #                                              of its ranks named different ones); absent: unknown
         self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
         self._revoking: Dict[Tuple[str, int], str] = {}  # lever D: device arenas given back -> their owner
         self._pull_landed_by: Dict[str, List[int]] = {}  # destination machine -> [verified pull landings, bytes]
@@ -2137,7 +2139,8 @@ class Directory:
                                                 f"{machine}'s arena nodes {sorted(nodes) or '(no export yet)'}: "
                                                 f"{numa!r}")
                 return
-        info = {"role": role, "machine": machine, "numa": int(numa or 0),
+        fabric = self._fabric(machine, msg.get("fabric")) if role != "mover" else None
+        info = {"role": role, "machine": machine, "numa": int(numa or 0), "fabric": fabric,
                 "instance": str(msg.get("instance", "")), "rank": int(msg.get("rank", -1) or 0),
                 "name": msg.get("name"), "gen_source": msg.get("gen_source") if role == "gen" else None,
                 "writeback": bool((msg.get("export") or {}).get("writeback")) if role == "mover" else False}
@@ -2182,6 +2185,26 @@ class Directory:
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
                     version=self._v, gen_sources=self._gen_sources(), gen_writeback=self.gen_writeback)
+
+    def _fabric(self, machine: str, fabric) -> Optional[str]:
+        """A rank's NVLink domain from its hello's `fabric` (remote.fabric_of: NVML's clusterUuid and cliqueId) as
+        "<cluster>/<clique>", and its machine's (`domains`): the first a rank of it names; another rank of it naming
+        another is counted (fabric_conflict) and its machine's domain unknown from then on. None: unknown (absent or
+        malformed), never guessed."""
+        try:
+            key = f"{str(fabric['cluster']).lower()}/{int(fabric['clique'])}" if fabric else None
+        except (KeyError, TypeError, ValueError):
+            self._count("fabric_bad")
+            key = None
+        if key is None:
+            return None
+        seen = self.domains.get(machine, key)
+        if seen != key:
+            self._count("fabric_conflict")
+            self.domains[machine] = None
+        elif machine not in self.domains:
+            self.domains[machine] = key
+        return key
 
     def _announce(self, field: str, value: dict, but: str = "", roles: Sequence[str] = ROLES) -> None:
         """Pushed to every rank and mover of `roles` (but `but`): new or gone exports, gen sources (None: gone)."""
@@ -3864,6 +3887,7 @@ class Directory:
                 "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
                 "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
                 "gen_egress": self.egress.stats(),
+                "domains": dict(sorted(self.domains.items())),
                 "pull_landed_by": {m: {"tasks": n, "bytes": b} for m, (n, b) in sorted(self._pull_landed_by.items())},
                 "pull_reserved_pages": sum(h.pages for h in self._resv.values()),
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),

@@ -72,6 +72,8 @@ __all__ = [
     "Ticket",
     "TokenBucket",
     "check_slot",
+    "cuda_uuid",
+    "fabric_of",
     "forwarding_cards",
     "page_copies",
     "plan_copies",
@@ -306,6 +308,41 @@ class RemoteArenas:
             self._thread.join(timeout=5.0)
         for a in arenas:
             a.close()
+
+
+#: nvmlGpuFabricState_t: the fabric manager registered this GPU in its NVLink domain
+NVML_GPU_FABRIC_STATE_COMPLETED = 3
+
+
+def cuda_uuid(device: int) -> Optional[str]:
+    """"GPU-<uuid>" of CUDA device `device` as this process numbers it (CUDA_VISIBLE_DEVICES applied), None without
+    one (no CUDA, an older torch): what NVML is asked about -- its index may differ from CUDA's."""
+    try:
+        import torch
+
+        return f"GPU-{torch.cuda.get_device_properties(int(device)).uuid}"
+    except Exception:  # noqa: BLE001 - unknown
+        return None
+
+
+def fabric_of(gpu_uuid: Optional[str], nvml=None) -> Optional[Dict[str, Any]]:
+    """The NVLink fabric domain of the GPU `gpu_uuid` ("GPU-...", cuda_uuid), as NVML has it
+    (nvmlDeviceGetGpuFabricInfo): {"cluster": its clusterUuid in hex, "clique": its cliqueId} -- the GPUs of one NVL72
+    rack share both. None when the UUID, NVML, the call or a completed registration is missing, or the cluster UUID is
+    all zero: unknown, never guessed (the hello then names no fabric). `nvml`: a stand-in for the pynvml module."""
+    if not gpu_uuid:
+        return None
+    try:
+        mod = nvml if nvml is not None else __import__("pynvml")
+        mod.nvmlInit()
+        info = mod.nvmlDeviceGetGpuFabricInfo(mod.nvmlDeviceGetHandleByUUID(str(gpu_uuid)))
+    except Exception:  # noqa: BLE001 - no NVML, an older driver, a GPU without a fabric: unknown
+        return None
+    cluster = bytes(bytearray(getattr(info, "clusterUuid", b"") or b""))
+    if getattr(info, "state", None) != NVML_GPU_FABRIC_STATE_COMPLETED or getattr(info, "status", 0) or \
+            not any(cluster):
+        return None
+    return {"cluster": cluster.hex(), "clique": int(getattr(info, "cliqueId", 0))}
 
 
 def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:

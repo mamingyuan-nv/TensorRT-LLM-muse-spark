@@ -201,7 +201,7 @@ from .arena import ArenaError
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
 from .layout import PoolLayout
 from .protocol import GRAIN_BYTES, Grains, grains_for
-from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, check_slot, slot_numa
+from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, check_slot, cuda_uuid, fabric_of, slot_numa
 
 __all__ = [
     "CopyTemplate",
@@ -2773,6 +2773,9 @@ def create_for_executor(executor) -> Optional[GenPool]:
     arenas.set_local(mover.import_arena(device=device_index))
     hello = gen_hello(instance=str(instance), rank=rank, fingerprint=layout.fingerprint(), layout=layout_doc(layout),
                       export=mover.export, device=device_index, slots=slots)
+    fabric = fabric_of(cuda_uuid(device_index))  # its NVLink domain, or unknown
+    if fabric:
+        hello["fabric"] = fabric
     described = source.describe(_env_float(GEN_SOURCE_WAIT_ENV, GEN_SOURCE_WAIT_S)) if source is not None else None
     if described is not None:
         hello["gen_source"] = described

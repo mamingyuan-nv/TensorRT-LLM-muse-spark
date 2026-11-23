@@ -501,3 +501,35 @@ def test_check_slot_refuses_an_engine_that_sees_one_gpu_of_its_machine_s_four():
     with pytest.raises(kr.SlotMismatch, match="GPU 4 of the 4 .* no such GPU"):
         kr.check_slot(tray_export(), 4, 4, driver=drv)
     assert kr.forwarding_cards(tray_export()) == [0, 1, 2, 3] and kr.forwarding_cards(tray_export(forward=False)) == []
+
+
+class FakeNvml:
+    """pynvml's calls fabric_of makes: a GPU in a completed NVLink fabric registration, unless told otherwise."""
+
+    NVML_GPU_FABRIC_STATE_COMPLETED = 3
+
+    def __init__(self, state=3, status=0, cluster=bytes(range(1, 17)), clique=42, fail=False):
+        self.state, self.status, self.cluster, self.clique, self.fail = state, status, cluster, clique, fail
+        self.uuids = []
+
+    def nvmlInit(self):
+        if self.fail:
+            raise RuntimeError("NVML Shared Library Not Found")
+
+    def nvmlDeviceGetHandleByUUID(self, uuid):
+        self.uuids.append(uuid)
+        return uuid
+
+    def nvmlDeviceGetGpuFabricInfo(self, handle):
+        from types import SimpleNamespace
+        return SimpleNamespace(clusterUuid=self.cluster, status=self.status, cliqueId=self.clique, state=self.state)
+
+
+def test_fabric_of_names_the_nvlink_domain_or_nothing():
+    """The GPU's clusterUuid (hex) and cliqueId once the fabric manager completed its registration; else -- no NVML,
+    not completed, an error status, an all-zero cluster -- None: unknown, never guessed."""
+    nvml = FakeNvml()
+    assert kr.fabric_of("GPU-1234", nvml=nvml) == {"cluster": bytes(range(1, 17)).hex(), "clique": 42}
+    assert nvml.uuids == ["GPU-1234"]
+    for bad in (FakeNvml(state=1), FakeNvml(status=3), FakeNvml(cluster=bytes(16)), FakeNvml(fail=True)):
+        assert kr.fabric_of("GPU-1234", nvml=bad) is None

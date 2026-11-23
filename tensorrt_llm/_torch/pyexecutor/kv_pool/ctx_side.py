@@ -86,7 +86,7 @@ from . import settings as pool_settings
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
                        split_pages, unpack_u64)
-from .remote import NotReady, SourceLimits, check_slot, plan_copies, slot_numa
+from .remote import NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, slot_numa
 
 __all__ = [
     "BindAnswer",
@@ -2621,9 +2621,10 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     local = mover.import_arena(device=device_index)
     arenas = RemoteArenas(machine, device=device_index)
     arenas.set_local(local)
+    fabric = fabric_of(cuda_uuid(slot))  # its NVLink domain, or unknown
     directory = DirectoryLink.connect(s.directory, machine=machine, timeout_s=tun.request_timeout_s,
                                       fingerprint=fingerprint, layout=layout_doc(layout), numa=numa, rank=rank,
-                                      name=f"ctx:{machine}:{rank}")
+                                      name=f"ctx:{machine}:{rank}", **({"fabric": fabric} if fabric else {}))
     export = directory.exports.get(machine)
     if not export:
         raise RuntimeError(f"the directory has no arena export of {machine}: its mover said hello without one")

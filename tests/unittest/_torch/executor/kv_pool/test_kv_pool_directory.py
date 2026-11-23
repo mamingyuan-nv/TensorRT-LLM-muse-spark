@@ -47,6 +47,22 @@ def grains(runs):
 # hello
 
 
+def test_hellos_map_each_machine_to_the_nvlink_domain_its_ranks_name():
+    """A rank's hello `fabric` (NVML's clusterUuid and cliqueId): its machine's domain; absent, unknown; two ranks of
+    one machine naming different ones make it unknown (counted); a malformed one is ignored (counted)."""
+    p = Pool()
+    hello = {"op": "hello", "role": "ctx", "numa": 0, "fingerprint": FP}
+    p.ask(dict(hello, peer="a1", machine="m0", fabric={"cluster": "AB12", "clique": 7}))
+    p.ask(dict(hello, peer="a2", machine="m0", fabric={"cluster": "ab12", "clique": 7}))
+    gen = dict(hello, machine="m1", role="gen", instance="g")
+    p.ask(dict(gen, peer="b1", rank=5, fabric={"cluster": "ab12", "clique": 8}))
+    p.ask(dict(gen, peer="b2", rank=6, fabric={"cluster": "ab12", "clique": 9}))
+    p.ask(dict(hello, peer="c1", machine="m2", fabric={"clique": 1}))
+    assert p.d.stats()["domains"] == {"m0": "ab12/7", "m1": None}
+    assert p.d.counts["fabric_conflict"] == 1 and p.d.counts["fabric_bad"] == 1
+    assert p.d.peers["a2"]["fabric"] == "ab12/7" and p.d.peers["c1"]["fabric"] is None
+
+
 def test_hello_refuses_another_layout_and_a_second_export():
     p = Pool()
     a, _ = p.ask({"op": "hello", "peer": "x", "role": "ctx", "machine": "m0", "fingerprint": "0" * 32})
