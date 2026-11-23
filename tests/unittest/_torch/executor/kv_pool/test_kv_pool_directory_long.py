@@ -98,3 +98,21 @@ def test_a_writer_that_never_says_is_given_up_at_the_cap_quarantined_to_it():
     assert q and all(h.state == kp.G_QUARANTINED for h in q)
     p.handoff("r1", c, 0)
     assert p.d.counts.get("expired_handoff_unquarantined") == len(q) and not p.d.quarantine.get("ctx0")
+
+
+def test_quarantined_grains_are_counted_by_why_and_held_now_apart_from_since_the_start():
+    """A window write that never reports after its hand-off times out (win_timeout): its grains are quarantined to
+    the writer -- quarantined_now names them by why -- until the writer drains the task; quarantined_grains counts
+    since the start (GL16 2159715: its 12,936 were 22 such windows of 588 grains, never more than 2 held at once)."""
+    p = Pool()
+    c, b = bound(p)
+    p.sign("r1", c, 0, 8)
+    p.handoff("r1", c, 0)
+    wait(p, p.d.win_timeout_s + 1.0, step=1.0)
+    grains = 2 * p.d.win_grains
+    now = p.d.stats()["quarantined_now"]
+    assert now == {"grains": grains, "bytes": grains * kp.GRAIN_BYTES, "by_cause": {"win_timeout": grains}}, now
+    assert p.d.counts.get("quarantined_grains_win_timeout") == grains
+    p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "drained": [b["write"]["task"]]})
+    assert p.d.stats()["quarantined_now"] == {"grains": 0, "bytes": 0, "by_cause": {}}
+    assert p.d.counts.get("quarantined_grains") == grains  # (since the start)

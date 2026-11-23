@@ -825,13 +825,15 @@ _REQ_REST_FIELDS = frozenset(("dead", "gen_pages"))
 
 
 class _Host:
-    __slots__ = ("arena", "runs", "pages", "gpp", "state", "readers", "inflight", "writer", "obj", "qrid", "qcheck")
+    __slots__ = ("arena", "runs", "pages", "gpp", "state", "readers", "inflight", "writer", "obj", "qrid", "qcheck",
+                 "qwhy")
 
     def __init__(self, arena: GrainArena, runs, pages: int, gpp: int, state: str, writer: str = ""):
         self.arena, self.runs, self.pages, self.gpp = arena, runs, pages, gpp
         self.state, self.readers, self.inflight, self.writer, self.obj = state, 0, 0, writer, None
         self.qrid = ""  # quarantined: the request of the task it was written for
         self.qcheck = False  # ... for a check still running: only its answer, or its checker's link, frees it
+        self.qwhy = ""  # ... and why (`_quarantine`: quarantined_grains_<why>, quarantined_now's by_cause)
 
     @property
     def machine(self) -> str:
@@ -1241,16 +1243,19 @@ class Directory:
             h.state = G_RELEASED
             self._code(h)
 
-    def _quarantine(self, h: _Host, to: str, rid: str = "", check: bool = False) -> None:
+    def _quarantine(self, h: _Host, to: str, rid: str = "", check: bool = False, why: str = "other") -> None:
         """A failed or timed-out transfer's grains: a late write may still land (I11) -- until `to` drains that task,
         or the request `rid` (its `lost` says drained), or its link closes. `check`: quarantined for a check still
         running (to its checker): no drain of `to` frees them -- a check's checker may be its writer (a device arena:
-        the writer's own read-back) -- only the check's answer (`landed`) or `to`'s link."""
+        the writer's own read-back) -- only the check's answer (`landed`) or `to`'s link. `why`: its cause
+        (quarantined_grains_<why>: since the start, like quarantined_grains; the stats line's quarantined_now: held
+        now)."""
         if h.state == G_FREE:
             return
         h.obj = None
         h.qcheck = check
         h.qrid = rid
+        h.qwhy = why
         if "I11" in self.ablate:
             self._free(h)
             return
@@ -1258,7 +1263,19 @@ class Directory:
         h.inflight = 0
         self._code(h)
         self.quarantine.setdefault(to or "", []).append(h)
-        self._count("quarantined_grains", sum(n for _, _, n in h.runs))
+        grains = sum(n for _, _, n in h.runs)
+        self._count("quarantined_grains", grains)
+        self._count(f"quarantined_grains_{why}", grains)
+
+    def _quarantined_now(self) -> dict:
+        """The grains quarantined now -- neither KV nor free -- and by cause (`_quarantine`'s `why`). The counter
+        quarantined_grains is since the start: what was ever quarantined, most of it given back since."""
+        by: Dict[str, int] = {}
+        for hosts in self.quarantine.values():
+            for h in hosts:
+                by[h.qwhy] = by.get(h.qwhy, 0) + sum(n for _, _, n in h.runs)
+        grains = sum(by.values())
+        return {"grains": grains, "bytes": grains * GRAIN_BYTES, "by_cause": dict(sorted(by.items()))}
 
     def _unquarantine(self, to: str, hosts: Optional[Iterable[_Host]] = None, check: bool = False) -> None:
         """`to`'s quarantined grains (all of them: its link closed; else `hosts` of them) go back. Grains held for a
@@ -2486,9 +2503,9 @@ class Directory:
                 named = True
         self._retire(t)  # nothing of it is planned any more: its grains wait for the writer's drain (or copied)
         for _, h in t.parts:
-            self._quarantine(h, t.writer, t.rid)
+            self._quarantine(h, t.writer, t.rid, why="unplanned")
         for h in t.dropped:
-            self._quarantine(h, t.writer, t.rid)
+            self._quarantine(h, t.writer, t.rid, why="unplanned")
         self._count("unplanned_tasks")
         return 0 if named else t.tid
 
@@ -2754,6 +2771,7 @@ class Directory:
                 b.append((seg, off, n))
         t = _Host(h.arena, b, h.pages - pages, h.gpp, h.state, h.writer)
         t.readers, t.inflight = h.readers, h.inflight
+        t.qrid, t.qcheck, t.qwhy = h.qrid, h.qcheck, h.qwhy  # (a quarantined copy's tail stays held as it is)
         h.runs, h.pages = a, pages
         for hosts in self.quarantine.values():
             if h in hosts:
@@ -2931,12 +2949,12 @@ class Directory:
             w, req.win = req.win, None
             t = w.task
             if t is not None and t.tid in self.tasks:
-                self._settle(t, drained, writer)
+                self._settle(t, drained, writer, why)
                 w.task = None
                 w.host = None
             self._drop_win(w)
         for t in list(req.tasks.values()):
-            self._settle(t, drained, writer)
+            self._settle(t, drained, writer, why)
         req.tasks = {}
         for s in self._gen_owned(req, (GEN, CTX)):
             if "I33" in self.ablate and s.owner == CTX and s.task is None:
@@ -2958,7 +2976,7 @@ class Directory:
         req.tasks[t.tid] = t
         return t
 
-    def _settle(self, t: _Task, drained: bool, sender: str) -> None:
+    def _settle(self, t: _Task, drained: bool, sender: str, why: str = "") -> None:
         """`t`'s request is gone: its grains are free once nothing can touch them. A check in flight keeps them
         quarantined to the mover until its answer; a planned copy to its writer until that writer drains (its
         `drained` covers its own copies only, never another rank's)."""
@@ -2966,10 +2984,11 @@ class Directory:
         for o, h in t.parts + [(None, x) for x in t.dropped]:
             if o is not None:
                 o.task = None
+            gone = "req_expired" if why == "expired" else "req_gone"  # (`why`: its request's end, `_kill_req`)
             if t.state in ("checking", "pulling"):
-                self._quarantine(h, t.checker, t.rid, check=True)
+                self._quarantine(h, t.checker, t.rid, check=True, why=f"{gone}_checking")
             elif t.state == "planned" and not (drained and t.writer == sender):
-                self._quarantine(h, t.writer, t.rid)
+                self._quarantine(h, t.writer, t.rid, why=f"{gone}_planned")
             else:
                 self._landed_io(h)
                 self._let_go(h)
@@ -3123,10 +3142,11 @@ class Directory:
         context rank's write is given up)."""
         self._count(f"failed_{why}")
         check = t.state in ("checking", "pulling") and to == t.checker  # (a check timed out: it may still run)
+        cause = why if why.startswith(t.kind + "_") else f"{t.kind}_{why}"  # (pre / pull / win / fa)
         self._retire(t)  # first: what its losses void never settles it again
         lost = []
         for o, h in list(t.parts):
-            self._quarantine(h, to, t.rid, check)
+            self._quarantine(h, to, t.rid, check, cause)
             if t.kind == "win":
                 o.task = None
                 o.host = None
@@ -3151,7 +3171,7 @@ class Directory:
         for o in lost:  # after the retries (`_note`)
             self._lose(o, why, t.tid)
         for h in t.dropped:
-            self._quarantine(h, to, t.rid, check)
+            self._quarantine(h, to, t.rid, check, cause)
 
     # ---- grants ----
 
@@ -5283,7 +5303,8 @@ class Directory:
             if o is not None and o.task is t:
                 o.task = None
             if how == "unsafe":
-                self._quarantine(h, t.writer, t.rid, check=True)  # (its read may still write: the mover's word)
+                self._quarantine(h, t.writer, t.rid, check=True, why="pull_unsafe")  # (its read may still write: the
+                #                                                                        mover's word)
             else:
                 self._landed_io(h)
                 if how == "read" or not self._resv_give(t.rid, h):
@@ -5348,7 +5369,8 @@ class Directory:
             if o is not None and o.task is t:
                 o.task = None
             if how == "unsafe":
-                self._quarantine(h, t.writer, t.rid, check=True)  # (its read may still write: the mover's word)
+                self._quarantine(h, t.writer, t.rid, check=True, why="pull_unsafe")  # (its read may still write:
+                #                                                                        the mover's word)
             else:
                 self._landed_io(h)
                 if how in ("bad", "accept") or not self._resv_give(t.rid, h):
@@ -5990,6 +6012,10 @@ class Directory:
           repeat (a chain through an earlier such hand-off's end: a conversation that keeps missing the pool);
           ctx_write_room {voids (still-landing units a context rank's write gave up for room, I56), win_no_room,
           fa_no_room, fa_no_room_blocks}.
+        - quarantined_now {grains, bytes, by_cause}: grains quarantined now (neither KV nor free), by why -- the
+          failed task's <kind>_<why> (win_timeout, pre_copy_timeout, pull_check_timeout, ...), unplanned (I20),
+          req_expired / req_gone _checking / _planned (its request ended with a write or check in flight),
+          pull_unsafe; the counters quarantined_grains(_<why>) are since the start (most of it given back since).
         - The hold valve (pull mode, `hold_valve`): hold {"instance/rank": {held_bytes (ended decodes' pages the
           rank still owns, not landed), budget_bytes (min(hold_share x its FA pool, P x hold_s)), over, p50, p99
           (of held_bytes, sampled every hold_sample_s)}}; hold_total {held_bytes, budget_bytes, over, p50, p99} (all
@@ -6092,6 +6118,7 @@ class Directory:
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
+                "quarantined_now": self._quarantined_now(),
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
                 "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
