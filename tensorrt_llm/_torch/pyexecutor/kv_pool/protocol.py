@@ -254,7 +254,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "none), ready (the same, loadable now: prefix and window host-owned, or FA on a gen rank whose "
                   "decode ended and whose gen_end named its pages), unit / unit_end (only when resume is a point "
                   "inside a deeper end's tail: that end's id and end block, whose window the bind reads; ready is "
-                  "then that point or an end below it), wait_s (until resume's other parts are due; 0 when ready == "
+                  "then that point or an end below it), resume_tail / ready_tail (the own rewind tail of the end "
+                  "whose window a resume at resume / ready reads, when its writer declared one: the snapshot is "
+                  "that end's unit with that tail), wait_s (until resume's other parts are due; 0 when ready == "
                   "resume), "
                   "segs [[first, count, kind host|gen|ctx, machine, version, wait_s], ...] up to resume (kind gen "
                   "with wait_s 0: readable from that rank's HBM)",
@@ -263,7 +265,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
         "->dir": "rid, hit (the end to resume from), unit (a point inside a deeper end's rewind tail: that end's "
                  "id from the lookup -- the bind grants the chain's blocks up to hit and that end's window, and "
                  "nothing moves), from (a re-bind: first block not granted yet; default 0), "
-                 "win_pages (pages of the new end's window snapshot, rewind tail included; 0: none), mode "
+                 "win_pages (pages of the new end's window snapshot, rewind tail included; 0: none), win_tail "
+                 "(that snapshot's own rewind tail in blocks: the blocks the request computed past its resume "
+                 "point, at most the rank's tail -- lookups hold the end to it; absent: the rank's), mode "
                  "(unique|copy), blocks, max_new (the request's maximum new tokens: in unique mode the directory "
                  "predicts here whether the chain will be exclusive); payload: the chain (only when the lookup "
                  "may have expired)",

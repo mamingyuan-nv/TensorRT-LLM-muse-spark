@@ -298,17 +298,29 @@ class LookupAnswer:
     #: holds the point's window (the bind names it); None / 0 at an exact end
     unit: Optional[int] = None
     unit_end: int = 0
+    #: the own rewind tails of the ends whose windows a resume at `resume` / `ready` reads (their snapshots are their
+    #: endpoint units with that tail); None: not declared -- the connector's
+    resume_tail: Optional[int] = None
+    ready_tail: Optional[int] = None
 
-    def end_unit(self, point: int) -> Tuple[Optional[int], int]:
-        """(the end whose window a resume at `point` reads, its end block): the deeper end's when `point` is this
-        answer's tail point (`resume`, or `ready` at it), else (None, point) -- an exact end."""
+    def end_unit(self, point: int) -> Tuple[Optional[int], int, Optional[int]]:
+        """(the end whose window a resume at `point` reads, its end block, its own tail): the deeper end's when
+        `point` is this answer's tail point (`resume`, or `ready` at it), else (None, point, ...) -- an exact end."""
+        tail = self.resume_tail if point == self.resume else self.ready_tail if point == self.ready else None
         if self.unit is not None and point == self.resume:
-            return self.unit, self.unit_end
-        return None, point
+            return self.unit, self.unit_end, tail
+        return None, point, tail
 
     def on_gen(self, lo: int, hi: int) -> int:
         """Blocks of [lo, hi) the answer places on a generation rank (its HBM)."""
         return sum(max(0, min(hi, f + c) - max(lo, f)) for f, c, kind in self.segs if kind == "gen")
+
+
+def end_tail(tail: int, end_block: int, computed_from: int) -> int:
+    """A new end's own rewind tail: how many blocks below `end_block` its window snapshot can hold every point's
+    window -- the connector's `tail`, but at most the blocks the request computes past `computed_from` (its resume
+    point): it holds the window it resumed with and what it computes, never the windows below them."""
+    return max(0, min(int(tail), int(end_block) - int(computed_from)))
 
 
 def pool_resume(answer: LookupAnswer, last_block: int, *, rewind_blocks: int, fallback: bool = True,
@@ -561,11 +573,11 @@ class DirectoryLink:
     @staticmethod
     def parse_lookup(reply: Mapping[str, Any], now: float) -> LookupAnswer:
         segs = tuple((int(x[0]), int(x[1]), str(x[2])) for x in reply.get("segs") or ())
-        unit = None if reply.get("unit") is None else int(reply["unit"])
+        opt = lambda k: None if reply.get(k) is None else int(reply[k])  # noqa: E731
         return LookupAnswer(max(0, int(reply.get("fa") or 0)), max(0, int(reply.get("host") or 0)),
                             max(0, int(reply.get("resume") or 0)), max(0, int(reply.get("ready") or 0)),
-                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs, unit,
-                            int(reply.get("unit_end") or 0))
+                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs, opt("unit"),
+                            int(reply.get("unit_end") or 0), opt("resume_tail"), opt("ready_tail"))
 
     @staticmethod
     def parse_bind(reply: Mapping[str, Any], payload: bytes, groups: Tuple[int, int],
@@ -954,6 +966,7 @@ class _Req:
     # the new end (the chain's last block) and its window snapshot's blocks, in snapshot order (note_unit)
     end_block: Optional[int] = None
     win_blocks: Tuple[int, ...] = ()
+    win_tail: Optional[int] = None  # that snapshot's own rewind tail (note_unit's `tail`; the bind's win_tail)
     win_slot: Dict[int, int] = dataclasses.field(default_factory=dict)
     # the current bind: a load's (hit > 0) or the write-only one of a request without a load (hit 0)
     bind_id: int = 0
@@ -1096,7 +1109,7 @@ class CtxPool:
         self.timeline = bool(timeline)  # TIMELINE_ENV: each request's Timeline, its line at its end
         #: the rewind tail its lookups carry and the window below a point (blocks; `set_rewind_tail`, from the
         #: connector), 0 with REWIND_TAIL_ENV=0; binds of a point inside a deeper end's tail, by how far below that end
-        self.rewind_tail = self.rewind_window = 0
+        self.rewind_tail = self.rewind_window = self._connector_tail = 0
         self._rewind_tail_on = os.environ.get(REWIND_TAIL_ENV, "1").strip() != "0"
         self._rollback_depth = dict.fromkeys([f"le_{b}" for b in ROLLBACK_BUCKETS] + [f"over_{ROLLBACK_BUCKETS[-1]}"],
                                              0)
@@ -1174,7 +1187,7 @@ class CtxPool:
             "load_moved_pages", "arena_waits", "readback_pages", "readback_tasks", "readback_bad",
             "suspect_grants", "verify_timeouts", "lost", "save_pages", "save_dropped", "save_after_lost",
             "sign_tasks", "sign_refused", "win_pages", "win_signed", "win_refused", "win_given_up", "win_unlisted",
-            "short_tail_ends",
+            "short_tail_ends", "short_tail_noted", "win_renoted",
             "write_waits", "write_mismatch", "fa_write_pages", "fa_write_missing", "fa_tasks_copied",
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
             "kept", "kept_dropped", "evicted_states", "over_cap", "end_mismatch", "remote_task_refused",
@@ -1237,7 +1250,8 @@ class CtxPool:
         so the directory may resume a request inside a deeper end's tail (and counts the points two ends' snapshots
         would cover together, rollback_union_needed). REWIND_TAIL_ENV=0 keeps the tail 0 (exact ends only, the
         ablation)."""
-        self.rewind_tail = max(0, int(blocks)) if self._rewind_tail_on else 0
+        self._connector_tail = max(0, int(blocks))
+        self.rewind_tail = self._connector_tail if self._rewind_tail_on else 0
         self.rewind_window = max(0, int(window)) if self.rewind_tail else 0
 
     def _rewind_fields(self) -> dict:
@@ -1445,11 +1459,15 @@ class CtxPool:
 
     @_hook("note_unit")
     def note_unit(self, rid: int, end_block: int, win_blocks: Sequence[int] = (), *, bind: bool = True,
-                  max_new: Optional[int] = None) -> None:
+                  max_new: Optional[int] = None, tail: Optional[int] = None) -> None:
         """Where the request's prompt ends -- its new end unit, the chain's blocks -- and the blocks of that end's
         window snapshot in snapshot order (sinks, then the run ending at the end: scheduler.endpoint_unit_blocks);
-        `max_new`: its maximum new tokens. With `bind`, a request without a bind binds now (hit 0) for its write
-        targets."""
+        `max_new`: its maximum new tokens; `tail`: that snapshot's own rewind tail (`end_tail`: no more than the
+        blocks the request computes past its resume point, so the snapshot is whole) -- the directory holds the end
+        to it (counted short_tail_noted when below the connector's). A run again (a restart, the state kept) from
+        another resume point notes its own snapshot: one not whole yet replaces the first (its write target given up
+        -- failed, then drained -- the next bind asks for one of the new snapshot's; counted win_renoted). With
+        `bind`, a request without a bind binds now (hit 0) for its write targets."""
         with self._lock:
             st = self._state(rid)
             if st is None:
@@ -1464,13 +1482,35 @@ class CtxPool:
                 if st.end_block == st.blocks:
                     st.win_blocks = tuple(int(b) for b in win_blocks)
                     st.win_slot = {b: i for i, b in enumerate(st.win_blocks)}
+                    st.win_tail = None if tail is None else int(tail)
+                    if st.win_tail is not None and st.win_tail < self._connector_tail:
+                        self.counts["short_tail_noted"] += 1
                 else:  # the directory's end is the chain's: a window for another end would be misread there
                     self.counts["end_mismatch"] += 1
                     _warn(self.counts["end_mismatch"], f"request {st.drid}: its prompt ends at block {end_block}, its "
                           f"chain at {st.blocks}: no window is saved")
+            elif st.end_block == st.blocks and not st.win_done and not st.lost_sent and \
+                    (tuple(int(b) for b in win_blocks), None if tail is None else int(tail)) != \
+                    (st.win_blocks, st.win_tail):
+                self._renote_window_locked(st, win_blocks, tail)
             if bind and not st.bind_id and st.write is None and not st.write_final and not st.lost_sent and \
                     not self._refused_locked(st):
                 self._queue_bind_locked(st, 0)
+
+    def _renote_window_locked(self, st: _Req, win_blocks: Sequence[int], tail: Optional[int]) -> None:
+        """Under self._lock: a run again's own snapshot replaces the first one (note_unit): the first's write target,
+        sized for it, is given up -- failed, then drained once nothing of this rank writes it --, so the next bind asks
+        for a new one."""
+        if st.write is not None:
+            self._fail_window_locked(st)
+            st.write, st.write_final = None, False
+            st.write_event.clear()
+        st.win_given_up = False
+        st.win_written = set()
+        st.win_blocks = tuple(int(b) for b in win_blocks)
+        st.win_slot = {b: i for i, b in enumerate(st.win_blocks)}
+        st.win_tail = None if tail is None else int(tail)
+        self.counts["win_renoted"] += 1
 
     @staticmethod
     def _refused_locked(st: _Req) -> bool:
@@ -1530,7 +1570,7 @@ class CtxPool:
             st.write_event.clear()
         st.bind_job = {"bind": st.bind_id, "key": key, "rid": st.drid, "hit": int(hit), "from": 0,
                        "win_pages": len(st.win_blocks), "mode": self.mode, "blocks": st.blocks, "chain": False,
-                       "max_new": st.max_new, "unit": None if unit is None else int(unit)}
+                       "max_new": st.max_new, "unit": None if unit is None else int(unit), "win_tail": st.win_tail}
         self.counts["binds" if hit > 0 else "write_binds"] += 1
         self._outbox.append(("bind", st.rid, dict(st.bind_job), b""))
         self._lock.notify_all()
@@ -1588,6 +1628,8 @@ class CtxPool:
             fields["max_new"] = job["max_new"]
         if job.get("unit") is not None:
             fields["unit"] = job["unit"]
+        if job.get("win_tail") is not None and job["win_pages"]:
+            fields["win_tail"] = job["win_tail"]
         reply, body = self.directory.request("bind", payload, **fields)
         status = reply.get("status")
         now = self._clock()

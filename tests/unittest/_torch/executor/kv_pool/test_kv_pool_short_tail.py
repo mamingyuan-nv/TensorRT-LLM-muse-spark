@@ -126,3 +126,56 @@ def test_a_window_missing_a_page_elsewhere_is_not_a_short_tail():
         assert w.pool.counts["win_given_up"] == 1 and w.d.counts.get("short_tail_ends", 0) == 0
     finally:
         w.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the fix: each end's own tail
+
+
+def test_a_run_again_from_a_deeper_resume_point_notes_its_own_snapshot_and_its_end_registers_whole():
+    """A request noted as computing everything (its end's tail 3, snapshot blocks 7-13) runs again from block 12 (a
+    restart that now resumes at the end there): it holds only 8-13, so its own tail is 2. Its note replaces the first
+    snapshot -- the first write target given up, the next bind asks for one of six pages with win_tail 2 -- and its
+    end registers whole with that tail: nothing is given up."""
+    w = World()
+    try:
+        w.pool.set_rewind_tail(TAIL, WINDOW_BLOCKS)
+        a = chain(12, 1)
+        w.store(a, 12, win=tail_snapshot(12))
+        b = list(a) + chain(14, 2)[12:]
+        w.pool.lookup_ahead(1, 501, b, 13)
+        w.pump()
+        w.pool.note_unit(1, 14, tail_snapshot(14), bind=True, tail=TAIL)  # its first run: a write bind
+        w.pump()
+        first = w.pool._state(1).write.task
+        w.pool.release(1, "restart", keep=True)
+        own = list(range(14 - WINDOW_BLOCKS - 2, 14))  # 8-13: what it holds resuming at 12
+        w.pool.note_unit(1, 14, own, bind=False, tail=2)
+        assert w.pool.counts["win_renoted"] == 1 and w.pool._state(1).write is None
+        win = snapshot_blocks(12)
+        w.pool.bind(1, 0, 12, {WIN: win}, snapshot=tail_snapshot(12))
+        w.pump()
+        failed = [f for f in w.sent("copied") if f["rid"] == "501" and f.get("failed")]
+        assert [f["failed"] for f in failed] == [[first]]  # the first target given up
+        last = [f for f in w.sent("bind") if f["rid"] == "501"][-1]
+        assert (last["hit"], last["win_pages"], last["win_tail"]) == (12, len(own), 2)
+        st = w.pool._state(1)
+        assert st.write is not None and st.write.task != first and len(st.write.pages) == len(own)
+        placed = [(FA, x, x) for x in range(12)] + [(WIN, x, 20 + x) for x in win]
+        assert w.pool.load(1, [(g, b[x], i) for g, x, i in placed], w.load_copier).ok
+        for x in (12, 13):
+            w.device.write(FA, x, page_data(FA, 300 + x))
+            w.device.write(WIN, 20 + x, page_data(WIN, 300 + x))
+        pages = [(b[x], FA, x) for x in (12, 13)] + [(b[x], WIN, 20 + x) for x in own]
+        w.pool.snapshot([request_transfers(1, pages)])
+        w.pool.complete_saves()
+        assert w.pool.handoff(1, [("g", 0, 501)])
+        w.pump()
+        handoff, = [f for f in w.sent("handoff") if f["rid"] == "501"]
+        assert "short_tail" not in handoff and w.pool.counts["short_tail_ends"] == 0
+        w.gen.land("501", {x: page_data(FA, 300 + x) for x in (12, 13)})
+        w.gen.end("501")
+        e = w.unit(b, 14)
+        assert e is not None and e.win.tail == 2 and e.win.pages == len(own)
+    finally:
+        w.close()

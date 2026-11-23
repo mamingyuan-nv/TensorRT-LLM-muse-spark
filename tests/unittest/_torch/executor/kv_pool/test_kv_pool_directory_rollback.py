@@ -26,7 +26,7 @@
 __extra_import_path__ = ["."]
 
 import pytest
-from directory_fakes import Pool, chain, kp
+from directory_fakes import Pool, chain, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -154,3 +154,29 @@ def test_a_point_two_ends_snapshots_would_cover_together_is_counted_never_served
     lookup(p, "q0", c, tail=TAIL)  # no window: not counted
     lookup(p, "x", c, window=5)  # no tail: the rewind is off
     assert p.d.counts["rollback_union_needed"] == 1 and p.d.counts.get("rollback_lookups", 0) == 0
+
+
+def test_each_end_is_held_to_its_own_tail_the_blocks_its_writer_computed(monkeypatch):
+    """An end whose writer computed one block past its resume point (`win_tail` 1 at its bind): its snapshot holds
+    the window of the point one below it, not of two below -- inside the rank's tail, below the end's own. The
+    ablation (every end held to the rank's tail, Directory._own_tail) resumes there, where the snapshot lacks the
+    bottom of that point's window."""
+    p = Pool(segments=4)
+    a = chain("a", 12)
+    p.lookup("ra", a)
+    answer, _ = p.bind("ra", 0, win_tail=1)
+    p.sign("ra", a, 0, 12)
+    p.win("ra", answer["write"])
+    p.handoff("ra", a, 0)
+    p.land_all("ra")
+    p.gen_end("ra")
+    e = p.unit(a, 12)
+    assert e.win.tail == 1
+    two = lookup(p, "q2", rewrite(a, 10, "q2", 16), tail=TAIL)
+    assert two["resume"] == 0 and "unit" not in two
+    one = lookup(p, "q1", rewrite(a, 11, "q1", 16), tail=TAIL)
+    assert (one["resume"], one["unit"], one["resume_tail"]) == (11, e.uid, 1)
+    exact = lookup(p, "x", chain("a", 16), tail=TAIL)  # an exact resume names that end's own tail too
+    assert (exact["resume"], exact["resume_tail"]) == (12, 1) and "unit" not in exact
+    monkeypatch.setattr(kd.Directory, "_own_tail", staticmethod(lambda u, tail: tail))
+    assert lookup(p, "q3", rewrite(a, 10, "q3", 16), tail=TAIL)["resume"] == 10  # caught: the window is not there

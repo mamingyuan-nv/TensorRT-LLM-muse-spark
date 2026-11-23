@@ -168,12 +168,15 @@ by the generation rank when its pre-copy is due: grains of its own machine) -> `
 must hold) -> tombstone (I8). When the new end has landed whole, the end it continued is deleted (I13).
 
 The rewind (mainline's TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL; a context rank's lookup carries its connector's
-`tail`, ctx_side REWIND_TAIL_ENV): an end's window snapshot holds the windows of every point up to `tail` blocks
-below it, so a lookup whose chain leaves the tables at a point inside the tail of a live end that shares the chain up
-to there resumes at that point (`unit`: that end, an owned window first), not at an end further back. Its bind names
-that end: the chain's blocks up to the point and that end's window are read, nothing moves (M4 included), and the
-end stays when the request's own end lands (the chain leaves its path: no supersede). A point whose window only two
-ends' snapshots would hold together resumes at the exact end below it, counted (rollback_union_needed).
+`tail`, ctx_side REWIND_TAIL_ENV): an end's window snapshot holds the windows of every point up to its own tail below
+it -- the `win_tail` its writer declared at its bind: the blocks its request computed past its resume point, at most
+`tail` (a short turn holds no older window) --, so a lookup whose chain leaves the tables at a point inside the own
+tail of a live end that shares the chain up to there resumes at that point (`unit`: that end, an owned window first),
+not at an end further back; an answer names the own tails of the ends its resume and ready read (resume_tail,
+ready_tail: the snapshot's shape). Its bind names that end: the chain's blocks up to the point and that end's window
+are read, nothing moves (M4 included), and the end stays when the request's own end lands (the chain leaves its
+path: no supersede). A point whose window only two ends' snapshots would hold together resumes at the exact end below
+it, counted (rollback_union_needed).
 
 Victim pages (option `victim`, env TRTLLM_KV_POOL_VICTIM; design 50_CTX_HBM_IN_POOL.md option C; victim.py). Off:
 nothing below happens. On: ranks whose hello carries a `victim_source` lend free KV pages (`lend_offer`); when an
@@ -671,7 +674,7 @@ class _Seg:
 
 
 class _Win:
-    __slots__ = ("key", "end", "pages", "sigs", "state", "version", "host", "unit", "rid", "task", "last_use")
+    __slots__ = ("key", "end", "pages", "sigs", "state", "version", "host", "unit", "rid", "task", "last_use", "tail")
 
 
 class _Unit:
@@ -2837,6 +2840,7 @@ class Directory:
         segs, keep = [], 0
         all_ready = True
         resume_unit = None
+        resume_tail = ready_tail = None  # the own tails of the ends whose windows resume / ready read
         for s, k in walk:
             owned = s.owner == HOST and s.state == OWNED
             vic = self.victims is not None and s.owner == VICTIM and self.victims.readable(s.key)
@@ -2864,25 +2868,25 @@ class Directory:
             win_owned = u.win.state == OWNED
             if "I5" in self.ablate and not win_owned:
                 continue
-            resume, keep = fa, len(segs)
+            resume, keep, resume_tail = fa, len(segs), u.win.tail
             wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
             if all_ready and win_owned:
-                ready = fa
+                ready, ready_tail = fa, u.win.tail
         point = min(fa, max_end)
         seg = self._seg_at(walk, point) if tail and point > resume else None  # (an end at the point: that one)
         if seg is not None:
-            # The rewind (mainline's WINDOW_REWIND_TAIL): an end at most `tail` blocks deeper than where this chain
-            # leaves the tables holds, in its window snapshot, the window of every point of that tail -- so the
-            # request resumes at that point (`unit`: the end whose window it reads), not at an end further back.
+            # The rewind (mainline's WINDOW_REWIND_TAIL): an end at most its own tail (`_own_tail`) deeper than where
+            # this chain leaves the tables holds, in its window snapshot, the window of every point of that tail -- so
+            # the request resumes at that point (`unit`: the end whose window it reads), not at an end further back.
             u, deeper = self._tail_end(seg, point, tail)
             if u is not None:
                 self._touch(u, now)
                 win_owned = u.win.state == OWNED
-                resume, keep, resume_unit = point, len(segs), u
+                resume, keep, resume_unit, resume_tail = point, len(segs), u, u.win.tail
                 wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
                 self._count("rollback_lookups")
                 if all_ready and win_owned:
-                    ready = point
+                    ready, ready_tail = point, u.win.tail
             else:
                 self._union_needed(point, resume, deeper, tail, max(0, int(msg.get("window", 0) or 0)))
         if ready == resume:
@@ -2891,6 +2895,10 @@ class Directory:
         if resume > ready:
             self._count("lookup_wait")
         extra = {} if resume_unit is None else {"unit": resume_unit.uid, "unit_end": resume_unit.end}
+        if resume and resume_tail is not None:  # an end with its own tail: the snapshot a resume there reads
+            extra["resume_tail"] = resume_tail
+        if ready and ready_tail is not None:
+            extra["ready_tail"] = ready_tail
         self._reply(msg, OK, rid=rid, blocks=n, fa=fa, host=host, resume=resume, ready=ready, wait_s=round(wait_s, 3),
                     segs=segs[:keep], **extra)
 
@@ -2909,11 +2917,18 @@ class Directory:
         ranks write it (the connector's endpoint unit) -- holds the window of a resume at `point` on its path."""
         return end - tail <= point <= end
 
-    def _tail_end(self, seg: "_Seg", point: int, tail: int) -> Tuple[Optional["_Unit"], Optional[int]]:
-        """(a live end on whose path `seg` lies -- the segment holding the chain's block `point - 1` -- and whose
-        rewind tail holds `point`, one whose window is owned first; else the end block of the nearest such end that
-        is deeper than its tail reaches, for the union readout). At most TAIL_SCAN of the segment's units are looked
-        at (counted past that)."""
+    @staticmethod
+    def _own_tail(u: "_Unit", tail: int) -> int:
+        """How far below its end `u`'s window snapshot holds every point's window: the tail its writer declared
+        (`win_tail` at its bind: the blocks it computed past its resume point, at most the rank's), else the rank's
+        `tail` (a writer that declares none)."""
+        return tail if u.win.tail is None else min(tail, u.win.tail)
+
+    def _tail_end(self, seg: "_Seg", point: int, tail: int) -> Tuple[Optional["_Unit"], Optional["_Unit"]]:
+        """(a live end on whose path `seg` lies -- the segment holding the chain's block `point - 1` -- and whose own
+        rewind tail holds `point`, one whose window is owned first; else the nearest such end that is deeper than its
+        tail reaches, for the union readout). At most TAIL_SCAN of the segment's units are looked at (counted past
+        that)."""
         best, deeper = None, None
         for i, uid in enumerate(seg.units):
             if i >= TAIL_SCAN:
@@ -2922,22 +2937,23 @@ class Directory:
             u = self.units.get(uid)
             if u is None or not u.live or u.win.state == LEAVING:
                 continue
-            if not self._tail_holds(u.end, point, tail):
-                if u.end > point and (deeper is None or u.end < deeper):
-                    deeper = u.end
+            if not self._tail_holds(u.end, point, self._own_tail(u, tail)):
+                if u.end > point and (deeper is None or u.end < deeper.end):
+                    deeper = u
                 continue
             if u.win.state == OWNED:
                 return u, None
             best = best or u
         return best, (None if best is not None else deeper)
 
-    def _union_needed(self, point: int, resume: int, deeper: Optional[int], tail: int, window: int) -> None:
+    def _union_needed(self, point: int, resume: int, deeper: Optional["_Unit"], tail: int, window: int) -> None:
         """The open item (coordinator, 22:4x): no single end's snapshot holds the window of `point`, but the exact end
-        the lookup falls back to (`resume`) and the nearest deeper end on the path (at `deeper`) would together --
-        the window [point - window, point) starts inside the first one's snapshot and the second one's reaches down
-        to the first one's end. Counted (rollback_union_needed, and the blocks such a resume would gain), never
-        served. `window`: the rank's window below a point in blocks, sinks aside (0: not counted)."""
-        if window and resume and deeper is not None and point - window < resume and deeper - tail - window <= resume:
+        the lookup falls back to (`resume`) and the nearest deeper end on the path (`deeper`) would together -- the
+        window [point - window, point) starts inside the first one's snapshot and the second one's reaches down to
+        the first one's end. Counted (rollback_union_needed, and the blocks such a resume would gain), never served.
+        `window`: the rank's window below a point in blocks, sinks aside (0: not counted)."""
+        if window and resume and deeper is not None and point - window < resume and \
+                deeper.end - self._own_tail(deeper, tail) - window <= resume:
             self._count("rollback_union_needed")
             self._count("rollback_union_blocks", point - resume)
 
@@ -3096,7 +3112,7 @@ class Directory:
         fa_write = []
         if frm == 0 and int(msg.get("win_pages", 0) or 0) > 0:
             if req.win is None:
-                write = self._win_write(req, int(msg["win_pages"]), peer, now)
+                write = self._win_write(req, int(msg["win_pages"]), peer, now, msg.get("win_tail"))
             elif req.win.unit is None and req.win.task is not None and req.win.task.tid in self.tasks:
                 write = self._write_info(req.win)  # a bind again (its first answer was lost): the same target
         if frm == 0 and (req.mode == "copy" or inclusive):  # the context rank writes the new blocks (I15)
@@ -3189,9 +3205,10 @@ class Directory:
             b += n
         return out
 
-    def _win_write(self, req: _Req, pages: int, peer: str, now: float) -> Optional[dict]:
+    def _win_write(self, req: _Req, pages: int, peer: str, now: float, tail=None) -> Optional[dict]:
         """The new end's window snapshot: written by the context rank into its own machine's arena (I15), its NUMA
-        node first; no room there after evicting there: no write (the request registers no end)."""
+        node first; no room there after evicting there: no write (the request registers no end). `tail`: the bind's
+        `win_tail` -- the end's own rewind tail (None: not declared)."""
         cands = [(a, w) for a, w in self._writer_arenas(peer) if a.owner is None]  # the mover signs windows
         got = self._alloc(cands, pages, self.win_grains)
         if got is None:
@@ -3201,6 +3218,7 @@ class Directory:
         w = _Win()
         w.key, w.end, w.pages, w.sigs, w.state = req.chain[(req.n - 1) * HB:req.n * HB], req.n, pages, b"", LANDING
         w.unit, w.rid, w.last_use = None, req.rid, now
+        w.tail = None if tail is None else max(0, int(tail))
         self._bump(w)
         w.host = self._new_host(arena, runs, pages, self.win_grains, peer)
         w.host.obj = w

@@ -286,15 +286,17 @@ FORK_WAIT_S = 1.5
 #: blocks of 32 tokens in the pool, here ROLLBACK_TAIL blocks of 4). Every end's window snapshot holds its window and
 #: the tail below it -- the windows of every point in [end - tail, end] (`World.snap`) --, every context rank's lookups
 #: carry the tail (CtxPool.set_rewind_tail), and a session's next turn rewrites the last k blocks of its prompt (with
-#: ROLLBACK_REWRITE's odds; k from 1 to two past the tail), then adds 0 to tail + 4 blocks: a turn that adds fewer
-#: than the tail past its resume point never held the bottom of its own end's tail (only the window it loaded and what
-#: it computed), so its window is given up -- no new end, as the connector's endpoint unit is. Each seed's first
-#: rewrites of a registered end take ROLLBACK_PLAN's depths -- the tail's edge and one past it, by construction --,
-#: then random ones.
+#: ROLLBACK_REWRITE's odds; k from 1 to two past the tail), then adds 0 to tail + 4 blocks. A turn holds only the window
+#: it loaded and what it computed, so its end's own tail is at most the blocks it computed past its resume point
+#: (ctx_side.end_tail): a short turn's end registers with a shorter tail, its snapshot whole (nothing is given up:
+#: `short_tail`, at the moment). Each seed's first rewrites of a registered end take ROLLBACK_PLAN's depths -- the
+#: tail's edge and one past it, by construction --, then random ones; and about half the sessions start with
+#: ROLLBACK_SHORT_RUN turns in a row that add fewer blocks than the tail.
 ROLLBACK_TAIL = 3
 ROLLBACK_REWRITE = 0.5
 ROLLBACK_PLAN = (ROLLBACK_TAIL + 1, ROLLBACK_TAIL, 1, ROLLBACK_TAIL + 1, ROLLBACK_TAIL + 2, ROLLBACK_TAIL,
                  ROLLBACK_TAIL + 1)
+ROLLBACK_SHORT_RUN = 3
 
 
 class Violation(AssertionError):
@@ -576,7 +578,7 @@ class MoverSim:
 
 class Session:
     __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe",
-                 "m4_cancel", "lazy_burst", "undrained")
+                 "m4_cancel", "lazy_burst", "undrained", "short_left")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -586,6 +588,7 @@ class Session:
         self.nan_planned = False  # NAN_AFTER_PLAN_STEP's client: a NaN refused once its pre-copy is planned (I20)
         self.m4_probe: Optional[List[bytes]] = None  # M4_PROBE_STEP's client: the chain its first turn computed
         self.m4_cancel = False  # ... the one whose continuing turn is cancelled at its verdict (I33)
+        self.short_left = 0  # the rollback arm: answered turns still to add fewer blocks than the tail (in a row)
         self.lazy_burst = False  # LAZY_BURST_STEP's clients: handed off to generation rank 0
         self.undrained = False  # GEN_UNDRAINED_STEP's client: its rank's batch after its plan fails, undrainable
 
@@ -613,9 +616,12 @@ class Turn:
         self.done_at = 0.0
         self.after: Optional["Turn"] = sess.after  # a fork burst's parent turn: loaded only after it landed
         self.passes = 0  # prefill passes it ran (M4: what it moved is its own only after the first)
-        #: the rollback arm: the deeper end whose tail its resume is in (its id, its end block), from its lookup
+        #: the rollback arm: the deeper end whose tail its resume is in (its id, its end block) and the own tail of the
+        #: end it resumes at, from its lookup; its own end's tail (at most what it computes past its resume point)
         self.unit: Optional[int] = None
         self.unit_end = 0
+        self.unit_tail: Optional[int] = None
+        self.own_tail: Optional[int] = None
 
 
 class CtxRank:
@@ -807,6 +813,7 @@ class World:
         self.m4 = bool(load_is_move)  # M4: a continuing request's verified pages are its moved segments' one copy
         self.tail = int(tail)  # the rollback arm: the rewind tail of every end's window snapshot (blocks)
         self.rewrite_plan = list(ROLLBACK_PLAN) if self.tail else []
+        self.end_tails: Dict[bytes, int] = {}  # the rollback arm: each registered end's own tail, as its writer was told
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
@@ -973,16 +980,18 @@ class World:
             out.append(prev)
         return out[:n]
 
-    def snap(self, end: int) -> List[int]:
+    def snap(self, end: int, tail: Optional[int] = None) -> List[int]:
         """The blocks of end `end`'s window snapshot in snapshot order: its window and, in the rollback arm, the tail
-        below it (scheduler.endpoint_unit_blocks of this layout; no sinks)."""
-        return list(range(max(0, end - WINDOW_BLOCKS - self.tail), end))
+        below it -- `tail`, the end's own, else the arm's (scheduler.endpoint_unit_blocks of this layout; no sinks)."""
+        return list(range(max(0, end - WINDOW_BLOCKS - (self.tail if tail is None else tail)), end))
 
     def _new_session(self, base: List[bytes], at: float, extra: Optional[int] = None) -> Session:
         sid = len(self.sessions)
         name = f"s{self.seed}-{sid}".encode()
         n = len(base) + (self.rng.randint(2, 6) if extra is None else extra)
         s = Session(sid, self._chain(name, n, base), self.rng.randint(3, 6), at)
+        if self.tail and self.rng.random() < 0.5:
+            s.short_left = ROLLBACK_SHORT_RUN
         self.sessions.append(s)
         return s
 
@@ -1078,6 +1087,8 @@ class World:
             self._note_use(r, op, msg, reply)
             if op == "handoff":
                 self.handed.add(rid)
+                if self.tail:
+                    self._check_short_tail(r, msg)
         self._note_landed(landing)
         if self.m4 and op in ("handoff", "lost") and src.startswith("ctx:") and self._moved_own(rid):
             scope = f" ({msg.get('scope')})" if msg.get("scope") else ""
@@ -1364,12 +1375,31 @@ class World:
             b += k
         point = min(fa, max_end)
         if self.tail and walked and point > resume:
-            ends = [u.end for u in self._ends_through(walked[-1]) if u.end > point]
-            if any(e - self.tail <= point for e in ends):
+            ends = [(u.end, self._own_tail(u)) for u in self._ends_through(walked[-1]) if u.end > point]
+            if any(e - tail <= point for e, tail in ends):
                 resume = point
-            elif any(e - self.tail - 1 == point for e in ends):
+            elif any(e - tail - 1 == point for e, tail in ends):
                 self.count("rollback_edge_lookups")  # one past the tail's edge: the off-by-one's case
+            if any(e - self.tail <= point < e - tail for e, tail in ends):
+                self.count("short_tail_lookups")  # inside the arm's tail of an end, below that end's own
         return fa, resume
+
+    def _check_short_tail(self, r: Turn, msg: dict) -> None:
+        """The rollback arm, at a hand-off: no end is given up for a short turn (its snapshot is its own tail's, all
+        held), and an end it registers is held to the tail its writer was told (end_tails, for the oracle)."""
+        if msg.get("short_tail"):
+            self.fail("short_tail", f"{r.drid}'s window was given up for a short tail: it computed {r.n - r.end} "
+                                    f"blocks past its resume point {r.end}, its snapshot's tail is {r.own_tail}")
+        req = self.d.reqs.get(r.drid)
+        if req is not None and req.unit is not None and req.unit.rid == r.drid and r.own_tail is not None:
+            self.end_tails[req.unit.key] = r.own_tail
+            if r.own_tail < self.tail:
+                self.count("short_tail_registered")
+
+    def _own_tail(self, u) -> int:
+        """End `u`'s own tail as the world told its writer (World.end_tails: the blocks its turn computed past its
+        resume point, at most the arm's), never the directory's record."""
+        return self.end_tails.get(u.key, self.tail)
 
     def _ends_through(self, s) -> list:
         """The live ends (window not leaving) whose path holds segment `s`."""
@@ -1384,7 +1414,7 @@ class World:
         if m.get("unit") is not None:
             point, u = int(m["resume"]), self.d.units.get(int(m["unit"]))
             shared = u is not None and b"".join(x.hashes for x in u.path)[:point * H] == b"".join(r.hashes)[:point * H]
-            if u is None or not u.live or not u.end - self.tail <= point <= u.end or not shared:
+            if u is None or not u.live or not u.end - self._own_tail(u) <= point <= u.end or not shared:
                 self.fail("rollback", f"{r.drid}: answered {point} inside the tail of end {m['unit']} "
                                       f"({u.end if u is not None else 'gone'}), whose window snapshot does not hold "
                                       "that point's window or whose chain is not this one's up to it")
@@ -1626,16 +1656,19 @@ class World:
         end, _outcome = kc.pool_resume(answer, t.n, rewind_blocks=0, fallback=True, wait_budget_s=0.3)
         t.end = end
         # a point inside a deeper end's tail: that end's snapshot, the point's own window out of it (the connector's)
-        t.unit, t.unit_end = answer.end_unit(end) if end else (None, end)
+        t.unit, t.unit_end, t.unit_tail = answer.end_unit(end) if end else (None, end, None)
+        # its own end's tail: at most what it computes past its resume point (the connector's, ctx_side.end_tail) --
+        # a turn that runs again notes its own again (the connector's new request state)
+        t.own_tail = kc.end_tail(self.tail, t.n, end) if self.tail else None
         if end:
-            c.pool.note_unit(t.rid, t.n, self.snap(t.n), bind=False, max_new=t.max_new)
-            c.pool.bind(t.rid, 0, end, {WIN: snapshot_blocks(end)}, snapshot=self.snap(t.unit_end), unit=t.unit,
-                        unit_end=t.unit_end if t.unit is not None else None)
+            c.pool.note_unit(t.rid, t.n, self.snap(t.n, t.own_tail), bind=False, max_new=t.max_new, tail=t.own_tail)
+            c.pool.bind(t.rid, 0, end, {WIN: snapshot_blocks(end)}, snapshot=self.snap(t.unit_end, t.unit_tail),
+                        unit=t.unit, unit_end=t.unit_end if t.unit is not None else None)
             t.state = "binding"
             if t.unit is not None:
                 self.count("rollback_binds")
         else:
-            c.pool.note_unit(t.rid, t.n, self.snap(t.n), max_new=t.max_new)
+            c.pool.note_unit(t.rid, t.n, self.snap(t.n, t.own_tail), max_new=t.max_new, tail=t.own_tail)
             t.state, t.cur = "prefill", 0
 
     def _load(self, c: CtxRank, t: Turn) -> None:
@@ -1681,7 +1714,7 @@ class World:
         t.cur = hi
         if hi >= t.n:  # its end's snapshot: of what it holds -- the window it loaded, and what it computed
             held = max(0, t.end - WINDOW_BLOCKS)
-            pages += [(t.hashes[b], WIN, t.win_slots[b]) for b in self.snap(t.n) if b >= held]
+            pages += [(t.hashes[b], WIN, t.win_slots[b]) for b in self.snap(t.n, t.own_tail) if b >= held]
         return request_transfers(t.rid, pages)
 
     def _verdict(self, c: CtxRank, t: Turn) -> None:
@@ -1738,7 +1771,12 @@ class World:
         t.sess.turns -= 1
         if answered:  # (n - 1 new blocks: _chain counts the block it starts from)
             keep = t.sess.hashes[:len(t.sess.hashes) - self._rewrite(t)]
-            n = self.rng.randint(1, self.tail + 5) if self.tail else self.rng.randint(1, 4)
+            if self.tail and t.sess.short_left > 0:  # a run of turns shorter than the tail
+                t.sess.short_left -= 1
+                n = self.rng.randint(2, self.tail)
+                self.count("short_turns")
+            else:
+                n = self.rng.randint(1, self.tail + 5) if self.tail else self.rng.randint(1, 4)
             t.sess.hashes = keep + self._chain(f"s{self.seed}-{t.sess.sid}-{t.rid}".encode(), n, keep[-1:])[1:]
         t.sess.next_at = self.t + self.rng.randint(0, 20) * STEP
 
@@ -1925,7 +1963,7 @@ class World:
                 own(w.host, f"window at {w.end}")
                 chain = [s.hashes[i * H:(i + 1) * H] for s in u.path for i in range(s.n)]
                 for i, data in enumerate(pages(w.host)):
-                    block = self.snap(u.end)[i]
+                    block = self.snap(u.end, u.win.tail)[i]
                     if data != self.truth.page(WIN, chain[block]):
                         self.fail("bytes", f"window page {i} at {u.end} owned by the host is not its truth")
         for q in d.reqs.values():
@@ -2067,7 +2105,7 @@ class World:
                 self.fail("reach", f"after the drain: {reach}")
             for c in self.ctx:
                 for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "remote_task_refused",
-                            "rollback_resumes", "rollback_blocks", "short_tail_ends"):
+                            "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted"):
                     self.count(f"ctx_{key}", c.pool.counts[key])
                 if c.pool.pad.in_use() != c.pool.counts["pad_retired"]:
                     self.fail("stuck", f"{c.peer}: {c.pool.pad.in_use()} landing pad slices still out")
@@ -2433,7 +2471,7 @@ def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
 #: edge and past it (ROLLBACK_PLAN), resumes inside a deeper end's tail whose loads were the truth, and a lookup one
 #: block past an end's tail (the off-by-one's case: by construction).
 ROLLBACK_EXERCISED = ("rollback_planned_rewrites", "rollback_binds", "rollback_loads", "rollback_answers",
-                      "rollback_edge_lookups", "loads", "handoffs", "gen_done")
+                      "rollback_edge_lookups", "short_turns", "short_tail_registered", "loads", "handoffs", "gen_done")
 
 
 def rollback_world(seed: int, **kw) -> "World":
@@ -2444,8 +2482,9 @@ def rollback_world(seed: int, **kw) -> "World":
     # the context ranks' stats line counts each bind inside a tail; the directory took them as such
     assert 0 < w.stats.get("ctx_rollback_resumes", 0) <= w.stats["rollback_binds"], w.stats
     assert w.d.counts.get("rollback_binds", 0) > 0 and w.d.counts.get("rollback_lookups", 0) > 0, w.d.counts
-    # turns shorter than the tail past their resume point: flagged by their ranks, counted by the directory
-    assert 0 < w.d.counts.get("short_tail_ends", 0) <= w.stats.get("ctx_short_tail_ends", 0), (w.stats, w.d.counts)
+    # turns shorter than the tail past their resume point register their ends with their own tails: none given up
+    assert w.stats.get("ctx_short_tail_ends", 0) == 0 == w.d.counts.get("short_tail_ends", 0), (w.stats, w.d.counts)
+    assert 0 < w.stats.get("short_tail_registered", 0) <= w.stats.get("ctx_short_tail_noted", 0), w.stats
     return w
 
 
@@ -2510,9 +2549,19 @@ def test_with_the_window_pages_taken_one_block_off_the_rollback_world_fails_on_e
     real = kc.LookupAnswer.end_unit
 
     def end_unit(self, point):
-        unit, unit_end = real(self, point)
-        return unit, (unit_end - 1 if unit is not None else unit_end)
+        unit, unit_end, tail = real(self, point)
+        return unit, (unit_end - 1 if unit is not None else unit_end), tail
 
     monkeypatch.setattr(kc.LookupAnswer, "end_unit", end_unit)
     caught = rollback_fails_on_every_seed(tmp_path, monkeypatch)
     assert set(caught.values()) <= {"load", "stuck"} and "load" in caught.values(), caught
+
+
+def test_with_every_end_s_tail_forced_back_to_the_full_tail_the_rollback_world_fails_on_every_seed(tmp_path,
+                                                                                                   monkeypatch):
+    """The ablation of the per-end tail (ctx_side.end_tail returning the connector's whole tail, as before): a short
+    turn's snapshot asks for tail blocks it never held, so its window is given up -- no end, its blocks lost -- and
+    the world catches it at the hand-off (`short_tail`) on every seed (ROLLBACK_SHORT_RUN's turns)."""
+    monkeypatch.setattr(kc, "end_tail", lambda tail, end_block, computed_from: tail)
+    caught = rollback_fails_on_every_seed(tmp_path, monkeypatch)
+    assert set(caught.values()) == {"short_tail"}, caught
