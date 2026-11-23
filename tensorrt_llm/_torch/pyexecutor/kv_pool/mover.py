@@ -80,6 +80,7 @@ import argparse
 import bisect
 import contextlib
 import ctypes
+import faulthandler
 import functools
 import importlib
 import itertools
@@ -87,6 +88,7 @@ import glob
 import json
 import mmap
 import os
+import signal
 import socket
 import struct
 import sys
@@ -3163,6 +3165,27 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
             arena.close()
 
 
+#: A mover process stopped by SIGINT has this long to end -- its serve loop's clean-up, the interpreter's teardown --
+#: before every thread's stack is said on stderr and it exits (exit_watchdog); armed by SIGINT alone, never while it
+#: serves. 2159715: a gate's movers (the gate's pkill -INT, then scancel 10 s later) ended 5-40 s after it on loaded
+#: Grace nodes; SIGTERM (scancel) keeps its default -- the process gone at once.
+EXIT_GRACE_S = 300.0
+
+
+def exit_watchdog(grace_s: float = EXIT_GRACE_S) -> None:
+    """The mover process's SIGINT (main's alone, never in a process that only imports this module): the serve loop's
+    KeyboardInterrupt as before, and a bound on the exit -- after `grace_s` every thread's stack on stderr and the
+    process gone (faulthandler.dump_traceback_later, exit). 11-23: four movers run by path, stopped so on a loaded
+    machine, had not exited after 60 s; one spun a core at 99 % for 1 h 40 min as an orphan. No Python loop of the
+    shutdown spins (a read's poll sleeps 0.1-5 ms, an unsafe read's watch 50 ms); most likely the NIXL agent's
+    progress thread spins while something of the exit waits -- the stacks will name it."""
+    def on_sigint(signum, frame):
+        faulthandler.dump_traceback_later(float(grace_s), exit=True)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, on_sigint)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
     parser.add_argument("--config", help="JSON: machine, arena, numa_bytes or numa_plan, segment_bytes, "
@@ -3207,6 +3230,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with open(args.config) as f:
         cfg = json.load(f)
     if not args.selftest_only:
+        exit_watchdog()
         return serve(cfg, directory=not args.no_directory)
     machine = str(cfg["machine"])
     checks, refusal = required_pass(cfg, machine)

@@ -842,3 +842,16 @@ def test_the_mover_sizes_its_arena_by_the_plan_and_logs_both_bases_before_and_af
     assert "plan by free + clean file 455.0 GiB -> lend 402 GiB (socket) [used]; by MemAvailable 300.0 GiB -> " \
            "lend 260 GiB (node)" in out.err
     assert "MemAvailable 300.0 GiB (took 0.0), free + clean file 455.0 GiB" in out.err
+
+
+def test_a_movers_sigint_bounds_its_exit_and_says_every_threads_stack(monkeypatch):
+    """11-23 (an orphan mover at 99 % for 1 h 40 min after its SIGINT): main's SIGINT raises the serve loop's
+    KeyboardInterrupt as before and arms faulthandler's dump of every thread's stack, then the exit, `grace_s` later."""
+    armed, installed = [], {}
+    monkeypatch.setattr(km.faulthandler, "dump_traceback_later", lambda t, exit=False: armed.append((t, exit)))
+    monkeypatch.setattr(km.signal, "signal", lambda sig, fn: installed.setdefault(sig, fn))
+    km.exit_watchdog(7.0)
+    assert list(installed) == [km.signal.SIGINT] and not armed
+    with pytest.raises(KeyboardInterrupt):
+        installed[km.signal.SIGINT](km.signal.SIGINT, None)
+    assert armed == [(7.0, True)] and km.EXIT_GRACE_S == 300.0 and km.signal.SIGTERM not in installed
