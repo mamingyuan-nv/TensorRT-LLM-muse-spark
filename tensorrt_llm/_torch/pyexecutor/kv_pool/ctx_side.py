@@ -837,11 +837,13 @@ class Timeline:
     connector saw its allocation), bind_sent, bind_wait (the first `wait`: its end still landing), bind_reply (the
     final answer; the directory thread), first_scheduled (the scheduler's admission note), first_pass / last_pass
     (its passes' copy-on-save), verdict (its load's read-back verdict), ctx_done (the send gate's first question:
-    its context finished), handoff (executor), handoff_sent (the directory thread sent it), end. `loads`: each load
-    (the loader thread) with its start, bind_ready, copied, done, its pages and bytes by source -- local (this
-    machine's host arena), remote (another machine's), gen (a generation rank's HBM through the landing pad) -- ok
-    and why not. `held`: passes the scheduler held it, by its reason (page_refused, started_bound, token_budget,
-    ...), and when first and last."""
+    its context finished), handoff (executor), handoff_sent (the directory thread sent it), schedulable (the
+    connector resumed it after its load), end. `loads`: each load (the loader thread) with its start, bind_ready,
+    issue (its copies submitted), copied (seen done), done (its read-back's copies ran too), schedulable, and with
+    the loader's GPU stamps gpu_wait_ms (issue to the first byte: the wait for the pages' previous owner) and
+    gpu_copy_ms; gen_s, its pages and bytes by source -- local (this machine's host arena), remote (another
+    machine's), gen (a generation rank's HBM through the landing pad) -- ok and why not. `held`: passes the
+    scheduler held it, by its reason (page_refused, started_bound, token_budget, ...), and when first and last."""
 
     __slots__ = ("t0", "wall", "marks", "loads", "held", "held_first", "held_last", "binds", "bind_waits",
                  "bind_status", "passes", "restarts", "end", "isl")
@@ -1690,10 +1692,15 @@ class CtxPool:
             return self.arenas.spans(runs)  # NotReady again: the load fails (re-offerable), never "absent"
 
     def load(self, rid: int, pages: Sequence[Tuple[int, bytes, int]], copier, *,
-             wait_ready: Optional[Callable[[], None]] = None) -> LoadResult:
+             wait_ready: Optional[Callable[[], None]] = None, stamps=None,
+             queued_at: Optional[float] = None) -> LoadResult:
         """Load a confirmed reservation's pages ((group, block hash, page index) each) on `copier`'s stream: the bind
         answer, the copies, `load_done`, the read-back (see the module doc). Never raises: a failure gives the grants
-        back and returns ok=False, re-offerable when a fresh lookup may serve the request."""
+        back and returns ok=False, re-offerable when a fresh lookup may serve the request. `stamps` (TIMELINE_ENV, the
+        worker's loader): GPU timing marks on the copier's stream -- `mark(name)` for "issue" (before the wait for
+        the pages' previous owner), "start" (after it) and "end" (after the copies), `read()` their intervals once the
+        copies ran -- into the request's timeline (only a request with one); `queued_at`: when the executor queued the
+        load (the pool's clock: its loader-queue wait)."""
         self.counts["loads"] += 1
         with self._lock:
             st = self._state(rid)
@@ -1701,7 +1708,8 @@ class CtxPool:
                 st.load_started = True
             tl = st.tl if st is not None else None
             if tl is not None:
-                tl.loads.append({"start": self._clock() - tl.t0})
+                tl.loads.append({"start": self._clock() - tl.t0} if queued_at is None else
+                                {"queued": float(queued_at) - tl.t0, "start": self._clock() - tl.t0})
         if st is None or not st.bind_load:
             return self._load_failed(st, "no bind for this request", reoffer=True)
         answer = self.take_bind(rid)
@@ -1751,12 +1759,24 @@ class CtxPool:
             return self._load_failed(st, f"{type(exc).__name__}: {exc}", reoffer=True)
         failure = None
         copy_started = time.perf_counter()
+        stamps = stamps if tl is not None else None
+        issue = gen_s = 0.0
         try:
+            if stamps is not None:
+                stamps.mark("issue")
             if wait_ready is not None:
                 wait_ready()  # the copies go after the pages' previous owner released them
+            if stamps is not None:
+                stamps.mark("start")
             tickets = [self._submit(copier, plan_copies(rows, to_host=False), source=source)
                        for source, rows in planned.items()]
+            if tl is not None:
+                issue = self._clock()
             gen_tickets, failure = self._gen_load(st, gen_items, copier)
+            if tl is not None:
+                gen_s = self._clock() - issue
+            if stamps is not None:
+                stamps.mark("end")
             self._wait_copies(copier, tickets + gen_tickets)
         except Exception as exc:  # noqa: BLE001 - the copier drained the stream before it raised (I3)
             return self._load_failed(st, f"copy failed: {type(exc).__name__}: {exc}", reoffer=True)
@@ -1765,6 +1785,12 @@ class CtxPool:
             return self._load_failed(st, reason, reoffer=reoffer)
         self.ms["load_copy"].add((time.perf_counter() - copy_started) * 1e3)
         copied = self._clock() if tl is not None else 0.0
+        gpu: Dict[str, float] = {}
+        if stamps is not None:
+            try:
+                gpu = dict(stamps.read())
+            except Exception:  # noqa: BLE001 - a readout only
+                gpu = {}
         fa_blocks = sum(1 for g, _i, _b in loaded if g == self.fa_group)
         bucket = next((f"le_{b}" for b in LOAD_BUCKETS if fa_blocks <= b), f"over_{LOAD_BUCKETS[-1]}")
         with self._lock:
@@ -1782,18 +1808,40 @@ class CtxPool:
             st.readback_at = readback_started
             self._settle_locked(st)
             if tl is not None and tl.loads:
-                tl.loads[-1] = self._timeline_load(tl, bind_ready, copied, loaded, answer)
+                tl.loads[-1] = self._timeline_load(tl, bind_ready, copied, loaded, answer, issue=issue, gen_s=gen_s,
+                                                   gpu=gpu)
         self._maybe_report()
         return LoadResult(True, pages=len(loaded), nbytes=nbytes, readback_pages=posted)
 
-    def _timeline_load(self, tl: Timeline, bind_ready: float, copied: float, loaded, answer) -> dict:
-        """Under self._lock (the loader thread, TIMELINE_ENV): a load's timeline entry, its bytes by source."""
+    def _timeline_load(self, tl: Timeline, bind_ready: float, copied: float, loaded, answer, *, issue: float = 0.0,
+                       gen_s: float = 0.0, gpu: Optional[Mapping[str, float]] = None) -> dict:
+        """Under self._lock (the loader thread, TIMELINE_ENV): a load's timeline entry -- bind_ready, issue (its copies
+        submitted), copied (seen done), done (its read-back's copies ran too); gen_s, the host's time in the
+        generation reads; the GPU's gpu_wait_ms (issue to the first byte: the wait for the pages' previous owner)
+        and gpu_copy_ms (the copies), with `stamps` -- and its bytes by source."""
         by = {"local": 0, "remote": 0, "gen": 0}
         for group, _page, bound in loaded:
             where = "gen" if not bound.runs else ("local" if bound.runs[0].machine == self.machine else "remote")
             by[where] += self._tl_page_bytes.get(group, 0)
-        return dict(tl.loads[-1], bind_ready=bind_ready - tl.t0, copied=copied - tl.t0, done=self._clock() - tl.t0,
-                    ok=True, pages=len(loaded), bind_s=round(float(answer.waited_s), 4), **by)
+        extra = {k: round(float(v), 3) for k, v in (gpu or {}).items()}
+        return dict(tl.loads[-1], bind_ready=bind_ready - tl.t0, issue=(issue or bind_ready) - tl.t0,
+                    copied=copied - tl.t0, done=self._clock() - tl.t0, ok=True, pages=len(loaded),
+                    bind_s=round(float(answer.waited_s), 4), gen_s=round(gen_s, 4), **extra, **by)
+
+    def note_schedulable(self, rid: int) -> None:
+        """The connector resumed the request after its load (TIMELINE_ENV; executor thread, O(1)): its timeline's
+        `schedulable`, and its last load's."""
+        if not self.timeline:
+            return
+        with self._lock:
+            st = self._state(rid)
+            tl = st.tl if st is not None else None
+            if tl is None:
+                return
+            now = self._clock()
+            tl.mark("schedulable", now, first=False)
+            if tl.loads:
+                tl.loads[-1] = dict(tl.loads[-1], schedulable=now - tl.t0)
 
     def _gen_load(self, st: _Req, items: List[Tuple[GenRead, int, List[Tuple[int, int]]]], copier):
         """A load's pages held in generation ranks' HBM: pulled by this machine's mover into slices of the landing pad,

@@ -1751,6 +1751,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 self._failed_load_requests.append(request)
                 continue
             self._finish_load(request, is_async=load.is_async)
+            note = getattr(self.scheduler, "note_prefix_load_applied", None)
+            if note is not None and request.state == LlmRequestState.CONTEXT_INIT:
+                note(request)  # resumed: schedulable from the next pass (a connector's readout, e.g. a timeline)
 
     def take_failed_load_requests(self) -> List[LlmRequest]:
         """Requests whose prefix load failed, for the executor to drop and restart."""

@@ -27,7 +27,7 @@ import json
 import pytest
 
 pytest.importorskip("xxhash")
-from ctx_fakes import FA, TPB, World, chain, snapshot_blocks  # noqa: E402
+from ctx_fakes import FA, TPB, WIN, World, chain, snapshot_blocks  # noqa: E402
 from test_kv_pool_ctx_side import save_pass, second_turn  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -183,3 +183,110 @@ def test_the_line_is_written_by_the_directory_thread_never_by_a_hook(monkeypatch
     finally:
         w.close()
     assert inside == [] and len(timelines(lines)) == 4
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# a load's breakdown: queued, bind ready, issue, the GPU's wait and copy (the loader's stamps), copied, done,
+# schedulable
+
+
+class Stamps:
+    """The worker's _LoadStamps as CtxPool.load drives them: the marks in order (the wait for the pages' previous
+    owner in between, `wait_ready`), and the GPU intervals `read` answers once the copies ran."""
+
+    def __init__(self):
+        self.calls = []
+
+    def mark(self, name):
+        self.calls.append(name)
+
+    def read(self):
+        self.calls.append("read")
+        return {"gpu_wait_ms": 412.5, "gpu_copy_ms": 27.25}
+
+
+def loaded_turn(w, t, stamps, queued_at):
+    """A stored chain's next turn: its load at end unit 6 with the loader's stamps and the executor's queue time, the
+    clock stepped between the bind and the load."""
+    hashes = chain(12, 41)
+    w.store(hashes, 6)
+    w.pool.lookup_ahead(10, 110, hashes, 11)
+    w.pump()
+    w.pool.note_unit(10, 12, snapshot_blocks(12), bind=False)
+    win = snapshot_blocks(6)
+    w.pool.bind(10, 0, 6, {WIN: win}, snapshot=win)
+    w.pump()
+    t[0] += 0.05
+    placed = [(FA, b, b) for b in range(6)] + [(WIN, b, b) for b in win]
+    result = w.pool.load(10, [(g, hashes[b], i) for g, b, i in placed], w.load_copier,
+                         wait_ready=lambda: stamps.calls.append("wait"), stamps=stamps, queued_at=queued_at)
+    assert result.ok, result
+    return hashes
+
+
+def test_a_load_s_breakdown_comes_in_order_with_the_gpu_s_wait_and_copy_and_its_schedulable_time(monkeypatch):
+    lines = lines_of(monkeypatch)
+    t = [100.0]
+    w = World(timeline=True, clock=lambda: t[0])
+    try:
+        stamps = Stamps()
+        loaded_turn(w, t, stamps, queued_at=t[0] + 0.02)
+        assert stamps.calls == ["issue", "wait", "start", "end", "read"]  # the GPU's wait sits between issue / start
+        t[0] += 0.1
+        w.pool.note_schedulable(10)  # the connector resumed it (finish_prefix_loads)
+        assert w.pool.verdict(10).ok
+        assert w.pool.handoff(10, [("g", 0, 110)], max_new=8)
+        w.pump()
+        tl, = [x for x in timelines(lines) if x["drid"] == "110"]
+        load, = tl["loads"]
+        order = [load[k] for k in ("queued", "start", "bind_ready", "issue", "copied", "done", "schedulable")]
+        assert order == sorted(order) and load["schedulable"] > load["done"], load
+        assert (load["gpu_wait_ms"], load["gpu_copy_ms"], load["gen_s"]) == (412.5, 27.25, 0.0)
+        assert tl["t"]["schedulable"] == load["schedulable"]
+    finally:
+        w.close()
+
+
+def test_off_the_loader_s_stamps_are_never_touched_and_schedulable_is_nothing():
+    w = World(timeline=False)
+    try:
+        stamps = Stamps()
+        loaded_turn(w, [100.0], stamps, queued_at=None)
+        w.pool.note_schedulable(10)
+        assert stamps.calls == ["wait"]  # only the wait for the pages' previous owner, as always
+        assert w.pool._state(10).tl is None
+    finally:
+        w.close()
+
+
+def test_the_loader_s_stamps_time_the_wait_and_the_copies_on_its_stream(monkeypatch):
+    """The store worker's _LoadStamps (made at a pool loader's start with the timeline on): three timing events on its
+    stream, gpu_wait_ms from issue to start and gpu_copy_ms from start to end, read once a load after the end event
+    synchronized -- nothing while a mark is missing."""
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as mw
+
+    times = iter([0.0, 412.5, 439.75])  # each record's GPU time, ms: issue, start, end
+
+    class FakeEvent:
+        def __init__(self, enable_timing=False):
+            self.timing, self.at, self.synced, self.stream = enable_timing, None, False, None
+
+        def record(self, stream):
+            self.at, self.stream = next(times), stream
+
+        def synchronize(self):
+            self.synced = True
+
+        def elapsed_time(self, other):
+            return other.at - self.at
+
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    stamps = mw._LoadStamps("load-stream")
+    assert all(e.timing for e in stamps.events.values()) and stamps.read() == {}
+    for name in ("issue", "start", "end"):
+        stamps.mark(name)
+    assert stamps.read() == {"gpu_wait_ms": 412.5, "gpu_copy_ms": 27.25}
+    assert stamps.events["end"].synced and {e.stream for e in stamps.events.values()} == {"load-stream"}
+    assert stamps.read() == {}  # once a load
