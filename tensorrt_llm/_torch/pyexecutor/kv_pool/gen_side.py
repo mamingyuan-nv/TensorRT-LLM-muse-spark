@@ -46,8 +46,9 @@ scanning, no per-chain planning loop, at most one driver batch copy call):
     (`py_prompt_len // tokens_per_block`) and their page slots in this rank's own page table, one numpy slice
     (gen_relay.GenRelay._fa_pages); queued for the pool thread;
   - `release_ready` (once per iteration, `_gen_relay_release`): the step's tick; hands at most one step's quota of
-    due copies to the copy thread (a few heap pops); returns the requests whose holds ended; the free-path audit once
-    a second; in pull_lazy the room's sample, at most every ROOM_GAP_S (one native call);
+    due copies to the copy thread (a few heap pops); returns the requests whose holds ended (with RELEASE_BUDGET_ENV
+    at most a step's close budget of them; `note_close_work` hears how long their termination took); the free-path
+    audit once a second; in pull_lazy the room's sample, at most every ROOM_GAP_S (one native call);
   - `take` (first in `_terminate_request`, as `relay.take`): a request ends. Every block the pool needs from it
     landed: its pages are freed as usual (False). Otherwise it is held (True) and `release_ready` returns it once
     every such block landed -- only `landed` ends a hold, never a timer, never an admission;
@@ -122,6 +123,19 @@ unprocessed batch holds it and at least RELEASE_AFTER_TICKS of the pool's ticks 
 window release at `take` killed every executor), and py_executor hands update_resources the pool's `update_batch`,
 which leaves out (counted) a request some of whose pages went back -- KVCacheManagerV2 itself is not changed. The
 binding takes the manager's exclusive lock and releases the GIL.
+
+The close budget (RELEASE_BUDGET_ENV, integrator 11-22; off unless set). A released request's KVCacheManagerV2 close
+costs this rank's executor thread ~0.8 us a block (3.4 ms at 131k tokens, 7-16 ms at GL19's 10-23k blocks, growing
+over a run), at the iteration's end: under DEP16 lockstep one rank's burst of them -- many pulls landing together, a
+room-driven pull of many holds -- stalls all 16 ranks. With a budget, `release_ready` hands back the requests whose
+holds ended oldest first while their predicted close (the cache's blocks x this rank's close time a block) fits the
+step's budget with what the step's partial releases took, at least one a step; partial releases stop at the budget
+too (at least one call a step). What waits stays held -- its pages count as coming back -- and goes at a later step,
+counted (release_budget_deferred: request-steps; _requests, _steps). Budget on or off, the executor times how long
+terminating what was handed back took (`note_close_work`): the most, the mean and a histogram of the ms a step on
+the stats line (`release_close`), and each step's time a block -- unless TRTLLM_KV_DEFER_CLOSE moved the closes past
+the next launch -- goes into the prediction (the median of the last CLOSE_SAMPLES steps). One request above the
+budget still closes in its step (release_close_over_budget).
 
 Reads from this rank's HBM (protocol 3d1bb3c9ae / ed6f85a013; P1CAL 2125845: the inter-turn gap p50 was 2.5 s and
 17.5 % of the pre-copied bytes had not landed at decode end, so next turns recomputed KV that was intact here). A
@@ -232,6 +246,7 @@ __all__ = [
     "pool_groups",
     "pool_rid",
     "precopy_start",
+    "release_budget_s",
     "short_decode",
     "step_pages",
     "writeback_mode",
@@ -303,6 +318,12 @@ HOLDING_WRITEBACKS = ("pull", "pull_lazy")
 #: Needs a KV cache whose release_block_pages takes window groups; the first refusal turns it off for the process
 #: (counted, logged once).
 RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
+#: The close budget (see the module doc; integrator 11-22): the executor thread's ms a step for terminating requests
+#: whose holds ended (their KVCacheManagerV2 closes) and for partial releases. Off unless set (0: every such request
+#: goes in its step, as before).
+RELEASE_BUDGET_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_BUDGET_MS"
+CLOSE_S_PER_BLOCK = 0.8e-6  # a close's time a block until this rank measured its own (the integrator's, on gen)
+CLOSE_SAMPLES = 16  # the measured steps whose median close time a block the budget predicts with
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
 #: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
@@ -408,6 +429,14 @@ def release_window_on(writeback: str) -> bool:
     (which never releases a window at a hold anyway)."""
     default = "1" if writeback in HOLDING_WRITEBACKS else "0"
     return os.environ.get(RELEASE_WINDOW_ENV, default).strip() == "1"
+
+
+def release_budget_s() -> float:
+    """RELEASE_BUDGET_ENV in seconds (unset or 0: off)."""
+    ms = _env_float(RELEASE_BUDGET_ENV, 0.0)
+    if ms < 0:
+        raise ValueError(f"{RELEASE_BUDGET_ENV}={ms:g}: the executor thread's ms a step, >= 0 (0: off)")
+    return ms / 1e3
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1328,6 +1357,7 @@ class _Req:
     #: full-attention pages, its window pages unless given back): they all go only when it is released whole
     extra: Optional[Dict[int, int]] = None
     windows: Optional[List[Tuple[int, int, int]]] = None  # pull_lazy: its window groups to give back (post hold)
+    budget_deferred: bool = False  # its hold ended and the close budget left it for a later step at least once
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -1345,7 +1375,8 @@ class GenPool:
     `limits`: it must never sleep), under the default data path, D2HPush; `path`: another data path with D2HPush's
     calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank; `copy_thread_init`
     (the copy thread's first call: its CUDA device) and `copy_sync` (waits for the copy stream: a failed batch's
-    drain) go to D2HPush."""
+    drain) go to D2HPush; `release_budget_s`: RELEASE_BUDGET_ENV (0: off), `close_s_per_block` its prediction until
+    measured."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
@@ -1357,7 +1388,8 @@ class GenPool:
                  step_times: Optional[Callable[[], Tuple[int, Optional[float], Optional[float]]]] = None,
                  writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False,
                  in_flight: Optional[Callable[[], Any]] = None, copy_thread_init: Optional[Callable[[], None]] = None,
-                 copy_sync: Optional[Callable[[], None]] = None):
+                 copy_sync: Optional[Callable[[], None]] = None, release_budget_s: float = 0.0,
+                 close_s_per_block: float = CLOSE_S_PER_BLOCK):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1442,6 +1474,18 @@ class GenPool:
         self._generations = itertools.count(1)
         self._release_q: Deque[_Req] = deque()  # held requests with blocks the pool no longer needs (under the lock)
         self._partial_ok = True  # until a cache without release_block_pages is seen
+        # the close budget (RELEASE_BUDGET_ENV): the executor thread's seconds a step for closes and partial releases
+        # (0: off), the close time a block it predicts with (the median of the measured steps once there are some),
+        # what this step's partial releases took, and the blocks the last `release_ready` handed back
+        self.release_budget_s = max(0.0, float(release_budget_s))
+        self._close_s_per_block = float(close_s_per_block)
+        self._close_samples: Deque[float] = deque(maxlen=CLOSE_SAMPLES)
+        self._step_spent_s = 0.0
+        self._handed_blocks = 0
+        self._close_ms_max = 0.0
+        self._close_ms_sum = 0.0
+        self._close_hist = np.zeros(65, dtype=np.int64)  # steps by their measured close ms (1 ms bins, 64: more)
+        self._perf = time.perf_counter  # what times the partial releases (a test's fake)
         self._held_samples: Deque[int] = deque(maxlen=8192)
         self._deficit_step = 0
         self._deficit_streak = 0
@@ -1844,10 +1888,12 @@ class GenPool:
 
     def release_ready(self) -> List[Any]:
         """Once per iteration: the step's tick, at most one step's quota of copies handed to the copy thread, and the
-        requests whose holds ended (terminate each: `take` declines it once)."""
+        requests whose holds ended (terminate each: `take` declines it once; then `note_close_work`) -- with the close
+        budget, oldest first while their predicted closes fit the step's budget, at least one."""
         started = time.perf_counter()
         now = self._clock()
         self._tick(now)
+        self._step_spent_s = 0.0
         if self._release_q:
             self._partial_releases()
         if self._post_hold:
@@ -1862,13 +1908,25 @@ class GenPool:
                 pieces = self._take_pieces_locked()
                 if pieces:
                     self._batch_open = True
+            budget, spent, handed = self.release_budget_s, self._step_spent_s, 0
             while self._ready:
-                st = self._ready.popleft()
+                st = self._ready[0]
                 if st.state == "released":
+                    self._ready.popleft()
                     continue
+                blocks = self._close_blocks(st)
+                cost = blocks * self._close_s_per_block
+                if budget and out and spent + cost > budget:
+                    break  # the step's close budget is used: the rest go at the next steps, oldest first
+                self._ready.popleft()
+                spent += cost
+                handed += blocks
                 self._forget_locked(st)
                 self._count("released")
                 out.append(st.request)
+            self._handed_blocks = handed
+            if self._ready:
+                self._defer_ready_locked()
             self._held_samples.append(self._held_blocks)
             if self.pool_pages > 0:
                 self._held_hist[min(1000, self._held_blocks * 1000 // self.pool_pages)] += 1
@@ -1887,6 +1945,54 @@ class GenPool:
             self._report()
         self._time("release_ready", started)
         return out
+
+    @staticmethod
+    def _close_blocks(st: _Req) -> int:
+        """The blocks a release of `st` closes: a held request's cache's (prompt and decode; its cache is open), else
+        -- lost (its cache may be another one by now), or a cache without the property -- its prompt's full blocks."""
+        if st.state == "held":
+            try:
+                return max(1, int(st.cache.num_blocks))
+            except Exception:  # noqa: BLE001 - a cache without the property (a stand-in): its prompt's blocks
+                pass
+        return max(1, int(st.blocks))
+
+    def _defer_ready_locked(self) -> None:
+        """The requests whose holds ended and that the close budget left for later (still held, oldest first)."""
+        waiting = [st for st in self._ready if st.state != "released"]
+        if not waiting:
+            return
+        self._count("release_budget_steps")
+        self._count("release_budget_deferred", len(waiting))
+        first = [st for st in waiting if not st.budget_deferred]
+        for st in first:
+            st.budget_deferred = True
+        if first:
+            self._count("release_budget_deferred_requests", len(first))
+
+    def note_close_work(self, seconds: float, deferred: bool = False) -> None:
+        """py_executor's `_gen_relay_release` (executor thread): how long terminating the requests the last
+        `release_ready` handed back took, `deferred` if TRTLLM_KV_DEFER_CLOSE queued their closes past the next
+        launch. An inline step counts (release_close_steps; its ms into the most, the mean and the histogram on the
+        stats line; release_close_over_budget past the budget) and its time a block goes into the budget's
+        prediction (the median of the last CLOSE_SAMPLES); a deferred one only counts (release_close_deferred_steps):
+        its closes are not in its time."""
+        blocks, self._handed_blocks = self._handed_blocks, 0
+        if blocks <= 0:
+            return
+        if deferred:
+            self._count("release_close_deferred_steps")
+            return
+        seconds = max(0.0, float(seconds))
+        ms = seconds * 1e3
+        self._count("release_close_steps")
+        self._close_ms_sum += ms
+        self._close_ms_max = max(self._close_ms_max, ms)
+        self._close_hist[min(64, int(ms))] += 1
+        if self.release_budget_s and seconds + self._step_spent_s > self.release_budget_s:
+            self._count("release_close_over_budget")  # the step's closes and partial releases took more
+        self._close_samples.append(seconds / blocks)
+        self._close_s_per_block = float(np.median(self._close_samples))
 
     def _tick(self, now: float) -> None:
         was_quiet = self._step_quiet  # the step that just ended
@@ -2196,10 +2302,13 @@ class GenPool:
 
     def _partial_releases(self) -> None:
         """Release the full-attention pages of held requests' blocks the pool no longer needs (see the module doc):
-        at most MAX_RELEASES calls; a request with copies in flight waits for the next step."""
-        calls, later = 0, []
+        at most MAX_RELEASES calls, and with the close budget at least one and then only while the step's budget
+        covers the next range (predicted as a close of its blocks; each call's time is the step's); a request with
+        copies in flight waits for the next step."""
+        calls, later, spent_out = 0, [], False
         busy = self._busy_rids()
-        while calls < MAX_RELEASES:
+        budget = self.release_budget_s
+        while calls < MAX_RELEASES and not spent_out:
             with self._lock:
                 if self._closed or not self._release_q:
                     break
@@ -2227,7 +2336,13 @@ class GenPool:
                      "all of its pages until its last block landed")
                 break
             for lo, hi in ranges:
+                if budget and calls and self._step_spent_s + (hi - lo) * self._close_s_per_block > budget:
+                    spent_out = True  # the step's budget is used: this range and the rest next step
+                    self._count("release_budget_partial_deferred")
+                    later.append(st)
+                    break
                 calls += 1
+                started = self._perf()
                 try:
                     pages = int(release(self.fa_group, lo, hi))
                 except Exception as exc:  # noqa: BLE001 - its pages stay held until its close, counted
@@ -2237,6 +2352,8 @@ class GenPool:
                     with self._lock:
                         st.release_failed = True
                     break
+                finally:
+                    self._step_spent_s += self._perf() - started
                 self._count("partial_release_calls")
                 self._count("partial_release_pages", pages)
                 with self._lock:
@@ -2950,12 +3067,21 @@ class GenPool:
         with self._lock:
             held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
             lazy = self._lazy_stats_locked() if self.lazy else None
+            ready_now = sum(1 for st in self._ready if st.state != "released")
+        closes = counts.get("release_close_steps", 0)
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
                 "writeback": self.writeback, "lazy": lazy,
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "copy_path_broken": self._copy_broken,
                 "window_release": {"on": self.release_window, "ok": self._window_release_ok,
                                    "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
+                "release_close": {"budget_ms": round(self.release_budget_s * 1e3, 3),
+                                  "us_per_block": round(self._close_s_per_block * 1e6, 4),
+                                  "steps": closes, "ms_max": round(self._close_ms_max, 3),
+                                  "ms_mean": round(self._close_ms_sum / max(1, closes), 3),
+                                  "ms_hist": sparse(self._close_hist), "ready_now": ready_now,
+                                  "deferred": counts.get("release_budget_deferred", 0),
+                                  "deferred_requests": counts.get("release_budget_deferred_requests", 0)},
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "requests_peak": self._held_peak,
                          "permille_hist": sparse(self._held_hist)},
@@ -3136,6 +3262,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     layout = from_kv_layout(kv_layout)
     groups = pool_groups(kv_cache_manager, layout.fa_groups[0]) if writeback in HOLDING_WRITEBACKS else None
     release_window = release_window_on(writeback)
+    budget_s = release_budget_s()
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
              f"{writeback}")
@@ -3219,12 +3346,13 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
                    in_flight=in_flight, copy_thread_init=lambda: bind_thread_device(device_index),
-                   copy_sync=lambda: engine.synchronize(copy_stream))
+                   copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s)
     directory.on_landed = pool.on_directory_message
+    budget = f"{budget_s * 1e3:g} ms a step" if budget_s else "off"
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
-         f"{described['kind'] if described else 'none'}, write-back {writeback}"
+         f"{described['kind'] if described else 'none'}, write-back {writeback}, close budget {budget}"
          + ("" if groups is None else f" (pool groups: full attention {groups.fa}, window {list(groups.win)}; window "
                                       f"layer groups {list(groups.window_layers)} released at holds: "
                                       f"{'on' if release_window else 'off'})"))

@@ -4745,15 +4745,22 @@ class PyExecutor:
 
     def _gen_relay_release(self) -> None:
         """Free the pages of requests the gen relay is done with (its copy completed, or it let them go), and of those
-        whose pre-copied blocks all landed (TRTLLM_KV_POOL; its `release_ready` is also the pre-copy's step tick)."""
+        whose pre-copied blocks all landed (TRTLLM_KV_POOL; its `release_ready` is also the pre-copy's step tick, and
+        with TRTLLM_KV_POOL_GEN_RELEASE_BUDGET_MS hands back at most a step's close budget of them). The pool hears
+        how long terminating them took (their KV cache closes, unless deferred past the next launch)."""
         relay = getattr(self, "_gen_relay", None)
         if relay is not None:
             for request in relay.release_ready():
                 self._terminate_request(request)
         pool_gen = getattr(self, "_kv_pool_gen", None)
         if pool_gen is not None:
-            for request in pool_gen.release_ready():
-                self._terminate_request(request)
+            released = pool_gen.release_ready()
+            if released:
+                started = time.perf_counter()
+                for request in released:
+                    self._terminate_request(request)
+                pool_gen.note_close_work(time.perf_counter() - started,
+                                         deferred=bool(getattr(self, "_kv_defer_close_armed", False)))
 
     def _kv_connector_terminate_requests(self):
         self._gen_relay_release()

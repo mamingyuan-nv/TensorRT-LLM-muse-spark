@@ -383,7 +383,10 @@ class GenWorld:
     without pulls too. The copy path's faults (test_kv_pool_gen_copy_faults.py): `engine_for(stream)` /
     `events_for(stream)` wrap a rank's copy stream as its copier's engine / events; `drain`: the pools' copy_sync --
     None (none: the copier's own drain is trusted), "ok" (it runs every copy queued on the stream), "fail" (it raises
-    709)."""
+    709). The close budget (test_kv_pool_gen_close_budget.py): `release_budget_s`, the pools' RELEASE_BUDGET_ENV in
+    seconds; `close_s_per_block`, what the executor's termination of a released request takes here a block of its
+    prompt (`step` hands each step's, those blocks x it, to `note_close_work`, as py_executor times its closes) and,
+    unless `close_prediction` says otherwise, what the pools predict a block until they measured."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
                  strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None,
@@ -391,8 +394,10 @@ class GenWorld:
                  win_slots: Optional[int] = None, win_pages: int = 2, window_release: bool = False,
                  release_window: bool = False, pullers=(GEN_MACHINE, ), index_rows: int = 1024,
                  readable: Optional[bool] = None, engine_for=None, events_for=None, drain: Optional[str] = None,
-                 **directory_options):
+                 release_budget_s: float = 0.0, close_s_per_block: float = gs.CLOSE_S_PER_BLOCK,
+                 close_prediction: Optional[float] = None, **directory_options):
         self.t = 100.0
+        self.close_s_per_block = float(close_s_per_block)
         self.partial_release = partial_release  # the KV caches have release_block_pages (the M1 C++ image)
         self.writeback = writeback
         directory_writeback = writeback if directory_writeback is None else directory_writeback
@@ -455,7 +460,9 @@ class GenWorld:
                               tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
                               wall=lambda: self.t, strict=strict, pool_pages=slots,
                               source=FakeSource() if readable else None, writeback=writeback, groups=groups,
-                              release_window=release_window, copy_sync=copy_sync(drain, stream))
+                              release_window=release_window, copy_sync=copy_sync(drain, stream),
+                              release_budget_s=release_budget_s,
+                              close_s_per_block=close_s_per_block if close_prediction is None else close_prediction)
             link.on_landed = pool.on_directory_message
             self.devices.append(device)
             self.kvms.append(kvm)
@@ -586,9 +593,9 @@ class GenWorld:
 
     def step(self, n: int = 1, dt: float = STEP_S) -> List[int]:
         """`n` decode steps on every rank: the executor's iteration end (`release_ready`, the released requests
-        terminated), the copy thread issuing the step's batch, the pool thread (while the copies are still queued),
-        the copy thread waiting for them, the pool thread again, the directory's timeouts. Returns the rids
-        freed."""
+        terminated and their time reported), the copy thread issuing the step's batch, the pool thread (while the
+        copies are still queued), the copy thread waiting for them, the pool thread again, the directory's timeouts.
+        Returns the rids freed."""
         freed = []
         for _ in range(n):
             self.t += dt
@@ -596,9 +603,13 @@ class GenWorld:
                 if rid not in self.ended:
                     req.py_decoding_iter += 1  # a decode step of every request still running
             for r, pool in enumerate(self.pools):
-                for req in pool.release_ready():
+                released = pool.release_ready()
+                for req in released:
                     if self.terminate(req, r):
                         freed.append(req.py_request_id)
+                if released:  # what py_executor times: their terminations (here the model's, by their blocks)
+                    pool.note_close_work(self.close_s_per_block
+                                         * sum(len(self.data.get(q.py_request_id, ())) for q in released))
                 pool.pump_copies(wait=False)
                 pool.pump()
                 pool.pump_copies(wait=True)
