@@ -5809,6 +5809,9 @@ class Directory:
                 **(self.load_move_stats() if self.load_is_move else {}),
                 **({"victims": self.victims.stats()} if self.victims is not None else {}),
                 "version": self._v, "precopy": self.precopy_stats(walks["oldest"]), "us_per_msg": per_msg,
+                "cpu_s": round(sum(c[1] for c in self.cpu.values()), 3),  # (in handle, tick and the stats lines)
+                "cpu_ms_per_handoff": round(sum(c[1] for c in self.cpu.values()) * 1e3 /
+                                            max(1, counts.get("in_handoff", 0)), 3),
                 "msg_us": self.msg_stats(), "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
                                                        max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
