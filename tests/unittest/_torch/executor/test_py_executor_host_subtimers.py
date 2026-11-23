@@ -65,3 +65,39 @@ def test_the_connector_s_per_layer_hooks_are_timed_only_with_the_timer(monkeypat
     KvCacheConnectorManager.layer_pre_hook(manager, module)
     KvCacheConnectorManager.layer_post_hook(manager, module)
     assert calls[2:] == [("load", 7), ("save", 7)] and manager.host_timer.subs == ["layer_hooks", "layer_hooks"]
+
+
+def test_the_batch_start_s_pieces_are_timed_in_order_and_run_as_before(monkeypatch):
+    """start_batch's pieces under their own sub-timers (tickets, take, metadata, dispatched, start_load, hold, close),
+    the calls and their order unchanged, with and without the timer."""
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: "stream")
+    for timer in (None, Timer()):
+        calls = []
+        manager = SimpleNamespace(
+            issue_landing_tickets=lambda batch: calls.append("tickets"),
+            take_scheduled_requests_pending_load=lambda batch: calls.append("take"),
+            handle_metadata=lambda: calls.append("metadata"),
+            mark_prefix_loads_dispatched=lambda: calls.append("dispatched"),
+            worker=SimpleNamespace(start_load_kv=lambda stream: calls.append(("start_load", stream))),
+            close_landing_pass=lambda: calls.append("close"))
+        executor = SimpleNamespace(_kv_connector_moves_kv=True, _in_pass_gate=object(), kv_connector_manager=manager,
+                                   _pending_adp_dummy_request=None, _ht_cur=timer,
+                                   _kv_pool_hold_verdicts=lambda: calls.append("hold"))
+        pe.PyExecutor._kv_connector_start_batch(executor, SimpleNamespace(num_context_requests=0))
+        assert calls == ["tickets", "take", "metadata", "dispatched", ("start_load", "stream"), "hold", "close"]
+        if timer is not None:
+            assert timer.subs == ["start_batch.tickets", "start_batch.take", "start_batch.metadata",
+                                  "start_batch.dispatched", "start_batch.start_load", "start_batch.hold",
+                                  "start_batch.close"]
+
+
+def test_the_store_worker_takes_the_timer_for_its_page_wait_snapshots():
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import MooncakeStoreConnectorWorker
+
+    assert MooncakeStoreConnectorWorker.host_timer is None  # off: no clock read around the snapshots
+    import inspect
+
+    src = inspect.getsource(MooncakeStoreConnectorWorker)
+    assert 'timer.note_sub("load.page_waits"' in src

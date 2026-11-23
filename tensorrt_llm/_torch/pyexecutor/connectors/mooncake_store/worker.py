@@ -1357,6 +1357,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     closed_pool_resets = 0
     _pool_reoffer = frozenset()
     _reference_arm = False
+    #: The executor's host phase timer (TLLM_HOST_PHASE_TIMING), or None: times this worker's page-wait snapshots.
+    host_timer = None
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -3334,7 +3336,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         ready = None
         if torch.cuda.is_available():
             if self._load_wait_pages:
+                timer = self.host_timer
+                started = time.perf_counter() if timer is not None else 0.0
                 ready = self._page_waits(prefix_load.transfers)
+                if timer is not None:  # the executor thread, in start_batch or a parked load's dispatch
+                    timer.note_sub("load.page_waits", time.perf_counter() - started)
             if ready is None:
                 ready = torch.cuda.Event()
                 ready.record(stream)

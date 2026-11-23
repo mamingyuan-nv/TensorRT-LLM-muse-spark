@@ -1227,6 +1227,9 @@ class PyExecutor:
         if self._host_timer is not None and kv_connector_manager is not None and hasattr(
                 kv_connector_manager, "host_timer"):
             kv_connector_manager.host_timer = self._host_timer  # its per-layer hooks, timed in forward
+        worker = getattr(kv_connector_manager, "worker", None) if self._host_timer is not None else None
+        if worker is not None and hasattr(worker, "host_timer"):
+            worker.host_timer = self._host_timer  # its page-wait snapshots, timed in start_batch
         #: NATIVE_WATCHDOG_ENV (ROUND3, 1717185): seconds without an executor
         #: iteration after which faulthandler prints every thread's stack,
         #: including threads frozen inside a native call with the GIL held,
@@ -4870,7 +4873,8 @@ class PyExecutor:
                 if _release_commit_hold(request, VERDICT_HOLD):
                     # Guard 3: what it computed so far reaches the reuse tree now (nothing while another holder,
                     # an unsettled in-pass landing, remains: its settle commits then).
-                    self.kv_cache_manager.commit_held_context(request)
+                    with _host_sub(self, "verdicts.commit"):
+                        self.kv_cache_manager.commit_held_context(request)
                 else:  # its verdict came with no hold on its commits: its blocks may have reached the tree first
                     _note_pool_executor("guard_commit_unheld", pool=pool)
         bad = take()
@@ -5228,9 +5232,11 @@ class PyExecutor:
         if self._kv_connector_moves_kv:
             if self._in_pass_gate is not None:
                 # In-pass loads: tickets first, so the take keeps the requests that compute over them.
-                self.kv_connector_manager.issue_landing_tickets(scheduled_batch)
-            self.kv_connector_manager.take_scheduled_requests_pending_load(
-                scheduled_batch)
+                with _host_sub(self, "start_batch.tickets"):
+                    self.kv_connector_manager.issue_landing_tickets(scheduled_batch)
+            with _host_sub(self, "start_batch.take"):
+                self.kv_connector_manager.take_scheduled_requests_pending_load(
+                    scheduled_batch)
             pad = getattr(self, "_pending_adp_dummy_request", None)
             if (pad is not None and getattr(pad, "py_pending_load_pad", False) is True
                     and scheduled_batch.num_context_requests):
@@ -5239,13 +5245,18 @@ class PyExecutor:
                     f"attention-DP pending-load pad: {scheduled_batch.num_context_requests} context request(s) were "
                     f"not parked by the KV connector and run in the same forward as the padding dummy",
                     key="adp_pending_load_pad_mispredicted")
-            self.kv_connector_manager.handle_metadata()
-            self.kv_connector_manager.mark_prefix_loads_dispatched()
-            self.kv_connector_manager.worker.start_load_kv(
-                torch.cuda.current_stream())
-            self._kv_pool_hold_verdicts()
+            with _host_sub(self, "start_batch.metadata"):
+                self.kv_connector_manager.handle_metadata()
+            with _host_sub(self, "start_batch.dispatched"):
+                self.kv_connector_manager.mark_prefix_loads_dispatched()
+            with _host_sub(self, "start_batch.start_load"):
+                self.kv_connector_manager.worker.start_load_kv(
+                    torch.cuda.current_stream())
+            with _host_sub(self, "start_batch.hold"):
+                self._kv_pool_hold_verdicts()
             if self._in_pass_gate is not None:
-                self.kv_connector_manager.close_landing_pass()
+                with _host_sub(self, "start_batch.close"):
+                    self.kv_connector_manager.close_landing_pass()
 
     def _defer_connector_load_cancellations(self) -> None:
         # A cancelled load must drain without becoming schedulable again.
