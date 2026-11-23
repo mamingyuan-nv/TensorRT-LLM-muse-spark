@@ -1955,7 +1955,7 @@ class Directory:
         (its landing failed, timed out, or its request was lost), `win_*` its window, `evicted` / `room` the pool
         made room, `superseded` its successor landed, `verify` / `tail_verify` / `unverified` a load failed its
         check, `sig` / `sig_conflict` / `unused` its new blocks could not be registered."""
-        if cause in ("evicted", "room", "victim_lost"):
+        if cause in ("evicted", "room", "victim_lost", "victim_replaced"):
             return "pool_eviction"
         if cause == "superseded":
             return "stale_delete"

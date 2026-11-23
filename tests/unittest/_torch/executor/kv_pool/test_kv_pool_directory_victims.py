@@ -18,7 +18,7 @@ The real Directory (directory_fakes.Pool, debug: check_invariants after every me
 rank of m0 that lends KV pages (slots with generation words; its allocation takes them back) and answers the
 directory's victim_move / victim_free. A copy-mode turn puts a whole unit (FA and window) in m0's arena, so a lender
 of m0 can take it. The randomized world plays turns, reclaims, offers and readers; I27 / I28 / I29 ablated must each
-be caught on every seed.
+be caught on every seed (8).
 """
 
 import random
@@ -38,8 +38,11 @@ class Lender:
     """A context rank of m0 that lends `fa` / `win` KV pages: per slot a generation word (+1 whenever the slot stops
     holding a victim: revoked or given back) and the bytes it holds (the victim's key and page)."""
 
-    def __init__(self, p: Pool, peer: str = "lend0", fa: int = 64, win: int = 32):
+    def __init__(self, p: Pool, peer: str = "lend0", fa: int = 64, win: int = 32, p99: float = 0.0):
+        """`p99`: the share of each pool group its own in-flight work takes at p99 (the cap leaves it free)."""
         self.p, self.peer = p, peer
+        self.total = {FA: fa, WIN: win}
+        self.p99 = {g: int(p99 * n) for g, n in self.total.items()}
         self.gen = {}
         self.data = {}
         self.lent = {}  # tag -> (group, slot)
@@ -49,6 +52,7 @@ class Lender:
         self.landed_rows = {}  # key -> [(slot, generation at landing)]
         self.offered = {}  # group -> pages of the latest offer
         self.asked = {}  # group -> pages the directory asked for since that offer
+        self.given_back = {}  # group -> pages it gave back since that offer (the directory may count them again)
         self.violations = []
         answer = p.ask({"op": "hello", "peer": peer, "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP,
                         "victim_source": dict(SRC, name=peer)})[0]
@@ -58,7 +62,13 @@ class Lender:
     def offer(self, fa=None, win=None):
         self.offered = {FA: len(self.free[FA]) if fa is None else fa, WIN: len(self.free[WIN]) if win is None else win}
         self.asked = {}
-        self.p.send({"op": "lend_offer", "peer": self.peer, "pages": {str(g): n for g, n in self.offered.items()}})
+        self.given_back = {}
+        self.p.send({"op": "lend_offer", "peer": self.peer, "pages": {str(g): n for g, n in self.offered.items()},
+                     "total": {str(g): n for g, n in self.total.items()},
+                     "inflight_p99": {str(g): n for g, n in self.p99.items()}})
+
+    def lent_pages(self, group: int) -> int:
+        return sum(1 for g, _ in self.lent.values() if g == group)
 
     def serve(self, refuse: bool = False):
         """Answer every victim_move / victim_free sent to this lender since the last call, and what the directory
@@ -76,16 +86,23 @@ class Lender:
                 for t in m["tags"]:
                     if t in self.lent:
                         g, slot = self.lent.pop(t)
+                        self.given_back[g] = self.given_back.get(g, 0) + 1
                         self.gen[(g, slot)] = self.gen.get((g, slot), 0) + 1
                         self.data.pop((g, slot), None)
                         self.free[g].append(slot)
             elif m.get("op") == "victim_move":
+                want = {}
                 for o in m["objects"]:  # what the lender said it can spare (I27, checked on the lender's side)
                     g = int(o["group"])
+                    want[g] = want.get(g, 0) + o["pages"]
                     self.asked[g] = self.asked.get(g, 0) + o["pages"]
-                    if self.asked[g] > self.offered.get(g, 0):
+                    if self.asked[g] > self.offered.get(g, 0) + self.given_back.get(g, 0):
                         self.violations.append(f"I27: asked {self.asked[g]} pages of group {g}, offered "
-                                               f"{self.offered.get(g, 0)}")
+                                               f"{self.offered.get(g, 0)} (+{self.given_back.get(g, 0)} given back)")
+                for g, n in want.items():  # and never past total - in-flight p99 lent at once (I27's cap)
+                    if self.lent_pages(g) + n > self.total[g] - self.p99[g]:
+                        self.violations.append(f"I27: {self.lent_pages(g)} + {n} pages of group {g} lent, cap "
+                                               f"{self.total[g] - self.p99[g]}")
                 objs, ok = [], not refuse
                 for o in m["objects"]:
                     g = int(o["group"])
@@ -266,6 +283,33 @@ def test_placement_stays_within_the_lenders_offer():
     assert p.d.counts.get("victim_moves") == 1  # ordered past what the lender said it can spare
 
 
+def test_the_cap_total_less_inflight_p99_holds_below_the_offer_and_fresh_replaces_the_oldest():
+    for policy in ("keep", "fresh"):
+        p = pool(victim_policy=policy)
+        lend = Lender(p, fa=16, win=8, p99=0.5)  # offers 16 / 8 free pages, but lends at most 8 / 4 at once
+        c1, c2 = chain("a", 8), chain("b", 8)
+        copy_turn(p, "r1", c1)
+        p.tick(0.1)
+        lend.serve()
+        assert p.unit(c1, 8) is not None and lend.lent_pages(FA) == 8
+        p.t += 10
+        copy_turn(p, "r2", c2)  # a second unit of 8 FA pages: past the cap
+        p.tick(0.1)
+        lend.serve()
+        assert not lend.violations, lend.violations
+        assert lend.lent_pages(FA) <= 8
+        if policy == "keep":
+            assert p.unit(c1, 8) is not None and p.d.counts.get("victim_replaced_units") is None
+            assert all(s.owner != kp.VICTIM for s in p.unit(c2, 8).path)  # stays on the host
+        else:  # the older victim made way for the newer one
+            assert p.unit(c1, 8) is None and p.d.counts.get("victim_replaced_units") == 1
+            assert all(s.owner == kp.VICTIM for s in p.unit(c2, 8).path)
+            look = p.lookup("r3", chain("a", 12, c1))
+            assert look["resume"] == 0  # the replaced unit is a pool eviction for whoever comes back to it
+    with pytest.raises(ValueError):
+        pool(victim_policy="newest")
+
+
 def test_reads_carry_the_generation_of_their_landing():
     for ablate, stale in ((set(), False), ({"I28"}, True)):
         p = pool(ablate=ablate)
@@ -306,7 +350,7 @@ class World:
     def __init__(self, seed: int, ablate=(), steps: int = 300):
         self.rng = random.Random(seed)
         self.p = pool(ablate=set(ablate))
-        self.lend = Lender(self.p, fa=64, win=32)
+        self.lend = Lender(self.p, fa=64, win=32, p99=0.25)  # the cap binds before the offer does
         self.ablate = set(ablate)
         self.steps = steps
         self.sessions = {}
@@ -384,7 +428,7 @@ class World:
         return self
 
 
-@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("seed", range(8))
 def test_randomized_victim_world(seed):
     w = World(seed).run()
     c = w.p.d.counts
@@ -394,9 +438,9 @@ def test_randomized_victim_world(seed):
 @pytest.mark.parametrize("inv", sorted(kv.INVARIANTS))
 def test_randomized_victim_world_fails_with_each_invariant_ablated(inv):
     caught = 0
-    for seed in range(6):
+    for seed in range(8):
         try:
             World(seed, ablate=(inv, )).run()
         except AssertionError:
             caught += 1
-    assert caught == 6, f"{inv} ablated was caught on {caught} of 6 seeds"
+    assert caught == 8, f"{inv} ablated was caught on {caught} of 8 seeds"

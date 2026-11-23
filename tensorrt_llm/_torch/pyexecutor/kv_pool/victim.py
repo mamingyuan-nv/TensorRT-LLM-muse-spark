@@ -25,14 +25,19 @@ it costs nothing that the pool had not already given up.
 
 - Lenders: a ctx (or gen) rank whose hello carries a `victim_source` (the gen_source fields for its KV pool, plus
   `gens` {group: [address, slots]}: the generation words, registered with the same NIXL agent). It says how many
-  pages it can lend now in `lend_offer` (free pages above its own admission reserve). The book never asks a lender
-  for more than its latest offer minus what it has asked for since (I27).
+  pages it can lend now in `lend_offer` (free pages above its own admission reserve), and per pool group its total
+  and the p99 of its own in-flight pages (`total`, `inflight_p99`). The book never asks a lender for more than its
+  latest offer minus what it has asked for since, nor lends more of a group than total - inflight_p99 at once (the
+  cap: below the p99 of its own work, its admissions find their pages free, I27).
 - Placement (`plan`, from `Directory.tick`): for every host arena below `victim_watermark` free, the parts the oldest
   evictable units have in that arena (own segments, window) go to a lender of that arena's machine and NUMA node (the
   copy is the lender's own C2C H2D, I15), spread over the lenders by the pages they offer. A unit's parts elsewhere
-  stay host-owned: it stays one unit, still evictable as a whole (its eviction or any part's loss voids all of it). The host copies are read-pinned until the
-  lender answers `victim_landed` or `victim_timeout_s` passes; an arena's eviction (`_evict_one`) stays the fallback
-  for what the book cannot place in time.
+  stay host-owned: it stays one unit, still evictable as a whole (its eviction or any part's loss voids all of it). The
+  host copies are read-pinned until the lender answers `victim_landed` or `victim_timeout_s` passes; an arena's
+  eviction (`_evict_one`) stays the fallback for what the book cannot place in time. `victim_policy` fresh (the
+  default): a full lender's least recently used victims make way for the arena's next eviction -- re-reads come
+  soon after an eviction (50_CTX_HBM_IN_POOL.md 6.2), so a new victim is worth more than an old one; keep: a full
+  lender takes no more.
 - Ownership: on `victim_landed` (every object at the version it was ordered at) the rows' owner becomes the lender:
   segments get owner VICTIM, the window keeps state OWNED with no host copy, and the book records every page's (slot,
   generation, tag). The host copies are released.
@@ -61,9 +66,10 @@ VICTIM_ENV = "TRTLLM_KV_POOL_VICTIM"
 #: of its grains free; a move not answered in `victim_timeout_s` is given up (host copies unpinned); at most
 #: `victim_moves_per_lender` moves in flight per lender and `victim_units_per_tick` new ones per tick.
 OPTIONS = {"victim": False, "victim_watermark": 0.05, "victim_timeout_s": 5.0, "victim_moves_per_lender": 4,
-           "victim_units_per_tick": 8}
+           "victim_units_per_tick": 8, "victim_policy": "fresh", "victim_replace_units": 8}
+POLICIES = ("fresh", "keep")
 INVARIANTS = {
-    "I27": "a victim move ordered beyond the lender's offer",
+    "I27": "a victim move ordered beyond the lender's offer or its cap (total - in-flight p99)",
     "I28": "a victim read answered with a stale generation",
     "I29": "a victim read used without the generation word read again after the pages (the reader)",
 }
@@ -97,6 +103,8 @@ class VictimBook:
     """The directory's victim pages (module doc). `d`: the Directory it belongs to (its tables and helpers)."""
 
     def __init__(self, d):
+        if d.cfg["victim_policy"] not in POLICIES:
+            raise ValueError(f"victim_policy {d.cfg['victim_policy']!r}: one of {POLICIES}")
         self.d = d
         self.lenders: Dict[str, dict] = {}       # peer -> {instance, rank, machine, numa, source, offer, asked, moves}
         self.rows: Dict[bytes, VictimRow] = {}   # segment / window key -> row
@@ -113,7 +121,8 @@ class VictimBook:
         if not src or info["role"] not in ("ctx", "gen"):
             return
         self.lenders[peer] = {"instance": info["instance"], "rank": info["rank"], "machine": info["machine"],
-                              "numa": info["numa"], "source": src, "offer": {}, "asked": {}, "moves": 0}
+                              "numa": info["numa"], "source": src, "offer": {}, "asked": {}, "credit": {},
+                              "cap": {}, "lent": {}, "keys": set(), "moves": 0}
         self.d._announce("victim_sources", {f"{info['instance']}/{info['rank']}": src}, peer, ("mover", ))
         self.d._count("victim_lenders")
 
@@ -126,12 +135,22 @@ class VictimBook:
             self.d._count("victim_offer_unknown")
             return
         lender["offer"] = {int(g): int(n) for g, n in (msg.get("pages") or {}).items()}
-        lender["asked"] = {}  # the new offer already counts what was lent before it
+        total, p99 = msg.get("total") or {}, msg.get("inflight_p99") or {}
+        lender["cap"] = {int(g): max(0, int(total[g]) - int(p99.get(g, 0))) for g in total}
+        lender["asked"] = {}  # the new offer already counts what was lent before it and what was given back
+        lender["credit"] = {}
 
-    def _room(self, lender: dict, group: int) -> int:
+    def _room(self, peer: str, lender: dict, group: int) -> int:
+        """Pages of `group` the lender may still be asked for: its offer less what was asked since, plus what the
+        book gave back since (replaced victims), and never past its cap less what it lends and what is in flight."""
         if "I27" in self.d.ablate:
             return 1 << 40
-        return lender["offer"].get(group, 0) - lender["asked"].get(group, 0)
+        room = lender["offer"].get(group, 0) - lender["asked"].get(group, 0) + lender["credit"].get(group, 0)
+        cap = lender["cap"].get(group)
+        if cap is not None:
+            pending = sum(m.pages.get(group, 0) for m in self.moves.values() if m.peer == peer)
+            room = min(room, cap - lender["lent"].get(group, 0) - pending)
+        return room
 
     # ---- placement ----
 
@@ -173,13 +192,47 @@ class VictimBook:
                     continue
                 fa = sum(o.n for k, o in parts if k == "seg")
                 win = sum(o.pages for k, o in parts if k == "win")
-                lenders.sort(key=lambda px: -min(self._room(px[1], d.fa_group), self._room(px[1], d.win_group)))
+                lenders.sort(key=lambda px: -min(self._room(px[0], px[1], d.fa_group),
+                                                 self._room(px[0], px[1], d.win_group)))
+                placed = False
                 for peer, x in lenders:
-                    if x["moves"] < int(d.cfg["victim_moves_per_lender"]) and self._room(x, d.fa_group) >= fa and \
-                            self._room(x, d.win_group) >= win:
+                    if x["moves"] < int(d.cfg["victim_moves_per_lender"]) and \
+                            self._room(peer, x, d.fa_group) >= fa and self._room(peer, x, d.win_group) >= win:
                         self._order(peer, x, u, parts, now)
                         budget -= 1
+                        placed = True
                         break
+                if not placed and d.cfg["victim_policy"] == "fresh":
+                    peer, x = lenders[0]  # the most room: the fewest old victims to give up
+                    if x["moves"] < int(d.cfg["victim_moves_per_lender"]) and \
+                            self._replace(peer, x, {d.fa_group: fa, d.win_group: win}, u.uid):
+                        self._order(peer, x, u, parts, now)
+                        budget -= 1
+
+    def _replace(self, peer: str, lender: dict, want: Dict[int, int], keep_uid: int) -> bool:
+        """`victim_policy` fresh: void the lender's least recently used victim units (at most victim_replace_units)
+        until `want` pages of each group fit; their pages go back (victim_free, before the next move on the same
+        link) and count as given back until the lender's next offer. Whether `want` fits now."""
+        d = self.d
+        uids = set()
+        for key in list(lender["keys"]):
+            row = self.rows.get(key)
+            if row is not None:
+                uids |= self.units_of(row)
+        uids.discard(keep_uid)
+        order = sorted((d.units[uid].last_use, uid) for uid in uids if uid in d.units and uid not in self.moving_units)
+        for _, uid in order[:int(d.cfg["victim_replace_units"])]:
+            if all(self._room(peer, lender, g) >= n for g, n in want.items()):
+                break
+            before = dict(lender["lent"])
+            d._void(d.units[uid], "victim_replaced")
+            d._count("victim_replaced_units")
+            for g, n in before.items():
+                freed = n - lender["lent"].get(g, 0)
+                if freed > 0:
+                    lender["credit"][g] = lender["credit"].get(g, 0) + freed
+                    d._count("victim_replaced_pages", freed)
+        return all(self._room(peer, lender, g) >= n for g, n in want.items())
 
     def _order(self, peer: str, lender: dict, u, parts, now: float) -> None:
         d = self.d
@@ -264,6 +317,10 @@ class VictimBook:
             vr = VictimRow(key, kind, peer, group, slots)
             vr.first_gens = [self.seen_gens.setdefault((peer, group, sl), gen) for sl, gen, _ in slots]
             self.rows[key] = vr
+            lender = self.lenders.get(peer)
+            if lender is not None:
+                lender["lent"][group] = lender["lent"].get(group, 0) + len(slots)
+                lender["keys"].add(key)
             for _, _, tag in slots:
                 self.by_tag[(peer, tag)] = key
             h = row.host
@@ -308,6 +365,10 @@ class VictimBook:
         row = self.rows.pop(key, None)
         if row is None:
             return
+        lender = self.lenders.get(row.peer)
+        if lender is not None:
+            lender["lent"][row.group] = lender["lent"].get(row.group, 0) - len(row.slots)
+            lender["keys"].discard(key)
         tags = []
         for _, _, tag in row.slots:
             if self.by_tag.get((row.peer, tag)) == key:
@@ -327,6 +388,9 @@ class VictimBook:
         if row.first_gens is not None:
             row.first_gens = row.first_gens[:k]
         self.rows[t.key] = tail
+        lender = self.lenders.get(row.peer)
+        if lender is not None:
+            lender["keys"].add(t.key)
         for _, _, tag in tail.slots:
             self.by_tag[(row.peer, tag)] = t.key
 
@@ -417,8 +481,18 @@ class VictimBook:
         for p, x in self.lenders.items():
             if "I27" not in d.ablate:
                 for g, n in x["asked"].items():
-                    if n > x["offer"].get(g, 0):
-                        bad.append(f"lender {p} asked {n} pages of group {g} over its offer {x['offer'].get(g, 0)}")
+                    if n > x["offer"].get(g, 0) + x["credit"].get(g, 0):
+                        bad.append(f"lender {p} asked {n} pages of group {g} over its offer {x['offer'].get(g, 0)} "
+                                   f"and what was given back since ({x['credit'].get(g, 0)})")
+            lent = {}
+            for key in x["keys"]:
+                row = self.rows.get(key)
+                if row is None or row.peer != p:
+                    bad.append(f"lender {p} lists victim row {key.hex()[:12]} it does not hold")
+                else:
+                    lent[row.group] = lent.get(row.group, 0) + len(row.slots)
+            if {g: n for g, n in lent.items() if n} != {g: n for g, n in x["lent"].items() if n}:
+                bad.append(f"lender {p} lent count {x['lent']} != its rows' {lent}")
         for m in self.moves.values():
             for h in m.hosts:
                 if h.readers <= 0:
