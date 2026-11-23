@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The directory's stalls (Grace 2148336: one `copied` 527 ms in Directory.handle): the cyclic collector's full passes
+over tables that held every retired task's hosts and rows for 15 minutes. What keeps a message short: clean retired
+tasks go after retired_clean_s, a dead unit and its window form no cycle (reference counts free them), the server
+freezes what survived out of the collector's passes (gc_probe, DirectoryServer's freeze), the LRU keeps each arena's
+heap top instead of rescanning; the stats line shows per message type p99 / max and the collector's pauses."""
+
+__extra_import_path__ = ["."]
+
+import gc
+
+import pytest
+from directory_fakes import Pool, chain, kd, kp
+
+pytestmark = pytest.mark.cpu_only
+
+
+def test_a_clean_retired_task_goes_after_retired_clean_s_a_quarantined_one_stays():
+    p = Pool(retired_clean_s=5.0)
+    p.turn("r1", chain("a", 8))  # its pre-copies landed: retired, nothing pending
+    clean = set(p.d.retired)
+    assert clean
+    c2 = chain("b", 8)
+    p.prefill("r2", c2)
+    p.handoff("r2", c2, 0)
+    t = p.plan("r2")["tasks"][0]
+    p.copied("r2", [], failed=[t[0]])  # failed, not drained: its grains quarantined until the rank drains it
+    assert t[0] in p.d.retired and p.d.quarantine
+    p.tick(6.0)
+    assert not clean & set(p.d.retired) and t[0] in p.d.retired  # (its late `drained` still finds it)
+    p.copied("r2", [], drained=[t[0]])
+    assert not p.d.quarantine
+    p.tick(6.0)
+    assert t[0] not in p.d.retired  # nothing of it pending any more
+
+
+def test_a_dead_unit_and_its_window_form_no_cycle():
+    p = Pool()
+    c = chain("a", 8)
+    p.turn("r1", c)
+    u = p.unit(c, 8)
+    p.d._void(u, "evicted")
+    assert u.win.unit is None  # (u -> its window, one way: freed by reference counts once nothing holds u)
+
+
+def test_a_unit_that_becomes_a_leaf_again_is_evictable_again():
+    """The heap drops a unit with an end below it (never evictable while so); when that end goes, the unit is pushed
+    back and the next eviction finds it."""
+    p = Pool()
+    c1 = chain("a", 8)
+    p.turn("r1", c1)
+    kids = [chain("b", 12, c1), chain("c", 12, c1)]  # two ends below r1's: a branch point, never superseded
+    for i, c in enumerate(kids):
+        p.prefill(f"k{i}", c, hit=8)
+        p.handoff(f"k{i}", c, 8)
+    for i in range(2):
+        p.land_all(f"k{i}")
+        p.gen_end(f"k{i}")
+    parent = p.unit(c1, 8)
+    assert parent is not None and len(parent.kids) == 2
+    a = p.d.arenas[("m0", 0)]
+    assert p.d._heap_top(a) is not parent
+    for c in kids:
+        p.d._void(p.unit(c, 12), "evicted")
+    assert p.d._heap_top(a) is parent
+
+
+def test_the_stats_line_shows_per_message_p99_and_max_and_the_collectors_pauses():
+    p = Pool()
+    p.turn("r1", chain("a", 8))
+    p.tick(0.1)
+    st = p.d.stats()
+    assert set(st["msg_us"]) >= {"lookup", "bind", "handoff", "gen_end", "precopy_plan", "copied", "landed", "tick"}
+    assert all(v["p99"] is not None and v["max"] >= v["p99"] > 0 for v in st["msg_us"].values()), st["msg_us"]
+    assert set(st["gc"]) == {"count", "total_ms", "max_ms", "by_generation"}
+
+
+def test_gc_probe_freezes_what_exists_and_times_every_pause():
+    thresholds = gc.get_threshold()
+    try:
+        kd.gc_probe()
+        assert gc.get_freeze_count() > 0 and kd._gc_callback in gc.callbacks
+        before = kd.GC_PAUSES["count"]
+        gc.collect()
+        assert kd.GC_PAUSES["count"] > before and kd.GC_PAUSES["max_ms"] >= 0
+        n = kd.GC_PAUSES["count"]
+        kd.gc_unprobe()
+        gc.collect()
+        assert kd._gc_callback not in gc.callbacks and kd.GC_PAUSES["count"] == n  # (out: no pause timed now)
+    finally:
+        kd.gc_unprobe()
+        gc.unfreeze()
+        gc.set_threshold(*thresholds)

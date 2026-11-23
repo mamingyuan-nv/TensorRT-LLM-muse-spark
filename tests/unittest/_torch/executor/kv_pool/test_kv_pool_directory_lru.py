@@ -61,9 +61,13 @@ class _Arena:  # a candidate as `_evict_oldest` sees it: its key, machine and fr
         self.key, self.machine, self.free = (machine, 0), machine, free
 
 
+class _Win:  # (no host copy: what an eviction of the stand-in frees is the test's)
+    host = None
+
+
 class _Unit:
     def __init__(self, last_use: float):
-        self.last_use = last_use
+        self.last_use, self.win, self.path, self.uid = last_use, _Win(), [], id(self)
 
 
 @pytest.mark.parametrize("gap, near, first", [(5.0, False, "m0"), (5.0, True, "m1"), (20.0, True, "m0")])

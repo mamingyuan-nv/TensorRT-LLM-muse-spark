@@ -28,6 +28,8 @@ The last test is the microbenchmark of a 130-segment request: directory CPU per 
 __extra_import_path__ = ["."]
 
 
+import gc
+
 import pytest
 from directory_fakes import FA, FP, WIN, Pool, chain, export, kd, kp, sig_of
 
@@ -922,6 +924,28 @@ def test_microbenchmark_directory_cpu_per_message_for_a_130_segment_request():
     gps = (16 << 30) // kp.GRAIN_BYTES
     p = Pool(segments=4, gps=gps, debug=False, segment_blocks=32)
     blocks, more = 130 * 32, 192
+    # The server's collector policy (directory.gc_probe at its start): this test process holds every other test's
+    # objects, which a full pass would walk (Grace 2148336: one `copied` 527 ms); the server's holds its tables only.
+    thresholds = gc.get_threshold()
+    kd.gc_probe()
+    try:
+        per_op, per_request = _microbenchmark(p, blocks, more)
+    finally:
+        kd.gc_unprobe()
+        gc.unfreeze()
+        gc.set_threshold(*thresholds)
+    print("\n[directory microbenchmark] 130-segment requests: us in Directory.handle per message")
+    for (kind, op), v in sorted(per_op.items()):
+        v = sorted(v)
+        print(f"  {kind:5s} {op:12s} n={len(v):4d} median={v[len(v) // 2] * 1e6:8.1f} max={v[-1] * 1e6:8.1f}")
+    for kind, v in per_request.items():
+        v = sorted(v)
+        print(f"  {kind:5s} per request: {v[len(v) // 2][0] * 1e3:.2f} ms in {v[len(v) // 2][1]} messages "
+              f"(median of {len(v)})")
+    assert all(t < 0.5 for v in per_request.values() for t, _ in v)
+
+
+def _microbenchmark(p: Pool, blocks: int, more: int):
     per_op, per_request = {}, {}
     for turn in range(10):
         kind = "first" if turn % 2 == 0 else "next"
@@ -949,12 +973,4 @@ def test_microbenchmark_directory_cpu_per_message_for_a_130_segment_request():
             per_op.setdefault((kind, op), []).append(dt)
         per_request.setdefault(kind, []).append((sum(dt for _, dt in p.times), len(p.times)))
         p.t += 1.0
-    print("\n[directory microbenchmark] 130-segment requests: us in Directory.handle per message")
-    for (kind, op), v in sorted(per_op.items()):
-        v = sorted(v)
-        print(f"  {kind:5s} {op:12s} n={len(v):4d} median={v[len(v) // 2] * 1e6:8.1f} max={v[-1] * 1e6:8.1f}")
-    for kind, v in per_request.items():
-        v = sorted(v)
-        print(f"  {kind:5s} per request: {v[len(v) // 2][0] * 1e3:.2f} ms in {v[len(v) // 2][1]} messages "
-              f"(median of {len(v)})")
-    assert all(t < 0.5 for v in per_request.values() for t, _ in v)
+    return per_op, per_request

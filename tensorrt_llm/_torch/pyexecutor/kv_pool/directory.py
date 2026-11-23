@@ -201,6 +201,7 @@ ends' snapshots would hold together resumes at the exact end below it, counted (
       taken like any other, not only when no other machine can take the chain
 """
 
+import atexit
 import gc
 import hashlib
 import heapq
@@ -301,6 +302,9 @@ DEFAULTS = {
     "lookup_ttl_s": 120.0,  # a looked-up or bound request that never hands off is forgotten after this long
     "tomb_ttl_s": 900.0,
     "retired_ttl_s": 900.0,
+    "retired_clean_s": 30.0,  # ... but one with nothing pending (every grain free or owned by a row) after this: the
+    #                           retired tables held every task's hosts and rows for 15 minutes -- the GC's full
+    #                           passes over them were the stalls (Grace 2148336: one `copied` 527 ms)
     "plan_eta_s": 0.2,  # expected landing of a segment whose pre-copy is planned
     "gen_eta_s": 1.0,  # ... not planned yet (decode still running)
     "win_eta_s": 0.05,  # a window being signed
@@ -350,6 +354,42 @@ DEFAULTS = {
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
 }
+
+
+#: The cyclic collector's pauses in this process (`gc_probe`, installed by the server; the stats line's `gc`).
+GC_PAUSES = {"count": 0, "total_ms": 0.0, "max_ms": 0.0, "by_generation": {}}
+_GC_START: List[float] = []
+
+
+def _gc_callback(phase: str, info: dict) -> None:
+    if phase == "start":
+        _GC_START[:] = [time.perf_counter()]
+    elif _GC_START:
+        ms = (time.perf_counter() - _GC_START[0]) * 1e3
+        GC_PAUSES["count"] += 1
+        GC_PAUSES["total_ms"] += ms
+        GC_PAUSES["max_ms"] = max(GC_PAUSES["max_ms"], ms)
+        g = str(info.get("generation"))
+        GC_PAUSES["by_generation"][g] = GC_PAUSES["by_generation"].get(g, 0) + 1
+
+
+def gc_probe(freeze: bool = True) -> None:
+    """The server's collector policy: what exists at the start (imports, the tables' first objects) is frozen out of
+    every pass (gc.freeze), the young passes are rare, and every pause is timed (GC_PAUSES). A full pass otherwise
+    walks every live object: at an 11-node pool's tables, hundreds of ms on a Grace core (2148336)."""
+    gc.set_threshold(50_000, 50, 100)
+    if freeze:
+        gc.collect()
+        gc.freeze()
+    if _gc_callback not in gc.callbacks:
+        gc.callbacks.append(_gc_callback)
+        atexit.register(gc_unprobe)  # (out before the module's names go at exit: a last pass would find them None)
+
+
+def gc_unprobe() -> None:
+    """The pause timer out of the collector's callbacks (GC_PAUSES keeps what it counted)."""
+    if _gc_callback in gc.callbacks:
+        gc.callbacks.remove(_gc_callback)
 
 
 def _median(values: Sequence[float]) -> float:
@@ -668,6 +708,8 @@ class Directory:
         self.tasks: Dict[int, _Task] = {}
         self.retired: Dict[int, _Task] = {}
         self._retired_q: deque = deque()
+        self._clean_q: deque = deque()  # (retired at, tid): a clean retired task goes after retired_clean_s
+        self._lat: Dict[str, list] = {}  # op -> [the last 4096 times in handle (s), the most since the start]
         self.tombs: Dict[str, Tuple[float, str]] = {}
         self._tomb_q: deque = deque()
         self.quarantine: Dict[str, List[_Host]] = {}
@@ -767,11 +809,21 @@ class Directory:
         self._flush_notes()
         if self.debug:
             self.check_invariants()
-        c = self.cpu.setdefault(str(op), [0, 0.0])
-        c[0] += 1
-        c[1] += time.perf_counter() - t0
+        self._took(str(op), time.perf_counter() - t0)
         out, self._out = self._out, []
         return out
+
+    def _took(self, key: str, dt: float) -> None:
+        """A message of type `key` (or a tick) took `dt` s: us_per_msg's totals, msg_us's p99 / max."""
+        c = self.cpu.setdefault(key, [0, 0.0])
+        c[0] += 1
+        c[1] += dt
+        lat = self._lat.get(key)
+        if lat is None:
+            lat = self._lat[key] = [deque(maxlen=4096), 0.0]
+        lat[0].append(dt)
+        if dt > lat[1]:
+            lat[1] = dt
 
     def _flush_notes(self) -> None:
         """`landed` notices to generation ranks, one message per request per call."""
@@ -1031,12 +1083,10 @@ class Directory:
         """The pool's one LRU over `cands` (none of which has room): evict the oldest unit at the top of their heaps,
         one at a time, until one has room; that one. With `near` (pull_near) the heaviest-weighted among the tops
         within `lru_near_s` of the oldest goes first."""
+        weight = {a.key: w for a, w in cands}
+        top = {a.key: (self._heap_top(a), a) for a, _ in cands}  # each candidate's oldest evictable unit
         while True:
-            tops = []
-            for a, w in cands:
-                u = self._heap_top(a)
-                if u is not None:
-                    tops.append((u.last_use, -w, a.key, a, u))
+            tops = [(u.last_use, -weight[k], k, a, u) for k, (u, a) in top.items() if u is not None]
             if not tops:
                 return None
             if near:
@@ -1046,11 +1096,15 @@ class Directory:
                 pick = min(tops, key=lambda t: t[:3])
             if len(tops) > 1:
                 self._count("evict_lru_choices")  # an eviction that chose among candidate arenas
-            if not self._evict_one(pick[3], cands, pick[4]):
+            u = pick[4]
+            touched = {h.arena.key for h in [u.win.host] + [x.host for x in self._own(u)] if h is not None} | {pick[2]}
+            if not self._evict_one(pick[3], cands, u):
                 return None
             a = self._fit(cands, need)
             if a is not None:
                 return a
+            for k in touched & top.keys():  # (only these changed: the others' tops are as they were)
+                top[k] = (self._heap_top(top[k][1]), top[k][1])
 
     def _writer_arenas(self, peer: Optional[str], numa_only: bool = False,
                        device: bool = False) -> List[Tuple[GrainArena, float]]:
@@ -1566,6 +1620,9 @@ class Directory:
             if u is None or u.seq != item[2]:
                 self._entries -= 1
                 continue
+            if (u.kids and "I17" not in self.ablate) or u.pending:
+                self._entries -= 1  # not a leaf, or still landing: its next touch, landing or last kid's going
+                continue  # pushes it again (else every scan would pop it and push it back)
             if (u.win.host is not None and u.win.host.arena is arena) or any(
                     x.host is not None and x.host.arena is arena for x in u.path):
                 skipped.append(item)  # (the one found, or not now: it may be later)
@@ -1666,6 +1723,7 @@ class Directory:
         if cause != "superseded":
             self._count("lost_resume_points")
         self._drop_win(u.win)
+        u.win.unit = None  # (no cycle: a dead unit and its window go by reference counting, never by a GC pass)
         for s in u.path:
             s.units.discard(u.uid)
             if not s.units and self.segs.get(s.key) is s:
@@ -1673,6 +1731,8 @@ class Directory:
         parent = u.parent if u.parent is not None and u.parent.live else None
         if parent is not None:
             parent.kids.discard(u.uid)
+            if not parent.kids and not u.kids:
+                self._push(parent)  # a leaf again: evictable (`_heap_top` dropped it while it was not)
         for kid in list(u.kids):
             k = self.units.get(kid)
             if k is not None:
@@ -1836,7 +1896,9 @@ class Directory:
                     u.pending += 1
 
     def _complete(self, u: _Unit) -> None:
-        """Every part of `u` is owned by the host: the end it continued may go now (I13)."""
+        """Every part of `u` is owned by the host: the end it continued may go now (I13). Evictable from now on: back
+        into its arenas' heaps (`_heap_top` dropped it while it was landing), whatever its age."""
+        self._push(u)
         src, u.source = u.source, None
         if src is not None:
             self._supersede(src, u)
@@ -2173,6 +2235,7 @@ class Directory:
             req.tasks.pop(t.tid, None)
         self.retired[t.tid] = t
         self._retired_q.append((self.clock(), t.tid))
+        self._clean_q.append((self.clock(), t.tid))
 
     def _current(self, t: _Task, o) -> bool:
         """I1: a report applies to an object that is still the one the task was made for, unchanged since."""
@@ -4199,6 +4262,14 @@ class Directory:
                 del self.tombs[rid]
         while self._retired_q and now - self._retired_q[0][0] > self.retired_ttl_s:
             self.retired.pop(self._retired_q.popleft()[1], None)
+        while self._clean_q and now - self._clean_q[0][0] > self.retired_clean_s:
+            t = self.retired.get(self._clean_q.popleft()[1])
+            if t is None or "I1" in self.ablate:
+                continue
+            if all(h.state in (G_FREE, G_OWNED) for h in [h for _, h in t.parts] + t.dropped):
+                del self.retired[t.tid]  # nothing of it is pending: a late report of it changes nothing
+            else:
+                self._clean_q.append((now, t.tid))  # (quarantined, or read: looked at again later)
         self._adapt(now)
         self._theta(now)
         if self.gen_writeback == "pull_lazy":
@@ -4210,9 +4281,7 @@ class Directory:
         self._flush_notes()
         if self.debug:
             self.check_invariants()
-        c = self.cpu.setdefault("tick", [0, 0.0])
-        c[0] += 1
-        c[1] += time.perf_counter() - t0
+        self._took("tick", time.perf_counter() - t0)
         out, self._out = self._out, []
         return out
 
@@ -4378,6 +4447,9 @@ class Directory:
           line: every object)}}; pull_inflow_Bps {machine: pull bytes ordered into it per second since then};
           counts pull_on_source / pull_off_source (pull tasks on their source rank's own machine, NIC loopback, or
           not), pull_source_fallback (chains no other machine could take), pull_source_waits.
+        - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, and
+          in `tick` ("tick"), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
+          by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere).
         - What the pool holds twice (each a "duplicate": bytes held in two places at once, one of them the pool's):
           - dup_gen_inclusive_bytes / dup_gen_exclusive_bytes {gen rank}: host-owned blocks a decoding rank holds too
             (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains.
@@ -4442,7 +4514,18 @@ class Directory:
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
                 **(self.load_move_stats() if self.load_is_move else {}),
                 "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
+                "msg_us": self.msg_stats(), "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
+                                                       max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
+
+    def msg_stats(self) -> Dict[str, Dict[str, float]]:
+        """Per message type (and "tick"), the time in `handle` (`tick`), us: p99 of its last 4096 and the most since
+        the start (the stall bounds: p99 <= 2 ms, max <= 50 ms)."""
+        out = {}
+        for op, (v, most) in sorted(self._lat.items()):
+            v = sorted(v)
+            out[op] = {"p99": round(v[int(0.99 * (len(v) - 1))] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
+        return out
 
     def _young_hist(self, ages: List[float]) -> Dict[str, int]:
         """Evictions (of the last 4096) younger than `min_age_s`, by age: [0, 1), [1, 5), [5, 30) s (and the rest
@@ -4572,10 +4655,12 @@ class DirectoryServer:
     `protocol.FRAME`. The address ("host:port") goes to `address_file` atomically (written, then renamed)."""
 
     def __init__(self, directory: Directory, host: str = "0.0.0.0", port: int = 0, address_file: str = "",
-                 tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None):
+                 tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
+                 freeze_s: float = 2.0):
         self.directory = directory
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
+        self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
         self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -4603,6 +4688,7 @@ class DirectoryServer:
     def serve_forever(self) -> None:
         next_tick = time.monotonic() + self.tick_s
         next_stats = time.monotonic() + self.stats_s
+        next_freeze = time.monotonic() + self.freeze_s
         while not self._stop:
             for key, mask in self._sel.select(timeout=max(0.0, min(next_tick - time.monotonic(), self.tick_s))):
                 if key.data is None:
@@ -4620,6 +4706,9 @@ class DirectoryServer:
             if now >= next_stats:
                 next_stats = now + self.stats_s
                 self.log(self.directory.stats_line())
+            if now >= next_freeze:  # what survived since: out of every pass (the tables hold no cycles -- nothing
+                next_freeze = now + self.freeze_s  # frozen is garbage the reference counts would not free)
+                gc.freeze()
         self.close()
 
     def _accept(self) -> None:
@@ -4735,9 +4824,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--options", default=None, help="JSON of directory options (DEFAULTS)")
     parser.add_argument("--debug", action="store_true", help="check the tables after every message")
     args = parser.parse_args(argv)
-    # Host copies and their objects reference each other: the cyclic collector's full passes over the tables cost
-    # 4-6 ms per pass at a 130-segment request load (one message in ten); rarer young passes keep a message < 0.5 ms.
-    gc.set_threshold(50_000, 50, 100)
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True
@@ -4759,6 +4845,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             arenas = json.load(f)
     directory = Directory(args.fingerprint, arenas=arenas, **options)
     server = DirectoryServer(directory, args.host, args.port, args.address_file)
+    # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
+    # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
+    gc_probe()
     server.log(f"[kv-pool directory] serving at {server.address} (address file {args.address_file})")
     try:
         server.serve_forever()
