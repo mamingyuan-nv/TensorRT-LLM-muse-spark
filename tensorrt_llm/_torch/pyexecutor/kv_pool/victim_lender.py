@@ -37,11 +37,17 @@ Everything runs on the executor thread, in `tick`, and none of it may lengthen a
   page's (slot, generation, tag); copies that failed give their slots back and answer ok false;
 - the directory's `victim_move`s, paced: at most `max_inflight` submissions in flight, and per step ONE batched
   submission on the lender's own copy stream -- never the compute stream, never waited for -- of at most
-  `step_bytes` (whole moves; one larger move goes alone), and no further move once the tick took `step_ms` on the
-  executor thread (the rest wait for the next step). The KV cache manager is called once per object (borrow, slot
-  ids) and once per submission (unhold); a page costs no call, only arithmetic. A move whose slots cannot all be
-  borrowed answers ok false and keeps nothing (counted victim_offer_miss: the offer counted pages it could not take); one that waited past half its timeout answers ok false unread (the directory
-  gives up a move at its timeout and unpins the host copies);
+  `step_bytes` of pages, and no further move once the tick took `step_ms` on the executor thread (the rest wait for
+  the next step). A move's slots are all borrowed HELD when it starts; its pages go in chunks, the moves begun first
+  first, the step's budget left over to the next ones, so a move of any size costs a step at most `step_bytes` of
+  planning and copies (2153057: one 6,242-page move planned whole took 71 ms on the executor thread). It lands --
+  unheld, answered `victim_landed`, readable -- only once its last chunk's copies ran; a chunk that failed stops it:
+  its slots go back and it answers ok false, nothing of it lent. `whole_moves` (the old way, for an A/B): whole moves
+  up to `step_bytes`, one larger move alone in its step. The KV cache manager is called once per object (borrow, slot
+  ids) and once per step for the moves that landed (unhold); a page costs no call, only arithmetic. A move whose slots
+  cannot all be borrowed answers ok false and keeps nothing (counted victim_offer_miss: the offer counted pages it
+  could not take); one that waited past half its timeout answers ok false unread (the directory gives up a move at
+  its timeout, which grows with the move's bytes, and unpins the host copies);
 - the offer: per pool group what a borrow at the floor may take -- free slots plus evictable pages less this rank's
   own queued victims (a page at >= 80 other than those would be counted too: its borrow comes back empty) -- above an
   admission reserve, its total, and the p99 of its own in-flight
@@ -60,7 +66,7 @@ import sys
 import time
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .protocol import GRAIN_BYTES, split_pages
+from .protocol import GRAIN_BYTES
 from .remote import plan_copies
 from .victim import VICTIM_ENV
 
@@ -71,7 +77,7 @@ P_VICTIM = 80
 STEP_MIB_ENV = "TRTLLM_KV_POOL_VICTIM_STEP_MIB"
 DEFAULTS = {"reserve": 0.02, "p99_window": 4000, "p99_min": 500, "p99_default": 0.655, "offer_step": 0.01,
             "offer_min_s": 0.1, "offer_max_s": 1.0, "step_bytes": 256 << 20, "max_inflight": 2, "max_moves": 64,
-            "step_ms": 1.0}
+            "step_ms": 1.0, "whole_moves": False}
 
 
 def enabled() -> bool:
@@ -103,6 +109,26 @@ def _cut(spans: Sequence[Tuple[int, int]], pages: int, page: int) -> List[List[T
                 cur, need = [], page
     if len(out) != pages:
         raise ValueError(f"spans of {sum(int(n) for _a, n in spans)} B are not {pages} pages of {page} B")
+    return out
+
+
+def _grain_slice(runs: Sequence[Sequence[int]], start: int, count: int) -> List[List[int]]:
+    """The runs ([numa, segment, offset, count]) of grains [start, start + count) of an object whose `runs` cover its
+    grains back to back."""
+    out: List[List[int]] = []
+    for numa, seg, off, n in runs:
+        numa, seg, off, n = int(numa), int(seg), int(off), int(n)
+        if start >= n:
+            start -= n
+            continue
+        take = min(n - start, count)
+        out.append([numa, seg, off + start, take])
+        count -= take
+        start = 0
+        if count == 0:
+            break
+    if count:
+        raise ValueError(f"runs end {count} grains short of the slice")
     return out
 
 
@@ -167,6 +193,7 @@ class VictimLender:
         self.held: Dict[int, int] = {}  # tag -> layer group, borrowed for a copy still running
         self.moves: Deque[Tuple[float, dict]] = collections.deque()  # (when it came, victim_move)
         self.frees: Deque[List[int]] = collections.deque()
+        self.active: Deque[dict] = collections.deque()  # moves started (slots HELD), not landed yet, oldest first
         self.pending: Deque[dict] = collections.deque()  # submissions whose copies have not all run
         self.p99 = {g: InflightP99(self.opt["p99_window"], self.opt["p99_min"], self.opt["p99_default"])
                     for g in self.groups}
@@ -248,6 +275,7 @@ class VictimLender:
         self.lent, self.held = {}, {}
         self._queued.clear()
         self.moves.clear()
+        self.active.clear()
         self.pending.clear()
         try:
             if impl is not None and tags:
@@ -316,97 +344,156 @@ class VictimLender:
             self.counts["freed"] += len(mine)
 
     def _landed(self, impl) -> None:
+        """Submissions whose copies ran; then every move begun whose pages were all submitted and ran lands, in order --
+        one unhold for all of them -- or, if a chunk failed, gives its slots back and answers ok false."""
         while self.pending and self.copier.done(self.pending[0]["ticket"]):
             p = self.pending.popleft()
-            tags = [t for m in p["moves"] for o in m["objects"] for t in o["tags"]]
-            for t in tags:
-                self.held.pop(t, None)
             error = getattr(p["ticket"], "error", None)
-            if error:
-                impl.release_external_pages(tags, self.stream)
-                self.counts["copy_failed"] += len(p["moves"])
-                for m in p["moves"]:
-                    self._refuse(m["msg"], f"the copies failed: {error}")
-                continue
-            words = {}
-            for m in p["moves"]:  # the generations before the slots can be taken back (HELD until the unhold below)
-                for o in m["objects"]:
-                    w = self._words[o["group"]]
-                    words[id(o)] = [int(w[s]) for s in o["slots"]]
-            impl.unhold_external_pages(tags, P_VICTIM, self.stream)
             for m in p["moves"]:
-                objects = []
-                for o in m["objects"]:
-                    for t in o["tags"]:
-                        self.lent[t] = o["group"]
-                    self._queued[o["group"]] += len(o["tags"])
-                    objects.append({"key": o["key"], "version": o["version"],
-                                    "slots": [[s, gen, t] for s, gen, t in zip(o["slots"], words[id(o)], o["tags"])]})
-                self.send("victim_landed", task=m["msg"].get("task"), ok=True, objects=objects)
-                self.counts["landed"] += 1
+                m["open"] -= 1
+                if error and not m["error"]:
+                    m["error"] = str(error)
+        done = []
+        while self.active and not self.active[0]["left"] and not self.active[0]["open"]:
+            done.append(self.active.popleft())
+        if not done:
+            return
+        landed, tags = [], []
+        for m in done:
+            mine = [t for o in m["objects"] for t in o["tags"]]
+            for t in mine:
+                self.held.pop(t, None)
+            if m["error"]:
+                impl.release_external_pages(mine, self.stream)
+                self.counts["copy_failed"] += 1
+                self._refuse(m["msg"], f"the copies failed: {m['error']}")
+                continue
+            landed.append(m)
+            tags += mine
+        if not landed:
+            return
+        words = {}
+        for m in landed:  # the generations before the slots can be taken back (HELD until the unhold below)
+            for o in m["objects"]:
+                w = self._words[o["group"]]
+                words[id(o)] = [int(w[s]) for s in o["slots"]]
+        impl.unhold_external_pages(tags, P_VICTIM, self.stream)
+        for m in landed:
+            objects = []
+            for o in m["objects"]:
+                for t in o["tags"]:
+                    self.lent[t] = o["group"]
+                self._queued[o["group"]] += len(o["tags"])
+                objects.append({"key": o["key"], "version": o["version"],
+                                "slots": [[s, gen, t] for s, gen, t in zip(o["slots"], words[id(o)], o["tags"])]})
+            self.send("victim_landed", task=m["msg"].get("task"), ok=True, objects=objects)
+            self.counts["landed"] += 1
 
     def _refuse(self, msg: Mapping[str, Any], error: str) -> None:
         self.send("victim_landed", task=msg.get("task"), ok=False, objects=[], error=error)
 
     def _submit(self, impl, started: float) -> Optional[Tuple[int, int, int, int]]:
-        """This step's one submission: whole moves up to `step_bytes` (a single larger move alone) while the tick (begun
-        at `started`, perf_counter) is within `step_ms`, their slots borrowed HELD. None when nothing was submitted."""
-        if not self.moves or len(self.pending) >= int(self.opt["max_inflight"]):
+        """This step's one submission: the next pages of the moves begun, then new moves (their slots borrowed HELD),
+        up to `step_bytes` of pages while the tick (begun at `started`, perf_counter) is within `step_ms` (module doc;
+        `whole_moves`: whole moves only). Returns (moves in it, pages, copies, bytes), None when nothing went."""
+        if len(self.pending) >= int(self.opt["max_inflight"]):
             return None
         while len(self.moves) > int(self.opt["max_moves"]):  # a backlog the pace cannot take: the oldest go unread
             self._refuse(self.moves.popleft()[1], "the lender's queue is full")
             self.counts["refused_backlog"] += 1
-        now, budget = self.clock(), int(self.opt["step_bytes"])
-        batch, rows, nbytes = [], [], 0
-        while self.moves:
+        now, budget, whole = self.clock(), int(self.opt["step_bytes"]), bool(self.opt["whole_moves"])
+        chunks: List[Tuple[dict, dict, int, int]] = []  # (move, object, first page, end page)
+        used = [0]
+
+        def take(m: dict) -> bool:
+            """The next pages of move `m` within the budget (False once the budget is spent); at least one page when the
+            submission is still empty, so a page larger than the budget goes alone."""
+            if m["error"]:  # a chunk failed: no more of it; it lands nothing (_landed)
+                m["left"] = 0
+                return True
+            for o in m["objects"]:
+                pb = self.page_bytes[o["group"]]
+                left = o["n"] - o["next"]
+                if left <= 0:
+                    continue
+                k = left if whole else min(left, max(0 if chunks else 1, (budget - used[0]) // pb))
+                if k <= 0:
+                    return False
+                chunks.append((m, o, o["next"], o["next"] + k))
+                o["next"] += k
+                m["left"] -= k
+                used[0] += k * pb
+                if k < left:
+                    return False
+            return True
+
+        for m in self.active:  # the moves begun first go on first
+            if m["left"] and not take(m):
+                break
+        while self.moves and used[0] < budget and (not chunks or (time.perf_counter() - started) * 1e3
+                                                   <= float(self.opt["step_ms"])):
             came, msg = self.moves[0]
             if now - came > 0.5 * float(msg.get("timeout_s") or 5.0):
                 self.moves.popleft()
                 self.counts["expired"] += 1
                 self._refuse(msg, "it waited past half its timeout for the lender's copy stream")
                 continue
-            objects = msg.get("objects") or ()
-            need = sum(int(o["pages"]) * self.page_bytes[int(o["group"])] for o in objects)
-            if batch and (nbytes + need > budget or (time.perf_counter() - started) * 1e3 > float(self.opt["step_ms"])):
-                break
+            if whole and chunks:
+                need = sum(int(o["pages"]) * self.page_bytes[int(o["group"])] for o in msg.get("objects") or ())
+                if used[0] + need > budget:
+                    break
             self.moves.popleft()
-            move = self._borrow(impl, msg)
-            if move is None:
+            m = self._borrow(impl, msg)
+            if m is None:
                 continue
-            batch.append(move)
-            rows += move.pop("rows")
-            nbytes += need
-        if not batch:
+            self.active.append(m)
+            self.counts["moves"] += 1
+            if not take(m):
+                break
+        if not chunks:
             return None
+        rows = []
+        for m, o, a, b in chunks:
+            rows += self._rows(o, a, b)
         dsts, srcs, sizes, ends = plan_copies(rows, to_host=False)
+        moves = list({id(m): m for m, _o, _a, _b in chunks}.values())
         try:
             ticket = self.copier.submit(dsts, srcs, sizes, page_ends=ends)
         except Exception:
-            impl.release_external_pages([t for m in batch for o in m["objects"] for t in o["tags"]], self.stream)
-            for m in batch:
-                for o in m["objects"]:
-                    for t in o["tags"]:
-                        self.held.pop(t, None)
-                self._refuse(m["msg"], "the copies could not be submitted")
+            for m in moves:  # nothing of them is in flight but what earlier submissions carry: they stop there
+                m["error"], m["left"] = "the copies could not be submitted", 0
             raise
-        self.pending.append({"moves": batch, "ticket": ticket})
-        pages = sum(len(o["tags"]) for m in batch for o in m["objects"])
-        self.counts["moves"] += len(batch)
+        for m in moves:
+            m["open"] += 1
+        self.pending.append({"moves": moves, "ticket": ticket})
+        pages = sum(b - a for _m, _o, a, b in chunks)
         self.counts["pages"] += pages
-        self.counts["bytes"] += nbytes
+        self.counts["bytes"] += used[0]
         self.counts["submissions"] += 1
-        return len(batch), pages, len(sizes), int(sum(sizes))
+        return len(moves), pages, len(sizes), int(sum(sizes))
+
+    def _rows(self, o: dict, a: int, b: int) -> list:
+        """(regions, host spans) of pages [a, b) of a move's object: slot s of region r at base + stride x s."""
+        g = o["group"]
+        gpp = self.gpp[g]
+        spans = self.host_spans(_grain_slice(o["runs"], a * gpp, (b - a) * gpp))
+        regions = self._regions[str(g)]
+        return [([(base + stride * slot, size) for base, stride, size in regions], page)
+                for slot, page in zip(o["slots"][a:b], _cut(spans, b - a, gpp * GRAIN_BYTES))]
 
     def _borrow(self, impl, msg: Mapping[str, Any]) -> Optional[dict]:
-        """A move's slots borrowed HELD and its copies planned ({msg, objects, rows}); None (answered ok false, nothing
-        kept) when a group has not that many free pages or the object's runs are not its pages."""
-        objects, rows, tags = [], [], []
+        """A move's slots borrowed HELD (a move: {msg, objects, left, open, error}; an object: key, version, group, tags,
+        slots, runs, n, next); None (answered ok false, nothing kept) when a group has not that many free pages or an
+        object's runs are not its pages. Nothing is planned per page here (`_rows`, a chunk at a time)."""
+        objects, tags = [], []
         try:
             for o in msg.get("objects") or ():
                 g, n = int(o["group"]), int(o["pages"])
                 if g not in self._words:
                     raise ValueError(f"layer group {g} is not lent")
-                pages = split_pages(o["runs"], n, self.gpp[g])  # checks that the runs are n whole pages
+                runs = [[int(x) for x in r] for r in o["runs"]]
+                if sum(r[3] for r in runs) != n * self.gpp[g] or any(r[3] <= 0 for r in runs):
+                    raise ValueError(f"runs of {sum(r[3] for r in runs)} grains are not {n} pages of {self.gpp[g]}")
                 got = [int(t) for t in impl.borrow_external_pages(g, n, P_VICTIM, P_VICTIM, self.stream) or ()]
                 tags += got
                 for t in got:
@@ -414,11 +501,9 @@ class VictimLender:
                 if len(got) < n:  # the offer counted pages the borrow could not take: a wasted move, never wrong bytes
                     self.counts["victim_offer_miss"] += 1
                     raise LookupError(f"{len(got)} of {n} pages of layer group {g} free")
-                slots = [int(s) for s in impl.external_page_slot_ids(got)]
-                regions = self._regions[str(g)]  # slot s of region r at base + stride x s
-                for slot, page in zip(slots, _cut(self.host_spans(o["runs"]), len(pages), self.gpp[g] * GRAIN_BYTES)):
-                    rows.append(([(base + stride * slot, size) for base, stride, size in regions], page))
-                objects.append({"key": o["key"], "version": o["version"], "group": g, "tags": got, "slots": slots})
+                slots = [int(x) for x in impl.external_page_slot_ids(got)]
+                objects.append({"key": o["key"], "version": o["version"], "group": g, "tags": got, "slots": slots,
+                                "runs": runs, "n": n, "next": 0})
         except (LookupError, ValueError, KeyError) as exc:
             if tags:
                 impl.release_external_pages(tags, self.stream)
@@ -426,7 +511,7 @@ class VictimLender:
                     self.held.pop(t, None)
             self._refuse(msg, str(exc))
             return None
-        return {"msg": dict(msg), "objects": objects, "rows": rows}
+        return {"msg": dict(msg), "objects": objects, "left": sum(o["n"] for o in objects), "open": 0, "error": None}
 
     def _offer(self, kv_cache_manager, level) -> None:
         """Every iteration: the in-flight sample of each group (the p99's window counts iterations). The offer itself
@@ -475,7 +560,8 @@ class VictimLender:
         ms = sorted(self.tick_ms)
         q = (lambda f: round(ms[min(len(ms) - 1, int(f * (len(ms) - 1) + 0.5))], 3)) if ms else (lambda f: None)
         return dict(self.counts, state=self.state, failed=self.failed, lent=len(self.lent), held=len(self.held),
-                    queued_moves=len(self.moves), in_flight=len(self.pending), tick_ms_p50=q(0.5), tick_ms_p99=q(0.99),
+                    queued_moves=len(self.moves), active_moves=len(self.active), in_flight=len(self.pending),
+                    tick_ms_p50=q(0.5), tick_ms_p99=q(0.99),
                     tick_ms_max=round(ms[-1], 3) if ms else None)
 
 

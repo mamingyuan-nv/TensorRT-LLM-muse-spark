@@ -292,6 +292,22 @@ def test_an_answer_for_a_unit_that_changed_gives_the_pages_back():
     assert set(lend.lent) == held  # the late answer's pages went back; only the move planned again holds pages
 
 
+def test_a_moves_timeout_grows_with_its_bytes():
+    """A lender copies a move a step budget at a time (victim_lender), so a large one takes many steps: its timeout is
+    victim_timeout_s plus its bytes at victim_timeout_gibps -- the directory's deadline and the one the lender reads."""
+    p = pool(victim_timeout_gibps=0.001)  # (a small rate: the bytes' share shows on a small test unit)
+    Lender(p)
+    copy_turn(p, "r1", chain("a", 8))
+    p.tick(0.1)
+    move, = [m for _, m, _ in p.box if m.get("op") == "victim_move"]
+    nbytes = sum(o["pages"] * (p.d.fa_grains if o["group"] == p.d.fa_group else p.d.win_grains) for o in move["objects"])
+    nbytes *= kp.GRAIN_BYTES
+    want = p.d.victim_timeout_s + nbytes / (0.001 * (1 << 30))
+    assert move["timeout_s"] == pytest.approx(want) and want > p.d.victim_timeout_s + 1
+    m, = p.d.victims.moves.values()
+    assert m.deadline == pytest.approx(p.t + want)
+
+
 def test_placement_stays_within_the_lenders_offer():
     p = pool()
     lend = Lender(p, fa=4, win=1)  # room for half a unit

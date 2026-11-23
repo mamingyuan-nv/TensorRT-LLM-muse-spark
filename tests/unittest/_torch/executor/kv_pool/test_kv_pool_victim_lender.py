@@ -256,8 +256,8 @@ PAGE_BYTES = {g: n * GRAIN_BYTES for g, n in GPP.items()}
 class Rig:
     """One lender on a FakeKVCM (FA 64 / WIN 32 slots), its sends recorded, a clock the test moves."""
 
-    def __init__(self, *, polls=0, latency=0, rank_share=0.0, **options):
-        self.kvcm = FakeKVCM({FA: 64, WIN: 32}, PAGE_BYTES)
+    def __init__(self, *, polls=0, latency=0, rank_share=0.0, slots=None, **options):
+        self.kvcm = FakeKVCM(slots or {FA: 64, WIN: 32}, PAGE_BYTES)
         for g, n in self.kvcm.slots.items():
             self.kvcm.allocate(g, int(rank_share * n))
         self.manager = FakeManager(self.kvcm)
@@ -463,12 +463,15 @@ def test_revocations_are_reported_lost_frees_give_slots_back_and_both_move_the_g
     assert sorted(r.lender.lent) == sorted(tags[2:]) and r.lender.stats()["freed"] == 1
 
 
-def test_one_submission_a_step_of_whole_moves_up_to_step_bytes_and_at_most_max_inflight():
-    r = lending(latency=3, step_bytes=5 * PAGE_BYTES[FA], max_inflight=2)
+@pytest.mark.parametrize("whole", [False, True])
+def test_one_submission_a_step_of_at_most_step_bytes_and_at_most_max_inflight(whole):
+    """Default: the step's budget in pages, a move's pages split over steps (here move 3's first page goes with moves
+    1 and 2); whole_moves: whole moves only, the third would pass the budget."""
+    r = lending(latency=3, step_bytes=5 * PAGE_BYTES[FA], max_inflight=2, whole_moves=whole)
     for task in range(1, 8):
         r.move(task, [(f"k{task}", FA, 2, 2 * GPP[FA] * task)])
     r.tick()
-    assert r.copier.submits == [(8, 4 * PAGE_BYTES[FA])]  # moves 1 and 2 (two regions a page): a third would pass
+    assert r.copier.submits == ([(8, 4 * PAGE_BYTES[FA])] if whole else [(10, 5 * PAGE_BYTES[FA])])
     most = 0
     for _ in range(40):
         before = len(r.copier.submits)
@@ -478,7 +481,7 @@ def test_one_submission_a_step_of_whole_moves_up_to_step_bytes_and_at_most_max_i
         most = max(most, len(r.lender.pending))
     assert all(nbytes <= 5 * PAGE_BYTES[FA] for _c, nbytes in r.copier.submits) and most == 2
     assert sorted(f["task"] for f in r.ops("victim_landed")) == list(range(1, 8))
-    assert all(f["ok"] for f in r.ops("victim_landed")) and len(r.copier.submits) == 4
+    assert all(f["ok"] for f in r.ops("victim_landed")) and len(r.copier.submits) == (4 if whole else 3)
 
 
 def test_a_step_calls_the_manager_per_object_and_per_submission_never_per_page_and_stops_at_step_ms():
@@ -498,17 +501,57 @@ def test_a_step_calls_the_manager_per_object_and_per_submission_never_per_page_a
     assert len(q.copier.submits) == 1 and q.copier.submits[0][0] == 2 and len(q.lender.moves) == 2
 
 
-def test_a_move_larger_than_a_step_goes_alone_and_one_that_waited_past_half_its_timeout_is_answered_unread():
-    r = lending(step_bytes=PAGE_BYTES[FA])
+@pytest.mark.parametrize("whole", [False, True])
+def test_a_move_larger_than_a_step_and_one_that_waited_past_half_its_timeout(whole):
+    """A move larger than the step's budget: a page a step by default, alone in its step with whole_moves -- never
+    starved by its size; one that waited past half its timeout is answered unread."""
+    r = lending(step_bytes=PAGE_BYTES[FA], whole_moves=whole)
     r.move(1, [("big", FA, 3, 0)])
     r.move(2, [("late", FA, 1, 40)], timeout_s=1.0)
     r.tick()
-    assert r.copier.submits == [(6, 3 * PAGE_BYTES[FA])]  # alone: never starved by its size
+    assert r.copier.submits == ([(6, 3 * PAGE_BYTES[FA])] if whole else [(2, PAGE_BYTES[FA])])
     r.t += 0.6
     r.tick(3)
     late, = [f for f in r.ops("victim_landed") if f["task"] == 2]
     assert not late["ok"] and "half its timeout" in late["error"] and r.lender.stats()["expired"] == 1
-    assert len(r.copier.submits) == 1
+    assert len(r.copier.submits) == (1 if whole else 3)
+    big, = [f for f in r.ops("victim_landed") if f["task"] == 1]
+    assert big["ok"] and len(big["objects"][0]["slots"]) == 3
+
+
+def test_a_12500_page_move_takes_a_step_budget_at_a_time_and_lands_only_after_its_last_chunk():
+    """2153057: one 6,242-page move planned whole took 71 ms on the executor thread. A move's pages go at most
+    step_bytes a step (256 MiB: 256 one-MiB FA pages); its slots stay HELD -- not lent, invisible to every reader --
+    until its last chunk's copies ran; then it lands whole, one unhold."""
+    r = lending(slots={FA: 13000, WIN: 32}, latency=1)
+    r.move(1, [("huge", FA, 12500, 0)])
+    budget = vl.DEFAULTS["step_bytes"]
+    for _ in range(200):
+        r.tick()
+        if r.ops("victim_landed"):
+            break
+        assert r.kvcm.state[FA].count("queued") == 0 and not r.lender.lent  # nothing lent before the last chunk
+    landed, = r.ops("victim_landed")
+    assert landed["ok"] and len(landed["objects"][0]["slots"]) == 12500
+    assert all(nbytes <= budget for _c, nbytes in r.copier.submits)
+    assert len(r.copier.submits) == -(-12500 * PAGE_BYTES[FA] // budget)  # 49 steps of copies
+    assert sum(nbytes for _c, nbytes in r.copier.submits) == 12500 * PAGE_BYTES[FA]
+    assert r.kvcm.calls.count("unhold") == 1 and r.kvcm.state[FA].count("queued") == 12500
+    assert all(r.label(FA, s[0]) == ("huge", k) for k, s in enumerate(landed["objects"][0]["slots"]))
+
+
+def test_a_chunk_that_fails_halfway_gives_every_slot_back_and_lands_nothing():
+    r = lending(step_bytes=3 * PAGE_BYTES[FA])
+    r.move(1, [("aa", FA, 10, 0)])
+    r.tick(2)  # two chunks of 3 pages submitted
+    assert len(r.copier.submits) == 2 and not r.ops("victim_landed")
+    r.copier.fail = "boom"  # the third chunk's copies fail
+    r.tick(4)
+    out, = r.ops("victim_landed")
+    assert not out["ok"] and "boom" in out["error"] and r.lender.stats()["copy_failed"] == 1
+    assert len(r.copier.submits) == 3  # nothing more of it was copied after the failure
+    assert not r.lender.lent and not r.lender.held and not r.lender.active
+    assert r.kvcm.state[FA].count("held") == 0 and r.kvcm.state[FA].count("queued") == 0  # every slot given back
 
 
 def test_the_lenders_queue_has_a_bound_the_oldest_beyond_it_answered_unread():
