@@ -79,6 +79,9 @@ from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
 from .connectors.kv_cache_connector import KvCacheConnectorManager
+from .connectors.landing_gate import (IN_PASS_HARD_ENV, IN_PASS_LOADS_ENV,
+                                      IN_PASS_MAX_ENV, IN_PASS_WATCHDOG_ENV,
+                                      make_gate)
 from .connectors.kv_cache_layout import build_kv_cache_layout_v2
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
@@ -99,6 +102,7 @@ from .hang_detector import (HangDetector, all_ranks_crashed,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
+from . import hang_dump as _hang_dump
 from . import host_phase_timer as _host_phase_timer
 from . import host_stall_sampler as _host_stall_sampler
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -439,6 +443,51 @@ class ScheduledBatchStats:
     num_gen_requests: Optional[int] = None
     num_gen_kv_tokens: Optional[int] = None
     num_paused_requests: Optional[int] = None
+
+
+def _join_pending_page_reads(executor, requests) -> None:
+    """The unified KV pool's landed-after-H2D mode: before `executor`'s thread frees or slides pages of `requests`,
+    the KV cache manager's stream waits for their page reads still running on a pool loader stream (a load's
+    read-back, MooncakeStoreConnectorWorker.join_pending_page_reads), so a released page's ready event comes after
+    them. Nothing without such reads (the worker's O(1) check); a module function, so the executor stand-ins of the
+    tests that bind PyExecutor methods need nothing for it."""
+    worker = getattr(getattr(executor, "kv_connector_manager", None), "worker", None)
+    join = getattr(worker, "join_pending_page_reads", None)
+    if join is None or not requests:
+        return
+    stream = (getattr(getattr(executor, "kv_cache_manager", None), "_stream", None)
+              or getattr(executor, "execution_stream", None))
+    join([request.py_request_id for request in requests], stream)
+
+
+#: The image whose KVCacheManagerV2 wrapper (kv_cache_manager_v2.py: built into the image, never overlaid) has the
+#: in-pass admission and the held block commits (minma/kvcm-lent-pages-inpass fbdc2a14a6).
+HELD_COMMITS_IMAGE = "b690cpp-fbdc2a14a6"
+
+
+def _kv_cache_manager_lacks(manager, needs) -> List[str]:
+    """Which of `needs` the KV cache manager's class lacks: "in_pass" (``try_admit_early_prefix_load(in_pass=)``) or a
+    method name (``commit_held``, ``commit_held_context``). Read off the class the image built in, at start."""
+    import inspect
+    cls = type(manager)
+    missing = []
+    for need in needs:
+        if need == "in_pass":
+            admit = getattr(cls, "try_admit_early_prefix_load", None)
+            try:
+                ok = admit is not None and "in_pass" in inspect.signature(admit).parameters
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                missing.append("try_admit_early_prefix_load(in_pass=)")
+        elif not callable(getattr(cls, need, None)):
+            missing.append(need)
+    return missing
+
+
+def _needs_held_commits_image(what: str, missing) -> str:
+    return (f"{what} needs the KVCacheManagerV2 wrapper of image {HELD_COMMITS_IMAGE} (kv_cache_manager_v2.py is built "
+            f"into the image and never overlaid), but this image's lacks {', '.join(missing)}; refusing to start")
 
 
 @dataclasses.dataclass
@@ -1116,6 +1165,13 @@ class PyExecutor:
          ) = create_executor_hang_diagnostics(self.global_rank,
                                               self.hang_detector,
                                               torch.cuda.Event)
+        #: TLLM_HANG_DUMP_S (hang_dump.py, default off): every thread's Python and native stack and the registered
+        #: state once the HangDetector has gone that many seconds without a checkpoint (it is disarmed while the
+        #: loop waits for requests), before anything aborts. None when off.
+        self._hang_dump = _hang_dump.from_env(
+            self.global_rank, self.hang_detector.seconds_since_checkpoint)
+        if self._hang_dump is not None:
+            self._hang_dump.add_provider("executor", self._hang_dump_status)
 
         # request fetcher initialization
         self._set_global_steady_clock_offset()
@@ -1338,6 +1394,18 @@ class PyExecutor:
         self._parked_load_dispatch = self._parked_load_dispatch_engaged(
             kv_connector_manager, self.scheduler)
         self._parked_load_dispatch_logged = False
+        # In-pass prefix loads (TRTLLM_KV_CONNECTOR_IN_PASS_LOADS, default off): see _init_in_pass_loads.
+        self._init_in_pass_loads()
+        # The unified pool's landed-after-H2D mode holds block commits only with the image that honours the hold.
+        self._check_pool_verdict_holds()
+        connector_worker = getattr(kv_connector_manager, "worker", None)
+        if self._hang_dump is not None and hasattr(connector_worker,
+                                                   "loader_state"):
+            # Host state first, then the CUDA queries (each provider gets its own deadline).
+            self._hang_dump.add_provider("connector loads",
+                                         connector_worker.loader_state)
+            self._hang_dump.add_provider("connector streams",
+                                         connector_worker.loader_streams)
 
         self.dwdp_manager = dwdp_manager
 
@@ -1544,6 +1612,39 @@ class PyExecutor:
                             self.kv_connector_manager.layer_post_hook)
 
             self.kv_connector_manager.wait_for_initialization()
+            self._offer_connector_page_ready_source()
+
+    def _offer_connector_page_ready_source(self) -> None:
+        """Offer a connector worker that takes it (``set_page_ready_source``) the requests' page-storage snapshots.
+
+        With TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES=1 the Mooncake store worker makes an asynchronous load wait only
+        for the previous users of the pages it writes (each page's ready event in KVCacheManagerV2) instead of the
+        executor's stream; the knob is the worker's, and it falls back to the stream event for any load this source
+        cannot cover. None is offered for another KV cache manager, or with SWA scratch reuse (scratch slots have no
+        page events): the worker then refuses the switch at start. Decision-neutral otherwise: the source only reads
+        snapshots, on the executor thread.
+        """
+        worker = getattr(self.kv_connector_manager, "worker", None)
+        set_source = getattr(worker, "set_page_ready_source", None)
+        if set_source is None:
+            return
+        manager = self.kv_cache_manager
+        kv_caches = getattr(manager, "kv_cache_map", None)
+        if not isinstance(kv_caches, dict) or getattr(
+                manager, "enable_swa_scratch_reuse", False):
+            set_source(None)  # none to offer: the worker refuses the switch at start
+            return
+
+        def source(request_id, layer_group_ids):
+            kv_cache = kv_caches.get(request_id)
+            if kv_cache is None:
+                return None
+            return {
+                group: kv_cache.get_page_storage_snapshot(group)
+                for group in layer_group_ids
+            }
+
+        set_source(source)
 
     @staticmethod
     def _reject_connector_prefix_without_block_reuse(kv_cache_manager) -> None:
@@ -1770,6 +1871,12 @@ class PyExecutor:
                 f"to stderr after {seconds:g} s without an iteration "
                 f"({NATIVE_WATCHDOG_ENV}; first use, rank {self.dist.rank})")
         faulthandler.dump_traceback_later(seconds, repeat=False, exit=False)
+
+    def _hang_dump_status(self) -> str:
+        """TLLM_HANG_DUMP_S: the executor's side of a hang dump (its helper thread; the stream query may block)."""
+        stream = self.execution_stream
+        return (f"iter {self.iter_counter}, active requests {len(self.active_requests)}, execution stream "
+                f"{stream.cuda_stream:#x} idle {stream.query()}")
 
     def _disarm_native_watchdog(self) -> None:
         if getattr(self, "_native_watchdog_armed", False):
@@ -4254,6 +4361,7 @@ class PyExecutor:
 
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Commit one context frontier to target and draft caches."""
+        _join_pending_page_reads(self, scheduled_batch.context_requests)
         self.kv_cache_manager.update_context_resources(scheduled_batch)
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
@@ -4646,6 +4754,58 @@ class PyExecutor:
         pool.note_iteration(self.kv_cache_manager, GPU_LEVEL,
                             len(self.active_requests) + in_transfer)
 
+    def _kv_pool_restart_bad_verdicts(self) -> None:
+        """The unified KV pool's landed-after-H2D mode (CtxPool.landed_after_h2d, the coordinator's guard 5): at the
+        top of every iteration, before scheduling, each request whose load's read-back verdict came back bad since the
+        last one (`take_bad_verdicts`) recomputes from its prompt with no pool offer (`_restart_failed_landings`). One
+        in the batch still in flight is held first (`py_restart_pending`: the scheduler skips it) and restarts at the
+        first iteration after that batch was processed. Nothing without the mode; O(1) when no verdict is bad."""
+        pending = getattr(self, "_kv_pool_restart_pending", None)
+        if pending is None:
+            from .kv_pool import POOL_ENV
+            if os.environ.get(POOL_ENV, "off").strip() in ("", "off"):
+                self._kv_pool_restart_pending = False
+                return
+            pending = self._kv_pool_restart_pending = {}
+        if pending is False:
+            return
+        from .kv_pool.ctx_side import active
+        pool = active()
+        take = getattr(pool, "take_bad_verdicts", None) if pool is not None else None
+        if take is None or not getattr(pool, "landed_after_h2d", False):
+            return
+        bad = take()
+        if bad:
+            wanted = set(bad)
+            for request in self.active_requests:
+                if request.py_request_id in wanted and not isinstance(getattr(request, "py_restart_pending", None),
+                                                                      str):
+                    request.py_restart_pending = "its pool load's read-back verdict was bad"
+                    pending[request.py_request_id] = request
+        if not pending:
+            return
+        previous = getattr(self, "previous_batch", None)
+        in_flight = ({r.py_request_id for r in previous.scheduled_requests.all_requests()}
+                     if previous is not None else set())
+        ready = [r for rid, r in pending.items() if rid not in in_flight]
+        for request in ready:
+            self._restart_for_bad_verdict(request)
+
+    def restart_for_bad_verdict(self, request: LlmRequest, reason: str) -> None:
+        """The pool's send gate (kv_pool/ctx_side.SendGate, its `restart`): a request it held for its verdict, now
+        bad, recomputes instead of failing (landed-after-H2D, guard 5). Executor thread."""
+        if not isinstance(getattr(request, "py_restart_pending", None), str):
+            request.py_restart_pending = reason
+        self._restart_for_bad_verdict(request)
+
+    def _restart_for_bad_verdict(self, request: LlmRequest) -> None:
+        pending = getattr(self, "_kv_pool_restart_pending", None)
+        if isinstance(pending, dict):
+            pending.pop(request.py_request_id, None)
+        why = request.py_restart_pending
+        request.py_restart_pending = None
+        self._restart_failed_landings([request], why)
+
     def _kv_pool_after_launch(self) -> None:
         """The unified KV pool's gap after a launch (TRTLLM_KV_POOL on a context rank; nothing otherwise): past this
         iteration's launch -- after the deferred closes, never inside a step -- the context pool's increment-2 tree
@@ -4681,6 +4841,228 @@ class PyExecutor:
         (TRTLLM_SCHED_BIND_PREFETCH)."""
         return kv_connector_manager is not None and getattr(scheduler, "_bind_prefetch", False) is True
 
+    def _init_in_pass_loads(self) -> None:
+        """In-pass prefix loads (IN_PASS_LOADS_ENV=1, default off; connectors/landing_gate.py; CTX_RUNTIME.md 9.5).
+
+        Under bind-time prefetch a request whose prefix loads from the pool parks for the pass that binds it. With this
+        on, a request bound to a rank that would otherwise idle computes its first chunk in its bind pass instead (at
+        most IN_PASS_MAX_ENV per pass): its load goes out at the batch start with a landing-gate ticket, and before
+        its first decoder layer (or a captured forward's graph launch) the host waits until the pass's loads are
+        issued -- their copies enqueued, their completion events recorded -- and the stream then waits on those
+        events (only dependencies CUDA sees; PW2b 2135940 hung on the earlier GPU-side counter wait). A load nobody
+        claimed within IN_PASS_WATCHDOG_ENV seconds is failed; one claimed but not issued within IN_PASS_HARD_ENV
+        seconds dumps every thread's stack and the load state, then aborts (``_landing_hang``). Once the pass
+        completed, each such request is settled (``_update_requests_settling_landings``): landed, its blocks are
+        committed for reuse (held back until then); failed, nothing of it is stored, handed off or committed and it
+        restarts with no connector offer. Refused (one WARNING line and a flag on the context pool's stats line, prefix
+        loads park as before; ``_refuse_switch``) unless: a prefix-reserving connector, attention DP, bind-time
+        prefetch accepted by the scheduler, PP 1, a worker with a landing gate that accepts (Mooncake store: page waits
+        on, loader threads, no shared L1), no torch.compile prefill; the switches that work through it
+        (IN_PASS_WHEN_BUSY_ENV, FETCH_AT_BIND_ENV) are refused with it. On an image whose KVCacheManagerV2 wrapper
+        lacks the in-pass admission and the held commits (HELD_COMMITS_IMAGE has them) it refuses to start.
+        """
+        self._landing_gate = None
+        if os.environ.get(IN_PASS_LOADS_ENV, "0") != "1":
+            self._refuse_in_pass_dependents(f"{IN_PASS_LOADS_ENV}=1 is not set")
+            return
+        connector = getattr(self, "kv_connector_manager", None)
+        worker = getattr(connector, "worker", None)
+        reasons = []
+        if not self._kv_connector_moves_kv or not getattr(
+                connector, "prefix_reservations_enabled", False):
+            reasons.append("no KV connector with prefix reservations")
+        if not self.enable_attention_dp:
+            reasons.append("attention DP is required (a rank's loads are its own)")
+        if not getattr(self, "_parked_load_dispatch", False):
+            reasons.append(
+                "bind-time prefetch (TRTLLM_SCHED_BIND_PREFETCH=1, accepted by the scheduler) is required"
+            )
+        if self.dist.pp_size != 1:
+            reasons.append("pipeline parallelism")
+        if not hasattr(self.scheduler, "enable_in_pass_loads"):
+            reasons.append("the scheduler cannot keep a load in its bind pass")
+        refusals = getattr(worker, "in_pass_load_refusals", None)
+        if refusals is None or not hasattr(worker, "set_landing_gate"):
+            reasons.append("the connector worker has no landing gate")
+        else:
+            reasons += refusals()
+        if getattr(self.model_engine, "_torch_compile_enabled", False):
+            reasons.append("torch.compile prefill (decoder-layer hooks may not run)")
+        if reasons:
+            self._refuse_switch(IN_PASS_LOADS_ENV, reasons, "prefix loads park as before")
+            self._refuse_in_pass_dependents(f"{IN_PASS_LOADS_ENV}=1 was refused")
+            return
+        missing = _kv_cache_manager_lacks(self.kv_cache_manager, ("in_pass", "commit_held", "commit_held_context"))
+        if missing:
+            raise RuntimeError(_needs_held_commits_image(f"{IN_PASS_LOADS_ENV}=1", missing))
+        cap = int(os.environ.get(IN_PASS_MAX_ENV, "") or 2)
+        watchdog_s = float(os.environ.get(IN_PASS_WATCHDOG_ENV, "") or 2.0)
+        hard_s = float(os.environ.get(IN_PASS_HARD_ENV, "") or 60.0)
+        if cap < 1 or watchdog_s <= 0 or hard_s <= watchdog_s:
+            raise ValueError(
+                f"{IN_PASS_MAX_ENV} must be >= 1 and 0 < {IN_PASS_WATCHDOG_ENV} < {IN_PASS_HARD_ENV}, got {cap}, "
+                f"{watchdog_s} and {hard_s}")
+        gate = make_gate(cap_per_pass=cap,
+                         watchdog_s=watchdog_s,
+                         hard_s=hard_s,
+                         on_hang=self._landing_hang)
+        worker.set_landing_gate(gate)
+        connector.set_landing_gate(gate)
+        self.scheduler.enable_in_pass_loads(cap)
+        runner = getattr(getattr(self.model_engine, "_runner", None),
+                         "breakable_cuda_graph_runner", None)
+        if runner is not None:
+            runner.pre_replay = connector.before_graph_replay
+        self._landing_gate = gate
+        logger.info(
+            f"{IN_PASS_LOADS_ENV}=1: a request bound to a rank with no other context work computes in its bind pass "
+            f"over its prefix load in flight (at most {cap} per pass); before its first decoder layer"
+            f"{' or its graph launch' if runner is not None else ''} the host waits until the loads are issued and the "
+            f"stream waits on their completion events; a load nobody claimed within {watchdog_s:g} s fails and its "
+            f"request restarts, one claimed but not issued within {hard_s:g} s dumps and aborts")
+
+    def _refuse_switch(self, env: str, reasons, fallback: str) -> None:
+        """A load-path switch set to 1 that cannot take effect on this rank: one WARNING line at start and, through the
+        connector worker (``note_refused_switch``), a flag on the context pool's stats line, so a readout can tell."""
+        worker = getattr(getattr(self, "kv_connector_manager", None), "worker", None)
+        note = getattr(worker, "note_refused_switch", None)
+        if note is not None:
+            note(env, list(reasons), fallback)
+        else:
+            logger.warning(f"{env}=1 refused ({'; '.join(reasons)}); {fallback}")
+
+    def _refuse_in_pass_dependents(self, why: str) -> None:
+        """IN_PASS_WHEN_BUSY_ENV and FETCH_AT_BIND_ENV work only through in-pass loads: set without them, refused."""
+        from .connectors.landing_gate import FETCH_AT_BIND_ENV, IN_PASS_WHEN_BUSY_ENV
+        for env in (IN_PASS_WHEN_BUSY_ENV, FETCH_AT_BIND_ENV):
+            if os.environ.get(env, "0").strip() == "1":
+                self._refuse_switch(env, [f"it works only through in-pass loads, and {why}"], "nothing of it runs")
+
+    def _check_pool_verdict_holds(self) -> None:
+        """The unified KV pool's landed-after-H2D mode (its CtxPool.landed_after_h2d) holds each in-pass request's
+        block commits until its load's read-back verdict (``py_commit_holds``); only the KVCacheManagerV2 wrapper of
+        HELD_COMMITS_IMAGE honours that hold -- elsewhere the blocks would reach the reuse tree before their verdict.
+        On such an image it refuses to start. Nothing with the pool off."""
+        from .kv_pool import POOL_ENV
+        if os.environ.get(POOL_ENV, "off").strip() in ("", "off"):
+            return
+        from .kv_pool.ctx_side import active
+        pool = active()
+        if pool is None or not getattr(pool, "landed_after_h2d", False):
+            return
+        missing = _kv_cache_manager_lacks(self.kv_cache_manager, ("commit_held", "commit_held_context"))
+        if missing:
+            raise RuntimeError(_needs_held_commits_image("the unified pool's landed-after-H2D mode", missing))
+
+    def _landing_hang(self, text: str) -> None:
+        """IN_PASS_HARD_ENV: a claimed in-pass load was not issued in time. Every thread's Python and native stack and
+        the load, gate and stream state go to stderr (hang_dump.py, whether or not TLLM_HANG_DUMP_S is on), then the
+        process aborts loudly: its ranks are stuck in this forward's collectives either way."""
+        logger.error(f"FATAL rank {self.dist.rank}: {text}; dumping, then aborting")
+        dump = getattr(self, "_hang_dump", None)
+        if dump is None:
+            dump = _hang_dump.HangDump(self.global_rank, float("inf"), lambda: None,
+                                       pyspy=os.environ.get(_hang_dump.HANG_DUMP_PYSPY_ENV) or None, start=False)
+            dump.add_provider("executor", self._hang_dump_status)
+            connector_worker = getattr(getattr(self, "kv_connector_manager", None), "worker", None)
+            if hasattr(connector_worker, "loader_state"):
+                dump.add_provider("connector loads", connector_worker.loader_state)
+                dump.add_provider("connector streams", connector_worker.loader_streams)
+        dump.dump(text)
+        os.abort()
+
+    @property
+    def _in_pass_gate(self):
+        """The landing gate of in-pass prefix loads, or None (read through `getattr`: the minimal executors unit tests
+        assemble never run `_init_in_pass_loads`)."""
+        return getattr(self, "_landing_gate", None)
+
+    def _update_requests_settling_landings(
+            self,
+            scheduled_requests: ScheduledRequests,
+            sample_state: SampleState,
+            resource_manager: Optional[ResourceManager] = None) -> None:
+        """``_update_requests`` for a pass that may have computed over in-flight loads (in-pass prefix loads).
+
+        Its sampler event first: once the pass completed, each in-pass load it computed over has its outcome (the
+        forward waited for the release that follows it). A landed request's blocks are committed for reuse now (held
+        back by ``update_context_resources``). A failed one computed over pages its prefix never reached: it leaves
+        the batch before anything reads it -- the sampler skips it (GENERATION_COMPLETE for the update, positions
+        kept), so no token, response, KV hand-off or connector save follows (its saves already queued are dropped by
+        the worker) -- and right after the update it restarts: resources freed (its blocks were never committed),
+        rewound to its first chunk, no connector offer. One whose cancellation was waiting for its load leaves the
+        batch the same way and is finished by the connector's termination path instead of restarting.
+        """
+        failed = []
+        if self._in_pass_gate is not None:
+            failed = self._settle_landing_requests(scheduled_requests,
+                                                   sample_state)
+        self._update_requests(sample_state, resource_manager)
+        if failed:
+            self._restart_failed_landings(failed)
+
+    def _settle_landing_requests(self, scheduled_requests: ScheduledRequests,
+                                 sample_state: SampleState) -> List[LlmRequest]:
+        requests = [
+            req for req in scheduled_requests.context_requests
+            if getattr(req, "py_landing_ticket", None) is not None
+        ]
+        if not requests:
+            return []
+        event = getattr(sample_state, "sampler_event", None)
+        if event is not None:
+            event.synchronize()
+        else:
+            torch.cuda.current_stream().synchronize()
+        landed, failed, dropped = self.kv_connector_manager.settle_landings(
+            requests)
+        for req in landed:
+            self.kv_cache_manager.commit_held_context(req)
+        if failed or dropped:
+            doomed = {req.py_request_id for req in failed + dropped}
+            for req in failed + dropped:
+                req.state = LlmRequestState.GENERATION_COMPLETE
+            for key in ("context_requests_chunking",
+                        "context_requests_last_chunk"):
+                setattr(scheduled_requests, key, [
+                    req for req in getattr(scheduled_requests, key)
+                    if req.py_request_id not in doomed
+                ])
+        return failed
+
+    def _drop_landings(self, scheduled_batch: ScheduledRequests,
+                       previous_batch) -> None:
+        """A forward raised: this batch, and the previous one the overlap loop drops with it, are never settled. Their
+        in-pass loads are retired once they have an outcome (``KvCacheConnectorManager.drop_landings``)."""
+        if self._in_pass_gate is None:
+            return
+        requests = list(scheduled_batch.context_requests)
+        if previous_batch is not None:
+            requests += previous_batch.scheduled_requests.context_requests
+        self.kv_connector_manager.drop_landings(requests)
+
+    def _restart_failed_landings(
+            self,
+            failed: List[LlmRequest],
+            why: str = "its in-pass load failed (watchdog or loader)") -> None:
+        """Requests whose computed KV cannot be used -- an in-pass load that failed, a pool load whose read-back
+        verdict came back bad (`_kv_pool_restart_bad_verdicts`) -- recompute from their prompt: their pages go back,
+        their pass outputs, KV and saves are discarded, and no connector load serves them again (`mark_no_offer`)."""
+        from .llm_request import rewind_context_after_cache_drop
+        connector = self.kv_connector_manager
+        for request in failed:
+            self._free_request_resources(request)
+            # Nothing was handed off (the sampler skipped it, or the pool's send gate held it): back to the prompt,
+            # at its first chunk.
+            request.reset_for_recompute(request.prompt_len)
+            rewind_context_after_cache_drop(
+                request, self.kv_cache_manager.tokens_per_block)
+            request.py_num_connector_matched_tokens = 0
+            connector.mark_no_offer(request)
+            logger.warning(
+                f"request {request.py_request_id}: {why}: its pass outputs, KV and saves are discarded and it "
+                "recomputes")
+
     def _kv_connector_l1_presave(self) -> None:
         """Mooncake store L1-exclusive pre-save (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE,
         connectors/mooncake_store/l1_exclusive.py), at the top of an iteration,
@@ -4706,6 +5088,8 @@ class PyExecutor:
         connector = self.kv_connector_manager
         if not connector.has_undispatched_prefix_loads():
             return
+        if self._in_pass_gate is not None:
+            connector.park_kept_prefix_loads()  # kept in a bind pass whose batch start did not run
         connector.build_scheduler_output(ScheduledRequests(), self.kv_cache_manager)
         connector.handle_metadata()
         connector.mark_prefix_loads_dispatched()
@@ -4719,6 +5103,9 @@ class PyExecutor:
 
     def _kv_connector_start_batch(self, scheduled_batch):
         if self._kv_connector_moves_kv:
+            if self._in_pass_gate is not None:
+                # In-pass loads: tickets first, so the take keeps the requests that compute over them.
+                self.kv_connector_manager.issue_landing_tickets(scheduled_batch)
             self.kv_connector_manager.take_scheduled_requests_pending_load(
                 scheduled_batch)
             pad = getattr(self, "_pending_adp_dummy_request", None)
@@ -4733,6 +5120,8 @@ class PyExecutor:
             self.kv_connector_manager.mark_prefix_loads_dispatched()
             self.kv_connector_manager.worker.start_load_kv(
                 torch.cuda.current_stream())
+            if self._in_pass_gate is not None:
+                self.kv_connector_manager.close_landing_pass()
 
     def _defer_connector_load_cancellations(self) -> None:
         # A cancelled load must drain without becoming schedulable again.
@@ -4774,6 +5163,10 @@ class PyExecutor:
             for req in self.kv_connector_manager.take_finished_load_terminations(
             ):
                 self._finish_connector_load_termination(req)
+            if self._in_pass_gate is not None:
+                restarts = self.kv_connector_manager.take_landing_restarts()
+                if restarts:
+                    self._restart_failed_landings(restarts)
 
     def _finish_connector_load_termination(self, request: LlmRequest) -> None:
         """Finish a cancelled load or reclaim a load whose error was reported."""
@@ -4833,6 +5226,8 @@ class PyExecutor:
 
     def _kv_connector_wait_for_save(self):
         if self._kv_connector_moves_kv:
+            if self._in_pass_gate is not None:
+                self.kv_connector_manager.end_landing_pass()
             worker = self.kv_connector_manager.worker
             worker.wait_for_save(torch.cuda.current_stream())
             self.kv_connector_manager.confirm_forwarded_saves()
@@ -5168,6 +5563,7 @@ class PyExecutor:
                 self.disagg.handle_errors_synced()
                 self._kv_connector_l1_presave()
                 self._dispatch_parked_prefix_loads()
+                self._kv_pool_restart_bad_verdicts()
 
                 scheduled_batch, iter_stats = self._prepare_and_schedule_batch()
 
@@ -5248,6 +5644,8 @@ class PyExecutor:
                     if not can_queue:
                         # The metadata bound above will not be saved: undo its save listing (ROOT_CAUSE_NEU F1).
                         self.kv_connector_manager.revert_unforwarded_saves()
+                        if self._in_pass_gate is not None:
+                            self.kv_connector_manager.revert_unforwarded_landing()
                 self._note_forward_verdict(scheduled_batch, first_can_queue, can_queue)
 
                 if not can_queue:
@@ -5323,6 +5721,8 @@ class PyExecutor:
                         # _handle_errors already failed the affected requests
                         # and enqueued their error responses. Skip this
                         # iteration's sampling and bookkeeping.
+                        if batch_outputs is None:
+                            self._drop_landings(scheduled_batch, None)
                         if batch_outputs is not None:
                             self._maybe_prefetch_next_iter_mm_encoders(
                                 scheduled_batch)
@@ -5364,8 +5764,9 @@ class PyExecutor:
                                     scheduled_batch, spec_metadata)
 
                         self._update_request_states(scheduled_batch)
-                        self._update_requests(sample_state,
-                                              self.resource_manager)
+                        self._update_requests_settling_landings(
+                            scheduled_batch, sample_state,
+                            self.resource_manager)
                         if self.speculation_gate is not None:
                             self._update_batch_acceptance_rate(
                                 scheduled_batch,
@@ -5797,7 +6198,9 @@ class PyExecutor:
         """
         if self.previous_batch is None:
             return
-        self._update_requests(self.previous_batch.sample_state)
+        self._update_requests_settling_landings(
+            self.previous_batch.scheduled_requests,
+            self.previous_batch.sample_state)
         self._send_kv_async(
             self.previous_batch.scheduled_requests.all_requests())
         self._flush_pending_transfer_responses()
@@ -6079,6 +6482,7 @@ class PyExecutor:
                 self.disagg.handle_errors_synced()
                 self._kv_connector_l1_presave()
                 self._dispatch_parked_prefix_loads()
+                self._kv_pool_restart_bad_verdicts()
 
                 # Need to wait for the copy of previous iteration before
                 # modifying any host memory copied to GPU. Scheduler V2
@@ -6179,6 +6583,8 @@ class PyExecutor:
                     if not can_queue:
                         # The metadata bound above will not be saved: undo its save listing (ROOT_CAUSE_NEU F1).
                         self.kv_connector_manager.revert_unforwarded_saves()
+                        if self._in_pass_gate is not None:
+                            self.kv_connector_manager.revert_unforwarded_landing()
                 self._note_forward_verdict(scheduled_batch, first_can_queue, can_queue)
 
                 if not can_queue:
@@ -6292,6 +6698,9 @@ class PyExecutor:
                         can_queue = False
                         can_queue_this_rank = False
                         should_process_previous_batch = False
+                        # In-pass loads of this batch and the dropped previous one: never settled, retired once their
+                        # loads have an outcome (their passes release on their own).
+                        self._drop_landings(scheduled_batch, self.previous_batch)
                         prev = self.previous_batch
                         if prev is not None and prev.gpu_forward_events_from_perf_pool:
                             self.perf_manager.release_forward_timing_events(
@@ -6326,7 +6735,9 @@ class PyExecutor:
                             prev_event.synchronize()
                         ht.mark("wait")
                         ht.note_wait_done()
-                    self._update_requests(self.previous_batch.sample_state)
+                    self._update_requests_settling_landings(
+                        self.previous_batch.scheduled_requests,
+                        self.previous_batch.sample_state)
                     # Turning off speculative decoding when Acceptance Rate is low.
                     # In overlap scheduler path, it will do an extra iter with spec decode on.
                     if self.speculation_gate is not None:
@@ -10052,6 +10463,7 @@ class PyExecutor:
 
     def _free_request_resources(self, request: LlmRequest) -> None:
         """Release execution resources without removing response routing."""
+        _join_pending_page_reads(self, [request])
         if getattr(request, "py_kv_pool_extras_freed", False):
             # TRTLLM_KV_POOL: released by the generation pool -- its hold freed everything else already.
             self.resource_manager.resource_managers[ResourceManagerType.KV_CACHE_MANAGER].free_resources(request)

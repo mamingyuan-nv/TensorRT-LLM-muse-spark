@@ -1404,6 +1404,18 @@ class KVCacheV2Scheduler(RequestScheduler):
                 break
             rid = req.py_request_id
             reasons[rid] = "other"
+            if isinstance(getattr(req, "py_restart_pending", None), str):
+                # The unified pool's read-back verdict of its load came back bad: it recomputes from its prompt once
+                # its batch in flight is processed (PyExecutor._kv_pool_restart_bad_verdicts); nothing more of it runs.
+                # (The reason is a string; a request stand-in's automatic attribute is not one.)
+                reasons[rid] = "restart"
+                continue
+            if self._in_pass_cap and self._landing_held(req):
+                # In-pass load: its last pass computed over a load whose outcome is not settled yet; it runs again
+                # once that pass is settled (or at once if the load already landed).
+                reasons[rid] = "landing"
+                self._prefetch_stats["held_landing"] += 1
+                continue
             # A radix probe cannot affect admission once the chunk token budget
             # is exhausted. Keep scanning: an encoder request may still fit.
             # Checked before the admission-gate skip below because it is pure
@@ -2570,11 +2582,22 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._prefetch_seen: set[int] = set()
         #: requests already counted by the candidate-filter census (first sight only; pruned to the live set)
         self._prefetch_census_seen: set[int] = set()
-        #: request id -> [bind time, land time or None] for prefetches started and not yet computed
+        #: request id -> [bind time, land time or None, bind pass] for prefetches started and not yet computed
         self._prefetch_tracked: dict[int, list] = {}
         self._prefetch_stats: Counter = Counter()
         self._prefetch_window_start: Optional[float] = None
         self._prefetch_logged = False
+        #: scheduling passes so far (one per _schedule_loop), and this window's leads in seconds, bind -> land and
+        #: bind -> first schedule, for the line's percentiles. Decision-neutral.
+        self._prefetch_pass = 0
+        self._prefetch_leads: dict[str, list] = {"land": [], "sched": []}
+        #: In-pass prefix loads (connectors/landing_gate.py IN_PASS_LOADS_ENV; `enable_in_pass_loads`): at most this
+        #: many requests per pass computed in their bind pass, over their load in flight; 0: off.
+        self._in_pass_cap = 0
+        #: IN_PASS_WHEN_BUSY_ENV (`enable_in_pass_loads`): a rank with other context work keeps first chunks too.
+        self._in_pass_when_busy = False
+        #: FETCH_AT_BIND_ENV (`enable_in_pass_loads`): parked loads in flight may be computed over (step 1).
+        self._fetch_at_bind = False
         if os.environ.get(self._BIND_PREFETCH_ENV, "0") != "1":
             return
         connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
@@ -2607,6 +2630,28 @@ class KVCacheV2Scheduler(RequestScheduler):
             "as today"
         )
 
+    def enable_in_pass_loads(self, cap: int) -> None:
+        """In-pass prefix loads (the executor, once the landing gate is set up; requires bind-time prefetch): a first
+        chunk bound to a rank that has no other context work this pass computes in its bind pass, over its prefix load
+        still in flight, instead of parking for it -- at most `cap` per pass. Its forward waits for the load to be
+        issued, its stream for the copies (connectors/landing_gate.py); until the executor settles that pass (its
+        load landed, or it failed and the request restarts) the request is not scheduled again unless the load
+        already landed (`_landing_held`). With IN_PASS_WHEN_BUSY_ENV a rank with other context work keeps them too
+        (its whole forward then waits for those loads' issue: meant for the unified pool's loads, which issue within
+        milliseconds)."""
+        self._in_pass_cap = max(0, int(cap)) if self._bind_prefetch else 0
+        from ..connectors.landing_gate import FETCH_AT_BIND_ENV, IN_PASS_WHEN_BUSY_ENV
+
+        self._in_pass_when_busy = os.environ.get(IN_PASS_WHEN_BUSY_ENV, "0").strip() == "1"
+        self._fetch_at_bind = bool(self._in_pass_cap) and os.environ.get(FETCH_AT_BIND_ENV, "0").strip() == "1"
+
+    def _landing_held(self, req: LlmRequest) -> bool:
+        """Whether `req` computed over an in-pass load whose outcome is not settled well enough to schedule it again."""
+        if getattr(req, "py_landing_ticket", None) is None:
+            return False
+        connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+        return connector is None or not connector.landing_settled_ok(req)
+
     def _bind_prefetch_has_pool_hit(self, req: LlmRequest) -> bool:
         """Whether the connector estimates a prefix beyond the local match for ``req`` (no claim, no reservation).
 
@@ -2631,6 +2676,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         first chunk this rank sees for the first time. Rank-local; no collective."""
         ctx_state = self._context_init_state_value
         now = time.monotonic()
+        self._prefetch_pass += 1
         tracked = self._prefetch_tracked
         stats = self._prefetch_stats
         live: set[int] = set()
@@ -2650,6 +2696,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     entry[1] = now
                     stats["landed"] += 1
                     stats["lead_land_s"] += now - entry[0]
+                    self._note_prefetch_lead("land", now - entry[0], self._prefetch_pass - entry[2])
                 continue
             skip = (
                 "not_ctx_init" if r.state_value != ctx_state
@@ -2670,10 +2717,60 @@ class KVCacheV2Scheduler(RequestScheduler):
             stats["released"] += 1
         self._prefetch_seen &= live
         self._prefetch_census_seen &= live
+        resumed = self._resume_parked_in_flight(active_requests) if self._fetch_at_bind else 0
         if candidates:
             self._prefetch_seen.update(r.py_request_id for r in candidates)
-            self._prefetch_candidates(active_requests, inflight_request_ids, candidates, waiting_older, now)
+            in_pass_left = 0
+            hits = None
+            if self._in_pass_cap:
+                # The rank would otherwise idle: every context request it could run this pass is a first chunk bound
+                # now whose prefix loads from the pool (parked loads and requests held for an unsettled in-pass load
+                # are no work). The estimates are taken once, here.
+                hits = {r.py_request_id: self._bind_prefetch_has_pool_hit(r) for r in candidates}
+                fresh = set(hits)
+                busy = not all(hits.values()) or any(
+                    r.state_value == ctx_state
+                    and r.py_request_id not in fresh
+                    and getattr(r, "is_dummy", False) is not True
+                    and not self._landing_held(r)
+                    for r in active_requests
+                )
+                in_pass_left = 0 if busy and not self._in_pass_when_busy else max(0, self._in_pass_cap - resumed)
+                if busy:
+                    stats["in_pass_busy"] += 1
+            self._prefetch_candidates(
+                active_requests, inflight_request_ids, candidates, waiting_older, now, in_pass_left, hits
+            )
         self._record_bind_prefetch(now)
+
+    def _resume_parked_in_flight(self, active_requests: RequestList) -> int:
+        """Fetch-at-bind step 1 (landing_gate.FETCH_AT_BIND_ENV): parked requests whose loads are still in flight
+        compute in this pass over them -- the connector attaches each one's ticket at the batch start and its forward
+        waits for the load's issue, its stream for the copies -- instead of waiting for them to land, when the rank
+        has no other context work this pass (IN_PASS_WHEN_BUSY_ENV: also when it has), oldest first, within the
+        pass's in-pass cap. They hold their allocations already. Returns how many it resumed."""
+        connector = self.kv_cache_manager.kv_connector_manager
+        parked_of = getattr(connector, "parked_in_flight", None)
+        if parked_of is None:
+            return 0
+        parked = [r for r in active_requests if parked_of(r)]
+        if not parked:
+            return 0
+        ctx_state = self._context_init_state_value
+        busy = any(
+            r.state_value == ctx_state and getattr(r, "is_dummy", False) is not True and not self._landing_held(r)
+            for r in active_requests
+        )
+        stats = self._prefetch_stats
+        if busy and not self._in_pass_when_busy:
+            stats["parked_in_flight_busy"] += 1
+            return 0
+        resumed = 0
+        for r in parked[: self._in_pass_cap]:
+            if connector.resume_parked_in_flight(r):
+                resumed += 1
+        stats["parked_in_flight_resumed"] += resumed
+        return resumed
 
     def _prefetch_candidates(
         self,
@@ -2682,6 +2779,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         candidates: RequestList,
         waiting_older: RequestList,
         now: float,
+        in_pass_left: int = 0,
+        hits: Optional[dict] = None,
     ) -> None:
         """Try each new first chunk once, in order. Pages: a prefetch passes the page budget a start would (its whole
         prompt, every started context still able to finish) with the reserve on top, after the first chunks bound
@@ -2703,7 +2802,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 stats["deferred_inflight"] += 1
                 held_for_older += self._ctx_page_need(r)
                 continue
-            if not self._bind_prefetch_has_pool_hit(r):
+            if not (hits[r.py_request_id] if hits is not None else self._bind_prefetch_has_pool_hit(r)):
                 stats["no_load"] += 1
                 held_for_older += self._ctx_page_need(r)
                 continue
@@ -2724,7 +2823,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 stats["deferred_reserve"] += 1
                 held_for_older += need
                 continue
-            if not self.kv_cache_manager.try_admit_early_prefix_load(r, self._prefetch_max_inflight):
+            in_pass = in_pass_left > 0
+            admitted = (
+                self.kv_cache_manager.try_admit_early_prefix_load(r, self._prefetch_max_inflight, in_pass=True)
+                if in_pass
+                else self.kv_cache_manager.try_admit_early_prefix_load(r, self._prefetch_max_inflight)
+            )
+            if not admitted:
                 if r.py_connector_allocation_reported:
                     # Accepted, but nothing loads asynchronously (the trim left nothing): it keeps its claim and is
                     # admitted like any first chunk holding its allocation.
@@ -2735,9 +2840,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 stats["no_load"] += 1
                 continue
             r.py_bind_prefetch = True
-            self._prefetch_tracked[r.py_request_id] = [now, None]
+            self._prefetch_tracked[r.py_request_id] = [now, None, self._prefetch_pass]
             stats["started"] += 1
             page_left -= need
+            if in_pass and r.state_value == self._context_init_state_value:
+                # Kept in its bind pass (not parked): it computes in this pass over its load in flight.
+                in_pass_left -= 1
+                stats["in_pass"] += 1
             if not self._prefetch_logged:
                 self._prefetch_logged = True
                 logger.info(
@@ -2751,7 +2860,29 @@ class KVCacheV2Scheduler(RequestScheduler):
         if entry is not None:
             stats = self._prefetch_stats
             stats["scheduled"] += 1
-            stats["lead_sched_s"] += time.monotonic() - entry[0]
+            lead = time.monotonic() - entry[0]
+            stats["lead_sched_s"] += lead
+            self._note_prefetch_lead("sched", lead, self._prefetch_pass - entry[2])
+
+    def _note_prefetch_lead(self, kind: str, seconds: float, passes: int) -> None:
+        """One prefetch's lead, bind -> land or bind -> first schedule, in seconds and scheduling passes."""
+        self._prefetch_leads[kind].append(seconds)
+        self._prefetch_stats[f"{kind}_passes_{min(max(passes, 0), 4)}"] += 1
+
+    def _prefetch_lead_summary(self) -> str:
+        """This window's lead distributions: scheduling passes (4 = four or more), then p50 / p90 in seconds."""
+        stats = self._prefetch_stats
+        parts = []
+        for kind, label in (("land", "bind -> land"), ("sched", "bind -> first schedule")):
+            leads = sorted(self._prefetch_leads[kind])
+            if not leads:
+                continue
+            passes = " ".join(f"{n}:{stats[f'{kind}_passes_{n}']}" for n in range(5) if stats[f"{kind}_passes_{n}"])
+            p50 = leads[len(leads) // 2]
+            p90 = leads[min(len(leads) - 1, (9 * len(leads)) // 10)]
+            parts.append(f"{label} passes {passes}, p50 {p50:.2f} s, p90 {p90:.2f} s")
+            self._prefetch_leads[kind] = []
+        return ("; " + "; ".join(parts)) if parts else ""
 
     def _record_bind_prefetch(self, now: float) -> None:
         """One INFO line per LOCKSTEP_LOG_S with the prefetch counters. Decision-neutral."""
@@ -2765,9 +2896,24 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"[V2Scheduler] bind-time prefetch: over {int(elapsed)} s, started {stats['started']}, landed "
             f"{stats['landed']}, failed {stats['failed']}, released {stats['released']}, deferred by the page "
             f"reserve {stats['deferred_reserve']}, by the in-flight bound {stats['deferred_inflight']}, nothing to "
-            f"load {stats['no_load']}; in flight {len(self._prefetch_tracked)}; mean lead bind -> land "
+            f"load {stats['no_load']}; in flight {len(self._prefetch_tracked)}"
+            + (
+                f"; in-pass {stats['in_pass']} (rank busy {stats['in_pass_busy']}, held for an unsettled landing "
+                f"{stats['held_landing']})"
+                if self._in_pass_cap
+                else ""
+            )
+            + (
+                f"; parked loads computed over in flight {stats['parked_in_flight_resumed']} (rank busy "
+                f"{stats['parked_in_flight_busy']})"
+                if self._fetch_at_bind
+                else ""
+            )
+            + "; mean lead bind -> land "
             f"{stats['lead_land_s'] / max(1, stats['landed']):.2f} s, bind -> first schedule "
-            f"{stats['lead_sched_s'] / max(1, stats['scheduled']):.2f} s ({stats['scheduled']} scheduled); first sight: "
+            f"{stats['lead_sched_s'] / max(1, stats['scheduled']):.2f} s ({stats['scheduled']} scheduled)"
+            + self._prefetch_lead_summary()
+            + "; first sight: "
             + ", ".join(f"{k[5:]} {v}" for k, v in sorted(stats.items()) if k.startswith("seen_"))
         )
         stats.clear()
@@ -3013,7 +3159,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         line = (
             f"[V2Scheduler] lockstep fill: over {int(elapsed)} s, {passes} ctx passes, {stats['below']} below "
             f"{self.LOCKSTEP_BELOW} x step max with work waiting: "
-            + ", ".join(f"{why} {stats[why]}" for why in self.LOCKSTEP_REASONS)
+            + ", ".join(
+                f"{why} {stats[why]}"
+                # In-pass loads: a request held for its pass's unsettled landing (`_landing_held`); the pool's bad
+                # read-back verdicts: a request waiting for its restart.
+                for why in self.LOCKSTEP_REASONS + (("landing",) if self._in_pass_cap else ())
+                + (("restart",) if stats.get("restart") else ())
+            )
             + f"; mean own/max cost {stats['own_over_max'] / max(1, passes):.3f}"
         )
         logger.info(line)

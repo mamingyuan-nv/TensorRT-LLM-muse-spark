@@ -1848,14 +1848,19 @@ class CtxPool:
 
     def load(self, rid: int, pages: Sequence[Tuple[int, bytes, int]], copier, *,
              wait_ready: Optional[Callable[[], None]] = None, stamps=None,
-             queued_at: Optional[float] = None) -> LoadResult:
+             queued_at: Optional[float] = None, claim: Optional[Callable[[], bool]] = None,
+             issued: Optional[Callable[[], None]] = None) -> LoadResult:
         """Load a confirmed reservation's pages ((group, block hash, page index) each) on `copier`'s stream: the bind
         answer, the copies, `load_done`, the read-back (see the module doc). Never raises: a failure gives the grants
         back and returns ok=False, re-offerable when a fresh lookup may serve the request. `stamps` (TIMELINE_ENV, the
         worker's loader): GPU timing marks on the copier's stream -- `mark(name)` for "issue" (before the wait for
         the pages' previous owner), "start" (after it) and "end" (after the copies), `read()` their intervals once the
         copies ran -- into the request's timeline (only a request with one); `queued_at`: when the executor queued the
-        load (the pool's clock: its loader-queue wait)."""
+        load (the pool's clock: its loader-queue wait). An in-pass load (its landing ticket, connectors/landing_gate.py;
+        the worker passes both): `claim()` once the copies are planned, before the first write to a device page --
+        False (the gate already failed the ticket) and nothing is written, the load fails re-offerable; `issued()`
+        once every copy is queued on the copier's stream and none has failed (after the "end" mark, before the host
+        waits for them): the gate records there the event the pass's forward waits for."""
         self.counts["loads"] += 1
         with self._lock:
             st = self._state(rid)
@@ -1924,6 +1929,8 @@ class CtxPool:
         copy_started = time.perf_counter()
         stamps = stamps if tl is not None else None
         issue = gen_s = 0.0
+        if claim is not None and not claim():  # nothing queued yet: the grants go back, no page was written
+            return self._load_failed(st, "the landing gate refused the claim", reoffer=True)
         try:
             if stamps is not None:
                 stamps.mark("issue")
@@ -1940,6 +1947,8 @@ class CtxPool:
                 gen_s = self._clock() - issue
             if stamps is not None:
                 stamps.mark("end")
+            if issued is not None and failure is None:
+                issued()
             self._wait_copies(copier, tickets + gen_tickets)
         except Exception as exc:  # noqa: BLE001 - the copier drained the stream before it raised (I3)
             return self._load_failed(st, f"copy failed: {type(exc).__name__}: {exc}", reoffer=True)
