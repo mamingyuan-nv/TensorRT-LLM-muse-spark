@@ -428,9 +428,15 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
-    "pull_plan_max_tasks": 16,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing,
-    #                             hand-off or gen_end then makes at once (the M1x3 microbench: a tick's plan that
-    #                             issued 25 tasks took 2 ms, its p99); 0: no cap
+    "pull_plan_max_tasks": 8,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing
+    #                            or room then makes at once (the M1x3 microbench, x86: a plan that issued 25 tasks
+    #                            took 2 ms; Grace runs the planner 2.6x slower: 8 keep a plan near 1.6 ms there);
+    #                            0: no cap
+    "pull_plan_hand_tasks": -1,  # ... a plan from a hand-off or a gen_end issues at most this many (-1: the plan's
+    #                              cap, pull_plan_max_tasks: stage 2a's 16-task plans were most of their p99s, 2.9 /
+    #                              4.4 ms on Grace), the rest at the next landing, room or tick; 0: none -- every
+    #                              chain's first pulls wait for those (the directory world's long prefill lost its end
+    #                              so); 2: the world's coverage counts move (a seed without a supersede, I40 6 of 8)
     "pull_burst_s": 0.25,  # a gen GPU's pull bucket holds max(a pull task, P x this) -- plus what its instance's quiet
     #                        part held back, at most P x quiet_s, so the pulls average P over the quiet schedule (0:
     #                        one pull task, as before: stage 1 lost the budget of every gap over 7.8 ms between plans)
@@ -479,11 +485,15 @@ DEFAULTS = {
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
-    "stats_audit_every": 10,  # the stats line's full-table audit -- orphan_bytes and reachability (unreachable_bytes,
+    "stats_slice_ms": 2.0,  # the stats line's table walks (unique_bytes, dup_*_bytes, the ranks' oldest segment not
+    #                         landed) run this long a tick, a pass over a few seconds, the line showing the last whole
+    #                         pass (walks_age_s); 0, debug, or the last line: all at once, as before
+    "stats_audit_every": 0,  # the stats line's full-table audit -- orphan_bytes and reachability (unreachable_bytes,
     #                           stranded_windows, stranded_fa_heads) -- on every this many lines (the first, the last
     #                           at the end, every one with `debug`); the lines between repeat its last values
     #                           (audit_age_s: how old): a full walk of every row on the directory's one thread (11
-    #                           nodes: about 150 ms), every 30 s, stalled every rank's lookups and binds
+    #                           nodes: 400 ms on x86), every 30 s, stalled every rank's lookups and binds. 0 (the
+    #                           default): the last line's only (and debug's) -- its fields absent until then
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
 }
@@ -1016,6 +1026,9 @@ class Directory:
             self.victims = VictimBook(self)
         self._last_stats = clock()
         self._stats_n = 0  # stats lines so far (the audit's period: stats_audit_every)
+        self._pass = None  # the stats line's table walks under way (`_stats_step`)
+        self._slice_rows, self._slice_reqs = 2048, 64  # ... a slice: this many rows / requests (each walks its chain)
+        self._sliced: Optional[dict] = None  # ... their last whole pass
         self._audit: Tuple[Optional[float], dict] = (None, {})  # (when, its fields): the last full-table audit
         for machine, doc in (arenas or {}).items():
             self._add_arena(str(machine), doc)
@@ -1758,17 +1771,51 @@ class Directory:
                     over=self.record_events and self._hold_over((inst, rank)))
         return exclusive
 
-    def precopy_stats(self) -> dict:
+    def _oldest_walk(self):
+        """Per generation rank, when its oldest segment not landed was registered (`precopy_stats`)."""
+        now = self.clock()
+        oldest: Dict[Tuple[str, int], float] = {}
+        for i, x in enumerate(list(self.segs.values())):
+            if i % self._slice_rows == self._slice_rows - 1:
+                yield
+            if self.segs.get(x.key) is x and x.owner == GEN and x.gen is not None:
+                k = (str(x.gen[0]), int(x.gen[1]))
+                oldest[k] = min(oldest.get(k, now), x.since)
+        return oldest
+
+    def _stats_pass(self):
+        """One pass of the stats line's table walks (unique_bytes, dup_gen_*_bytes, dup_ctx_inflight_bytes, the
+        ranks' oldest segment not landed), a slice at a time: `_stats_step` runs it for stats_slice_ms each tick."""
+        t0 = self.clock()
+        out = {"unique_bytes": (yield from self._unique_walk()), "dup_gen": (yield from self._dup_gen_walk()),
+               "dup_gen_gen": (yield from self._dup_gen_gen_walk()), "dup_ctx": (yield from self._dup_ctx_walk()),
+               "oldest": (yield from self._oldest_walk())}
+        out["t0"], out["t1"] = t0, self.clock()
+        return out
+
+    def _stats_step(self) -> None:
+        """At a tick: the stats line's table walks for at most stats_slice_ms (blocker #6, stage 2a 2159715: a line
+        that walked them all at once took 66 ms on average, 334 ms at most, on the directory's one thread)."""
+        if self.stats_slice_ms <= 0 or self.debug:
+            return
+        if self._pass is None:
+            self._pass = self._stats_pass()
+        deadline = time.perf_counter() + self.stats_slice_ms / 1e3
+        try:
+            next(self._pass)  # (a slice at least: a pass always ends)
+            while time.perf_counter() < deadline:
+                next(self._pass)
+        except StopIteration as done:
+            self._sliced, self._pass = done.value, None
+
+    def precopy_stats(self, oldest: Optional[Dict[Tuple[str, int], float]] = None) -> dict:
         """Per generation instance: its write-back budget (P: the pull rate per GPU in pull mode, else B: the
         pre-copy's; GiB/s), the egress ceiling (GB/s), both taxes, threshold (GiB x s), step, tokens per step, quota
         and epoch, quiet schedule, and per rank its backlog (pages and bytes not landed) and the age of its oldest
         segment not landed (s): what the stats line shows."""
         now = self.clock()
-        oldest: Dict[Tuple[str, int], float] = {}
-        for x in self.segs.values():
-            if x.owner == GEN and x.gen is not None:
-                k = (str(x.gen[0]), int(x.gen[1]))
-                oldest[k] = min(oldest.get(k, now), x.since)
+        if oldest is None:
+            oldest = self._drain(self._oldest_walk())
         out = {}
         for inst, st in sorted(self._inst.items()):
             q = self._quota.get(inst)
@@ -1850,17 +1897,34 @@ class Directory:
                     heads += 1
         return {"unreachable_bytes": unreachable, "stranded_windows": stranded_w, "stranded_fa_heads": heads}
 
+    @staticmethod
+    def _drain(walk):
+        """A table walk (a generator that yields between slices of rows) run to its end: its result."""
+        try:
+            while True:
+                next(walk)
+        except StopIteration as done:
+            return done.value
+
     def unique_bytes(self) -> dict:
         """What the pool holds once, per card: host arenas (machine/numa: owned segments and windows), generation
         ranks (instance/rank: the only copy of what has not landed), context ranks (their writes not landed). A
         decoding rank's copy of host-owned blocks is never in it: `dup_gen_bytes`."""
+        return self._drain(self._unique_walk())
+
+    def _unique_walk(self):
+        """`unique_bytes`, a slice of rows at a time (the rows as they are when their slice runs: `_stats_step`)."""
         out: Dict[str, Dict[str, int]] = {"host": {}, "gen": {}, "ctx": {}}
         win_bytes = self.win_grains * GRAIN_BYTES
 
         def add(side: str, key: str, n: int) -> None:
             out[side][key] = out[side].get(key, 0) + n
 
-        for x in self.segs.values():
+        for i, x in enumerate(list(self.segs.values())):
+            if i % self._slice_rows == self._slice_rows - 1:
+                yield
+            if self.segs.get(x.key) is not x:
+                continue  # (gone since the walk began)
             if x.owner == HOST and x.host is not None:
                 add("host", f"{x.host.machine}/{x.host.arena.numa}", x.n * self.fa_page_bytes)
             elif x.owner == GEN and x.gen is not None:
@@ -1868,8 +1932,10 @@ class Directory:
             elif x.owner == CTX:
                 q = self.reqs.get(x.rid)
                 add("ctx", str(q.peer if q is not None else ""), x.n * self.fa_page_bytes)
-        for u in self.units.values():
-            if u.win.host is not None:
+        for i, u in enumerate(list(self.units.values())):
+            if i % self._slice_rows == self._slice_rows - 1:
+                yield
+            if u.live and u.win.host is not None:
                 add("host", f"{u.win.host.machine}/{u.win.host.arena.numa}", u.win.pages * win_bytes)
         if self.victims is not None:
             out["victim"] = self.victims.unique_bytes()
@@ -1881,8 +1947,15 @@ class Directory:
         host-owned now. `inclusive`: of inclusive chains (their resumed prefix stays on the host); `exclusive`: of
         exclusive ones (a prefix other ends share, never moved, and what landed while it decodes). `unique_bytes`
         counts every block once, by its owner: never these."""
+        return self._drain(self._dup_gen_walk())
+
+    def _dup_gen_walk(self):
         out: Dict[str, Dict[str, int]] = {"inclusive": {}, "exclusive": {}}
-        for req in self.reqs.values():
+        for i, req in enumerate(list(self.reqs.values())):
+            if i % self._slice_reqs == self._slice_reqs - 1:
+                yield
+            if self.reqs.get(req.rid) is not req:
+                continue
             if not req.handed or req.ended or req.gen is None:
                 continue
             host = sum(min(k, s.n) for s, k in self._walk(req.chain, req.n) if s.owner == HOST)
@@ -1933,9 +2006,14 @@ class Directory:
     def dup_gen_gen_bytes(self) -> Dict[str, int]:
         """Blocks a decoding rank holds (its whole chain, from its hand-off to its gen_end) that another generation
         rank owns -- that rank's own copy, not landed yet --, per holding rank ("instance/rank")."""
+        return self._drain(self._dup_gen_gen_walk())
+
+    def _dup_gen_gen_walk(self):
         out: Dict[str, int] = {}
-        for req in self.reqs.values():
-            if not req.handed or req.ended or req.gen is None:
+        for i, req in enumerate(list(self.reqs.values())):
+            if i % self._slice_reqs == self._slice_reqs - 1:
+                yield
+            if self.reqs.get(req.rid) is not req or not req.handed or req.ended or req.gen is None:
                 continue
             mine = (str(req.gen[0]), int(req.gen[1]))
             n = 0
@@ -1963,12 +2041,17 @@ class Directory:
         block or window two requests loaded counted once, and `by_reason` (the same once-counted bytes): why each is
         still on the host -- the window (`win`: load-is-move moves no window), or the segment's KEEP_REASONS
         (`_keep_reason`: `moving` until the request's `moved`, else why it never moves)."""
+        return self._drain(self._dup_ctx_walk())
+
+    def _dup_ctx_walk(self):
         out: Dict[str, Any] = {}
         fa: Dict[int, Tuple[int, str]] = {}  # id(segment) -> (the most of it any request loaded, why it stays)
         wins: Dict[int, int] = {}  # id(unit) -> its window's bytes
         win_bytes = self.win_grains * GRAIN_BYTES
-        for req in self.reqs.values():
-            if req.handed or req.dead or not req.granted:
+        for i, req in enumerate(list(self.reqs.values())):
+            if i % self._slice_reqs == self._slice_reqs - 1:
+                yield
+            if self.reqs.get(req.rid) is not req or req.handed or req.dead or not req.granted:
                 continue
             n = 0
             unit = req.resume
@@ -4192,7 +4275,7 @@ class Directory:
             if msg.get("short_tail"):
                 self._short_tail_lost(req, n)
         self._attach_gen(req)  # its gen_end came first
-        self._plan_soon(now)
+        self._plan_hand(now)
         if req.ended:
             self._unhold(req)
         self._count_misses(req, loaded)
@@ -4501,7 +4584,7 @@ class Directory:
             else:
                 req.gen_pages = (msg.get("generation"), pages)
                 self._attach_gen(req)
-                self._plan_soon(now)
+                self._plan_hand(now)
         if not req.handed:
             hold = [[0, req.n]]  # the hand-off is on its way: hold everything until it is registered
         else:
@@ -4598,7 +4681,7 @@ class Directory:
             return False  # its gen_end named no page for it: pre-copied
         return bool(self._pullers())
 
-    def _plan_pulls(self, now: float) -> None:
+    def _plan_pulls(self, now: float, cap: Optional[int] = None) -> None:
         """M1b write-back: pull tasks for the gen-owned segments readable on their ranks, round-robin over the gen
         ranks: into the pulling mover's own machine (I15) with the most free grains and less than
         `pull_inflight_bytes` in flight; each takes its bytes from its gen GPU's egress only if the bucket stays at
@@ -4623,7 +4706,8 @@ class Directory:
         keys = keys[self._pull_rr:] + keys[:self._pull_rr]
         busy = set()
         waiting: Dict[str, set] = {}  # gen -> chains that wait whole now (the ones behind them go first)
-        issued, cap = 0, int(self.pull_plan_max_tasks) or math.inf
+        issued = 0
+        cap = int(self.pull_plan_max_tasks if cap is None or cap < 0 else cap) or math.inf
         while len(busy) < len(keys):
             for key in keys:
                 if key in busy:
@@ -4719,11 +4803,18 @@ class Directory:
                 issued += 1
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
 
-    def _plan_soon(self, now: float) -> None:
+    def _plan_hand(self, now: float) -> None:
+        """A hand-off or a gen_end queued a chain's pulls: a plan from it issues at most pull_plan_hand_tasks (its
+        chain's first pulls start at once; stage 2a on Grace: gen_end's p99 4.4 ms, handoff's 2.9 -- a full plan
+        inside them), the rest at the next landing, room or tick."""
+        if self.pull_plan_hand_tasks != 0:
+            self._plan_soon(now, self.pull_plan_hand_tasks)
+
+    def _plan_soon(self, now: float, cap: Optional[int] = None) -> None:
         """A landing, a hand-off, a gen_end or a room may let pulls go: planned now if the last plan is at least
         `pull_plan_gap_s` old, else at the next of these after that or the next tick (0: now, as before)."""
         if self.pull_plan_gap_s <= 0 or now - self._plan_at >= self.pull_plan_gap_s:
-            self._plan_pulls(now)
+            self._plan_pulls(now, cap)
 
     def _pull_level(self, key: str, instance: str, now: float) -> float:
         """The bytes gen `key`'s pulls may take now: a bucket at the instance's budget P holding max(a pull task,
@@ -5318,6 +5409,7 @@ class Directory:
             self._lazy_sample()
         self._plan_pulls(now)
         self._revoke_done()
+        self._stats_step()
         if self.victims is not None:
             self.victims.tick(now)
         self._flush_notes()
@@ -5676,24 +5768,29 @@ class Directory:
             mf.update(fill=round(1 - mf.pop("free") / max(1, mf.pop("usable")), 4), pull_bytes=pulled,
                       loopback_bytes=loop, loopback_share=round(loop / pulled, 4) if pulled else None)
         pulled = sum(self._pull_in.values())
-        dup = self.dup_gen_bytes()
-        every = max(1, int(self.stats_audit_every))
-        if full or self.debug or self._stats_n % every == 0 or self._audit[0] is None:
+        walks = None if (full or self.debug or self.stats_slice_ms <= 0) else self._sliced
+        if walks is None:  # (all at once: no pass is whole yet, or the last line, debug, or slicing off)
+            walks = {"unique_bytes": self.unique_bytes(), "dup_gen": self.dup_gen_bytes(),
+                     "dup_gen_gen": self.dup_gen_gen_bytes(), "dup_ctx": self.dup_ctx_inflight_bytes(),
+                     "oldest": self._drain(self._oldest_walk()), "t0": now, "t1": now}
+        dup = walks["dup_gen"]
+        every = int(self.stats_audit_every)
+        if full or self.debug or (every > 0 and (self._stats_n % every == 0 or self._audit[0] is None)):
             self._audit = (now, {"orphan_bytes": self.orphan_bytes(), **self.reachability(),
                                  "stranded_sources": self.stranded_sources(),
                                  "stranded_sources_by_reason": self.stranded_by_reason()})
         self._stats_n += 1
-        audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3))
+        audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3)) if self._audit[0] is not None else {}
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
-                "unique_bytes": self.unique_bytes(),
+                "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
-                "dup_gen_gen_bytes": self.dup_gen_gen_bytes(), "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
-                "dup_ctx_inflight_bytes": self.dup_ctx_inflight_bytes(), "pull_inflow_Bps": pull_in,
+                "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
+                "dup_ctx_inflight_bytes": walks["dup_ctx"], "pull_inflow_Bps": pull_in,
                 "machines": dict(sorted(machines.items())),
                 "pull_loopback_share": round(sum(self._pull_loop.values()) / pulled, 4) if pulled else None,
                 **self.hold_stats(),
@@ -5725,7 +5822,10 @@ class Directory:
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
                 **(self.load_move_stats() if self.load_is_move else {}),
                 **({"victims": self.victims.stats()} if self.victims is not None else {}),
-                "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
+                "version": self._v, "precopy": self.precopy_stats(walks["oldest"]), "us_per_msg": per_msg,
+                "cpu_s": round(sum(c[1] for c in self.cpu.values()), 3),  # (in handle, tick and the stats lines)
+                "cpu_ms_per_handoff": round(sum(c[1] for c in self.cpu.values()) * 1e3 /
+                                            max(1, counts.get("in_handoff", 0)), 3),
                 "msg_us": self.msg_stats(), "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
                                                        max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
@@ -5735,8 +5835,8 @@ class Directory:
         the start (the stall bounds: p99 <= 2 ms, max <= 50 ms)."""
         out = {}
         for op, (v, most) in sorted(self._lat.items()):
-            v = sorted(v)
-            out[op] = {"p99": round(v[int(0.99 * (len(v) - 1))] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
+            k = len(v) - int(0.99 * (len(v) - 1))  # (the p99 is the k-th largest: no sort of all 4096)
+            out[op] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
         return out
 
     def _young_hist(self, ages: List[float]) -> Dict[str, int]:
@@ -5879,6 +5979,118 @@ class Directory:
 # the server
 
 
+class _Recorder:
+    """Every input of the directory -- frames (header and payload), ticks, departures -- with the server's clocks, to
+    a gzip file from a writer thread of its own (blocker #2 on Grace: the replay tool, `replay`, drives a recording
+    through a fresh directory on any CPU node, timed and profiled). The serving thread only queues: a full queue or a
+    file past `max_bytes` drops the input (counted: the stats line's record), never waits."""
+
+    def __init__(self, path: str, header: dict, max_bytes: int = 4 << 30, queue_len: int = 1 << 16):
+        import gzip
+        import queue
+        import threading
+        self.path, self.max_bytes = path, int(max_bytes)
+        self.q: "queue.Queue" = queue.Queue(maxsize=queue_len)
+        self.counts = {"records": 0, "dropped_full": 0, "dropped_size": 0, "bytes": 0}
+        self._f = gzip.open(path, "wb", compresslevel=1)
+        self._write({"k": "header", **header}, b"")
+        self._t = threading.Thread(target=self._run, name="kv-pool-dir-record", daemon=True)
+        self._t.start()
+
+    def put(self, rec: dict, payload: bytes = b"") -> None:
+        if self.counts["bytes"] >= self.max_bytes:
+            self.counts["dropped_size"] += 1
+            return
+        try:
+            self.q.put_nowait((rec, payload))
+        except Exception:  # queue.Full
+            self.counts["dropped_full"] += 1
+
+    def _write(self, rec: dict, payload: bytes) -> None:
+        line = json.dumps(dict(rec, plen=len(payload)), separators=(",", ":")).encode() + b"\n"
+        self._f.write(line)
+        if payload:
+            self._f.write(payload)
+        self.counts["records"] += 1
+        self.counts["bytes"] += len(line) + len(payload)
+
+    def _run(self) -> None:
+        while True:
+            item = self.q.get()
+            if item is None:
+                break
+            self._write(*item)
+        self._f.close()
+
+    def close(self) -> None:
+        self.q.put(None)
+        self._t.join(30)
+
+
+def read_recording(path: str):
+    """The records of a `_Recorder` file: (record dict, payload bytes), header first."""
+    import gzip
+    with gzip.open(path, "rb") as f:
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            rec = json.loads(line)
+            n = int(rec.pop("plen", 0))
+            yield rec, (f.read(n) if n else b"")
+
+
+def replay(path: str, profile: Optional[str] = None, top: int = 40) -> dict:
+    """Drive a recording through a fresh directory, its clocks the recorded ones: per input kind, how many and the
+    time in `handle` / `tick` (us: mean, p99, max) on this CPU; with `profile` (a path) cProfile's statistics there
+    and the `top` functions by own time printed."""
+    import cProfile
+    import pstats
+    clock = [0.0, 0.0]
+    d = None
+    times: Dict[str, List[float]] = {}
+    pr = cProfile.Profile() if profile else None
+    for rec, payload in read_recording(path):
+        kind = rec.get("k")
+        if kind == "header":
+            d = Directory(rec.get("fingerprint"), clock=lambda: clock[0], wall=lambda: clock[1],
+                          arenas=rec.get("arenas"), **dict(rec.get("options") or {}))
+            continue
+        clock[0], clock[1] = float(rec["t"]), float(rec.get("w", rec["t"]))
+        if pr is not None:
+            pr.enable()
+        t0 = time.perf_counter()
+        if kind == "msg":
+            msg = rec["msg"]
+            d.handle(msg, payload)
+            key = str(msg.get("op"))
+        elif kind == "tick":
+            d.tick()
+            key = "tick"
+        elif kind == "gone":
+            d.peer_gone(rec["peer"])
+            key = "peer_gone"
+        else:
+            continue
+        dt = time.perf_counter() - t0
+        if pr is not None:
+            pr.disable()
+        times.setdefault(key, []).append(dt)
+    out = {}
+    for key, v in sorted(times.items()):
+        v.sort()
+        out[key] = {"n": len(v), "mean_us": round(sum(v) / len(v) * 1e6, 1),
+                    "p99_us": round(v[int(0.99 * (len(v) - 1))] * 1e6, 1), "max_us": round(v[-1] * 1e6, 1),
+                    "total_s": round(sum(v), 3)}
+    if d is not None:
+        out["_handoffs"] = d.counts.get("in_handoff", 0)
+        out["_ms_per_handoff"] = round(sum(sum(v) for v in times.values()) * 1e3 / max(1, out["_handoffs"]), 3)
+    if pr is not None:
+        pr.dump_stats(profile)
+        pstats.Stats(pr).sort_stats("tottime").print_stats(top)
+    return out
+
+
 class _Conn:
     __slots__ = ("sock", "peer", "inbuf", "out", "closed")
 
@@ -5892,8 +6104,9 @@ class DirectoryServer:
 
     def __init__(self, directory: Directory, host: str = "0.0.0.0", port: int = 0, address_file: str = "",
                  tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
-                 freeze_s: float = 2.0):
+                 freeze_s: float = 2.0, record: Optional["_Recorder"] = None):
         self.directory = directory
+        self.record = record  # every input to a file (`_Recorder`), off unless given
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
         self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
@@ -5938,6 +6151,8 @@ class DirectoryServer:
             now = time.monotonic()
             if now >= next_tick:
                 next_tick = now + self.tick_s
+                if self.record is not None:
+                    self.record.put({"k": "tick", "t": time.monotonic(), "w": time.time()})
                 self._route(self.directory.tick())
             if now >= next_stats:
                 next_stats = now + self.stats_s
@@ -5990,6 +6205,8 @@ class DirectoryServer:
             del c.inbuf[:end]
             self.counts["frames_in"] += 1
             msg["peer"] = c.peer
+            if self.record is not None:
+                self.record.put({"k": "msg", "t": time.monotonic(), "w": time.time(), "msg": msg}, payload)
             try:
                 out = self.directory.handle(msg, payload)
             except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
@@ -6037,6 +6254,8 @@ class DirectoryServer:
             pass
         c.sock.close()
         self.counts["closed"] += 1
+        if self.record is not None:
+            self.record.put({"k": "gone", "t": time.monotonic(), "w": time.time(), "peer": c.peer})
         self._route(self.directory.peer_gone(c.peer))
 
     def close(self) -> None:
@@ -6054,14 +6273,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description="kv-pool directory: owners, read counts, versions, ages")
-    parser.add_argument("--address-file", required=True, help="where the directory's host:port is written")
+    parser.add_argument("--address-file", default="", help="where the directory's host:port is written")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--fingerprint", default=None, help="the pool's layout fingerprint (default: the first)")
     parser.add_argument("--arenas", default=None, help="JSON {machine: export} known before their movers start")
     parser.add_argument("--options", default=None, help="JSON of directory options (DEFAULTS)")
     parser.add_argument("--debug", action="store_true", help="check the tables after every message")
+    parser.add_argument("--record", default=os.environ.get("TRTLLM_KV_POOL_DIR_RECORD", ""),
+                        help="write every input (frames, ticks, departures) to this gzip file (env "
+                             "TRTLLM_KV_POOL_DIR_RECORD; off by default) for --replay")
+    parser.add_argument("--record-gib", type=float,
+                        default=float(os.environ.get("TRTLLM_KV_POOL_DIR_RECORD_GIB", "4") or 4),
+                        help="stop recording past this many GiB written (uncompressed)")
+    parser.add_argument("--replay", default="", help="replay a --record file through a fresh directory and print "
+                        "its time per input kind (no server); --profile PATH adds cProfile")
+    parser.add_argument("--profile", default="", help="with --replay: cProfile statistics to this path")
     args = parser.parse_args(argv)
+    if args.replay:
+        print(json.dumps(replay(args.replay, args.profile or None), indent=1))
+        return 0
+    if not args.address_file:
+        parser.error("--address-file is required (but with --replay)")
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True
@@ -6101,10 +6334,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with open(args.arenas) as f:
             arenas = json.load(f)
     directory = Directory(args.fingerprint, arenas=arenas, **options)
-    server = DirectoryServer(directory, args.host, args.port, args.address_file)
+    record = _Recorder(args.record, {"fingerprint": args.fingerprint, "arenas": arenas, "options": options},
+                       int(args.record_gib * (1 << 30))) if args.record else None
+    server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record)
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
     gc_probe()
+
+    def _term(signum, frame):  # (the job's end: the last line, its full-table audit, still goes out)
+        raise KeyboardInterrupt
+
+    import signal
+    signal.signal(signal.SIGTERM, _term)
     server.log(f"[kv-pool directory] serving at {server.address} (address file {args.address_file})")
     try:
         server.serve_forever()
@@ -6112,6 +6353,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pass
     finally:
         server.log(directory.stats_line(full=True))
+        if record is not None:
+            record.close()
+            server.log(f"[kv-pool directory] recorded {record.counts} to {args.record}")
     return 0
 
 

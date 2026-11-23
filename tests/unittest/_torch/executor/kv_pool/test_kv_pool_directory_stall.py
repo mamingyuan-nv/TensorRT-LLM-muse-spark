@@ -23,7 +23,7 @@ __extra_import_path__ = ["."]
 import gc
 
 import pytest
-from directory_fakes import Pool, chain, kd, kp
+from directory_fakes import Pool, chain, export, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -87,6 +87,9 @@ def test_the_stats_line_shows_per_message_p99_and_max_and_the_collectors_pauses(
     assert all(v["p99"] is not None and v["max"] >= v["p99"] > 0 for v in st["msg_us"].values()), st["msg_us"]
     assert set(st["gc"]) == {"count", "total_ms", "max_ms", "by_generation"}
     assert st["gc_frozen"] == gc.get_freeze_count() and st["retired"] == len(p.d.retired)
+    assert st["cpu_s"] == pytest.approx(sum(c[1] for c in p.d.cpu.values()), abs=1e-3)
+    cpu_ms = sum(c[1] for c in p.d.cpu.values()) * 1e3  # (unrounded: cpu_s is rounded to the ms)
+    assert st["cpu_ms_per_handoff"] == pytest.approx(cpu_ms, abs=2e-3)  # (one hand-off)
 
 
 def test_the_stats_lines_full_table_audit_runs_every_tenth_line_and_the_last_and_the_server_times_each_line(
@@ -94,7 +97,7 @@ def test_the_stats_lines_full_table_audit_runs_every_tenth_line_and_the_last_and
     """Blocker #6: orphan_bytes and reachability walk every row on the one thread; they run on the first line and
     every stats_audit_every-th after it (the lines between repeat their values, audit_age_s old), on every line with
     debug, and on the last one (full); the server times each line it makes and writes (msg_us stats)."""
-    p = Pool(debug=False)
+    p = Pool(debug=False, stats_audit_every=10)
     p.turn("r1", chain("a", 8))
     calls = []
     real = p.d.orphan_bytes
@@ -117,6 +120,64 @@ def test_the_stats_lines_full_table_audit_runs_every_tenth_line_and_the_last_and
                              log=lambda line: seen.append(line) or (len(seen) >= 3 and srv.stop()))
     srv.serve_forever()
     assert len(seen) >= 3 and p.d.msg_stats()["stats"]["max"] > 0 and p.d.cpu["stats"][0] >= 2
+
+
+def test_the_stats_lines_table_walks_run_a_slice_a_tick_and_the_audit_only_on_the_last_line():
+    """Stage 2a (2159715): a stats line took 66 ms on average and 334 ms at most on the directory's one thread. Its
+    table walks (unique_bytes, dup_*_bytes, the ranks' oldest segment not landed) run stats_slice_ms a tick, a pass
+    over several ticks; a line shows the last whole pass (walks_age_s) -- the same values as walked all at once while
+    nothing changes. The full-table audit (orphan_bytes, reachability) is the last line's only by default."""
+    p = Pool(debug=False)
+    for i in range(6):
+        p.turn(f"r{i}", chain(f"c{i}", 12))
+    want = p.d.stats(full=True)
+    assert "orphan_bytes" in want and want["walks_age_s"] == 0.0
+    p.d.stats_slice_ms, p.d._slice_rows, p.d._slice_reqs = 1e-6, 1, 1  # (a row a tick: the pass spans ticks)
+    ticks = 0
+    while p.d._sliced is None and ticks < 1000:
+        p.tick(0.1)
+        ticks += 1
+    assert 1 < ticks < 1000 and p.d._pass is None
+    got = p.d.stats()
+    assert got["unique_bytes"] == want["unique_bytes"]
+    assert got["dup_ctx_inflight_bytes"] == want["dup_ctx_inflight_bytes"]
+    assert got["walks_age_s"] > 0 and got["audit_age_s"] > 0  # (the last line's audit repeated: none ran)
+    assert "orphan_bytes" not in Pool(debug=False).d.stats()  # (no audit before the last line)
+    assert got["precopy"].keys() == want["precopy"].keys()
+
+
+def test_a_recording_replays_through_a_fresh_directory(tmp_path):
+    """The recorder (--record, TRTLLM_KV_POOL_DIR_RECORD; off by default) queues every input -- frames, ticks,
+    departures -- for its writer thread; `replay` drives the file through a fresh directory, its clocks the recorded
+    ones, and reports the time per input kind: here the turn's messages and the tick, the same tables as live."""
+    p = Pool(debug=False)
+    path = str(tmp_path / "dir.rec.gz")
+    rec = kd._Recorder(path, {"fingerprint": p.d.fingerprint, "arenas": None,
+                              "options": {"segment_blocks": 4, "pull_plan_gap_s": 0.0}})
+    handle, tick = p.d.handle, p.d.tick
+
+    def recorded(msg, payload=b""):
+        rec.put({"k": "msg", "t": p.t, "w": p.t, "msg": dict(msg)}, bytes(payload))
+        return handle(msg, payload)
+
+    p.d.handle = recorded
+    p.d.tick = lambda now=None: rec.put({"k": "tick", "t": p.t, "w": p.t}) or tick(now)
+    # (the Pool's hellos went out before the recorder: say them again, as the live movers and ranks did)
+    for m in ("m0", "m1"):
+        p.ask({"op": "hello", "peer": f"mv:{m}", "role": "mover", "machine": m, "fingerprint": p.d.fingerprint,
+               "export": export(m, 2, 64)})
+    p.ask({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": p.d.fingerprint})
+    for r in (0, 1):
+        p.ask({"op": "hello", "peer": f"gen{r}", "role": "gen", "machine": "m1", "instance": "g", "rank": r,
+               "numa": 0, "fingerprint": p.d.fingerprint})
+    p.turn("r1", chain("a", 8))
+    p.tick(0.1)
+    rec.close()
+    assert rec.counts["records"] > 10 and not rec.counts["dropped_full"]
+    got = kd.replay(path)
+    assert got["handoff"]["n"] == 1 and got["tick"]["n"] == 1 and got["_handoffs"] == 1
+    assert set(got) >= {"hello", "lookup", "bind", "sig", "win_landed", "handoff", "precopy_plan", "copied", "landed",
+                        "gen_end"}
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
