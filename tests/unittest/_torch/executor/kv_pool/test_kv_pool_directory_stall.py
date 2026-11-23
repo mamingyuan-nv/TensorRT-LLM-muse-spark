@@ -89,6 +89,36 @@ def test_the_stats_line_shows_per_message_p99_and_max_and_the_collectors_pauses(
     assert st["gc_frozen"] == gc.get_freeze_count() and st["retired"] == len(p.d.retired)
 
 
+def test_the_stats_lines_full_table_audit_runs_every_tenth_line_and_the_last_and_the_server_times_each_line(
+        tmp_path):
+    """Blocker #6: orphan_bytes and reachability walk every row on the one thread; they run on the first line and
+    every stats_audit_every-th after it (the lines between repeat their values, audit_age_s old), on every line with
+    debug, and on the last one (full); the server times each line it makes and writes (msg_us stats)."""
+    p = Pool(debug=False)
+    p.turn("r1", chain("a", 8))
+    calls = []
+    real = p.d.orphan_bytes
+    p.d.orphan_bytes = lambda: calls.append(p.t) or real()
+    lines = []
+    for _ in range(21):
+        lines.append(p.d.stats())
+        p.t += 30.0
+    assert len(calls) == 3 and [x["audit_age_s"] for x in lines[:2]] == [0.0, 30.0]  # lines 0, 10 and 20
+    assert lines[10]["audit_age_s"] == lines[20]["audit_age_s"] == 0.0 and lines[19]["audit_age_s"] == 270.0
+    assert all({"orphan_bytes", "unreachable_bytes", "stranded_windows", "stranded_fa_heads"} <= set(x)
+               for x in lines)
+    p.d.stats(full=True)
+    assert len(calls) == 4
+    q = Pool(debug=True)
+    q.d.stats()
+    assert q.d.stats()["audit_age_s"] == 0.0  # debug: every line
+    seen = []
+    srv = kd.DirectoryServer(p.d, "127.0.0.1", 0, str(tmp_path / "address"), tick_s=0.01, stats_s=0.0,
+                             log=lambda line: seen.append(line) or (len(seen) >= 3 and srv.stop()))
+    srv.serve_forever()
+    assert len(seen) >= 3 and p.d.msg_stats()["stats"]["max"] > 0 and p.d.cpu["stats"][0] >= 2
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:
