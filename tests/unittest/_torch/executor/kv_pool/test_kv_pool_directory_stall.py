@@ -23,7 +23,7 @@ __extra_import_path__ = ["."]
 import gc
 
 import pytest
-from directory_fakes import FA, Pool, chain, export, kd, kp
+from directory_fakes import FA, FP, Pool, chain, export, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -401,6 +401,68 @@ def test_gen_ends_pages_are_checked_at_c_speed_and_judged_as_one_page_at_a_time(
             want = one_at_a_time(pages.get(str(FA), pages.get(FA, [])))
             assert d._fa_pages(pages) == want
     assert d._fa_pages([1, 2]) is None and d._fa_pages({str(FA): "x"}) is None
+
+
+def _sliced_pool(**options):
+    p = Pool(debug=False, stats_audit_every=0, **options)
+    p.d.wall = lambda: p.t  # (the quiet schedule on the world's clock: two pools alike)
+    _busy_turns(p)
+    for i in range(3):  # (and some still on their way: rows held, pulls and checks planned)
+        p.lookup(f"x{i}", chain(f"x{i}", 6))
+    return p
+
+
+def test_a_stats_line_in_parts_is_the_line_at_once_word_for_word():
+    """stats_sliced (off by default; env TRTLLM_KV_POOL_STATS_SLICED=1): the server's stats line in parts between
+    inputs -- the arenas, the walks' slices, the message types, its JSON a top-level key at a time. On the same state
+    it is the line computed at once word for word (but its wall time, stats_age_s -- its parts' time -- and the
+    handlers' measured times)."""
+    import json
+    once, parts = _sliced_pool(), _sliced_pool(stats_sliced=True)
+    whole = json.loads(once.d.stats_line()[len("[kv-pool directory] "):])
+    assert parts.d.stats_begin() and not parts.d.stats_begin()  # (one at a time: the second counted)
+    n, line = 0, None
+    while line is None:
+        line = parts.d.stats_step(0.0)  # a part a call
+        n += 1
+    assert line.startswith("[kv-pool directory] {") and parts.d._line is None
+    got = json.loads(line[len("[kv-pool directory] "):])
+    assert got.pop("stats_age_s") == 0.0 and got.pop("t") and whole.pop("t")
+    got["counts"].pop("stats_line_overlap")
+    for timed in ("us_per_msg", "cpu_s", "cpu_ms_per_handoff", "msg_us", "gc"):
+        assert timed in got and got.pop(timed) is not None and whole.pop(timed) is not None
+    assert got == whole and n > 20
+
+
+def test_a_stats_line_on_its_way_never_holds_an_input_back():
+    """The server's part of a sliced line: none while inputs keep coming (until the line is a quarter of stats_s
+    late: a part a loop even so), and a part stops as soon as an input waits; each call timed as the stats line."""
+    d = kd.Directory(FP, stats_sliced=True)
+    logged = []
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=logged.append, stats_s=60.0)
+    try:
+        ran = []
+
+        def line():
+            for i in range(6):
+                ran.append(i)
+                yield
+            return "LINE"
+
+        d._line, server._line_at = line(), 100.0
+        server._waiting = lambda: True
+        server._stats_parts(idle=True, now=100.0)
+        assert ran == [0]  # (an input waits: one part, then it goes first)
+        server._stats_parts(idle=False, now=110.0)
+        assert ran == [0]  # (inputs keep coming, the line not late: no part)
+        server._stats_parts(idle=False, now=115.0)
+        assert ran == [0, 1]  # (a quarter of stats_s late: a part even so)
+        server._waiting = lambda: False
+        server._stats_parts(idle=True, now=116.0)
+        assert ran == list(range(6)) and logged == ["LINE"] and d._line is None
+        assert d._lat["stats"][0] and len(d._lat["stats"][0]) == 3
+    finally:
+        server.close()
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
