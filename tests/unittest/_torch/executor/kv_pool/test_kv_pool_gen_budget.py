@@ -352,7 +352,7 @@ def test_the_gen_stats_line_carries_the_pre_copy_copier_s_events():
     events.release(events.record(7))
     line = gs.GenPool._event_counts(SimpleNamespace(path=SimpleNamespace(copier=SimpleNamespace(_events=events))))
     assert line == {"flags": "disable_timing", "created": 1, "reused": 0, "destroyed": 0, "waits": 0, "polls": 0,
-                    "free": 1}
+                    "thread_binds": 0, "free": 1}
     assert gs.GenPool._event_counts(SimpleNamespace(path=Path())) is None  # a stand-in path: nothing to report
 
 

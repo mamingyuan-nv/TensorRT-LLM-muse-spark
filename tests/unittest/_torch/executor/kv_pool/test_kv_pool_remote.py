@@ -20,6 +20,8 @@ other machines' arenas, and the copies of a window page whose regions straddle t
 __extra_import_path__ = ["."]
 
 import ctypes
+import threading
+from types import SimpleNamespace
 
 import pytest
 from dataplane_fakes import FakeClock, FakeCudart, FakeCuMemDriver, StreamOrderedCopies, load_kv_pool
@@ -28,6 +30,8 @@ pytestmark = pytest.mark.cpu_only
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import gen_side as kg  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
 
@@ -712,6 +716,191 @@ def test_a_batch_copier_on_cuda_events_creates_no_event_per_batch_and_destroys_n
         d, s_, z = [dst.page(k) for k in range(2 * BATCH)], [src.page(k) for k in range(2 * BATCH)], [PAGE] * 2 * BATCH
         c.wait(c.submit(d, s_, z))
     check_event_reuse(events, rt, 400, in_flight=4)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# every thread's CUDA calls on the pool's GPU (2143404: a copy thread's first event call made a context on GPU 0)
+
+
+def on_thread(fn, name: str):
+    """fn() on a new thread named `name` (the runtime's device 0 until something binds it); its result."""
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the test's thread
+            out["error"] = exc
+
+    t = threading.Thread(target=run, name=name)
+    t.start()
+    t.join(10)
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def devices_of(rt: FakeCudart, thread: str) -> set:
+    """The devices `thread`'s event calls ran on."""
+    return {device for _call, name, device in rt.on_device if name == thread}
+
+
+def device_calls(rt: FakeCudart) -> dict:
+    return {k: rt.calls.get(k, 0) for k in ("get_device", "set_device")}
+
+
+def _check(ok: bool, why: str) -> None:
+    assert ok, why
+
+
+def owner_only(rt: FakeCudart, owner: int) -> None:
+    """No GPU but `owner` ever got a primary context made or made current (FakeCudart.contexts)."""
+    others = sorted(set(rt.contexts) - {owner})
+    assert not others, f"contexts on GPUs {others}: {[c for c in rt.on_device if c[2] != owner][:4]}"
+
+
+@pytest.fixture(params=[False, True], ids=["guard", "ablated"])
+def ablated(request, monkeypatch):
+    """The guard as it is, or taken out (DeviceGuard.bind does nothing): what the 11-22 code did."""
+    if request.param:
+        monkeypatch.setattr(kr.DeviceGuard, "bind", lambda self: None)
+    return request.param
+
+
+def judged(ablated: bool, check) -> None:
+    """`check()` passes with the guard; with it ablated the same check must fail."""
+    if ablated:
+        with pytest.raises(AssertionError):
+            check()
+    else:
+        check()
+
+
+@pytest.mark.parametrize("first", ["record", "wait", "query", "release"])
+def test_a_pool_threads_first_event_call_binds_it_to_the_events_gpu(first, ablated):
+    """The engine thread made the events on GPU 2 (its current device); a pool thread starts on device 0. Whatever
+    its first call, it is moved to GPU 2 before it (counted, once): no context is ever made or made current on any GPU
+    but 2, and its later calls make no device call at all. With the guard ablated the thread's calls go to GPU 0."""
+    rt = FakeCudart(StreamOrderedCopies())
+    rt.cudaSetDevice(2)  # the engine thread, on the rank's GPU
+    events = kr.CudaEvents(runtime=rt)
+    made = events.record(7)
+    assert events.guard.device == 2 and events.counts["thread_binds"] == 0  # the engine thread: nothing to move
+
+    def pool_thread():
+        assert rt.device() == 0  # where its runtime calls would go
+        event = events.record(7) if first == "record" else made
+        if first != "record":
+            getattr(events, first)(made)
+        bound, before = rt.device(), device_calls(rt)
+        events.wait(event)
+        events.query(event)
+        return bound, before, device_calls(rt)
+
+    bound, before, after = on_thread(pool_thread, f"kvpool-{first}")
+    judged(ablated, lambda: owner_only(rt, 2))
+    if ablated:
+        return
+    assert bound == 2 and before == after  # bound once; nothing more to it
+    assert devices_of(rt, f"kvpool-{first}") == {2}  # not one event call of it on GPU 0
+    assert events.counts["thread_binds"] == 1 and events.stats()["thread_binds"] == 1
+    on_thread(lambda: events.query(made), "kvpool-second")  # every new thread is bound in its turn
+    assert events.counts["thread_binds"] == 2 and devices_of(rt, "kvpool-second") == {2}
+    owner_only(rt, 2)
+
+
+def test_an_explicit_device_wins_and_a_thread_on_two_gpus_is_bound_back_for_each():
+    """`device` names the GPU whatever the creating thread's; a thread that calls the events of two GPUs is moved
+    for each, every call on its own events' GPU."""
+    rt = FakeCudart(StreamOrderedCopies())
+    events, other = kr.CudaEvents(runtime=rt, device=2), kr.CudaEvents(runtime=rt, device=1)  # made on device 0
+    assert (events.guard.device, other.guard.device) == (2, 1)
+    e = events.record(7)
+    f = other.record(7)
+    events.wait(e)
+    other.wait(f)
+    assert [(call, device) for call, _name, device in rt.on_device] == [
+        ("create", 2), ("record", 2), ("create", 1), ("record", 1), ("query", 2), ("query", 1)]
+    assert set(rt.contexts) == {1, 2}  # the thread started on GPU 0 and never made a context there
+    assert events.counts["thread_binds"] == 2 and other.counts["thread_binds"] == 2
+    before = device_calls(rt)
+    events.query(e)
+    events.query(e)
+    assert device_calls(rt) == {"get_device": before["get_device"] + 1, "set_device": before["set_device"] + 1}
+
+
+def test_a_runtime_stand_in_without_devices_binds_nothing():
+    class NoDevices:  # FakeCudart's event calls only
+        def __init__(self):
+            self._rt = FakeCudart(StreamOrderedCopies())
+            self.cudaEventDisableTiming, self.cudaEventBlockingSync = 0x2, 0x1
+            self.cudaError_t = FakeCudart.cudaError_t
+
+        def __getattr__(self, name):
+            if name in ("cudaGetDevice", "cudaSetDevice"):
+                raise AttributeError(name)
+            return getattr(self._rt, name)
+
+    events = kr.CudaEvents(runtime=NoDevices())
+    assert events.guard is None
+    events.wait(events.record(7))
+    assert events.counts["thread_binds"] == 0 and events.counts["created"] == 1
+
+
+def test_the_import_thread_binds_through_the_drivers_use_before_its_first_import():
+    """RemoteArenas' background import thread needs no DeviceGuard: its importer, arena.import_export with the
+    engine's device (RemoteArenas._import_fabric), makes that GPU's primary context current on the thread
+    (CuMemDriver.use) before the first import or map."""
+    m1 = owner_arena("m1", FakeCuMemDriver())
+    drv, threads = FakeCuMemDriver(), []
+
+    def importer(export):
+        threads.append(threading.current_thread().name)
+        return ka.import_export(export, handle="fabric", device=2, driver=drv)
+
+    remote = kr.RemoteArenas("m0", device=2, importer=importer)
+    try:
+        remote.offer({"m1": m1.export()})
+        assert remote.wait(["m1"], timeout=10)
+        names = [c[0] for c in drv.calls]
+        assert threads == ["kvpool-remote-import"] and drv.calls[0] == ("use", 2) and "import" in names
+        assert names.index("import") > names.index("use")
+    finally:
+        remote.close()
+        m1.close()
+
+
+def test_a_copier_binds_a_submitting_thread_before_its_engine_copies_and_the_stats_lines_count_it(ablated):
+    """A save completer or copy thread submits: the bind comes before the engine's first copy, so its copies go to the
+    events' GPU too, and no other GPU gets a context; the binds show on the ctx and gen stats lines' events."""
+    st = StreamOrderedCopies()
+    rt = FakeCudart(st)
+    rt.cudaSetDevice(2)
+    events = kr.CudaEvents(runtime=rt)
+    copied_on = []
+
+    class Engine:  # its copies run where the calling thread's device is
+        def copy(self, dsts, srcs, sizes, stream):
+            copied_on.append(rt.device())
+            return st.copy(dsts, srcs, sizes, stream)
+
+    copier = kr.BatchCopier(7, engine=Engine(), events=events, batch_pages=BATCH)
+    src, dst = Buf(BATCH * PAGE), Buf(BATCH * PAGE)
+
+    def save_completer():
+        ticket = copier.submit([dst.page(k) for k in range(BATCH)], [src.page(k) for k in range(BATCH)],
+                               [PAGE] * BATCH)
+        copier.wait(ticket)
+        return ticket.done
+
+    assert on_thread(save_completer, "kvpool-ctx-save")
+    judged(ablated, lambda: (owner_only(rt, 2), _check(copied_on == [2], f"copies on {copied_on}")))
+    if ablated:
+        return
+    assert devices_of(rt, "kvpool-ctx-save") == {2}
+    ctx_line = kc.CtxPool._event_counts(SimpleNamespace(save_copier=copier, load_copiers=[]))
+    gen_line = kg.GenPool._event_counts(SimpleNamespace(path=SimpleNamespace(copier=copier)))
+    assert ctx_line["disable_timing"]["thread_binds"] == 1 and gen_line["thread_binds"] == 1
 
 
 @pytest.mark.parametrize("regression", ["create_per_record", "destroy_per_release"])

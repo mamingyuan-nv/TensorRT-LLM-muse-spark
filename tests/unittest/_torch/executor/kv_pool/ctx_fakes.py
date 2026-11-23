@@ -30,7 +30,7 @@ from types import SimpleNamespace
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-from dataplane_fakes import StreamOrderedCopies, load_kv_pool
+from dataplane_fakes import FakeCudart, StreamOrderedCopies, load_kv_pool
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
@@ -409,12 +409,14 @@ class World:
     GenSource that mover pulls generation HBM through) and a generation machine m1 (its mover; imported here), a
     HandGen on m1, a Device, a load and a save copier on stream-ordered fake copies, and the CtxPool on top (threads
     off: the test pumps), connected with one hello through DirectoryLink.connect. `load_is_move`: the M4 switch of the
-    CtxPool and, unless `dir_load_is_move` sets it apart, of the directory; `timeline`: its request timelines."""
+    CtxPool and, unless `dir_load_is_move` sets it apart, of the directory; `timeline`: its request timelines.
+    `cuda_device`: the copiers' events are remote.CudaEvents over a FakeCudart per stream (`cudart`), made by this
+    thread -- the engine's -- on that GPU, so every thread's CUDA calls are told apart by device."""
 
     def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64, max_inflight=64,
                  clock=None, threads=False, ring_grains=RING_GRAINS, check_grains=CHECK_GRAINS, segments=4,
                  pad_grains=0, gen_source=None, load_is_move=False, dir_load_is_move=None, timeline=False,
-                 **directory_options):
+                 cuda_device=None, **directory_options):
         from gen_fakes import Router  # gen_fakes imports this module: taken when a World is made
 
         self.t = 100.0
@@ -453,9 +455,16 @@ class World:
         self.pad = kc.rank_pad(self.directory.exports[CTX_MACHINE], 0)
         self.device = Device(slots)
         self.limits = kc.ReaderLimits(CTX_MACHINE)
-        self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=self.load_stream,
+        self.cudart = {}
+        events = {"load": self.load_stream, "save": self.save_stream}
+        if cuda_device is not None:  # the engine thread on its GPU makes the copiers' events
+            for name, stream in events.items():
+                self.cudart[name] = FakeCudart(stream)
+                self.cudart[name].cudaSetDevice(cuda_device)
+                events[name] = kr.CudaEvents(runtime=self.cudart[name], sleep=lambda s: time.sleep(0))
+        self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=events["load"],
                                           max_inflight=max_inflight, limits=self.limits)
-        self.save_copier = kr.BatchCopier(2, engine=self.save_stream, events=self.save_stream,
+        self.save_copier = kr.BatchCopier(2, engine=self.save_stream, events=events["save"],
                                           max_inflight=max_inflight)
         self.pool = kc.CtxPool(
             directory=self.directory, mover=self.mover, layout=self.layout, machine=CTX_MACHINE, rank=0,
