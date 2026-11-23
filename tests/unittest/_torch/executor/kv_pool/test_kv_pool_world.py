@@ -1657,6 +1657,10 @@ class World:
         s = self.break_probe
         if s is None:
             return
+        if s.turns <= 0 and not s.busy and self.break_hold:
+            # its second turn ended without a gen read of the first one's chain from that rank: no break -- the
+            # landing checks it held run now (held for good, their grains would stay quarantined to the mover)
+            self._break_probe_missed()
         if self.break_hold and self.break_rank is None:
             self.d._state("g")["theta"] = 0.0  # (its bind and hand-off: exclusive, whatever the load so far)
         if s.busy or s.turns <= 0 or (s.turns == 1 and self.break_rank is None):
@@ -1676,15 +1680,24 @@ class World:
         if r is None or not r.sess.break_probe or r.drid in self.break_hold or g is None:
             return
         if not any(int(row[3]) == g.rank for row in m["gen_reads"]):
-            self.count("break_probe_misses")
+            self._break_probe_missed()
             return
         self.slow[("load_done", str(m["rid"]))] = BREAK_PROBE_LOAD_DONE_STEPS
         with g.pool._lock:
+            pooled = [st for st in g.pool._reqs.values() if st.state in ("live", "held")]
             g.pool._break_copy_path_locked("the world's break probe")
             g.pool._cv.notify_all()
+        # What the break gave up (`lost`, its unit void; a live one freed at its end) holds nothing for the pool any
+        # more: its free may come before the directory heard that `lost`. A break-kept one is not among them.
+        self.gen_lost.update(int(st.rid) for st in pooled if st.state == "lost" and st.reason == "copy_path_broken")
         self.break_hold.clear()  # (its checks may run now: stale, its unit void)
         self.break_rank = None
         self.count("break_probe_breaks")
+
+    def _break_probe_missed(self) -> None:
+        self.break_hold.clear()
+        self.break_rank = None
+        self.count("break_probe_misses")
 
     def _m4_probe_step(self) -> None:
         """M4_PROBE_STEP's clients (the second one `m4_cancel`): each one's first turn at that drain step (once a
@@ -1928,8 +1941,8 @@ class World:
         """The rollback arm: how many blocks at the end of the turn's prompt its session's next turn rewrites (0: it
         continues the whole prompt) -- ROLLBACK_PLAN's depths first, while the turn's own end is registered, then at
         random; the system prompt and the session's first block stay."""
-        if not self.tail or self.rng.random() >= ROLLBACK_REWRITE:
-            return 0
+        if not self.tail or self.rng.random() >= ROLLBACK_REWRITE or t.sess.break_probe:
+            return 0  # (the break probe's next turn reads its first turn's chain whole)
         u = self.d.by_end.get(bytes(t.hashes[-1]))
         if self.rewrite_plan and u is not None and u.live and u.end == t.n:
             k = self.rewrite_plan.pop(0)
