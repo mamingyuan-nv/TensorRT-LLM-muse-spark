@@ -75,6 +75,7 @@ import ctypes
 import functools
 import importlib
 import itertools
+import glob
 import json
 import mmap
 import os
@@ -2221,20 +2222,20 @@ def log_memory_facts(machine: str, at: str, nodes: Sequence[int], pids: Sequence
 
 def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer"] = None, pids: Sequence[int] = ()
                        ) -> Tuple[pool_arena.HostArena, Optional[dict]]:
-    """Size the arena -- by `numa_plan` from this node's memory now, or as `numa_bytes` says -- and make it. A
-    cuMem node's page cache is reclaimed before its creates (CuMemArena.create); a node that still runs out keeps
-    its segments if they are at least SHRINK_FLOOR of its plan -- the arena is then shrunk, said loudly and reported
-    -- and below that the arena is refused. `arena.made` gives every node's planned_bytes, created_bytes,
-    created_share, shrunk and reclaim passes (the start line's `numa`); the mover reports, a readout judges (a
-    scored run's parity wants nearly all of the plan). `model_dir` (the checkpoint, /model in the mover's container):
-    the start line says why its page cache is not dropped (checkpoint_drop_note). The node's memory is logged at the
-    plan, after each node and at every out-of-memory (log_memory_facts, with the engines `pids`). With `engine_slices`
-    (off by default) and the server holding the engines, the engines make it, a slice each (_arena_of_slices)."""
-    kind = cfg.get("arena")
-    options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
+    """Size the arena -- by `numa_plan` from this node's memory now, or as `numa_bytes` says -- and make it
+    (`_make_arena`). A cuMem node's page cache is reclaimed before its creates (CuMemArena.create); a node that still
+    runs out keeps its segments if they are at least SHRINK_FLOOR of its plan -- the arena is then shrunk, said loudly
+    and reported -- and below that the arena is refused. `arena.made` gives every node's planned_bytes,
+    created_bytes, created_share, shrunk and reclaim passes (the start line's `numa`); the mover reports, a readout
+    judges (a scored run's parity wants nearly all of the plan). `model_dir` (the checkpoint, /model in the mover's
+    container): the start line says why its page cache is not dropped (checkpoint_drop_note). The node's memory is
+    logged at the plan, after each node and at every out-of-memory (log_memory_facts, with the engines `pids`). With
+    `engine_slices` (off by default) and the server holding the engines, the engines make it, a slice each
+    (_arena_of_slices)."""
+    segment_bytes = int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))
     plan_report = None
     if cfg.get("numa_plan"):  # sized like a mainline donor from this node's free memory now
-        numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], options["segment_bytes"])
+        numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], segment_bytes)
         _log(machine, _plan_text(plan_report))
         if not numa_bytes:
             raise MoverError(f"the plan leaves no arena ({plan_report['binding']}): {plan_report}")
@@ -2246,6 +2247,27 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
         _log(machine, note)
         if plan_report is not None:
             plan_report["checkpoint_drop"] = note
+    arena = _make_arena(cfg, machine, numa_bytes, server, pids)
+    if plan_report is not None:  # both numbers again, now that the arena holds its memory
+        after = memory_now(cfg["numa_plan"])
+        took = plan_report["mem_available_gib"] + plan_report["engines_gib"] - after["mem_available_gib"]
+        plan_report["after"] = dict(after, took_gib=round(took, 1))
+        gib = arena.nbytes() / (1 << 30)
+        _log(machine, f"arena of {gib:.0f} GiB made: MemAvailable {after['mem_available_gib']} GiB (took {took:.1f}), "
+             f"free + clean file {after['free_clean_file_gib']} GiB")
+        if not plan_report["engines_gib"] and gib >= 16 and took < 0.9 * gib:
+            _log(machine, f"WARNING: the {gib:.0f} GiB arena took only {took:.1f} GiB of MemAvailable: its pages "
+                 "may not all be there yet (the plan assumes an arena populated when made)")
+    return arena, plan_report
+
+
+def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], server: Optional["MoverServer"] = None,
+                pids: Sequence[int] = ()) -> pool_arena.HostArena:
+    """Make the arena of `numa_bytes` (bytes per NUMA node) as the config says -- kind, segments, its GPUs -- with
+    every node's outcome logged (memory facts at each node's end and each out-of-memory); refused below SHRINK_FLOOR
+    of a node's bytes, shrunk (said) above it; `arena.made` its per-node rows."""
+    kind = cfg.get("arena")
+    options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
     if (kind or "cumem") == "cumem":
         options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
         options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
@@ -2276,17 +2298,203 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
             _log(machine, f"WARNING: arena shrunk on NUMA {n}: {m['created_bytes'] / (1 << 30):.0f} of "
                  f"{m['planned_bytes'] / (1 << 30):.0f} GiB ({100 * m['created_share']:.1f}% of the plan)")
     arena.made = made
-    if plan_report is not None:  # both numbers again, now that the arena holds its memory
-        after = memory_now(cfg["numa_plan"])
-        took = plan_report["mem_available_gib"] + plan_report["engines_gib"] - after["mem_available_gib"]
-        plan_report["after"] = dict(after, took_gib=round(took, 1))
-        gib = arena.nbytes() / (1 << 30)
-        _log(machine, f"arena of {gib:.0f} GiB made: MemAvailable {after['mem_available_gib']} GiB (took {took:.1f}), "
-             f"free + clean file {after['free_clean_file_gib']} GiB")
-        if not plan_report["engines_gib"] and gib >= 16 and took < 0.9 * gib:
-            _log(machine, f"WARNING: the {gib:.0f} GiB arena took only {took:.1f} GiB of MemAvailable: its pages "
-                 "may not all be there yet (the plan assumes an arena populated when made)")
-    return arena, plan_report
+    return arena
+
+
+#: Plan B (`early` in a config with `numa_plan`, off by default; 56_PLAN_B_EARLY_ARENA.md): the arena made at the
+#: mover's start, before its engines load -- its reclaim and compaction long over once they serve -- and cut back to
+#: the rule's plan at attach. While the engines load a watchdog looks every EARLY_WATCH_S: below the rule's floor +
+#: EARLY_LOW_GIB of MemAvailable it gives segments back, the tightest node's first, until the floor + EARLY_HIGH_GIB;
+#: past EARLY_GIVE_UP of the early arena given back, all of it goes and the plan at attach makes the arena as without
+#: Plan B (an engine took far more than measured: the early size was wrong).
+EARLY_WATCH_S = 2.0
+EARLY_LOW_GIB = 8.0
+EARLY_HIGH_GIB = 12.0
+EARLY_GIVE_UP = 0.5
+EARLY_MARGIN_GIB = 16.0  # the engines' side of the early size (coordinator 11-22)
+
+
+def plan_early(plan: Mapping, early: Mapping, segment_bytes: int, *, snapshot=None, rule=None
+               ) -> Tuple[Dict[int, int], dict]:
+    """Plan B's early arena per NUMA node, from this node's memory now, before its engines load: the rule over
+    MemAvailable less its floor, less the engines' growth until they attach (`early.engines_gib`, the largest the pool
+    arms measured, by role) and `early.margin_gib` (EARLY_MARGIN_GIB), the rule's socket rooms and cap as ever. The
+    rule's growth reserve is not taken: it is for serving, after attach, when `release_to_plan` cuts the arena back to
+    the rule's own plan. Returns ({numa: bytes}, the plan's report)."""
+    engines = float(early["engines_gib"]) + float(early.get("margin_gib", EARLY_MARGIN_GIB))
+    return plan_numa_bytes(dict(plan, growth_gib=0.0, engines_gib=engines), segment_bytes, snapshot=snapshot,
+                           rule=rule)
+
+
+def _available_and_free() -> Tuple[float, Dict[int, float]]:
+    """(MemAvailable GiB, {NUMA node: MemFree GiB}) of this machine now."""
+    available = 0.0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    available = int(line.split()[1]) / float(1 << 20)
+    except (OSError, ValueError, IndexError):
+        pass
+    free = {}
+    for path in glob.glob("/sys/devices/system/node/node[0-9]*"):
+        n = int(os.path.basename(path)[len("node"):])
+        free[n] = pool_arena.node_meminfo(n).get("MemFree", 0) / float(1 << 30)
+    return available, free
+
+
+class EarlyWatchdog:
+    """Plan B's guard while this machine's engines load (from the early arena until they all attached): `check`
+    gives segments back below the rule's floor + `low_gib` of MemAvailable -- the node with the least free memory
+    first, one segment at a time -- until the floor + `high_gib`; past `give_up` of the early arena given back, the
+    rest goes too (`gave_up`: the plan at attach makes the arena as without Plan B). Every segment given back is
+    logged and counted (`released`, by node). `memory`: () -> (MemAvailable GiB, {node: MemFree GiB})."""
+
+    def __init__(self, arena: pool_arena.HostArena, machine: str, floor_gib: float, *, every_s: float = EARLY_WATCH_S,
+                 low_gib: float = EARLY_LOW_GIB, high_gib: float = EARLY_HIGH_GIB, give_up: float = EARLY_GIVE_UP,
+                 memory: Optional[Callable[[], Tuple[float, Dict[int, float]]]] = None):
+        self.arena, self.machine = arena, str(machine)
+        self.floor, self.low, self.high = float(floor_gib), float(low_gib), float(high_gib)
+        self.give_up, self.every_s = float(give_up), float(every_s)
+        self._memory = memory or _available_and_free
+        self.total = int(arena.nbytes())
+        self.released: Dict[int, int] = {}
+        self.events: List[dict] = []
+        self.gave_up = False
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def check(self) -> int:
+        """One look; the bytes given back now."""
+        given = 0
+        with self._lock:
+            if self.gave_up:
+                return 0
+            available, free = self._memory()
+            if available >= self.floor + self.low:
+                return 0
+            while available < self.floor + self.high:
+                nodes = [n for n in self.arena.numa_nodes if self.arena.segments(n)]
+                if not nodes:
+                    break
+                n = min(nodes, key=lambda k: free.get(k, 0.0))
+                b = self.arena.release_top(n, 1)
+                self.released[n] = self.released.get(n, 0) + b
+                given += b
+                self.events.append({"t": round(time.time(), 3), "numa": n, "bytes": b,
+                                    "mem_available_gib": round(available, 1)})
+                _log(self.machine, f"early arena: MemAvailable {available:.1f} GiB under the floor {self.floor:g} + "
+                     f"{self.low:g}: gave back a {b / (1 << 30):.0f} GiB segment of NUMA {n} "
+                     f"({sum(self.released.values()) / (1 << 30):.0f} GiB so far)")
+                available, free = self._memory()
+            if sum(self.released.values()) > self.give_up * self.total:
+                for n in list(self.arena.numa_nodes):
+                    b = self.arena.release_top(n, self.arena.segments(n))
+                    self.released[n] = self.released.get(n, 0) + b
+                    given += b
+                self.gave_up = True
+                _log(self.machine, f"WARNING: early arena: more than {self.give_up:.0%} of it given back while the "
+                     "engines loaded -- they take far more than measured: all of it given back, the arena is made "
+                     "at attach as without Plan B")
+        return given
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.every_s):
+            try:
+                self.check()
+            except Exception as exc:  # noqa: BLE001 - a watchdog that cannot look says so, the attach plan still holds
+                _log(self.machine, f"WARNING: early arena watchdog: {type(exc).__name__}: {exc}")
+
+    def start(self) -> "EarlyWatchdog":
+        self._thread = threading.Thread(target=self._run, name="kvpool-mover-early-watchdog", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
+        with self._lock:  # a check in progress is over
+            pass
+
+    def report(self) -> dict:
+        return {"released_bytes": dict(self.released), "gave_up": self.gave_up, "events": self.events[-16:]}
+
+
+def early_arena(cfg: Mapping, machine: str) -> Tuple[pool_arena.HostArena, dict]:
+    """Plan B, at the mover's start, before its engines load: the early arena (`plan_early`), its reclaim and
+    compaction now (`_make_arena`). Returns it with its report (the plan's, the bytes per node made)."""
+    segment_bytes = int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))
+    numa_bytes, report = plan_early(cfg["numa_plan"], cfg["early"], segment_bytes)
+    _log(machine, "early: " + _plan_text(report))
+    if not numa_bytes:
+        raise MoverError(f"the early plan leaves no arena ({report['binding']}): {report}")
+    log_memory_facts(machine, "early_plan", sorted(numa_bytes))
+    started = time.monotonic()
+    arena = _make_arena(cfg, machine, numa_bytes)
+    report.update(early=dict(cfg["early"]), made_s=round(time.monotonic() - started, 1),
+                  early_bytes={n: int(arena.nbytes(n)) for n in arena.numa_nodes},
+                  early_made={n: dict(m) for n, m in (getattr(arena, "made", None) or {}).items()})
+    log_memory_facts(machine, "early_made", sorted(numa_bytes))
+    return arena, report
+
+
+def release_to_plan(arena: pool_arena.HostArena, cfg: Mapping, machine: str, early_report: Mapping,
+                    watchdog: Optional[EarlyWatchdog] = None, *, snapshot=None, rule=None) -> dict:
+    """Plan B at attach, every engine loaded: the rule's plan of this node as if the arena were not there -- its bytes
+    added back to MemAvailable and to their sockets' free memory -- and every node's surplus given back in whole
+    segments (CuMemArena.release_top), before anything is exported. The arena then holds the rule's plan (a node the
+    early arena fell short on keeps what it has: shrunk, said). `arena.made` gets each node's row against the plan
+    with its early bytes, what the watchdog and the attach gave back and its reclaim passes. Returns the plan's
+    report, with `early` (the early report) and `released_at_attach_bytes`."""
+    import dataclasses as _dc
+
+    rule = rule or host_lend_rule()
+    snap = snapshot if snapshot is not None else rule.read_snapshot()
+    seg = int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))
+    held = {int(n): int(arena.nbytes(n)) for n in arena.numa_nodes}
+    gib = float(1 << 30)
+    snap = _dc.replace(snap, mem_available=snap.mem_available + sum(held.values()) / gib,
+                       sockets=[_dc.replace(sk, free=sk.free + held.get(_socket_node(sk.name), 0) / gib)
+                                for sk in snap.sockets])
+    target, report = plan_numa_bytes(cfg["numa_plan"], seg, snapshot=snap, rule=rule)
+    released = {}
+    for n in sorted(held):
+        surplus = (held[n] - target.get(n, 0)) // seg
+        if surplus > 0:
+            released[n] = arena.release_top(n, surplus)
+    early_made = {int(k): v for k, v in (early_report.get("early_made") or {}).items()}
+    by_watchdog = (watchdog.released if watchdog is not None else {})
+    made = {}
+    for n in sorted(set(target) | set(held)):
+        row = early_made.get(n) or {}
+        created = arena.segments(n) * arena.segment_bytes if n in arena.numa_nodes else 0
+        made[n] = dict(pool_arena.made_row(target.get(n, 0) // seg * seg, created, row.get("reclaim", [])),
+                       oom_after_segments=row.get("oom_after_segments"),
+                       early_bytes=int((early_report.get("early_bytes") or {}).get(n, 0)),
+                       released_by_watchdog_bytes=int(by_watchdog.get(n, 0)),
+                       released_at_attach_bytes=int(released.get(n, 0)))
+    arena.made = made
+    short = {n: m for n, m in made.items() if m["shrunk"]}
+    _log(machine, f"attach: {_plan_text(report)}; the early arena gave back "
+         f"{sum(released.values()) / gib:.0f} GiB ({ {n: round(b / gib) for n, b in released.items()} }), holds "
+         f"{arena.nbytes() / gib:.0f} GiB")
+    if short:
+        _log(machine, f"WARNING: the early arena is short of the plan at attach on NUMA {sorted(short)}: "
+             + "; ".join(f"{m['created_bytes'] / gib:.0f} of {m['planned_bytes'] / gib:.0f} GiB"
+                         for m in short.values()))
+    after = memory_now(cfg["numa_plan"], rule=rule) if snapshot is None else {
+        "mem_available_gib": round(snap.mem_available - arena.nbytes() / gib, 1), "free_clean_file_gib": None}
+    report.update(early={k: v for k, v in early_report.items() if k != "early_made"},
+                  released_at_attach_bytes=released, watchdog=watchdog.report() if watchdog is not None else None,
+                  after=dict(after, took_gib=round(report["mem_available_gib"] - after["mem_available_gib"], 1)))
+    return report
+
+
+def _socket_node(name: str) -> int:
+    """The NUMA node of a host_lend_plan socket name ("node<k>")."""
+    return int(str(name)[len("node"):]) if str(name).startswith("node") else -1
 
 
 def _mover_of(arena: pool_arena.HostArena, layout: PoolLayout, cfg: Mapping,
@@ -2312,7 +2520,12 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
     model, KV cache and warmup, and blocks in MoverLink -- until the `engines` the config expects came. Then size the
     arena from the node's memory as it is with the engines loaded (`numa_plan`), make it whole, selftest it, say hello
     to the directory with its export and rank areas, and answer the held engines. Anything failing before that -- an
-    engine still missing after `attach_timeout_s` too -- refuses them all, loudly, with the reason: rc 2."""
+    engine still missing after `attach_timeout_s` too -- refuses them all, loudly, with the reason: rc 2.
+
+    Plan B (`early`, off by default): the arena is made right after listening, before the engines load
+    (`early_arena`; the gate starts them once the mover printed `early_ready`), a watchdog guards their load
+    (EarlyWatchdog), and once they all attached the arena is cut back to the rule's plan (`release_to_plan`) --
+    before anything is exported. No early arena, or one the watchdog gave back whole: made at attach as without."""
     machine = str(cfg["machine"])
     layout = layout_from_doc(cfg["layout"])
     engines = int(cfg.get("engines", 0))
@@ -2328,6 +2541,18 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
     try:
         print(json.dumps({"mover": machine, "listening": cfg["socket"], "pid": os.getpid(), "engines": engines,
                           "attach_timeout_s": timeout_s}), flush=True)
+        early_report, watchdog = None, None
+        if cfg.get("early") and cfg.get("numa_plan") and not refusal and (cfg.get("arena") or "cumem") != "cumem":
+            _log(machine, f"WARNING: an early arena needs a cumem arena, not {cfg.get('arena')!r}: made at attach")
+        elif cfg.get("early") and cfg.get("numa_plan") and not refusal:  # Plan B: the arena now, before the engines
+            try:
+                arena, early_report = early_arena(cfg, machine)
+                watchdog = EarlyWatchdog(arena, machine, float(cfg["numa_plan"]["floor_gib"])).start()
+            except (MoverError, pool_arena.ArenaError) as exc:  # made at attach, as without Plan B
+                _log(machine, f"WARNING: no early arena ({type(exc).__name__}: {exc}): it is made at attach")
+                arena, early_report = None, {"failed": f"{type(exc).__name__}: {exc}"}
+            print(json.dumps({"mover": machine, "early_ready": early_report,
+                              "rlimit_memlock": pool_arena.memlock_limit()}, default=str), flush=True)
         t0 = time.monotonic()
         attached, timed_out = server.wait_attached(engines, timeout_s) if engines > 0 else ([], False)
         waited = {"expected": engines, "attached": len(attached), "waited_s": round(time.monotonic() - t0, 1),
@@ -2342,7 +2567,17 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
             print(json.dumps({"mover": machine, "attach_timeout": waited}), flush=True)
             raise MoverError(f"attach timeout: {len(attached)} of {engines} engines attached in {timeout_s:.0f} s "
                              f"(ranks {waited['ranks']})")
-        arena, plan_report = _arena_from_config(cfg, machine, server, pids=[p for p in waited["pids"] if p])
+        if watchdog is not None:
+            watchdog.stop()
+        if arena is not None and arena.nbytes() and not (watchdog is not None and watchdog.gave_up):
+            plan_report = release_to_plan(arena, cfg, machine, early_report, watchdog)
+        else:
+            if arena is not None:  # given back whole by its watchdog
+                arena.close()
+                arena = None
+            arena, plan_report = _arena_from_config(cfg, machine, server, pids=[p for p in waited["pids"] if p])
+            if early_report is not None and plan_report is not None:
+                plan_report["early"] = dict(early_report, made_at_attach=True)
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
                           "attach": waited, "plan": plan_report, "numa": getattr(arena, "made", None),

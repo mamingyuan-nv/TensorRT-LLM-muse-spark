@@ -729,6 +729,36 @@ class CuMemArena(HostArena):
         reclaim = getattr(self._driver, "reclaim", None)
         return reclaim(numa, nbytes) if reclaim is not None else {"node": int(numa), "skipped": "no reclaim here"}
 
+    def release_top(self, numa: int, count: int) -> int:
+        """Give back the top `count` segments of NUMA node `numa`, highest first: unmapped and released (counted,
+        `tally`) -- their memory is the kernel's again at once --, their export rows (POSIX FDs closed), bases and
+        forwarding cards gone; the address range stays reserved until close. The owner's alone, and only before
+        anything was exported or mapped elsewhere (the mover's early arena: its watchdog and its release at attach).
+        A node left without segments leaves the arena. Returns the bytes given back."""
+        if not self.owner:
+            raise ArenaError("only the process that allocated a cuMem arena gives its segments back")
+        numa = int(numa)
+        bases = self._bases.get(numa, [])
+        n = min(max(0, int(count)), len(bases))
+        for _ in range(n):
+            va = bases.pop()
+            i = self._maps.index((va, self.segment_bytes))
+            tally("unmap")
+            self._driver.unmap(va, self.segment_bytes)
+            del self._maps[i]
+            handle = self._handles.pop(i)
+            tally("release")
+            self._driver.release(handle)
+            row = self._exports[numa].pop()
+            if row.get("fd") is not None:
+                with contextlib.suppress(OSError):
+                    os.close(int(row["fd"]))
+            self._forward[numa].pop()
+        if not bases:
+            for table in (self._bases, self._exports, self._forward):
+                table.pop(numa, None)
+        return n * self.segment_bytes
+
     def _call(self, card: int, fn, *args):
         """One driver call of the owner (counted, `tally`); repeated once in `card`'s primary context if the driver
         wants one."""
