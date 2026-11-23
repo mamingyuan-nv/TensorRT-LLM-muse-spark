@@ -20,7 +20,10 @@ in one step, as before; with a budget it is spread over steps, oldest first, at 
 every request freed once. The executor's timing (`note_close_work`) drives the prediction (the median close time a
 block) and the stats line's most / mean / histogram; closes TRTLLM_KV_DEFER_CLOSE moved past the launch are not
 measured; partial releases share the budget (a range it does not cover is cut); py_executor's `_gen_relay_release`
-times the terminations and says whether their closes were deferred."""
+times the terminations and says whether their closes were deferred. The admission side: a refused admission takes
+the deferred pages it needs at once (without that override a deferral keeps it waiting, counted), and pull_lazy's
+room reports count landed requests whose closes wait as free soon (counted as held keepers, the watermark pulls more
+keepers than it needs)."""
 
 __extra_import_path__ = ["."]
 
@@ -65,8 +68,10 @@ def held_burst(world, n: int, **kw):
     post-hold releases; then every pull lands at once. Returns the world, the requests and the rids in the order their
     holds ended -- the order `release_ready` hands them back -- once all n are ready."""
     kw.setdefault("close_s_per_block", COST)
+    kw.setdefault("slots", 8 * n)
+    kw.setdefault("win_slots", 4 * n)
     w = world(writeback="pull", pages_per_step=4, lead_s=0.0, partial_release=True, window_release=True,
-              release_window=True, win_slots=4 * n, win_pages=2, slots=8 * n, **kw)
+              release_window=True, win_pages=2, **kw)
     for mover in w.movers.values():
         mover.hold = True
     reqs = [w.request(100 + i, blocks=BLOCKS, max_new=1) for i in range(n)]
@@ -330,3 +335,93 @@ def test_gen_relay_release_times_the_terminations_and_says_whether_closes_were_d
     pool.release_ready = lambda: []
     py_executor.PyExecutor._gen_relay_release(executor)
     assert len(heard) == 1  # a step that handed nothing back times nothing
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the admission side (M1 lead 11-22): a deferred close's pages are landed, but not free to an admission -- a deferral
+# must never keep an admission waiting, and the room reports must not count them as held keepers
+
+
+def refused_while_deferred(world, **kw):
+    """Six pull requests of BLOCKS blocks (5 pages each) land at once on a 32-page rank; the budget lets one close a
+    step. An admission of 8 blocks (9 pages, 2 free) is refused before each step until it goes in. Returns the world
+    and the steps it waited."""
+    w, reqs, order = held_burst(world, 6, release_budget_s=budget_for(1.5), slots=32, **kw)
+    waited = 0
+    for _ in range(12):
+        if w.admit(300, 8, max_new=1) is not None:
+            return w, waited
+        waited += 1
+        w.step(1)
+    raise AssertionError("never admitted")
+
+
+def test_a_refused_admission_takes_the_deferred_pages_it_needs_at_once(world):
+    w, waited = refused_while_deferred(world)
+    c, line = w.pool.counts, w.pool.stats()["release_close"]
+    assert waited == 1  # refused once (the burst had just landed), admitted at the next step
+    assert c["release_budget_admission_override"] >= 1 and "admission_deferred_steps" not in c
+    assert "admission_deferred_first" not in c and line["admission_deferred_steps"] == 0
+    assert line["admission_override"] == c["release_budget_admission_override"]
+
+
+def test_without_the_override_a_deferral_keeps_the_admission_waiting_and_it_is_counted(world):
+    w, waited = refused_while_deferred(world, pool_ablate=("admission_override_off", ))
+    c, line = w.pool.counts, w.pool.stats()["release_close"]
+    assert waited >= 2 and c["admission_deferred_steps"] >= 1 and c["admission_deferred_first"] >= 1
+    assert "release_budget_admission_override" not in c
+    assert line["deferred_pages_max"] >= 5 and line["admission_deferred_steps"] == c["admission_deferred_steps"]
+
+
+def test_the_deferred_pages_are_on_the_stats_line(world):
+    w, reqs, order = held_burst(world, 4, release_budget_s=budget_for(1.5))
+    w.step(1)
+    line = w.pool.stats()["release_close"]
+    assert line["deferred_pages_now"] == 3 * (BLOCKS + 1)  # three deferred: their prompt pages and decode page each
+    assert line["deferred_pages_max"] == 3 * (BLOCKS + 1)
+    assert line["deferred_pages_by_group"] == {"0": 3 * (BLOCKS + 1)}
+    drain(w)
+    assert w.pool.stats()["release_close"]["deferred_pages_now"] == 0
+
+
+def keepers_short(world, ablate=()):
+    """pull_lazy, the directory's watermark (10 % / 20 %): 30 finished chains of one block (2 pages each) keep 60 of
+    a 64-page rank, so the rank is short; the directory pulls the oldest whole, they land at once and the budget closes
+    one a step (0.3 s steps: each close comes after the directory's lazy_release_s). Returns the world and the chains
+    the directory pulled after 12 s."""
+    from gen_fakes import kd  # noqa: F401 - the directory's pull_lazy is on this branch
+
+    w = world(writeback="pull_lazy", slots=64, win_slots=128, win_pages=2, release_window=True, window_release=True,
+              partial_release=True, release_budget_s=1.5 * COST, close_s_per_block=COST,  # one close a step
+              pool_ablate=ablate)
+    reqs = [w.request(400 + i, 1, max_new=8) for i in range(30)]
+    for req in reqs:
+        w.receive(req)
+    w.step(2)
+    for req in reqs:
+        assert not w.terminate(req)
+    for _ in range(40):
+        w.step(1, dt=0.3)
+    pulled = {int(t["rid"]) for m in w.movers.values() for t in m.pulls}
+    return w, pulled
+
+
+def test_landed_keepers_whose_closes_wait_are_free_soon_to_the_watermark(world):
+    """Counted as held finished, the chains whose closes the budget defers keep the rank short past the directory's
+    lazy_release_s: it pulls more keepers than the watermark needs. Counted as free soon, it pulls what it needs."""
+    w, fixed = keepers_short(world)
+    w2, ablated = keepers_short(world, ablate=("room_deferred_held", ))
+    assert len(fixed) == 5 and len(ablated) > len(fixed), (sorted(fixed), sorted(ablated))  # 4 free + 5 x 2: 20 %
+    assert w.pool.counts.get("release_budget_deferred", 0) > 0  # the burst was spread (what makes it matter)
+
+
+def test_covers_reads_minus_one_as_any_pool_group():
+    """d2h has no pool groups: a deferred request's pages are pool group -1, which covers any group's shortfall."""
+    covers = gs.GenPool._covers
+    assert covers({-1: 5}, {3: 2}) and covers({0: 5}, {0: 1}) and not covers({0: 5}, {1: 2})
+    assert not covers({-1: 5}, {3: 0}) and not covers({0: 0}, {0: 4})
+
+
+def test_an_unknown_gen_ablation_is_refused():
+    with pytest.raises(ValueError, match="unknown gen ablations"):
+        GenWorld(pool_ablate=("no_such_rule", ))

@@ -386,7 +386,8 @@ class GenWorld:
     709). The close budget (test_kv_pool_gen_close_budget.py): `release_budget_s`, the pools' RELEASE_BUDGET_ENV in
     seconds; `close_s_per_block`, what the executor's termination of a released request takes here a block of its
     prompt (`step` hands each step's, those blocks x it, to `note_close_work`, as py_executor times its closes) and,
-    unless `close_prediction` says otherwise, what the pools predict a block until they measured."""
+    unless `close_prediction` says otherwise, what the pools predict a block until they measured; `pool_ablate`: the
+    pools' gen_side.GEN_ABLATIONS."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
                  strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None,
@@ -395,7 +396,7 @@ class GenWorld:
                  release_window: bool = False, pullers=(GEN_MACHINE, ), index_rows: int = 1024,
                  readable: Optional[bool] = None, engine_for=None, events_for=None, drain: Optional[str] = None,
                  release_budget_s: float = 0.0, close_s_per_block: float = gs.CLOSE_S_PER_BLOCK,
-                 close_prediction: Optional[float] = None, **directory_options):
+                 close_prediction: Optional[float] = None, pool_ablate=(), **directory_options):
         self.t = 100.0
         self.close_s_per_block = float(close_s_per_block)
         self.partial_release = partial_release  # the KV caches have release_block_pages (the M1 C++ image)
@@ -462,7 +463,8 @@ class GenWorld:
                               source=FakeSource() if readable else None, writeback=writeback, groups=groups,
                               release_window=release_window, copy_sync=copy_sync(drain, stream),
                               release_budget_s=release_budget_s,
-                              close_s_per_block=close_s_per_block if close_prediction is None else close_prediction)
+                              close_s_per_block=close_s_per_block if close_prediction is None else close_prediction,
+                              ablate=pool_ablate)
             link.on_landed = pool.on_directory_message
             self.devices.append(device)
             self.kvms.append(kvm)

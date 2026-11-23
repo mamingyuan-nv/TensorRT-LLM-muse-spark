@@ -142,7 +142,16 @@ has every step's release work (its closes, partial and post-hold releases) as a 
 p50 / p99 / most -- steps without any included --, the blocks closed (in all, the most a step), the most deferred a
 step, the closing steps' most / mean ms, and each inline step's close time a block goes into the prediction (the
 median of the last CLOSE_SAMPLES steps; TRTLLM_KV_DEFER_CLOSE moves closes past the next launch: not measured). One
-request above the budget still closes in its step (release_close_over_budget).
+request above the budget still closes in its step (release_close_over_budget). The admission side (M1 lead 11-22): a
+deferred request's blocks all landed or were given up (`_ready` holds releasable requests only), so the directory
+holds none of them, but its pages are not free to an admission until its close. So a generation-init admission
+refused this step takes, past the budget, the deferred pages of its short pool group it needs
+(release_budget_admission_override), and while the recent refused need (free + missing, halved every
+NEED_HALF_LIFE_S) is not free a deferral yields to it as well (release_budget_need_override). Counted:
+admission_deferred_first (a refusal the pages deferred at the time would have covered: the one step a reactive
+override cannot save), admission_deferred_steps (a refusal whose pages were still deferred after its own step: 0 with
+the override) and the deferred pages now and at most a step. pull_lazy's room reports count the pages of requests whose
+holds ended as free soon, never as held finished chains the watermark would pull for.
 
 Reads from this rank's HBM (protocol 3d1bb3c9ae / ed6f85a013; P1CAL 2125845: the inter-turn gap p50 was 2.5 s and
 17.5 % of the pre-copied bytes had not landed at decode end, so next turns recomputed KV that was intact here). A
@@ -347,6 +356,10 @@ RELEASE_CAUSES = {"pull": "pull", "moved": "moved", "lost": "lost"}
 #: With the close budget, a partial release call takes what the step's budget still covers of its range, at least this
 #: many blocks (or the whole range): a range the budget does not cover is cut, the rest goes at the next steps.
 PARTIAL_MIN_BLOCKS = 64
+#: Tests only (GenPool's `ablate`): the close budget's admission side switched off -- admission_override_off: a
+#: deferral never yields to a refused admission or to the recent need; room_deferred_held: the room reports count the
+#: requests whose holds ended and whose closes wait as held finished chains, their pages as not free.
+GEN_ABLATIONS = ("admission_override_off", "room_deferred_held")
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
 #: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
@@ -1399,7 +1412,7 @@ class GenPool:
     calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank; `copy_thread_init`
     (the copy thread's first call: its CUDA device) and `copy_sync` (waits for the copy stream: a failed batch's
     drain) go to D2HPush; `release_budget_s`: RELEASE_BUDGET_ENV (0: off), `close_s_per_block` its prediction until
-    measured."""
+    measured; `ablate` (tests only): GEN_ABLATIONS switched off."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
@@ -1412,7 +1425,7 @@ class GenPool:
                  writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False,
                  in_flight: Optional[Callable[[], Any]] = None, copy_thread_init: Optional[Callable[[], None]] = None,
                  copy_sync: Optional[Callable[[], None]] = None, release_budget_s: float = 0.0,
-                 close_s_per_block: float = CLOSE_S_PER_BLOCK):
+                 close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = ()):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1511,6 +1524,17 @@ class GenPool:
         self._blocks_closed_step_max = 0
         self._partial_pages_step_max = 0
         self._deferred_step_max = 0
+        self.ablate = frozenset(ablate)
+        unknown = self.ablate - set(GEN_ABLATIONS)
+        if unknown:
+            raise ValueError(f"unknown gen ablations {sorted(unknown)}: {GEN_ABLATIONS}")
+        # the admission side of the close budget: the pages (per pool group) of the requests it left for later, the
+        # most such pages a step, this step's refused admissions' missing pages and the largest recent need
+        self._deferred_pg: Dict[int, int] = {}
+        self._deferred_pages_max = 0
+        self._deficit_pg_step: Dict[int, int] = {}  # refused this step (report_deficit): pool group -> pages missing
+        self._step_deficit: Dict[int, int] = {}  # ... of the step that ended (`_tick`), what release_ready covers
+        self._need_pg: Dict[int, Tuple[float, float]] = {}  # pool group -> (free + missing, when): halves in 10 s
         self._close_samples: Deque[float] = deque(maxlen=CLOSE_SAMPLES)
         self._step_spent_s = 0.0
         self._handed_blocks = 0
@@ -1951,6 +1975,9 @@ class GenPool:
                 if pieces:
                     self._batch_open = True
             budget, spent, handed = self.release_budget_s, self._step_spent_s, 0
+            need = {pg: n for pg, n in self._step_deficit.items() if n > 0}  # this step's refusals, not covered yet
+            short: Optional[Dict[int, int]] = None  # the recent admission need not free now (when a deferral looms)
+            given: Dict[int, int] = {}  # what this step handed back so far, per pool group
             while self._ready:
                 st = self._ready[0]
                 if st.state == "released":
@@ -1958,19 +1985,44 @@ class GenPool:
                     continue
                 blocks = self._close_blocks(st)
                 cost = blocks * self._close_s_per_block
+                gives = self._frees_locked(st)
                 if budget and out and spent + cost > budget:
-                    break  # the step's close budget is used: the rest go at the next steps, oldest first
+                    # the step's close budget is used: the rest go at the next steps, oldest first -- unless an
+                    # admission waits for pages this one gives back (refused this step, or the recent need is not
+                    # free): then it goes now, as far as that need, never a deferral that keeps an admission waiting
+                    if "admission_override_off" in self.ablate:
+                        break
+                    if need and self._covers(gives, need):
+                        self._count("release_budget_admission_override")
+                    else:
+                        if short is None:
+                            short = self._short_of_need(given)
+                        if not (short and self._covers(gives, short)):
+                            break
+                        self._count("release_budget_need_override")
                 self._ready.popleft()
                 spent += cost
                 handed += blocks
+                for pg, n in gives.items():
+                    given[pg] = given.get(pg, 0) + n
+                    for left in (need, short or {}):
+                        if pg in left:
+                            left[pg] -= n
+                        elif pg == -1:
+                            for k in left:
+                                left[k] -= n
                 self._forget_locked(st)
                 self._count("released")
                 out.append(st.request)
             self._handed_blocks = handed
             self._blocks_closed += handed
             self._blocks_closed_step_max = max(self._blocks_closed_step_max, handed)
+            self._deferred_pg = {}
             if self._ready:
                 self._defer_ready_locked()
+                if need and self._deferred_pg and self._covers(self._deferred_pg, {pg: n for pg, n in need.items()
+                                                                                 if n > 0}):
+                    self._count("admission_deferred_steps")  # an admission refused and its pages still deferred
             self._held_samples.append(self._held_blocks)
             if self.pool_pages > 0:
                 self._held_hist[min(1000, self._held_blocks * 1000 // self.pool_pages)] += 1
@@ -2009,11 +2061,71 @@ class GenPool:
         self._count("release_budget_steps")
         self._count("release_budget_deferred", len(waiting))
         self._deferred_step_max = max(self._deferred_step_max, len(waiting))
+        self._deferred_pg, _ = self._ready_frees_locked(waiting)
+        self._deferred_pages_max = max(self._deferred_pages_max, self._deferred_fa())
         first = [st for st in waiting if not st.budget_deferred]
         for st in first:
             st.budget_deferred = True
         if first:
             self._count("release_budget_deferred_requests", len(first))
+
+    def _frees_locked(self, st: _Req) -> Dict[int, int]:
+        """The pages per GPU pool group a release of `st` gives back: its full-attention pages the pool held (its
+        prompt blocks not released early) and what its cache keeps besides them (its decode's pages, its window pages
+        unless given back at its hold); without pool groups (d2h) its held pages, as pool group -1 (any group)."""
+        if self.groups is None:
+            return {-1: max(1, int(st.held_now or st.blocks))}
+        out = {self.groups.fa: int(st.held_now)}
+        for pg, n in (st.extra or {}).items():
+            out[pg] = out.get(pg, 0) + int(n)
+        return {pg: n for pg, n in out.items() if n > 0}
+
+    def _ready_frees_locked(self, sts=None) -> Tuple[Dict[int, int], int]:
+        """What the requests whose holds ended (all of `_ready`, or `sts`) give back, per pool group, and how many."""
+        out: Dict[int, int] = {}
+        n = 0
+        for st in (self._ready if sts is None else sts):
+            if st.state == "released":
+                continue
+            n += 1
+            for pg, k in self._frees_locked(st).items():
+                out[pg] = out.get(pg, 0) + k
+        return out, n
+
+    @staticmethod
+    def _covers(gives: Mapping[int, int], need: Mapping[int, int]) -> bool:
+        """Whether pages of `gives` go to a pool group `need` still misses (-1: any group)."""
+        return any(n > 0 and (need.get(pg, 0) > 0 or (pg == -1 and any(v > 0 for v in need.values())))
+                   for pg, n in gives.items())
+
+    def _need_now(self, pg: int, now: float) -> float:
+        pages, at = self._need_pg.get(pg, (0.0, now))
+        return pages * 0.5 ** (max(0.0, now - at) / NEED_HALF_LIFE_S) if pages else 0.0
+
+    def _short_of_need(self, given: Mapping[int, int]) -> Dict[int, int]:
+        """Per pool group, how many pages the recent refused admissions' need (free + missing, halved every
+        NEED_HALF_LIFE_S) exceeds the free pages now and what this step handed back (`given`; one native call; only
+        when the budget would defer and some admission was refused lately; {} without pool groups)."""
+        now = self._clock()
+        need = {pg: self._need_now(pg, now) for pg in self._need_pg}
+        need = {pg: v for pg, v in need.items() if v >= 1.0}
+        if not need or self.groups is None:
+            return {}
+        try:
+            stats = self.groups.stats()
+        except Exception:  # noqa: BLE001 - unknown: no override for it (the refusals' own override still holds)
+            return {}
+        out = {}
+        for pg, v in need.items():
+            free = int(stats.get(pg, (0, 0))[1]) + int(given.get(pg, 0)) + int(given.get(-1, 0))
+            if v > free:
+                out[pg] = int(math.ceil(v - free))
+        return out
+
+    def _deferred_fa(self) -> int:
+        """The full-attention pages (any group without pool groups) of the releases deferred now."""
+        key = self.groups.fa if self.groups is not None else -1
+        return int(self._deferred_pg.get(key, 0))
 
     def _end_step(self) -> None:
         """At a tick: the step that ended's release work -- its partial and post-hold releases and its closes as the
@@ -2086,6 +2198,9 @@ class GenPool:
                 self._count("quiet_steps")
         if self.lazy:
             self._lazy_tick(now)
+        self._step_deficit, self._deficit_pg_step = self._deficit_pg_step, {}
+        if self._step_deficit and self._deferred_pg and self._covers(self._deferred_pg, self._step_deficit):
+            self._count("admission_deferred_first")  # refused while pages the budget left for later would have done
         if self._deficit_step:
             self._deficit_last = self._deficit_step
             self._deficit_step = 0
@@ -2150,6 +2265,18 @@ class GenPool:
             held = dict(self._held_extra)
             held[self.groups.fa] = held.get(self.groups.fa, 0) + self._held_blocks
             finished = len(self._held)
+            if "room_deferred_held" not in self.ablate:
+                # requests whose holds ended -- landed or given up, their closes this step or later (the close
+                # budget): their pages come back by themselves, so they are free soon, never held finished chains
+                # the watermark would pull for
+                soon, n = self._ready_frees_locked()
+                if n:
+                    stats = {pg: (total, min(int(total), int(free) + soon.get(pg, 0)))
+                             for pg, (total, free) in stats.items()}
+                    for pg, k in soon.items():
+                        if pg in held:
+                            held[pg] = max(0, held[pg] - k)
+                    finished = max(0, finished - n)
         fields = self.room.report(now, stats, held, finished)
         if fields is None:
             return
@@ -2217,13 +2344,22 @@ class GenPool:
         the step counts as an admission waiting for their pulls."""
         self._count("deficit_reports")
         self._deficit_step = max(self._deficit_step, int(pages))
+        pg = int(pool_group)
+        if int(pages) > 0:
+            self._deficit_pg_step[pg] = max(self._deficit_pg_step.get(pg, 0), int(pages))
+            if free is not None:
+                now = self._clock()
+                need = int(free) + int(pages)
+                if need >= self._need_now(pg, now):
+                    self._need_pg[pg] = (float(need), now)
         if self.lazy and int(pages) > 0:
-            pg = int(pool_group)
             if free is None:
                 free = self._room_free.get(pg, 0)  # the last sample's
             self.room.need(pg, int(free) + int(pages), self._clock())
             with self._lock:
                 held = self._held_extra.get(pg, 0) + (self._held_blocks if pg == self.groups.fa else 0)
+                if "room_deferred_held" not in self.ablate:  # landed, their closes deferred: not a wait for pulls
+                    held -= self._ready_frees_locked()[0].get(pg, 0)
             if held >= int(pages):
                 self._lazy_step = True
         if not self._deficit_mode:
@@ -3180,6 +3316,14 @@ class GenPool:
                                   "blocks_closed": self._blocks_closed,
                                   "blocks_closed_step_max": self._blocks_closed_step_max,
                                   "deferred_step_max": self._deferred_step_max,
+                                  "deferred_pages_now": self._deferred_fa(),
+                                  "deferred_pages_max": self._deferred_pages_max,
+                                  "deferred_pages_by_group": {str(pg): n
+                                                              for pg, n in sorted(self._deferred_pg.items())},
+                                  "admission_deferred_steps": counts.get("admission_deferred_steps", 0),
+                                  "admission_deferred_first": counts.get("admission_deferred_first", 0),
+                                  "admission_override": counts.get("release_budget_admission_override", 0),
+                                  "need_override": counts.get("release_budget_need_override", 0),
                                   "partial_pages_step_max": self._partial_pages_step_max,
                                   "partial_ms_max": round(self._partial_ms_max, 3),
                                   "partial_us_per_page": round(self._partial_s * 1e6 / max(1, self._partial_pages),
