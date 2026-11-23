@@ -83,7 +83,8 @@ class Coordinated:
         effects = SimpleNamespace(terminate_request=lambda r: self.calls.append(("terminate", r.request_id)),
                                   fail_requests=lambda why, reqs, charge_budget=False: self.calls.append(
                                       ("fail", [r.request_id for r in reqs])),
-                                  stage_transfer_response=lambda *a: None, fail_fatal=lambda why: None)
+                                  stage_transfer_response=lambda *a: None, fail_fatal=lambda why: None,
+                                  restart_for_bad_verdict=lambda r, why: self.calls.append(("restart", r.request_id)))
         self.coordinator = module.DisaggTransferCoordinator(
             transceiver=transceiver, transfer_manager=transfers,
             kv_cache_manager=SimpleNamespace() if kv_cache_manager is None else kv_cache_manager,
@@ -170,6 +171,39 @@ def test_the_coordinator_fails_a_bad_verdict_through_the_error_pass(monkeypatch)
         w.pump()
         assert not [f for f in w.sent("handoff") if f["rid"] == "501"] and len(w.sent("lost")) == 1
         assert "501" in w.d.tombs and w.unit(hashes, 6) is None and w.reads_held() == 0
+    finally:
+        w.close()
+
+
+def test_with_landed_after_h2d_the_coordinator_restarts_a_bad_verdict_through_the_executor(monkeypatch):
+    """TRTLLM_KV_POOL_LANDED_AFTER_H2D=1: the send gate's bad verdict goes to the executor's restart_for_bad_verdict
+    (an effect) -- the request recomputes -- instead of the rank-synchronized error pass."""
+    import ctypes
+
+    from tensorrt_llm._torch.pyexecutor.kv_pool import LANDED_AFTER_H2D_ENV
+
+    monkeypatch.setenv(LANDED_AFTER_H2D_ENV, "1")
+    w = pool_world(monkeypatch)
+    try:
+        w.pool.register()
+        assert w.pool.landed_after_h2d
+        module = load_coordinator(monkeypatch)
+        hashes = chain(10, 1)
+        w.store(hashes, 6)
+        arena, runs = w.host_page(hashes, 1)
+        address = arena.address(runs[0])
+        ctypes.memmove(address, bytes([ctypes.string_at(address, 1)[0] ^ 0x04]), 1)
+        w.pool.lookup_ahead(1, 501, hashes, 9)
+        w.pump()
+        w.pool.bind(1, 0, 6, {})
+        w.pump()
+        assert w.pool.load(1, [(FA, hashes[b], b) for b in range(6)], w.load_copier).ok
+        req = ctx_request(1, 501)
+        c = Coordinated(module, [req])
+        c.coordinator.send_completed_context([req])
+        assert c.calls == [("restart", 1)]
+        assert 501 not in c.coordinator._pending_ctx_transfer_failures
+        assert w.pool.take_bad_verdicts() == []  # the gate's, not the executor's list
     finally:
         w.close()
 

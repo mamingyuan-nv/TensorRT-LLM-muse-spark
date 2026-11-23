@@ -485,6 +485,37 @@ def _kv_cache_manager_lacks(manager, needs) -> List[str]:
     return missing
 
 
+#: The unified KV pool's landed-after-H2D mode: the commit hold (``py_commit_holds``) a request carries from the moment
+#: its pool load goes out until that load's read-back verdict -- its blocks stay out of the reuse tree meanwhile.
+VERDICT_HOLD = "verdict"
+
+
+def _hold_commits(request, holder: str) -> None:
+    """Add `holder` to the request's commit holds (KVCacheManagerV2.commit_held: no block commit while any remains)."""
+    holds = getattr(request, "py_commit_holds", None)
+    if not isinstance(holds, set):
+        holds = request.py_commit_holds = set()
+    holds.add(holder)
+
+
+def _release_commit_hold(request, holder: str) -> bool:
+    """Take `holder` off the request's commit holds; whether it was there."""
+    holds = getattr(request, "py_commit_holds", None)
+    if not isinstance(holds, set) or holder not in holds:
+        return False
+    holds.discard(holder)
+    return True
+
+
+def _drop_verdict_hold(request) -> None:
+    """A path on which no read-back verdict comes for the request's pool load any more -- the load failed, the request
+    restarts (a bad verdict, a failed in-pass load, the send gate's restart) or its resources go (a release, a
+    cancellation): its VERDICT_HOLD goes too, or its blocks would never reach the reuse tree."""
+    holds = getattr(request, "py_commit_holds", None)
+    if isinstance(holds, set):
+        holds.discard(VERDICT_HOLD)
+
+
 def _needs_held_commits_image(what: str, missing) -> str:
     return (f"{what} needs the KVCacheManagerV2 wrapper of image {HELD_COMMITS_IMAGE} (kv_cache_manager_v2.py is built "
             f"into the image and never overlaid), but this image's lacks {', '.join(missing)}; refusing to start")
@@ -4755,11 +4786,13 @@ class PyExecutor:
                             len(self.active_requests) + in_transfer)
 
     def _kv_pool_restart_bad_verdicts(self) -> None:
-        """The unified KV pool's landed-after-H2D mode (CtxPool.landed_after_h2d, the coordinator's guard 5): at the
-        top of every iteration, before scheduling, each request whose load's read-back verdict came back bad since the
-        last one (`take_bad_verdicts`) recomputes from its prompt with no pool offer (`_restart_failed_landings`). One
-        in the batch still in flight is held first (`py_restart_pending`: the scheduler skips it) and restarts at the
-        first iteration after that batch was processed. Nothing without the mode; O(1) when no verdict is bad."""
+        """The unified KV pool's landed-after-H2D mode (CtxPool.landed_after_h2d, the coordinator's guards 3 and 5): at
+        the top of every iteration, before scheduling, each request whose load's read-back verdict came in good since
+        the last one (`take_good_verdicts`) lets go of its commit hold (VERDICT_HOLD, `_kv_pool_hold_verdicts`) and
+        what it computed is committed for reuse; each whose verdict came back bad (`take_bad_verdicts`) recomputes from
+        its prompt with no pool offer (`_restart_failed_landings`). One in the batch still in flight is held first
+        (`py_restart_pending`: the scheduler skips it) and restarts at the first iteration after that batch was
+        processed. Nothing without the mode; O(1) when no verdict came in."""
         pending = getattr(self, "_kv_pool_restart_pending", None)
         if pending is None:
             from .kv_pool import POOL_ENV
@@ -4774,6 +4807,14 @@ class PyExecutor:
         take = getattr(pool, "take_bad_verdicts", None) if pool is not None else None
         if take is None or not getattr(pool, "landed_after_h2d", False):
             return
+        good = getattr(pool, "take_good_verdicts", lambda: [])()
+        if good:
+            wanted = set(good)
+            for request in self.active_requests:
+                if request.py_request_id in wanted and _release_commit_hold(request, VERDICT_HOLD):
+                    # Guard 3: what it computed so far reaches the reuse tree now (nothing while another holder,
+                    # an unsettled in-pass landing, remains: its settle commits then).
+                    self.kv_cache_manager.commit_held_context(request)
         bad = take()
         if bad:
             wanted = set(bad)
@@ -4790,6 +4831,24 @@ class PyExecutor:
         ready = [r for rid, r in pending.items() if rid not in in_flight]
         for request in ready:
             self._restart_for_bad_verdict(request)
+
+    def _kv_pool_hold_verdicts(self) -> None:
+        """The unified KV pool's landed-after-H2D mode (guard 3), right after a batch start or a parked-load dispatch
+        handed loads to the connector worker: each request whose pool load just went out computes over it before its
+        read-back verdict -- an in-pass one in this pass, a parked one once the load reported at its H2D -- so its
+        block commits are held (VERDICT_HOLD in py_commit_holds) until the verdict: a good one lets go
+        (`_kv_pool_restart_bad_verdicts`), and every path on which none comes takes it off -- the recompute after a
+        failed load (`_restart_failed_connector_loads`), after a bad verdict or a failed in-pass load and the send
+        gate's restart (`_restart_failed_landings`), a release or cancellation (`_free_request_resources`). Nothing
+        without the mode (the worker queues no ids then)."""
+        take = getattr(getattr(self.kv_connector_manager, "worker", None), "take_verdict_loads", None)
+        rids = take() if take is not None else None
+        if not isinstance(rids, list) or not rids:  # (a stand-in worker's automatic attribute is no list)
+            return
+        wanted = set(rids)
+        for request in self.active_requests:
+            if request.py_request_id in wanted:
+                _hold_commits(request, VERDICT_HOLD)
 
     def restart_for_bad_verdict(self, request: LlmRequest, reason: str) -> None:
         """The pool's send gate (kv_pool/ctx_side.SendGate, its `restart`): a request it held for its verdict, now
@@ -5051,7 +5110,7 @@ class PyExecutor:
         from .llm_request import rewind_context_after_cache_drop
         connector = self.kv_connector_manager
         for request in failed:
-            self._free_request_resources(request)
+            self._free_request_resources(request)  # (takes VERDICT_HOLD off: no verdict comes for that load now)
             # Nothing was handed off (the sampler skipped it, or the pool's send gate held it): back to the prompt,
             # at its first chunk.
             request.reset_for_recompute(request.prompt_len)
@@ -5094,6 +5153,7 @@ class PyExecutor:
         connector.handle_metadata()
         connector.mark_prefix_loads_dispatched()
         connector.worker.start_load_kv(torch.cuda.current_stream())
+        self._kv_pool_hold_verdicts()
         connector.revert_unforwarded_saves()
         if not self._parked_load_dispatch_logged:
             self._parked_load_dispatch_logged = True
@@ -5120,6 +5180,7 @@ class PyExecutor:
             self.kv_connector_manager.mark_prefix_loads_dispatched()
             self.kv_connector_manager.worker.start_load_kv(
                 torch.cuda.current_stream())
+            self._kv_pool_hold_verdicts()
             if self._in_pass_gate is not None:
                 self.kv_connector_manager.close_landing_pass()
 
@@ -7974,6 +8035,7 @@ class PyExecutor:
         from .llm_request import rewind_context_after_cache_drop
         for request in failed:
             self.kv_cache_manager.free_resources(request)
+            _drop_verdict_hold(request)  # a failed pool load gets no verdict: the recompute commits
             rewind_context_after_cache_drop(request,
                                             self.kv_cache_manager.tokens_per_block)
             # Nothing of the failed load is used any more.
@@ -10471,6 +10533,7 @@ class PyExecutor:
             self.resource_manager.free_resources(request)
         self._prefetched_request_ids.discard(request.py_request_id)
         self.disagg.forget_request(request.py_request_id)
+        _drop_verdict_hold(request)  # the unified pool: a verdict still pending for its load never comes now
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
         # Only a terminated request's cache may close late; preemption and

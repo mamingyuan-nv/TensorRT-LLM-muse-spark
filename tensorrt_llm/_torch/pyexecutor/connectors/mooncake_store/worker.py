@@ -1619,6 +1619,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: (`take_opened_landings`).
         self._fetch_at_bind = False
         self._opened_landings: Dict[int, object] = {}
+        #: The unified pool's landed-after-H2D mode (CtxPool.landed_after_h2d): the requests whose pool load this
+        #: worker queued since the executor last took them (`take_verdict_loads`), so that it holds their block
+        #: commits until their load's read-back verdict.
+        self._verdict_loads: List[int] = []
         #: The unified pool's landed-after-H2D mode (CtxPool.landed_after_h2d): per request, the completion events of
         #: page reads still running on a loader stream (the load's read-back, `after_readback`), which the executor
         #: joins into its stream before it frees or slides any of the request's pages (`join_pending_page_reads`).
@@ -2995,6 +2999,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._finished_prefix_loads.extend(finished)
         self._abandon_landings(tickets, "its pass's metadata did not carry its load")
 
+    def take_verdict_loads(self) -> List[int]:
+        """The unified pool's landed-after-H2D mode (executor thread, right after `start_load_kv`): the request ids of
+        the pool loads queued since the last call -- each gets a read-back verdict (CtxPool.take_good_verdicts /
+        take_bad_verdicts), and its request computes over the load before that verdict. Empty with the mode off."""
+        out, self._verdict_loads = self._verdict_loads, []
+        return out
+
     def take_opened_landings(self) -> Dict[int, object]:
         """Fetch-at-bind step 1 (executor thread): {reservation: ticket} of the parked loads this worker queued with a
         ticket in no pass since the last call."""
@@ -3294,6 +3305,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 ready = torch.cuda.Event()
                 ready.record(stream)
         self._claim([prefix_load.transfers], "load")
+        if self._kv_pool_mode is not None and getattr(self.kv_pool, "landed_after_h2d", False):
+            self._verdict_loads.append(prefix_load.transfers.request_id)
         self._load_queue.put(
             (
                 prefix_load.reservation_id,
@@ -3954,8 +3967,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         rewind tail pages into the request's window write target -- on the copy stream after `stream`, and `stream`
         after the copies (kv_pool/ctx_side.CtxPool.snapshot); the mover signs them once the copies ran. Nothing is
         put anywhere. `landing`: {request id: landing ticket} of the pass's requests that computed over their in-pass
-        load (only behind the pool's landed-after-H2D guards, `in_pass_load_refusals`): the pool keeps their saves
-        invisible until the ticket landed and their read-back verdict is good, and drops them otherwise."""
+        load (only behind the pool's landed-after-H2D guards, `in_pass_load_refusals`): the pool gets each one's
+        outcome as a callable (the landing gate's `outcome`: True landed, False failed, None pending; it calls it under
+        its lock, and it never blocks) and keeps their saves invisible until it is True and their read-back verdict is
+        good, and drops them otherwise."""
         copy_stream = self._snapshot_stream
 
         def order_after():
@@ -3966,7 +3981,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             event.record(copy_stream)
             stream.wait_event(event)
 
-        kwargs = {"landing": landing} if landing else {}
+        kwargs = {}
+        gate = self._landing_gate
+        if landing and gate is not None:
+            kwargs["landing"] = {rid: (lambda t=ticket: gate.outcome(t)) for rid, ticket in landing.items()}
         self.kv_pool.snapshot(saves, order_after=order_after, order_before=order_before, **kwargs)
 
     def _queue_snapshot(
