@@ -393,6 +393,9 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "pull_plan_max_tasks": 16,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing,
+    #                             hand-off or gen_end then makes at once (the M1x3 microbench: a tick's plan that
+    #                             issued 25 tasks took 2 ms, its p99); 0: no cap
     "pull_burst_s": 0.25,  # a gen GPU's pull bucket holds max(a pull task, P x this) -- plus what its instance's quiet
     #                        part held back, at most P x quiet_s, so the pulls average P over the quiet schedule (0:
     #                        one pull task, as before: stage 1 lost the budget of every gap over 7.8 ms between plans)
@@ -4237,10 +4240,16 @@ class Directory:
         keys = keys[self._pull_rr:] + keys[:self._pull_rr]
         busy = set()
         waiting: Dict[str, set] = {}  # gen -> chains that wait whole now (the ones behind them go first)
+        issued, cap = 0, int(self.pull_plan_max_tasks) or math.inf
         while len(busy) < len(keys):
             for key in keys:
                 if key in busy:
                     continue
+                if issued >= cap:  # (the rest at the next plan: the next landing, hand-off or gen_end plans at once)
+                    self._plan_at = -math.inf
+                    self._count("pull_plan_capped")
+                    busy.update(keys)
+                    break
                 q = self._pull_queue.get(key)
                 while q and not self._pullable(q[0]):
                     q.popleft()
@@ -4320,6 +4329,7 @@ class Directory:
                 self._pull_in[arena.machine] = self._pull_in.get(arena.machine, 0) + nbytes
                 self._pull_task(s, arena, runs, pullers[arena.machine], now)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
+                issued += 1
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
 
     def _plan_soon(self, now: float) -> None:
