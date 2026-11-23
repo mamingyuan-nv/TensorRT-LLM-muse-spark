@@ -246,7 +246,8 @@ class DisaggTransferCoordinator:
         if pool is None:
             return
         if succeeded:
-            pool.handoff(request.request_id, peers, max_new=getattr(request, "py_max_new_tokens", None))
+            pool.handoff(request.request_id, peers, max_new=getattr(request, "py_max_new_tokens", None),
+                         isl=getattr(request, "prompt_len", None))
         else:
             pool.note_end(
                 request.request_id, "timeout" if getattr(request, "py_kv_transfer_timed_out", False) else "send_failed"

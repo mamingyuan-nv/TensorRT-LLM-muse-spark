@@ -49,6 +49,9 @@ ARENA_ENV = "TRTLLM_KV_POOL_ARENA"  # cumem | anon | mooncake: the host arena ba
 #: private segments leave the host once its pages are the verified one copy and its first pass ran, not at its
 #: hand-off (directory.py's module doc; ctx_side.CtxPool `moved`).
 LOAD_IS_MOVE_ENV = "TRTLLM_KV_POOL_LOAD_IS_MOVE"
+#: A context rank's per-request timeline, off unless 1: one JSON line a request when its pool life ends (hand-off or
+#: release), written by the pool's directory thread; the executor thread only notes times (ctx_side.Timeline).
+TIMELINE_ENV = "TRTLLM_KV_POOL_REQ_TIMELINE"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")
@@ -72,6 +75,7 @@ class PoolSettings:
     reference: bool = False
     arena: str = "cumem"
     load_is_move: bool = False
+    timeline: bool = False
 
     @property
     def on(self) -> bool:
@@ -106,6 +110,7 @@ def settings() -> PoolSettings:
         reference=os.environ.get(REFERENCE_ENV, "0").strip() == "1",
         arena=os.environ.get(ARENA_ENV, "cumem").strip() or "cumem",
         load_is_move=os.environ.get(LOAD_IS_MOVE_ENV, "0").strip() == "1",
+        timeline=os.environ.get(TIMELINE_ENV, "0").strip() == "1",
     ).check()
 
 

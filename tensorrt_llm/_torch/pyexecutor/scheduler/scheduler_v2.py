@@ -1123,7 +1123,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _kv_pool_note_admission(reasons: dict, scheduled_ctx: RequestList) -> None:
         """TRTLLM_KV_POOL: this pass's first chunks held because the GPU pool of prompt-length KV had no room for
         them ("page_refused") and the context requests it scheduled, for the context pool's admission-stall readout
-        (kv_pool/ctx_side.CtxPool.note_admission). Read-only; nothing without a context pool."""
+        (kv_pool/ctx_side.CtxPool.note_admission); every held request with why, for its timeline (read only with
+        TRTLLM_KV_POOL_REQ_TIMELINE=1). Read-only; nothing without a context pool."""
         from ..kv_pool.ctx_side import active
 
         pool = active()
@@ -1131,6 +1132,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             pool.note_admission(
                 [rid for rid, why in reasons.items() if why == "page_refused"],
                 [r.py_request_id for r in scheduled_ctx],
+                reasons=reasons,
             )
 
     def _schedule_loop(self, active_requests, inflight_request_ids):

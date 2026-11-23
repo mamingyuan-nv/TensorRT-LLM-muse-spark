@@ -1050,7 +1050,8 @@ def test_the_executor_and_the_v2_scheduler_feed_the_readouts_only_with_the_pool_
     py_executor = pytest.importorskip("tensorrt_llm._torch.pyexecutor.py_executor")
     seen = []
     pool = SimpleNamespace(note_iteration=lambda kv, level, holding: seen.append(("iteration", kv, level, holding)),
-                           note_admission=lambda held, admitted: seen.append(("admission", held, admitted)))
+                           note_admission=lambda held, admitted, reasons=None: seen.append(
+                               ("admission", held, admitted, reasons)))
     transfers = SimpleNamespace(requests_in_transfer=lambda: {11: None, 12: None})
     executor = SimpleNamespace(kv_cache_manager="kv", active_requests=[1, 2, 3], async_transfer_manager=transfers)
     monkeypatch.setattr(kc, "_ACTIVE", pool)
@@ -1063,7 +1064,7 @@ def test_the_executor_and_the_v2_scheduler_feed_the_readouts_only_with_the_pool_
     assert seen == [("iteration", "kv", GPU_LEVEL, 5)]  # 3 active + 2 in transfer
     KVCacheV2Scheduler._kv_pool_note_admission({4: "page_refused", 5: "started_bound", 6: "page_refused"},
                                                [SimpleNamespace(py_request_id=9)])
-    assert seen[-1] == ("admission", [4, 6], [9])
+    assert seen[-1] == ("admission", [4, 6], [9], {4: "page_refused", 5: "started_bound", 6: "page_refused"})
     monkeypatch.setattr(kc, "_ACTIVE", None)
     py_executor.PyExecutor._kv_pool_note_iteration(executor)
     KVCacheV2Scheduler._kv_pool_note_admission({4: "page_refused"}, [])
