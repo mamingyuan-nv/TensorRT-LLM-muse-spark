@@ -64,9 +64,11 @@ from .protocol import GRAIN_BYTES, HOST, LANDING, OWNED, VICTIM
 
 VICTIM_ENV = "TRTLLM_KV_POOL_VICTIM"
 #: directory options of the book (Directory DEFAULTS): placement starts when an arena has less than `victim_watermark`
-#: of its grains free; a move not answered in `victim_timeout_s` is given up (host copies unpinned); at most
+#: of its grains free; a move not answered in `victim_timeout_s` plus its bytes at `victim_timeout_gibps` (a lender
+#: copies a move a step budget at a time: a large one takes many steps) is given up (host copies unpinned); at most
 #: `victim_moves_per_lender` moves in flight per lender and `victim_units_per_tick` new ones per tick.
-OPTIONS = {"victim": False, "victim_watermark": 0.05, "victim_timeout_s": 5.0, "victim_moves_per_lender": 4,
+OPTIONS = {"victim": False, "victim_watermark": 0.05, "victim_timeout_s": 5.0, "victim_timeout_gibps": 0.25,
+           "victim_moves_per_lender": 4,
            "victim_units_per_tick": 8, "victim_policy": "fresh", "victim_replace_units": 8}
 POLICIES = ("fresh", "keep")
 INVARIANTS = {
@@ -280,7 +282,7 @@ class VictimBook:
         d = self.d
         self._task += 1
         m = _Move()
-        m.task, m.peer, m.uid, m.deadline = self._task, peer, u.uid, now + float(d.cfg["victim_timeout_s"])
+        m.task, m.peer, m.uid = self._task, peer, u.uid
         m.objects, m.hosts = [], []
         objs = []
         m.pages = {d.fa_group: 0, d.win_group: 0}
@@ -291,6 +293,9 @@ class VictimBook:
             m.pages[group] += n
             objs.append({"kind": kind, "key": o.key.hex(), "version": o.version, "group": group, "pages": n,
                          "runs": o.host.wire()})
+        nbytes = (m.pages[d.fa_group] * d.fa_grains + m.pages[d.win_group] * d.win_grains) * GRAIN_BYTES
+        timeout = float(d.cfg["victim_timeout_s"]) + nbytes / (float(d.cfg["victim_timeout_gibps"]) * (1 << 30))
+        m.deadline = now + timeout
         for h in m.hosts:  # pinned until the answer: the unit is not evictable meanwhile (I3)
             d._read(h)
         for g, n in m.pages.items():
@@ -298,8 +303,7 @@ class VictimBook:
         lender["moves"] += 1
         self.moves[m.task] = m
         self.moving_units[u.uid] = m.task
-        d._send(peer, {"op": "victim_move", "task": m.task, "version": d._v, "objects": objs,
-                       "timeout_s": float(d.cfg["victim_timeout_s"])})
+        d._send(peer, {"op": "victim_move", "task": m.task, "version": d._v, "objects": objs, "timeout_s": timeout})
         d._count("victim_moves")
         d._count("victim_move_pages", sum(m.pages.values()))
 
