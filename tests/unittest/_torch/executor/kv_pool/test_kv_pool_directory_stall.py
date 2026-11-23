@@ -21,6 +21,7 @@ heap top instead of rescanning; the stats line shows per message type p99 / max 
 __extra_import_path__ = ["."]
 
 import gc
+import socket
 
 import pytest
 from directory_fakes import FA, FP, Pool, chain, export, kd, kp
@@ -461,6 +462,73 @@ def test_a_stats_line_on_its_way_never_holds_an_input_back():
         server._stats_parts(idle=True, now=116.0)
         assert ran == list(range(6)) and logged == ["LINE"] and d._line is None
         assert d._lat["stats"][0] and len(d._lat["stats"][0]) == 3
+    finally:
+        server.close()
+
+
+class _OrderDirectory:
+    """A directory that notes the order it handles frames in (the server's priority_inputs scheduling)."""
+
+    def __init__(self):
+        self.seen, self.stats_sliced, self.stats_every_s, self._line = [], False, 60.0, None
+
+    def handle(self, msg, payload=b""):
+        self.seen.append((msg["peer"], msg["op"], msg.get("n")))
+        return []
+
+    def peer_gone(self, peer):
+        self.seen.append((peer, "gone", None))
+        return []
+
+
+def test_priority_inputs_handle_lookups_and_binds_first_and_each_links_frames_in_order():
+    """priority_inputs (env TRTLLM_KV_POOL_DIR_PRIORITY=1; off by default): the frames read are queued per link; a
+    link whose next frame is not bulk (landed, verified, precopy_plan) goes first, the bulk after in arrival order,
+    each link's own frames in their order -- a mover's 200 landings never hold a context rank's lookup or bind back
+    (2175988: lookup p99 8.4 ms round trip, 0.48 ms of it in the directory). A link that closes goes once its frames
+    are handled."""
+    d = _OrderDirectory()
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True,
+                                bulk_slice_s=10.0)
+    try:
+        mover, ctx, gen = (kd._Conn(socket.socketpair()[0], p) for p in ("mv", "ctx", "gen"))
+        for c in (mover, ctx, gen):
+            server._conns[c.peer] = c
+        for i in range(200):
+            server._enqueue(mover, {"op": "landed", "peer": "mv", "n": i}, b"")
+        server._enqueue(gen, {"op": "precopy_plan", "peer": "gen", "n": 0}, b"")
+        server._enqueue(gen, {"op": "gen_end", "peer": "gen", "n": 1}, b"")
+        server._enqueue(ctx, {"op": "lookup", "peer": "ctx", "n": 0}, b"")
+        server._enqueue(ctx, {"op": "copied", "peer": "ctx", "n": 1}, b"")
+        server._enqueue(ctx, {"op": "bind", "peer": "ctx", "n": 2}, b"")
+        ctx.eof = True  # (its link closed after these: it goes once they are handled)
+        server._dispatch()
+        assert d.seen[0] == ("ctx", "lookup", 0)  # (ahead of 200 landings that came first)
+        assert [x for x in d.seen if x[0] == "ctx"] == [("ctx", "lookup", 0), ("ctx", "copied", 1),
+                                                      ("ctx", "bind", 2), ("ctx", "gone", None)]
+        assert [x[2] for x in d.seen if x[0] == "mv"] == list(range(200))
+        assert [x[1] for x in d.seen if x[0] == "gen"] == ["precopy_plan", "gen_end"]
+        assert d.seen.index(("ctx", "bind", 2)) < d.seen.index(("mv", "landed", 199))
+        assert "ctx" not in server._conns and not server._urgent and not server._bulk
+    finally:
+        server.close()
+
+
+def test_priority_inputs_give_the_links_a_read_after_bulk_slice_s():
+    """The rest goes at most bulk_slice_s at a time: then the server reads its links again (a lookup that came
+    meanwhile goes next), the frames left stay queued in order."""
+    d = _OrderDirectory()
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True,
+                                bulk_slice_s=0.0)
+    try:
+        mover = kd._Conn(socket.socketpair()[0], "mv")
+        server._conns["mv"] = mover
+        for i in range(5):
+            server._enqueue(mover, {"op": "landed", "peer": "mv", "n": i}, b"")
+        server._dispatch()
+        assert [x[2] for x in d.seen] == [0] and server._waiting()  # (one, then back to the links)
+        server._dispatch()
+        assert [x[2] for x in d.seen] == [0, 1]
     finally:
         server.close()
 
