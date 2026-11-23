@@ -254,30 +254,6 @@ def copy_on_save_enabled() -> bool:
     return os.environ.get(COPY_ON_SAVE_ENV, "0") == "1"
 
 
-#: The unified KV pool (tensorrt_llm/_torch/pyexecutor/kv_pool, spec v6 M1): off | copy | unique, off by default. With
-#: it on, this connector's lookups, loads and saves go to the pool's directory, host arena and mover (kv_pool/ctx_side)
-#: instead of the Mooncake store, and no Mooncake client is made. Off: nothing here changes and the pool package is
-#: never imported.
-KV_POOL_ENV = "TRTLLM_KV_POOL"
-
-
-def kv_pool_mode() -> Optional[str]:
-    """None with the pool off, else its mode (copy | unique), read the same way by the scheduler and the worker."""
-    mode = os.environ.get(KV_POOL_ENV, "off").strip() or "off"
-    return None if mode == "off" else mode
-
-
-#: The gates' reference arm (kv_pool settings: TRTLLM_KV_POOL_REFERENCE=1, with the pool on): every new end is also
-#: written through this connector's Mooncake store, and every page a pool load brings is compared with the store's
-#: copy (`reference_compared` / `reference_bad` / `reference_missing`, on the pool's counts). The store gets this
-#: share of its configured capacity (REF_SPLIT; the gate gives the arena the rest, in the mover's config).
-REF_SPLIT_ENV = "TRTLLM_KV_POOL_REF_SPLIT"
-
-
-def kv_pool_reference() -> bool:
-    return kv_pool_mode() is not None and os.environ.get("TRTLLM_KV_POOL_REFERENCE", "0").strip() == "1"
-
-
 #: Set to 0 to turn off the non-finite KV scans (default 1). The bytes of a stored or restored page are KV values, so an
 #: e4m3 NaN byte (0x7F / 0xFF; BF16 / FP16 Inf or NaN) in one is never valid data. A stored NaN page poisons every
 #: request that restores it, whose own saves then carry it on to the next turn (N7G 1993468: ~6000 requests in 15 min
@@ -610,6 +586,32 @@ def scan_nonfinite(
             BLOCK=4096,
             WBLOCK=1024,
         )
+
+
+#: (Placed after the non-finite scan kernel on purpose: Triton's cache key holds each kernel's starting line, so the
+#: kernel keeps gen16-main's line and a gen16-main TRITON_CACHE_DIR stays warm for it -- triton_line_check.py.)
+#: The unified KV pool (tensorrt_llm/_torch/pyexecutor/kv_pool, spec v6 M1): off | copy | unique, off by default. With
+#: it on, this connector's lookups, loads and saves go to the pool's directory, host arena and mover (kv_pool/ctx_side)
+#: instead of the Mooncake store, and no Mooncake client is made. Off: nothing here changes and the pool package is
+#: never imported.
+KV_POOL_ENV = "TRTLLM_KV_POOL"
+
+
+def kv_pool_mode() -> Optional[str]:
+    """None with the pool off, else its mode (copy | unique), read the same way by the scheduler and the worker."""
+    mode = os.environ.get(KV_POOL_ENV, "off").strip() or "off"
+    return None if mode == "off" else mode
+
+
+#: The gates' reference arm (kv_pool settings: TRTLLM_KV_POOL_REFERENCE=1, with the pool on): every new end is also
+#: written through this connector's Mooncake store, and every page a pool load brings is compared with the store's
+#: copy (`reference_compared` / `reference_bad` / `reference_missing`, on the pool's counts). The store gets this
+#: share of its configured capacity (REF_SPLIT; the gate gives the arena the rest, in the mover's config).
+REF_SPLIT_ENV = "TRTLLM_KV_POOL_REF_SPLIT"
+
+
+def kv_pool_reference() -> bool:
+    return kv_pool_mode() is not None and os.environ.get("TRTLLM_KV_POOL_REFERENCE", "0").strip() == "1"
 
 
 def _device_bytes(address: int, size: int) -> torch.Tensor:
