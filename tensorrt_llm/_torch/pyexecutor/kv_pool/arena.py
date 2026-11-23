@@ -59,11 +59,11 @@ import abc
 import contextlib
 import ctypes
 import errno
-import importlib.util
 import math
 import mmap
 import os
 import platform
+import re
 import resource
 import socket
 import sys
@@ -438,9 +438,9 @@ class CuMemDriver:
             return None
         return values[0] if len(values) == 1 else values
 
-    def reclaim(self, numa: int, nbytes: int, model_dir: Optional[str] = None) -> dict:
+    def reclaim(self, numa: int, nbytes: int) -> dict:
         """Before cuMemCreate(HOST_NUMA) asks node `numa` for `nbytes`: reclaim_node (the stand-ins record it)."""
-        return reclaim_node(numa, nbytes, model_dir=model_dir)
+        return reclaim_node(numa, nbytes)
 
     def use(self, device: int) -> None:
         """Make `device`'s primary context current on the calling thread (retained once per process)."""
@@ -627,19 +627,21 @@ class CuMemArena(HostArena):
     @classmethod
     def create(cls, machine: str, numa_bytes: Mapping[int, int], *, devices_by_numa: Mapping[int, Sequence[int]],
                segment_bytes: int = SEGMENT_BYTES, driver=None, cpu_access: bool = True, posix_fd: bool = True,
-               device_access: bool = False, shrink_floor: float = SHRINK_FLOOR, model_dir: Optional[str] = None,
+               device_access: bool = False, shrink_floor: float = SHRINK_FLOOR,
                on_event: Optional[Callable[..., None]] = None) -> "CuMemArena":
         """Allocate `numa_bytes[n] // segment_bytes` segments on each node n and map them for this CPU (`cpu_access`)
         and, with `device_access`, for every GPU of `devices_by_numa`. A node's GPUs (`devices_by_numa[n]`) alternate
         as its segments' forwarding cards, the token buckets' keys.
 
-        Before a node's creates: the checkpoint's page cache dropped (`model_dir`, the engines' weights) and the rest
-        of the node's page cache reclaimed up to what it is asked (`driver.reclaim`, reclaim_node) -- cuMemCreate
-        (HOST_NUMA) does not reclaim it (2138206, 2138207 ran out of memory there). A create that still runs out of
-        memory gets one more pass for the rest of the node and is tried again; one that runs out after that leaves the
-        node with the segments it has if they are at least `shrink_floor` of the node's (reported in `made`, said on
-        stderr: the arena is shrunk), and refuses the arena below that. Each out-of-memory is said with what the node
-        looks like then (oom_facts: free memory, its blocks of 2 MiB and more, the cgroup, RLIMIT_MEMLOCK). Every
+        Before a node's creates the node is made able to give what it is asked (`driver.reclaim`, reclaim_node: page
+        cache reclaimed, then the node compacted, each only when needed) -- cuMemCreate(HOST_NUMA) reclaims and
+        compacts nothing (2138206 / 2138207 ran out of memory there with page cache, 2139929 with 85 GiB free but
+        4.2 GiB of it in blocks of 2 MiB and more). A create that still runs out of memory gets one more pass for
+        the rest of the node, sized by its contiguous shortfall, and is tried again; one that runs out after that
+        leaves the node with the segments it has if they are at least `shrink_floor` of the node's (reported in
+        `made`, said on stderr: the arena is shrunk), and refuses the arena below that. Each out-of-memory is said
+        with what the node looks like then (oom_facts: free memory, its blocks of 2 MiB and more, the cgroup,
+        RLIMIT_MEMLOCK). Every
         node's outcome goes to `on_event(event, numa, made, count, exc)`: "first" (its first out-of-memory, before
         the second pass), "shrink" or "refuse", and "created" once its creates are over (exc None) -- the mover logs
         every node's memory and its engines' with it, so a node's creates eating into the next node show.
@@ -655,7 +657,6 @@ class CuMemArena(HostArena):
         devices = sorted({int(d) for ds in devices_by_numa.values() for d in ds})
         arena = cls(machine, segment_bytes, drv, owner=True, cpu_access=cpu_access, device_access=device_access,
                     devices=devices if device_access else ())
-        arena._model_dir = model_dir
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
         try:
             for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
@@ -725,10 +726,7 @@ class CuMemArena(HostArena):
 
     def _reclaim(self, numa: int, nbytes: int) -> dict:
         reclaim = getattr(self._driver, "reclaim", None)
-        if reclaim is None:
-            return {"node": int(numa), "skipped": "no reclaim here"}
-        model_dir = getattr(self, "_model_dir", None)
-        return reclaim(numa, nbytes, model_dir=model_dir) if model_dir else reclaim(numa, nbytes)
+        return reclaim(numa, nbytes) if reclaim is not None else {"node": int(numa), "skipped": "no reclaim here"}
 
     def _call(self, card: int, fn, *args):
         """One driver call of the owner; repeated once in `card`'s primary context if the driver wants one."""
@@ -1120,31 +1118,17 @@ def _populate(view: np.ndarray, address: int, length: int) -> None:
         view[::mmap.PAGESIZE] = 1
 
 
-def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, chunk: int = RECLAIM_CHUNK_BYTES,
-                 safety: int = RECLAIM_SAFETY_BYTES, meminfo=node_meminfo, bind=numa_bind, populate=_populate,
-                 hugepage: bool = True) -> dict:
-    """Make the kernel drop clean page cache on NUMA node `node` until `nbytes` + `margin` of it are free, before
-    cuMemCreate(HOST_NUMA) takes them -- cuMemCreate does not reclaim it; faulting anonymous memory bound to the node
-    does (Mooncake's donor faults its segments in, and its donors never hit this). Chunks of anonymous memory,
-    mbind MPOL_BIND to the node before their first touch, faulted in and held until enough are, then all unmapped.
-    The kernel hands out the node's free pages before it reclaims any, so a node short of free memory has the whole
-    target faulted in, not the shortfall: unmapped, it is the node's free memory plus the cache that had to go.
-    Never more than the node's free + clean page cache less `safety` (an MPOL_BIND fault the node cannot meet would
-    wake the OOM killer): before each chunk the node's meminfo is read again. Returns the pass: node, planned_bytes,
-    needed_bytes (the shortfall), touched_bytes, s, memfree_before, memfree_after, and, when it did less, skipped
-    or short_bytes."""
+def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bind, populate, hugepage: bool) -> dict:
+    """Fault up to `target` bytes of anonymous memory bound (MPOL_BIND) to node `node` in `chunk` mappings, held until
+    all are in, then unmap them all. `hugepage`: each mapping MADV_HUGEPAGE first, so its faults take huge pages and,
+    as THP's defrag allows, compact the node for them. Never more than the node's free + clean page cache less
+    `safety` (an MPOL_BIND fault the node cannot meet would wake the OOM killer), re-read before each chunk. Returns
+    touched_bytes, huge_bytes (the node's AnonHugePages the pass raised), s, and short_bytes / skipped if it stopped."""
     t0 = time.monotonic()
     page = mmap.PAGESIZE
     info = meminfo(node)
-    out = {"node": int(node), "planned_bytes": int(nbytes), "needed_bytes": 0, "touched_bytes": 0, "s": 0.0,
-           "memfree_before": info.get("MemFree"), "memfree_after": info.get("MemFree")}
-    if "MemFree" not in info:
-        out["skipped"] = "no meminfo for the node"
-        return out
-    target = int(nbytes) + int(margin)
-    out["needed_bytes"] = max(0, target - info["MemFree"])
-    if not out["needed_bytes"]:
-        return out
+    huge0 = info.get("AnonHugePages", 0)
+    out = {"touched_bytes": 0, "huge_bytes": 0}
     maps: List[Tuple[mmap.mmap, np.ndarray]] = []
     touched = 0
     try:
@@ -1170,13 +1154,118 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
                 break
             touched += size
             info = meminfo(node) or info
+        out["huge_bytes"] = max(0, info.get("AnonHugePages", 0) - huge0)
     finally:
         for m, _ in maps:
             with contextlib.suppress(BufferError, ValueError):
                 m.close()
         maps.clear()
     out["touched_bytes"] = touched
-    out["memfree_after"] = meminfo(node).get("MemFree")
+    out["s"] = round(time.monotonic() - t0, 3)
+    return out
+
+
+def thp_settings() -> dict:
+    """Transparent huge pages as the kernel has them (/sys/kernel/mm/transparent_hugepage): `enabled` and `defrag`
+    (the bracketed choice), each size's `enabled` (multi-size THP, `sizes`), the PMD size, and `compacts`: whether a
+    madvised fault compacts for a huge page -- some size enabled for madvised memory and defrag always, madvise or
+    defer+madvise."""
+    base = "/sys/kernel/mm/transparent_hugepage"
+
+    def choice(path):
+        v = _read_value(path)
+        if v is None:
+            return None
+        m = re.search(r"\[([^\]]+)\]", v)
+        return m.group(1) if m else v.strip()
+
+    out = {"enabled": choice(base + "/enabled"), "defrag": choice(base + "/defrag"), "sizes": {}}
+    with contextlib.suppress(OSError):
+        for name in sorted(os.listdir(base)):
+            if name.startswith("hugepages-") and name.endswith("kB"):
+                out["sizes"][name[len("hugepages-"):]] = choice(os.path.join(base, name, "enabled"))
+    pmd = _read_value(base + "/hpage_pmd_size")
+    out["pmd_bytes"] = int(pmd) if pmd and pmd.isdigit() else None
+    on = ("always", "madvise")
+    enabled = out["enabled"] in on or any(v in on or (v == "inherit" and out["enabled"] in on)
+                                          for v in out["sizes"].values())
+    out["compacts"] = bool(enabled and out["defrag"] in ("always", "madvise", "defer+madvise"))
+    return out
+
+
+def compact_node(node: int) -> dict:
+    """Ask the kernel to compact node `node`: /sys/devices/system/node/node<N>/compact, else /proc/sys/vm/
+    compact_memory (both root's: EACCES / EPERM / EROFS skip it). {path, s}, or {skipped: why}."""
+    why = "no compaction file"
+    for path in (f"/sys/devices/system/node/node{int(node)}/compact", "/proc/sys/vm/compact_memory"):
+        t0 = time.monotonic()
+        try:
+            with open(path, "w") as f:
+                f.write("1")
+        except OSError as exc:
+            why = f"{path}: {exc.strerror or exc}"
+            continue
+        return {"path": path, "s": round(time.monotonic() - t0, 3)}
+    return {"skipped": why}
+
+
+def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, chunk: int = RECLAIM_CHUNK_BYTES,
+                 safety: int = RECLAIM_SAFETY_BYTES, meminfo=node_meminfo, buddy=None, bind=numa_bind,
+                 populate=_populate, compact=compact_node, thp=thp_settings) -> dict:
+    """Make NUMA node `node` able to give cuMemCreate(HOST_NUMA) `nbytes` (+ `margin`): free memory, in blocks of
+    2 MiB and more. cuMemCreate reclaims no page cache and compacts nothing (2138206 / 2138207 ran out with the page
+    cache there; 2139929's ctx node ran out with 85 GiB free but 4.2 GiB of it in blocks of 2 MiB and more). The
+    shortfall is the target less the node's contiguous free memory (buddyinfo, node_buddy; MemFree only where that is
+    unknown). Two timed phases, each only when needed:
+      reclaim      MemFree itself short of the target: base pages faulted to the target (_fault_pass), which the
+                   kernel takes from the page cache once the free pages are gone (so the whole target, not the
+                   shortfall: unmapped, it is the node's free memory plus the cache that had to go)
+      compaction   the node's contiguous free memory still short: the kernel's compaction file if this process may
+                   write it (root's: EACCES skips it), then, if THP compacts for a madvised fault (thp_settings
+                   `compacts`), the target faulted as huge pages, each fault compacting the node for one, unmapped
+                   as whole huge blocks. If THP cannot compact (defrag never / defer, THP never), the pass says so --
+                   `compact_note` -- and does not pretend.
+    Returns the pass: node, planned_bytes, needed_bytes (the contiguous shortfall), memfree_ / contiguous_before and
+    _after, reclaim {touched_bytes, s, ...}, compaction {sysfs, touched_bytes, huge_bytes, s, ...}, thp, s."""
+    t0 = time.monotonic()
+    buddy = buddy or node_buddy
+    info = meminfo(node)
+    contig = (buddy(node) or {}).get("free_2m_bytes")
+    out = {"node": int(node), "planned_bytes": int(nbytes), "needed_bytes": 0, "memfree_before": info.get("MemFree"),
+           "contiguous_before": contig, "memfree_after": info.get("MemFree"), "contiguous_after": contig,
+           "reclaim": None, "compaction": None, "touched_bytes": 0, "s": 0.0}
+    if "MemFree" not in info:
+        out["skipped"] = "no meminfo for the node"
+        return out
+    target = int(nbytes) + int(margin)
+    have = contig if contig is not None else info["MemFree"]
+    out["needed_bytes"] = max(0, target - have)
+    if not out["needed_bytes"]:
+        return out
+    pass_args = dict(chunk=chunk, safety=safety, meminfo=meminfo, bind=bind, populate=populate)
+    if info["MemFree"] < target:
+        out["reclaim"] = _fault_pass(node, target, hugepage=False, **pass_args)
+        out["touched_bytes"] += out["reclaim"]["touched_bytes"]
+    contig = (buddy(node) or {}).get("free_2m_bytes")
+    if contig is not None and contig < target:
+        t1 = time.monotonic()
+        settings = thp()
+        c = {"sysfs": compact(node), "thp": settings}
+        contig = (buddy(node) or {}).get("free_2m_bytes")
+        if contig is not None and contig < target:
+            if settings.get("compacts"):
+                big = max(int(chunk), 4 * int(settings.get("pmd_bytes") or 0))
+                c.update(_fault_pass(node, target, hugepage=True, **dict(pass_args, chunk=big)))
+                out["touched_bytes"] += c["touched_bytes"]
+            else:
+                c["compact_note"] = (f"THP enabled {settings.get('enabled')} (sizes {settings.get('sizes')}), defrag "
+                                     f"{settings.get('defrag')}: a madvised fault does not compact here -- node {node} "
+                                     "stays fragmented")
+        c["s"] = round(time.monotonic() - t1, 3)
+        out["compaction"] = c
+    after = meminfo(node)
+    out["memfree_after"] = after.get("MemFree", out["memfree_after"])
+    out["contiguous_after"] = (buddy(node) or {}).get("free_2m_bytes")
     out["s"] = round(time.monotonic() - t0, 3)
     return out
 
@@ -1282,7 +1371,7 @@ def memory_facts(nodes: Sequence[int], pids: Sequence[int] = ()) -> dict:
     sysm = _kib_file("/proc/meminfo")
     out = {"t": round(time.time(), 3),
            "system": {k: sysm.get(k) for k in ("MemFree", "MemAvailable", "Cached", "Mlocked", "Unevictable", "Shmem")},
-           "nodes": {}, "cgroup": cgroup_memory(), "rlimit_memlock": memlock_limit(),
+           "nodes": {}, "cgroup": cgroup_memory(), "rlimit_memlock": memlock_limit(), "thp": thp_settings(),
            "processes": {str(int(p)): proc_memory(p) for p in pids if p is not None}}
     for n in nodes:
         info, buddy = node_meminfo(n), node_buddy(n)
@@ -1308,50 +1397,28 @@ def oom_facts(node: int) -> str:
             f"{'unlimited' if soft is None else gib(soft)}, hard {'unlimited' if hard is None else gib(hard)}")
 
 
-_PAGE_CACHE = None
-
-
-def drop_checkpoint(model_dir: Optional[str]) -> Optional[dict]:
-    """Mainline's drop_checkpoint_page_cache (connectors/mooncake_store/page_cache.py, loaded by path: the mover does
-    not import tensorrt_llm) over `model_dir`: {files, bytes, s}, {skipped: why} if it could not run, None without
-    a directory to drop."""
-    global _PAGE_CACHE
-    if not model_dir:
-        return None
-    try:
-        if _PAGE_CACHE is None:
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "connectors",
-                                "mooncake_store", "page_cache.py")
-            spec = importlib.util.spec_from_file_location("kv_pool_page_cache", path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            _PAGE_CACHE = mod
-        got = _PAGE_CACHE.drop_checkpoint_page_cache(str(model_dir))
-    except (OSError, ImportError, AttributeError) as exc:
-        return {"skipped": f"{type(exc).__name__}: {exc}"}
-    if got is None:
-        return {"skipped": f"{model_dir} is not a local directory"}
-    files, nbytes, secs = got
-    return {"files": int(files), "bytes": int(nbytes), "s": round(float(secs), 3)}
-
-
-def reclaim_node(node: int, nbytes: int, *, model_dir: Optional[str] = None, reclaim=None) -> dict:
-    """Before cuMemCreate(HOST_NUMA) asks node `node` for `nbytes`, in this order: (1) the checkpoint's page cache
-    dropped (drop_checkpoint over `model_dir`: the engines' weight load filled it), (2) numa_reclaim, the backstop
-    for any other page cache on the node; memory_facts of the node before and after each step. Returns numa_reclaim's
-    pass with `drop` and `facts` {before, after_drop, after}."""
+def reclaim_node(node: int, nbytes: int, *, reclaim=None) -> dict:
+    """Before cuMemCreate(HOST_NUMA) asks node `node` for `nbytes`: numa_reclaim (reclaim, then compaction, each only
+    when needed), with memory_facts of the node before and after. No page-cache drop of the checkpoint: it does nothing
+    while the engines map its files (2139929: 140 files advised, MemFree unchanged) -- mover.checkpoint_drop_note says
+    so. Returns numa_reclaim's pass with `facts` {before, after}."""
     before = memory_facts([node])
-    drop = drop_checkpoint(model_dir)
-    after_drop = memory_facts([node]) if drop is not None else None
     p = (reclaim or numa_reclaim)(node, nbytes)
-    return dict(p, drop=drop, facts={"before": before, "after_drop": after_drop, "after": memory_facts([node])})
+    return dict(p, facts={"before": before, "after": memory_facts([node])})
 
 
 def passes_text(passes: Sequence[Mapping]) -> str:
-    """A node's reclaim passes in a few words: MemFree before -> after, touched, seconds."""
+    """A node's reclaim passes in a few words: free and contiguous memory before -> after, each phase's GiB and s."""
     gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
-    return "; ".join(f"MemFree {gib(p.get('memfree_before'))} -> {gib(p.get('memfree_after'))} GiB, touched "
-                     f"{gib(p.get('touched_bytes', 0))} GiB in {p.get('s', 0):.1f} s" for p in passes)
+    out = []
+    for p in passes:
+        r, c = p.get("reclaim") or {}, p.get("compaction") or {}
+        out.append(f"MemFree {gib(p.get('memfree_before'))} -> {gib(p.get('memfree_after'))} GiB, >= 2 MiB "
+                   f"{gib(p.get('contiguous_before'))} -> {gib(p.get('contiguous_after'))} GiB, reclaim "
+                   f"{gib(r.get('touched_bytes', 0))} GiB {r.get('s', 0):.1f} s, compaction "
+                   f"{gib(c.get('touched_bytes', 0))} GiB {c.get('s', 0):.1f} s"
+                   + (f" ({c['compact_note']})" if c.get("compact_note") else ""))
+    return "; ".join(out)
 
 
 def made_row(planned_bytes: int, created_bytes: int, passes: Sequence[Mapping]) -> dict:

@@ -1,10 +1,13 @@
-"""kv_pool on CPU: what runs before a cuMem node's creates (2138206 / 2138207: cuMemCreate(HOST_NUMA) ran out of
-memory after the engines attached) -- the checkpoint's page cache dropped by mainline's helper, then the anonymous
-MPOL_BIND reclaim pass -- the retry after one more pass, the arena shrunk at SHRINK_FLOOR or more of a node and refused
-below it, the memory facts said at the plan, after each node and at every out-of-memory, and the mover's per-NUMA
-report of planned and created bytes. numa_reclaim runs with stand-ins for the node's meminfo, mbind and the fault-in
-(and once, tiny, for real); the cuMem arena over the memfd-backed driver stand-in, whose host creates run out of
-memory after `host_room` of them."""
+"""kv_pool on CPU: what runs before a cuMem node's creates -- cuMemCreate(HOST_NUMA) reclaims and compacts nothing
+(2138206 / 2138207 ran out with page cache there, 2139929's ctx node with 85 GiB free but 4.2 GiB of it in blocks of
+2 MiB and more): numa_reclaim's two phases, page cache reclaimed when MemFree is short and the node compacted (its
+compaction file, else huge-page faults) when its contiguous memory is short, each sized by that shortfall and saying so
+when THP cannot compact; the retry after one more pass, the arena shrunk at SHRINK_FLOOR or more of a node and refused
+below it, the memory facts (THP's settings with them) said at the plan, after each node and at every out-of-memory,
+the checkpoint drop's not-applicable note, and the mover's per-NUMA report of planned and created bytes. numa_reclaim
+runs with stand-ins for the node's meminfo, buddyinfo, mbind, the fault-in, compaction and THP (and once, tiny, for
+real); the cuMem arena over the memfd-backed driver stand-in, whose host creates run out of memory after `host_room`
+of them."""
 
 __extra_import_path__ = ["."]
 
@@ -65,7 +68,7 @@ U = 4 * MIB  # the stand-in nodes' unit: their chunks are real (untouched) mappi
 def test_reclaim_skips_a_node_with_enough_free_memory():
     node = Node(free=10 * U, cache=50 * U)
     calls, bind, populate = stand_ins(node)
-    p = ka.numa_reclaim(1, 4 * U, margin=U, meminfo=node.meminfo, bind=bind, populate=populate)
+    p = ka.numa_reclaim(1, 4 * U, margin=U, meminfo=node.meminfo, buddy=lambda n: {}, bind=bind, populate=populate)
     assert p["needed_bytes"] == 0 and p["touched_bytes"] == 0 and not calls["bind"] and not calls["populate"]
     assert p["memfree_before"] == p["memfree_after"] == 10 * U and "skipped" not in p
 
@@ -75,9 +78,10 @@ def test_reclaim_binds_every_chunk_to_its_node_and_faults_the_whole_target():
     pages before it reclaims any -- in chunks, each bound (MPOL_BIND) to the node before it is touched."""
     node = Node(free=2 * U, cache=100 * U)
     calls, bind, populate = stand_ins(node)
-    p = ka.numa_reclaim(1, 7 * U, margin=U, chunk=3 * U, safety=U, meminfo=node.meminfo, bind=bind,
-                        populate=populate, hugepage=False)
-    assert p["needed_bytes"] == 6 * U and p["touched_bytes"] == 8 * U and "short_bytes" not in p
+    p = ka.numa_reclaim(1, 7 * U, margin=U, chunk=3 * U, safety=U, meminfo=node.meminfo, buddy=lambda n: {},
+                        bind=bind, populate=populate)
+    assert p["needed_bytes"] == 6 * U and p["touched_bytes"] == 8 * U and "short_bytes" not in p["reclaim"]
+    assert p["compaction"] is None  # contiguity unknown: no compaction phase
     assert [n for *_, n in calls["bind"]] == [1, 1, 1]
     assert [length for _, length, _ in calls["bind"]] == [3 * U, 3 * U, 2 * U]
     assert [a for a, *_ in calls["bind"]] == [a for a, _ in calls["populate"]]  # bound, then touched
@@ -89,19 +93,19 @@ def test_reclaim_takes_no_more_than_the_nodes_clean_cache_allows():
     free + clean page cache (less `safety`), and says how much it could not do."""
     node = Node(free=U, cache=4 * U, dirty=U)  # 3 units of it clean
     calls, bind, populate = stand_ins(node)
-    p = ka.numa_reclaim(0, 20 * U, margin=0, chunk=U, safety=U, meminfo=node.meminfo, bind=bind,
-                        populate=populate, hugepage=False)
-    assert p["touched_bytes"] == 3 * U and p["short_bytes"] == 17 * U
+    p = ka.numa_reclaim(0, 20 * U, margin=0, chunk=U, safety=U, meminfo=node.meminfo, buddy=lambda n: {},
+                        bind=bind, populate=populate)
+    assert p["touched_bytes"] == 3 * U and p["reclaim"]["short_bytes"] == 17 * U
     assert p["touched_bytes"] <= U + 3 * U - U  # free + clean - safety
 
 
 def test_reclaim_touches_nothing_where_mbind_is_refused():
     node = Node(free=0, cache=100 * U)
     calls = []
-    p = ka.numa_reclaim(0, 4 * U, margin=0, chunk=U, safety=0, meminfo=node.meminfo,
+    p = ka.numa_reclaim(0, 4 * U, margin=0, chunk=U, safety=0, meminfo=node.meminfo, buddy=lambda n: {},
                         bind=lambda *a: calls.append(a) or False,
                         populate=lambda *a: pytest.fail("touched a chunk mbind refused"))
-    assert p["touched_bytes"] == 0 and "mbind" in p["skipped"] and len(calls) == 1
+    assert p["touched_bytes"] == 0 and "mbind" in p["reclaim"]["skipped"] and len(calls) == 1
 
 
 @pytest.mark.skipif(not os.path.exists("/sys/devices/system/node/node0/meminfo"), reason="no NUMA sysfs")
@@ -114,10 +118,10 @@ def test_reclaim_for_real_binds_its_pages_to_the_node():
         ka._populate(view, address, length)
         seen.update(ka.page_nodes(address, length))
 
-    p = ka.numa_reclaim(0, 4 * MIB, margin=4 * MIB, chunk=8 * MIB, safety=0,
-                        meminfo=lambda n: {"MemFree": 0, "Active(file)": 1 << 40}, populate=populate, hugepage=False)
-    if "skipped" in p:
-        pytest.skip(p["skipped"])
+    p = ka.numa_reclaim(0, 4 * MIB, margin=4 * MIB, chunk=8 * MIB, safety=0, buddy=lambda n: {},
+                        meminfo=lambda n: {"MemFree": 0, "Active(file)": 1 << 40}, populate=populate)
+    if "skipped" in p["reclaim"]:
+        pytest.skip(p["reclaim"]["skipped"])
     assert p["touched_bytes"] == 8 * MIB and set(seen) == {0}
 
 
@@ -299,48 +303,133 @@ def test_the_selftest_only_start_line_carries_numa(mover_driver, tmp_path, capsy
     assert line["numa"]["0"]["shrunk"] is False and line["numa"]["0"]["reclaim"]
 
 
-def test_the_checkpoint_drop_is_mainlines_helper_loaded_by_path(tmp_path):
-    """The same function the Mooncake store's ctx worker calls (validation.py re-exports it), loaded from its
-    import-free module: every file of the directory advised DONTNEED, its bytes counted."""
+def test_the_checkpoint_drop_note_counts_the_engines_mapped_files(tmp_path):
+    """No drop of the checkpoint's page cache in the mover (DONTNEED leaves mapped pages alone: 2139929 advised 140
+    files and freed nothing); the note says so, with the files the engines map as its evidence."""
     model = tmp_path / "model"
-    (model / "sub").mkdir(parents=True)
-    (model / "a.safetensors").write_bytes(b"x" * 5000)
-    (model / "sub" / "b.json").write_bytes(b"y" * 300)
-    got = ka.drop_checkpoint(str(model))
-    assert got["files"] == 2 and got["bytes"] == 5300 and got["s"] >= 0.0
-    assert ka.drop_checkpoint(None) is None
-    assert "not a local directory" in ka.drop_checkpoint(str(tmp_path / "missing"))["skipped"]
-    assert ka._PAGE_CACHE.drop_checkpoint_page_cache.__module__ == "kv_pool_page_cache"
-    import importlib.util
-    path = os.path.join(os.path.dirname(ka.__file__), os.pardir, "connectors", "mooncake_store", "page_cache.py")
-    src = open(path).read()
-    assert "import tensorrt_llm" not in src and "from tensorrt_llm" not in src  # loadable by the mover
-    assert importlib.util.spec_from_file_location("x", path) is not None
+    model.mkdir()
+    (model / "a.safetensors").write_bytes(b"x" * 8192)
+    (model / "b.json").write_bytes(b"y" * 10)
+    with open(model / "a.safetensors", "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as mapped:
+        note = km.checkpoint_drop_note(str(model), [os.getpid(), 1 << 30])
+        assert mapped[:1] == b"x"
+    assert note.startswith("checkpoint drop: not applicable (files mapped: 1 of 2 files")
+    assert "1 engines' maps unreadable" in note  # a pid that is gone
 
 
-def test_reclaim_node_drops_the_checkpoint_first_then_the_backstop(tmp_path):
-    (tmp_path / "w.bin").write_bytes(b"z" * 4096)
+def test_reclaim_node_is_the_pass_with_the_nodes_facts():
     order = []
-    real_drop = ka.drop_checkpoint
-
-    def drop(model_dir):
-        order.append(("drop", model_dir))
-        return real_drop(model_dir)
 
     def backstop(node, nbytes):
-        order.append(("anon", node, nbytes))
+        order.append((node, nbytes))
         return {"node": node, "planned_bytes": nbytes, "touched_bytes": 0, "s": 0.0}
 
-    ka.drop_checkpoint = drop
-    try:
-        p = ka.reclaim_node(0, 8 * MIB, model_dir=str(tmp_path), reclaim=backstop)
-    finally:
-        ka.drop_checkpoint = real_drop
-    assert order == [("drop", str(tmp_path)), ("anon", 0, 8 * MIB)]
-    assert p["drop"]["files"] == 1 and set(p["facts"]) == {"before", "after_drop", "after"}
-    assert p["facts"]["after_drop"] is not None and "system" in p["facts"]["before"]
-    p = ka.reclaim_node(0, MIB, reclaim=backstop)  # no model dir: no drop, no facts between the steps
-    assert p["drop"] is None and p["facts"]["after_drop"] is None
+    p = ka.reclaim_node(0, 8 * MIB, reclaim=backstop)
+    assert order == [(0, 8 * MIB)] and set(p["facts"]) == {"before", "after"} and "thp" in p["facts"]["before"]
+    assert "drop" not in p
+
+
+class Fragmented:
+    """A node with free memory but little of it in blocks of 2 MiB and more: buddyinfo's free_2m_bytes as the stand-in
+    sees it, raised by what a huge-page fault pass (or a compaction file) compacted."""
+
+    def __init__(self, free, cache, contig):
+        self.node = Node(free=free, cache=cache)
+        self.contig = contig
+        self.huge = []
+
+    def buddy(self, n):
+        return {"free_2m_bytes": self.contig}
+
+    def populate(self, view, address, length):
+        self.node.fault(length)
+
+    def bind(self, address, length, n):
+        return True
+
+
+THP_ON = {"enabled": "madvise", "defrag": "madvise", "sizes": {}, "pmd_bytes": 2 * MIB, "compacts": True}
+
+
+def test_a_contiguous_shortfall_runs_the_pass_with_plenty_of_memfree(monkeypatch):
+    """2139929's case: MemFree covers the target, its blocks of 2 MiB and more do not. The pass is sized by the
+    contiguous shortfall (MemFree alone would have said nothing was needed) and compacts with huge-page faults."""
+    f = Fragmented(free=100 * U, cache=50 * U, contig=4 * U)
+    madvised = []
+    monkeypatch.setattr(ka._libc, "madvise", lambda base, size, advice: madvised.append(advice) or 0)
+
+    def populate(view, address, length):
+        f.populate(view, address, length)
+        f.contig += length  # huge pages, unmapped as whole blocks
+
+    p = ka.numa_reclaim(0, 18 * U, margin=2 * U, chunk=4 * U, safety=U, meminfo=f.node.meminfo, buddy=f.buddy,
+                        bind=f.bind, populate=populate, compact=lambda n: {"skipped": "EACCES"},
+                        thp=lambda: dict(THP_ON))
+    assert p["needed_bytes"] == 16 * U and p["reclaim"] is None  # MemFree was enough: no reclaim phase
+    c = p["compaction"]
+    assert c["sysfs"] == {"skipped": "EACCES"} and c["touched_bytes"] == 20 * U and c["s"] >= 0.0
+    assert ka.MADV_HUGEPAGE in madvised and p["contiguous_before"] == 4 * U and p["contiguous_after"] == 24 * U
+
+
+def test_compaction_does_not_pretend_where_thp_cannot_compact():
+    f = Fragmented(free=100 * U, cache=0, contig=U)
+    p = ka.numa_reclaim(0, 10 * U, margin=0, meminfo=f.node.meminfo, buddy=f.buddy, bind=f.bind,
+                        populate=lambda *a: pytest.fail("faulted although THP cannot compact"),
+                        compact=lambda n: {"skipped": "EACCES"},
+                        thp=lambda: dict(THP_ON, defrag="defer", compacts=False))
+    note = p["compaction"]["compact_note"]
+    assert "does not compact here" in note and "defrag defer" in note
+    assert p["touched_bytes"] == 0 and "does not compact here" in ka.passes_text([p])
+
+
+def test_a_writable_compaction_file_comes_first():
+    f = Fragmented(free=100 * U, cache=0, contig=U)
+
+    def compact(n):
+        f.contig = 50 * U
+        return {"path": f"/sys/devices/system/node/node{n}/compact", "s": 0.1}
+
+    p = ka.numa_reclaim(0, 10 * U, margin=0, meminfo=f.node.meminfo, buddy=f.buddy, bind=f.bind,
+                        populate=lambda *a: pytest.fail("faulted although compaction was enough"), compact=compact,
+                        thp=lambda: dict(THP_ON))
+    assert p["compaction"]["sysfs"]["path"].endswith("/compact") and p["touched_bytes"] == 0
+    assert p["contiguous_after"] == 50 * U
+
+
+def test_reclaim_then_compaction_when_both_are_short(monkeypatch):
+    f = Fragmented(free=2 * U, cache=100 * U, contig=0)
+    monkeypatch.setattr(ka._libc, "madvise", lambda *a: 0)
+    phases = []
+
+    def populate(view, address, length):
+        phases.append(length)
+        f.populate(view, address, length)
+        if len(phases) > 2:  # the compaction phase's chunks
+            f.contig += length
+
+    p = ka.numa_reclaim(0, 8 * U, margin=0, chunk=4 * U, safety=0, meminfo=f.node.meminfo, buddy=f.buddy,
+                        bind=f.bind, populate=populate, compact=lambda n: {"skipped": "EACCES"},
+                        thp=lambda: dict(THP_ON))
+    assert p["reclaim"]["touched_bytes"] == 8 * U and p["compaction"]["touched_bytes"] == 8 * U
+    assert p["touched_bytes"] == 16 * U and "reclaim 0.0 GiB" in ka.passes_text([p])
+
+
+def test_thp_settings_read_the_bracketed_choice(monkeypatch):
+    files = {"/sys/kernel/mm/transparent_hugepage/enabled": "always [madvise] never",
+             "/sys/kernel/mm/transparent_hugepage/defrag": "always defer defer+madvise [madvise] never",
+             "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size": "2097152",
+             "/sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled": "always [inherit] madvise never"}
+    monkeypatch.setattr(ka, "_read_value", lambda path: files.get(path))
+    monkeypatch.setattr(ka.os, "listdir", lambda path: ["enabled", "defrag", "hugepages-2048kB"])
+    t = ka.thp_settings()
+    assert (t["enabled"], t["defrag"], t["sizes"], t["pmd_bytes"], t["compacts"]) == (
+        "madvise", "madvise", {"2048kB": "inherit"}, 2 * MIB, True)
+    files["/sys/kernel/mm/transparent_hugepage/defrag"] = "always [defer] defer+madvise madvise never"
+    assert ka.thp_settings()["compacts"] is False
+    files["/sys/kernel/mm/transparent_hugepage/defrag"] = "[defer+madvise]"
+    files["/sys/kernel/mm/transparent_hugepage/enabled"] = "always madvise [never]"
+    files["/sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled"] = "always inherit [madvise] never"
+    assert ka.thp_settings()["compacts"] is True  # a size enabled for madvised memory
 
 
 def test_kib_files_parse_as_bytes(tmp_path):
@@ -357,7 +446,7 @@ def test_memory_facts_of_this_machine():
     if node["MemFree"] is None:
         pytest.skip("no NUMA sysfs")
     assert node["free_2m_bytes"] is None or node["free_2m_bytes"] <= ka.node_buddy(0)["free_bytes"]
-    assert isinstance(facts["cgroup"], list) and len(facts["rlimit_memlock"]) == 2
+    assert isinstance(facts["cgroup"], list) and len(facts["rlimit_memlock"]) == 2 and "compacts" in facts["thp"]
     assert "MemFree" in ka.oom_facts(0) and "RLIMIT_MEMLOCK" in ka.oom_facts(0)
     json.dumps(facts)
 
@@ -375,15 +464,6 @@ def test_buddy_counts_blocks_of_two_mib_and_more(monkeypatch, tmp_path):
     assert b["free_2m_bytes"] == (1 << 9) * 4096 + 2 * (1 << 10) * 4096
     assert b["free_bytes"] == b["free_2m_bytes"] + 4 * 4096
     assert ka.node_buddy(3) == {}
-
-
-def test_the_model_dir_goes_to_every_nodes_reclaim(tmp_path):
-    drv = FakeCuMemDriver()
-    a = arena(drv, {0: SEG, 1: SEG}, model_dir=str(tmp_path))
-    try:
-        assert drv.model_dirs == [str(tmp_path), str(tmp_path)]
-    finally:
-        a.close()
 
 
 def test_every_nodes_outcome_is_handed_to_on_event():
@@ -407,18 +487,20 @@ def test_every_nodes_outcome_is_handed_to_on_event():
 
 def test_the_mover_says_its_memory_at_the_plan_and_at_each_out_of_memory(mover_driver, tmp_path, capsys):
     mover_driver.host_room = 2 + 3
+    (tmp_path / "w.safetensors").write_bytes(b"w")
     cfg = dict(config({0: 2 * SEG, 1: 4 * SEG}), model_dir=str(tmp_path))
     a, _ = km._arena_from_config(cfg, "m0", pids=[os.getpid()])
     try:
-        lines = [json.loads(x)["memory_facts"] for x in capsys.readouterr().out.splitlines()
+        out = capsys.readouterr()
+        lines = [json.loads(x)["memory_facts"] for x in out.out.splitlines()
                  if x.startswith("{") and "memory_facts" in x]
         assert [f["at"] for f in lines] == ["plan", "created", "first", "shrink", "created"]
         assert all(set(f["nodes"]) == {"0", "1"} for f in lines)  # every planned node, every time
         assert str(os.getpid()) in lines[0]["processes"] and lines[1]["create_error"] is None
         assert lines[2]["numa"] == 1 and lines[2]["segments_made"] == 3 and lines[2]["segments"] == 4
         assert "OUT_OF_MEMORY" in lines[2]["create_error"] and lines[3]["processes"][str(os.getpid())]["VmRSS"] > 0
-        out = capsys.readouterr()
         assert '"error"' not in out.out  # the gate sbatch takes a "error" key in the mover's log for a failed mover
-        assert mover_driver.model_dirs == [str(tmp_path)] * 3  # each node's first pass and node 1's second
+        assert mover_driver.reclaims == [(0, 2 * SEG), (1, 4 * SEG), (1, SEG)]  # node 1's second pass: the rest
+        assert "checkpoint drop: not applicable (files mapped: 0 of 1 files" in out.err
     finally:
         a.close()
