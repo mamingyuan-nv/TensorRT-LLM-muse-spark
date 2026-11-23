@@ -92,9 +92,10 @@ import sys
 import threading
 import time
 import zlib
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -2527,13 +2528,19 @@ def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], serve
 
 #: Plan B (`early` in a config with `numa_plan`, off by default; 56_PLAN_B_EARLY_ARENA.md): the arena made at the
 #: mover's start, before its engines load -- its reclaim and compaction long over once they serve -- and cut back to
-#: the rule's plan at attach. While the engines load a watchdog looks every EARLY_WATCH_S: below the rule's floor +
-#: EARLY_LOW_GIB of MemAvailable it gives segments back, the tightest node's first, until the floor + EARLY_HIGH_GIB;
-#: past EARLY_GIVE_UP of the early arena given back, all of it goes and the plan at attach makes the arena as without
-#: Plan B (an engine took far more than measured: the early size was wrong).
-EARLY_WATCH_S = 2.0
+#: the rule's plan at attach. While the engines load a watchdog looks every EARLY_WATCH_S at the memory available
+#: (MemAvailable, or less where a memory cgroup of this process leaves less room): below the rule's floor +
+#: EARLY_LOW_GIB + a lead -- the fastest fall of it over the last EARLY_RATE_S, EARLY_LEAD_S of it -- it gives back, in
+#: one call a node, the segments the deficit to the floor + EARLY_HIGH_GIB + that lead takes, the tightest node's
+#: first; past EARLY_GIVE_UP of the early arena given back, all of it goes and the plan at attach makes the arena as
+#: without Plan B (an engine took far more than measured: the early size was wrong). (2158965: looking every 2 s, a
+#: segment at a time, T04's watchdog gave back three; the engines' next surge of over 33 GiB within one look ran the
+#: node out of memory and the kernel killed the mover.)
+EARLY_WATCH_S = 0.25
 EARLY_LOW_GIB = 8.0
 EARLY_HIGH_GIB = 12.0
+EARLY_LEAD_S = 2.0
+EARLY_RATE_S = 10.0
 EARLY_GIVE_UP = 0.5
 EARLY_MARGIN_GIB = 16.0  # the engines' side of the early size (coordinator 11-22)
 
@@ -2550,8 +2557,23 @@ def plan_early(plan: Mapping, early: Mapping, segment_bytes: int, *, snapshot=No
                            rule=rule)
 
 
+def cgroup_room_gib(levels: Optional[Sequence[Mapping]] = None) -> Optional[float]:
+    """The least room a memory cgroup of this process with a limit leaves (arena.cgroup_memory, nearest first), GiB:
+    its limit less its usage, its page cache (memory.stat file) counted as room -- the kernel reclaims that before
+    it kills. None where no cgroup of it has a limit."""
+    room = None
+    for c in pool_arena.cgroup_memory() if levels is None else levels:
+        try:
+            r = int(c["max"]) - int(c.get("current") or 0) + int((c.get("stat") or {}).get("file") or 0)
+        except (KeyError, TypeError, ValueError):  # no limit ("max"), or not readable
+            continue
+        room = r if room is None else min(room, r)
+    return None if room is None else room / float(1 << 30)
+
+
 def _available_and_free() -> Tuple[float, Dict[int, float]]:
-    """(MemAvailable GiB, {NUMA node: MemFree GiB}) of this machine now."""
+    """(the memory available, GiB -- MemAvailable, or a memory cgroup's room where that is less (cgroup_room_gib) --,
+    {NUMA node: MemFree GiB}) of this machine now."""
     available = 0.0
     try:
         with open("/proc/meminfo") as f:
@@ -2560,6 +2582,9 @@ def _available_and_free() -> Tuple[float, Dict[int, float]]:
                     available = int(line.split()[1]) / float(1 << 20)
     except (OSError, ValueError, IndexError):
         pass
+    room = cgroup_room_gib()
+    if room is not None:
+        available = min(available, room)
     free = {}
     for path in glob.glob("/sys/devices/system/node/node[0-9]*"):
         n = int(os.path.basename(path)[len("node"):])
@@ -2569,18 +2594,25 @@ def _available_and_free() -> Tuple[float, Dict[int, float]]:
 
 class EarlyWatchdog:
     """Plan B's guard while this machine's engines load (from the early arena until they all attached): `check`
-    gives segments back below the rule's floor + `low_gib` of MemAvailable -- the node with the least free memory
-    first, one segment at a time -- until the floor + `high_gib`; past `give_up` of the early arena given back, the
-    rest goes too (`gave_up`: the plan at attach makes the arena as without Plan B). Every segment given back is
-    logged and counted (`released`, by node). `memory`: () -> (MemAvailable GiB, {node: MemFree GiB})."""
+    gives segments back below the rule's floor + `low_gib` + a lead of the memory available -- the lead: `lead_s` of
+    its fastest fall over the last `rate_s` (each look's fall over at least `every_s`, what the watchdog gave back
+    meanwhile added back) -- until the floor + `high_gib` + that lead: the node with the least free memory first,
+    the segments its share of the deficit takes in one call; past `give_up` of the early arena given back, the rest
+    goes too (`gave_up`: the plan at attach makes the arena as without Plan B). Every give-back is logged and counted
+    (`released`, by node; `events`). `memory`: () -> (available GiB, {node: MemFree GiB}); `clock`: seconds."""
 
     def __init__(self, arena: pool_arena.HostArena, machine: str, floor_gib: float, *, every_s: float = EARLY_WATCH_S,
                  low_gib: float = EARLY_LOW_GIB, high_gib: float = EARLY_HIGH_GIB, give_up: float = EARLY_GIVE_UP,
-                 memory: Optional[Callable[[], Tuple[float, Dict[int, float]]]] = None):
+                 lead_s: float = EARLY_LEAD_S, rate_s: float = EARLY_RATE_S,
+                 memory: Optional[Callable[[], Tuple[float, Dict[int, float]]]] = None,
+                 clock: Callable[[], float] = time.monotonic):
         self.arena, self.machine = arena, str(machine)
         self.floor, self.low, self.high = float(floor_gib), float(low_gib), float(high_gib)
         self.give_up, self.every_s = float(give_up), float(every_s)
+        self.lead_s, self.rate_s = float(lead_s), float(rate_s)
         self._memory = memory or _available_and_free
+        self._clock = clock
+        self._looks: Deque[Tuple[float, float]] = deque()  # (t, available + what was given back by then), GiB
         self.total = int(arena.nbytes())
         self.released: Dict[int, int] = {}
         self.events: List[dict] = []
@@ -2589,28 +2621,41 @@ class EarlyWatchdog:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
+    def rate(self, available: float) -> float:
+        """This look's memory available into the record; its fastest fall over the last `rate_s`, GiB/s."""
+        now, gib = self._clock(), float(1 << 30)
+        self._looks.append((now, available + sum(self.released.values()) / gib))
+        while self._looks and self._looks[0][0] < now - self.rate_s:
+            self._looks.popleft()
+        looks = list(self._looks)
+        return max([0.0] + [(a0 - a1) / max(t1 - t0, self.every_s) for (t0, a0), (t1, a1) in zip(looks, looks[1:])])
+
     def check(self) -> int:
         """One look; the bytes given back now."""
-        given = 0
+        given, gib = 0, float(1 << 30)
         with self._lock:
             if self.gave_up:
                 return 0
             available, free = self._memory()
-            if available >= self.floor + self.low:
+            rate = self.rate(available)
+            lead = rate * self.lead_s
+            if available >= self.floor + self.low + lead:
                 return 0
-            while available < self.floor + self.high:
+            target = self.floor + self.high + lead
+            while available < target:
                 nodes = [n for n in self.arena.numa_nodes if self.arena.segments(n)]
                 if not nodes:
                     break
                 n = min(nodes, key=lambda k: free.get(k, 0.0))
-                b = self.arena.release_top(n, 1)
+                want = -(-int((target - available) * gib) // self.arena.segment_bytes)
+                b = self.arena.release_top(n, want)
                 self.released[n] = self.released.get(n, 0) + b
                 given += b
                 self.events.append({"t": round(time.time(), 3), "numa": n, "bytes": b,
-                                    "mem_available_gib": round(available, 1)})
-                _log(self.machine, f"early arena: MemAvailable {available:.1f} GiB under the floor {self.floor:g} + "
-                     f"{self.low:g}: gave back a {b / (1 << 30):.0f} GiB segment of NUMA {n} "
-                     f"({sum(self.released.values()) / (1 << 30):.0f} GiB so far)")
+                                    "mem_available_gib": round(available, 1), "falling_gibps": round(rate, 1)})
+                _log(self.machine, f"early arena: {available:.1f} GiB available (falling {rate:.1f} GiB/s) under the "
+                     f"floor {self.floor:g} + {self.low:g} + a lead of {lead:.1f}: gave back {b / gib:.0f} GiB of "
+                     f"NUMA {n} ({sum(self.released.values()) / gib:.0f} GiB so far)")
                 available, free = self._memory()
             if sum(self.released.values()) > self.give_up * self.total:
                 for n in list(self.arena.numa_nodes):
