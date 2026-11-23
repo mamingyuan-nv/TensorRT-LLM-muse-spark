@@ -45,9 +45,9 @@ A request, stage by stage (spec 2.6):
    GEN_READ_BPS, `ReaderLimits`) -- into the request's pages, after the pages' release event, in batches with an
    event each. Blocks a generation rank's HBM holds (the bind's `gen_reads`) are pulled by this machine's mover into
    the rank's landing pad and checked there; only checked pieces are copied H2D (`_gen_load`). Once those copies
-   ran: `load_done` per grant (I3). Then the loaded pages (all, or TRTLLM_KV_POOL_READBACK's share) are copied into
-   this rank's check area and, once those copies ran, `readback` tasks go to the mover with the writers' signatures
-   (I12); its `verified` goes to the directory as well.
+   ran: `load_done` per grant (I3), with `used`. Then the loaded pages (all, or TRTLLM_KV_POOL_READBACK's share) are
+   copied into this rank's check area and, once those copies ran, `readback` tasks go to the mover with the writers'
+   signatures (I12); its `verified` goes to the directory as well.
 4. Prefill (`snapshot`, the executor thread's `wait_for_save`). A pass's pages are copied, in the pass, into this
    machine's arena: full-attention pages into the rank's signing ring (signed, the ring range reused once the mover
    answered, I3; given `fa_write`, also into those grains, reported `copied` once a task's pages all ran), and
@@ -60,7 +60,14 @@ A request, stage by stage (spec 2.6):
    are its task's, so the whole load is voided -- conservative; a later refinement is the directory's meta.offset
    for exact attribution) and `lost` go out.
    `release_transfer` success sends `handoff` (gen: the generation peer `_add_req_info` copied, `handoff_table`;
-   blocks; loaded; max_new): the directory registers the new end unit and moves resumed private segments (I14).
+   blocks; loaded; used; max_new): the directory registers the new end unit and moves resumed private segments
+   (I14) -- only those inside `used`.
+`used` ([[first block, count], ...], on every `load_done`, `moved` and `handoff`; [] when nothing came from the pool):
+the full-attention blocks this request's loads wrote from the pool -- a load_done the blocks of its load (every grant
+of one load carries the same), moved and handoff the union over its loads since it last ran again. A bind grants
+[0, hit) while the scheduler loads only [first, hit): what it served from the rank's own reuse tree below `first` is
+not in it (bound_unloaded_blocks counts it), so the directory never moves a host copy whose bytes this rank did not
+load (2175988: a rank's own recompute under another writer's signatures, every pull of it a mismatch).
 Every page-freeing path before the hand-off -- send failure, cancel, error, timeout (2.7) -- ends in `release`: the
 grants still out go back (`load_done`), then `lost` (side ctx; drained when no copy or signing of this rank for the
 request can still touch the arena, else `copied` names its write tasks drained once they ran). The directory drops
@@ -76,8 +83,8 @@ a pass saved its pages) -- never at bind, never for a load still waiting to comp
 those host copies: this rank's pages are the one copy until the hand-off, which hands them to the generation rank as
 usual. From `moved` on, each page-freeing path above loses them: its `lost` voids their units (moved_lost), and a
 restart's `release(keep=True)` sends `lost` with scope `moved` first (moved_lost_restart; the executor restarts only
-requests that ran no forward, so it is a defence). All of it is O(1) per request in the executor thread: what a bind
-moves is counted when its answer comes, on the directory thread.
+requests that ran no forward, so it is a defence). All of it is O(1) per request in the executor thread: what a load
+moves is counted when it ran, on the loader thread.
 
 Per-request timeline (TIMELINE_ENV, off by default; the load-path diagnostic of the Plan B smoke). While on, each
 request's state carries a Timeline: the executor thread notes a few times into it (its admission, its passes, the
@@ -382,6 +389,33 @@ def pool_resume(answer: LookupAnswer, last_block: int, *, rewind_blocks: int, fa
     return end, "recovered"
 
 
+def block_runs(blocks) -> Tuple[Tuple[int, int], ...]:
+    """Sorted, disjoint (first block, count) runs of a set of block ordinals -- the `used` field's form."""
+    out: List[List[int]] = []
+    for b in sorted({int(x) for x in blocks}):
+        if out and out[-1][0] + out[-1][1] == b:
+            out[-1][1] += 1
+        else:
+            out.append([b, 1])
+    return tuple((first, count) for first, count in out)
+
+
+def merge_runs(*runs: Sequence[Tuple[int, int]]) -> Tuple[Tuple[int, int], ...]:
+    """The union of (first, count) runs, sorted and disjoint (touching runs join)."""
+    out: List[List[int]] = []
+    for first, count in sorted((int(f), int(c)) for rs in runs for f, c in rs if int(c) > 0):
+        if out and first <= out[-1][0] + out[-1][1]:
+            out[-1][1] = max(out[-1][1], first + count - out[-1][0])
+        else:
+            out.append([first, count])
+    return tuple((first, count) for first, count in out)
+
+
+def used_field(runs: Sequence[Tuple[int, int]]) -> List[List[int]]:
+    """The wire form of `used`: [[first block, count], ...] ([] -- nothing came from the pool)."""
+    return [[int(first), int(count)] for first, count in runs]
+
+
 @dataclasses.dataclass(frozen=True)
 class BoundPage:
     """One page a bind granted: its host grains, the writer's signature, moved or copied (2.2 rule 3). `block` is the
@@ -525,13 +559,13 @@ class DirectoryLink:
     - bind: rid, hit, from, win_pages, mode, blocks, max_new; payload the chain only when the directory forgot the
       request.
       Answer: grant, hit, reads, wait, win, write, fa_write; payload the writers' signatures (`parse_bind`).
-    - load_done {rid, grant}; lost {rid, why, side ctx, drained}; copied {rid, tasks | failed | drained} (copy-mode
-      FA writes, a window write given up -- failed first, drained in a message of its own: the directory reads
-      drained before failed); verified {rid, ok false, error, meta {grants}} (a read-back that failed here: every
-      object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded, signed_from,
-      max_new} (whether the chain stays inclusive is the directory's: its bind prediction; `signed_from`, the block
-      from which this writer signs every block: what it loaded, what its save dedupe left out and a save that found
-      no ring grains are below it).
+    - load_done {rid, grant, used}; lost {rid, why, side ctx, drained}; copied {rid, tasks | failed | drained}
+      (copy-mode FA writes, a window write given up -- failed first, drained in a message of its own: the directory
+      reads drained before failed); verified {rid, ok false, error, meta {grants}} (a read-back that failed here:
+      every object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded,
+      signed_from, used, max_new} (whether the chain stays inclusive is the directory's: its bind prediction;
+      `signed_from`, the block from which this writer signs every block: what it loaded, what its save dedupe left
+      out and a save that found no ring grains are below it; `used`, the blocks its loads wrote, module doc).
     The mover's `sig` / `win_landed` / `verified` reach the directory from the mover itself."""
 
     def __init__(self, link, *, timeout_s: float = 1.0, hello: Optional[Mapping[str, Any]] = None):
@@ -1103,11 +1137,18 @@ class _Req:
     #: found no ring grains this run (never signed): the hand-off's `signed_from` is above both
     signed_low: Optional[int] = None
     unsigned_top: Optional[int] = None
-    #: load-is-move (M4): its bind's blocks the hand-off moves (the bind answer's `move` reads), whether a prefill pass
-    #: of it ran, and whether its `moved` went (its pages are the one copy of those blocks from then on)
+    #: load-is-move (M4): the `move` pages its loads wrote (a bound page it served from its own reuse tree is not
+    #: one), whether a prefill pass of it ran, and whether its `moved` went (its pages are the one copy of those
+    #: blocks from then on)
     move_blocks: int = 0
     computed: bool = False
     moved_sent: bool = False
+    #: the full-attention blocks its loads wrote from the pool (host, generation and device reads), as (first, count)
+    #: runs -- the last load's (`load_done`'s `used`) and every load's of this run (`moved`'s and the hand-off's):
+    #: never a block it served from its own reuse tree or computed, so the directory moves or hands over only these
+    #: (a bind grants [0, hit), the scheduler loads only [first, hit))
+    used_pass: Tuple[Tuple[int, int], ...] = ()
+    used: Tuple[Tuple[int, int], ...] = ()
     tl: Optional[Timeline] = None  # TIMELINE_ENV: its timeline (None while off)
 
     @property
@@ -1307,7 +1348,8 @@ class CtxPool:
             "reference_compared", "reference_bad",
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
-            "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable",
+            "moved_blocks", "bound_unloaded_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart",
+            "load_unmappable",
             "rollback_resumes", "rollback_blocks",
             "dup_samples", "dup_queries", "dup_key_errors", "dup_walk_errors", "dup_query_failed",
             "dup_unsupported"), 0)
@@ -1693,6 +1735,7 @@ class CtxPool:
         st.fa_pages, st.win_pages, st.gen_reads, st.vwin = {}, (), [], None
         st.load_started = st.loaded = False
         st.loaded_end, st.verdict, st.readbacks = 0, None, 0
+        st.used_pass = ()
         st.bind_started = self._clock()
         if st.write is None:
             st.write_final = False
@@ -1778,7 +1821,7 @@ class CtxPool:
             if grant and not (current and st.bind_load and got is not None):
                 # A grant nobody loads (released or bound again meanwhile, or unreadable): back at once.
                 self.counts["stale_grants"] += 1
-                self._send_locked(rid, "load_done", rid=job["rid"], grant=grant)
+                self._send_locked(rid, "load_done", rid=job["rid"], grant=grant, used=[])
                 grant = 0
             if not current:
                 return
@@ -1794,8 +1837,6 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 st.fa_pages.update(got.fa)
-                if self.load_is_move:  # (off: nothing of M4 runs, not even this count)
-                    st.move_blocks += sum(1 for p in got.fa.values() if p.move)
                 st.gen_reads.extend(got.gen + got.victim)
                 if got.win:
                     st.win_pages = got.win
@@ -1942,7 +1983,7 @@ class CtxPool:
         for gid in st.grants:
             if gid not in st.grants_done:
                 st.grants_done.add(gid)
-                self._send_locked(st.rid, "load_done", rid=st.drid, grant=gid)
+                self._send_locked(st.rid, "load_done", rid=st.drid, grant=gid, used=used_field(st.used_pass))
                 n += 1
         self.counts["grants_returned"] += n
         return n
@@ -2132,6 +2173,15 @@ class CtxPool:
         with self._lock:
             st.loaded = True
             st.loaded_end = int(st.bind_job["hit"]) if st.bind_job is not None else 0
+            fa_loaded = [bound for g, _i, bound in loaded if g == self.fa_group]
+            st.used_pass = block_runs(bound.block for bound in fa_loaded)
+            st.used = merge_runs(st.used, st.used_pass)
+            # what the bind granted and this load did not write: served from the rank's own reuse tree (the
+            # scheduler loads [first, hit) of a bind over [0, hit)) -- never moved nor handed over as this request's
+            self.counts["bound_unloaded_blocks"] += max(0, len(answer.fa) - sum(1 for b in fa_loaded
+                                                                                 if b.block in answer.fa))
+            if self.load_is_move:  # (off: nothing of M4 runs, not even this count)
+                st.move_blocks += sum(1 for bound in fa_loaded if bound.move)
             self.counts["load_pages"] += len(loaded)
             self.counts["load_bytes"] += nbytes
             self.counts["load_moved_pages"] += sum(1 for _g, _i, bound in loaded if bound.move)
@@ -2821,9 +2871,10 @@ class CtxPool:
     def _maybe_moved_locked(self, st: _Req) -> None:
         """Load-is-move (M4, spec 2.2 rule 4, I14): once the request's load passed a read-back of every page (every
         `verified` ok) and a prefill pass of it ran -- never at bind: a load still waiting to compute keeps its host
-        copy (X9) -- `moved` names its grants, and the directory may release the host copies of the private segments
-        they move: from then on this rank's pages are their one copy until the hand-off, and every page-freeing path
-        before it reports `lost` (`release`). O(1): what the bind moves was counted when its answer came."""
+        copy (X9) -- `moved` names its grants and `used` (the blocks its loads wrote), and the directory may release
+        the host copies of the private segments they move inside `used`: from then on this rank's pages are their one
+        copy until the hand-off, and every page-freeing path before it reports `lost` (`release`). O(1): what the load
+        moves was counted when it ran."""
         if not self.load_is_move or st.moved_sent or st.lost_sent or st.handed or not st.move_blocks:
             return
         if st.verdict is None or not st.verdict.ok or not st.computed:
@@ -2835,7 +2886,7 @@ class CtxPool:
         st.moved_sent = True
         self.counts["moved_sent"] += 1
         self.counts["moved_blocks"] += st.move_blocks
-        self._send_locked(st.rid, "moved", rid=st.drid, grants=list(st.grants))
+        self._send_locked(st.rid, "moved", rid=st.drid, grants=list(st.grants), used=used_field(st.used))
 
     # ---- the send gate's question ----
 
@@ -3463,7 +3514,8 @@ class CtxPool:
             signed = max(st.blocks if st.signed_low is None else st.signed_low,
                          0 if st.unsigned_top is None else st.unsigned_top + 1)  # every block from it on is signed
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
-                      "loaded": loaded, "signed_from": max(loaded, signed), **({"short_tail": True} if short else {})}
+                      "loaded": loaded, "signed_from": max(loaded, signed), "used": used_field(st.used),
+                      **({"short_tail": True} if short else {})}
             if max_new is not None:
                 fields["max_new"] = int(max_new)
             payload = b""
@@ -3809,6 +3861,7 @@ class CtxPool:
                 self._send_locked(st.rid, "lost", rid=st.drid, why=str(reason or "restart"), side="ctx",
                                   drained=st.writes_inflight <= 0 and st.signs_inflight <= 0, scope="moved")
             st.move_blocks, st.computed, st.moved_sent = 0, False, False
+            st.used_pass, st.used = (), ()
             st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
             st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot, st.gen_reads = {}, (), (), {}, []
             st.vwin = None

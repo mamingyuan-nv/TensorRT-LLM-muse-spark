@@ -308,7 +308,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "signatures follow the gen_reads ones in the payload, FA blocks then window pages",
     },
     "load_done": {"->dir": "rid, grant: the copies of this grant ran (read counts -1; a moved segment's pin stays "
-                           "until the hand-off, I14; a gen_reads count -1 lets the gen's release go once landed)"},
+                           "until the hand-off, I14; a gen_reads count -1 lets the gen's release go once landed); "
+                           "used [[first_block, count], ...]: the FA blocks this pass's loads wrote from the pool "
+                           "(host, gen and device reads; sorted, disjoint; [] nothing; never what it served from its "
+                           "own GPU tree or recomputed), the directory takes each grant's own part (I60)"},
     "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants} (stage pad: a "
                           "gen_reads piece checked in the landing pad before any use -- a failure voids the SOURCE "
                           "unit's objects and counts gen_read_bad, never verify_bad on the reader's request), ok, "
@@ -319,7 +322,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                      "the first page}, ok, nonfinite; payload: 8 B per page (never registered unless ok)"},
     "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "
                             "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
-    "handoff": {"->dir": "rid, gen [instance, rank, unique_rid], blocks (the prompt's full blocks), loaded (blocks "
+    "handoff": {"->dir": "rid, used (as moved's: the exclusive moves and gen moves take only segments wholly "
+                         "inside it, I60), gen [instance, rank, unique_rid], blocks (the prompt's full blocks), "
+                         "loaded (blocks "
                          "[0, loaded) loaded and used; default the granted hit), signed_from (required: the block "
                          "from which its writer signs every block -- above what it loaded, what its save dedupe left "
                          "out and any save that found no ring grains; rows below it never become the request's new "
@@ -420,7 +425,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
              "answer": "with a seq only (a request): status ok, rid -- sent after the directory voided the request's "
                        "units and tombstoned it (the moved scope: after its moved segments went), on every path: "
                        "killed now, already tombstoned, an unknown rid (tombstoned now), the moved scope"},
-    "moved": {"->dir": "a context rank's push in load-is-move only (M4), never answered: rid, grants [grant, ...] "
+    "moved": {"->dir": "a context rank's push in load-is-move only (M4), never answered: rid, used (as load_done's: "
+                       "the union over this run's loads; only segments wholly inside it and inside their grant's "
+                       "load_done used move, I60), grants [grant, ...] "
                        "(binds of the request whose loads passed a read-back of every page -- every `verified` ok -- "
                        "with its first prefill pass run, I14: never at bind, never for a load still waiting to "
                        "compute). For each private segment those grants move that is still host-owned and bound to "
