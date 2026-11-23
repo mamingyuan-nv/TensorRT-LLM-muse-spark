@@ -359,6 +359,9 @@ MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "f
 #: Why a host segment a bind read stays on the host while its request is in flight (load-is-move: dup_ctx_inflight's
 #: `by_reason`, and the bind's `bind_keep_<reason>_blocks`): see Directory._keep_reason
 KEEP_REASONS = ("moving", "copy_mode", "inclusive", "tail_bind", "moving_other", "ancestor", "shared", "private")
+#: Why a decoding rank of an exclusive chain holds host-owned blocks too (dup_gen_exclusive_by_reason): they landed
+#: after its hand-off, or its bind kept them on the host (`_keep_reason`: ancestor, shared, moving_other), else other.
+DUP_GEN_EXCLUSIVE_REASONS = ("ancestor", "shared", "moving_other", "landed_during_decode", "other")
 #: How a generation rank's segments get to the host: it pre-copies them (d2h, its D2H push), or the movers pull them
 #: from its HBM through its gen source (pull, M1b) -- planned here, charged to its GPU's egress, yielding to reads.
 GEN_WRITEBACKS = ("d2h", "pull", "pull_lazy")
@@ -870,7 +873,7 @@ class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
-                 "tail_resume", "book", "gen_moves", "gone_why")
+                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at")
 
     def __setattr__(self, name: str, value) -> None:
         if name in _REQ_REST_FIELDS:
@@ -1982,6 +1985,7 @@ class Directory:
 
     def _dup_gen_walk(self):
         out: Dict[str, Dict[str, int]] = {"inclusive": {}, "exclusive": {}}
+        by = dict.fromkeys(DUP_GEN_EXCLUSIVE_REASONS, 0)
         for i, req in enumerate(list(self.reqs.values())):
             if i % self._slice_reqs == self._slice_reqs - 1:
                 yield
@@ -1989,11 +1993,32 @@ class Directory:
                 continue
             if not req.handed or req.ended or req.gen is None:
                 continue
-            host = sum(min(k, s.n) for s, k in self._walk(req.chain, req.n) if s.owner == HOST)
+            host = 0
+            unit, ancestors = req.resume, None
+            for s, k in self._walk(req.chain, req.n):
+                if s.owner != HOST:
+                    continue
+                n = min(k, s.n)
+                host += n
+                if req.inclusive:
+                    continue
+                if req.handed_at is not None and s.since > req.handed_at:
+                    why = "landed_during_decode"
+                elif unit is None:
+                    why = "other"
+                else:
+                    if ancestors is None:
+                        ancestors = self._ancestors(unit)
+                    why = self._keep_reason(req, unit, s, False, bool(req.tail_resume), ancestors,
+                                            req.unit.uid if req.unit is not None else None)
+                    why = why if why in DUP_GEN_EXCLUSIVE_REASONS else "other"
+                by[why] += n * self.fa_page_bytes
             if host:
                 side, key = out["inclusive" if req.inclusive else "exclusive"], f"{req.gen[0]}/{req.gen[1]}"
                 side[key] = side.get(key, 0) + host * self.fa_page_bytes
-        return {k: dict(sorted(v.items())) for k, v in out.items()}
+        res = {k: dict(sorted(v.items())) for k, v in out.items()}
+        res["exclusive_by_reason"] = by
+        return res
 
     def hold_stats(self) -> dict:
         """The hold valve's readout: per generation rank ("instance/rank") the bytes it holds now for the pool (ended
@@ -2106,7 +2131,17 @@ class Directory:
         out["by_reason"] = by
         return out
 
-    def _keep_reason(self, req: _Req, unit: Optional[_Unit], s: _Seg, inclusive: bool, tail_bind: bool) -> str:
+    @staticmethod
+    def _ancestors(unit: Optional[_Unit]) -> set:
+        """The uids of `unit`'s predecessors on its chain (its parents up; 4096 at most)."""
+        ancestors, p = set(), unit.parent if unit is not None else None
+        while p is not None and len(ancestors) < 4096:
+            ancestors.add(p.uid)
+            p = p.parent
+        return ancestors
+
+    def _keep_reason(self, req: _Req, unit: Optional[_Unit], s: _Seg, inclusive: bool, tail_bind: bool,
+                     ancestors: Optional[set] = None, mine: Optional[int] = None) -> str:
         """Why a host segment a request's bind read is not (yet) moved by load-is-move -- KEEP_REASONS: `moving` (this
         request moves it, at its `moved`: once its verdict is good and its first pass ran), `copy_mode`,
         `inclusive` (selective exclusivity kept the chain on the host), `tail_bind` (a resume inside a deeper end's
@@ -2123,13 +2158,11 @@ class Directory:
             return "tail_bind"
         if s.move_by is not None:
             return "moving_other"
-        others = s.units - ({unit.uid} if unit is not None else set())
-        if not others:
+        others = s.units - ({unit.uid} if unit is not None else set()) - ({mine} if mine is not None else set())
+        if not others:  # (`mine`: the request's own new end, once it handed off)
             return "private"
-        ancestors, p = set(), unit.parent if unit is not None else None
-        while p is not None and len(ancestors) < 4096:
-            ancestors.add(p.uid)
-            p = p.parent
+        if ancestors is None:  # (`ancestors`: the caller's, once per request)
+            ancestors = self._ancestors(unit)
         return "ancestor" if others <= ancestors else "shared"
 
     def read_rates(self) -> dict:
@@ -2842,6 +2875,7 @@ class Directory:
         r.tail_resume = False  # its bind resumed inside a deeper end's rewind tail (`resume` is that end)
         r.gen_moves = []  # its bind's gen moves (`gen_move`): segments another rank holds that it takes along
         r.gone_why = ""  # what of its writes went before its hand-off: win_no_room, fa_no_room, win_failed, win_refused
+        r.handed_at = None  # when it handed off
         self.reqs[rid] = r
         return r
 
@@ -3028,7 +3062,7 @@ class Directory:
                 self._count("owner_overwritten")  # only an ablated I1 gets here
             if o.owner == GEN and o.state != LEAVING:
                 self._backlog_add(o, -o.n)  # landed: off its generation rank's backlog
-            o.owner, o.host, o.task, o.gen, o.attempt, o.last_use = HOST, h, None, None, 0, now
+            o.owner, o.host, o.task, o.gen, o.attempt, o.last_use, o.since = HOST, h, None, None, 0, now, now
             for uid in o.units:
                 if uid in self.units:
                     if "I6" in self.ablate:  # (else its touch below pushes it into every arena it has grains in,
@@ -4248,7 +4282,7 @@ class Directory:
         gen = msg.get("gen") or ["", -1, ""]
         req.gen = (str(gen[0]), int(gen[1]), str(gen[2]) if len(gen) > 2 else "")
         req.gen_peer = req.gen_peer or self.gen_peers.get((req.gen[0], req.gen[1]))
-        req.handed = True
+        req.handed, req.handed_at = True, now
         n = min(req.n, int(msg.get("blocks", req.n) or req.n))
         loaded = int(msg.get("loaded", req.resume.end if req.resume is not None else 0) or 0)
         copy_mode = req.mode == "copy"
@@ -5988,7 +6022,11 @@ class Directory:
           (gc.get_freeze_count(): what the server froze out of the collector's passes), beside the table sizes.
         - What the pool holds twice (each a "duplicate": bytes held in two places at once, one of them the pool's):
           - dup_gen_inclusive_bytes / dup_gen_exclusive_bytes {gen rank}: host-owned blocks a decoding rank holds too
-            (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains.
+            (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains;
+            dup_gen_exclusive_by_reason {DUP_GEN_EXCLUSIVE_REASONS}: the exclusive ones' bytes by why -- landed after
+            its hand-off (landed_during_decode), else why its bind kept them on the host (ancestor: only the continued
+            end's predecessors use them too, the ancestor-only move rule's lever; shared; moving_other), else other
+            (no continued end, or a reason that should not occur: private) -- summing to dup_gen_exclusive_bytes.
           - dup_gen_gen_bytes {gen rank}: blocks a decoding rank holds that another generation rank owns (its copy,
             not landed yet): two gen HBM copies of one block.
           - dup_old_end_win_bytes {bytes, ends}: windows on the host of ends a registered successor continues while it
@@ -6057,6 +6095,7 @@ class Directory:
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
                 "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
+                "dup_gen_exclusive_by_reason": dup["exclusive_by_reason"],
                 "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
                 "dup_ctx_inflight_bytes": walks["dup_ctx"], "pull_inflow_Bps": pull_in,
                 "machines": dict(sorted(machines.items())),

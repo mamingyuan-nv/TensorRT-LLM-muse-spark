@@ -658,11 +658,11 @@ def test_what_a_decoding_rank_holds_that_the_host_owns_too_is_a_duplicate():
     c2 = chain("s2", 12, c1)
     p.prefill("r1", c2)
     p.handoff("r1", c2, 8, max_new=None)  # unscored: inclusive -- [0, 8) stay on the host, [8, 12) the rank's
-    assert p.d.dup_gen_bytes() == {"inclusive": {"g/0": 8 * page}, "exclusive": {}}
+    assert p.d.dup_gen_bytes() == {"inclusive": {"g/0": 8 * page}, "exclusive": {}, "exclusive_by_reason": NONE}
     assert p.d.stats()["dup_gen_inclusive_bytes"] == {"g/0": 8 * page}
     assert p.d.unique_bytes()["gen"] == {"g/0": 4 * page}  # its own blocks, once
     p.gen_end("r1")
-    assert p.d.dup_gen_bytes() == {"inclusive": {}, "exclusive": {}}
+    assert p.d.dup_gen_bytes() == {"inclusive": {}, "exclusive": {}, "exclusive_by_reason": NONE}
     q = Pool()
     c = chain("x", 8)
     q.prefill("r1", c)
@@ -671,7 +671,38 @@ def test_what_a_decoding_rank_holds_that_the_host_owns_too_is_a_duplicate():
     q.land_all("r1")  # landed while it decodes: on the host too
     assert q.d.dup_gen_bytes()["exclusive"] == {"g/0": 8 * page} and q.d.stats()["dup_gen_exclusive_bytes"]
     q.gen_end("r1")
-    assert q.d.dup_gen_bytes() == {"inclusive": {}, "exclusive": {}}
+    assert q.d.dup_gen_bytes() == {"inclusive": {}, "exclusive": {}, "exclusive_by_reason": NONE}
+
+
+#: dup_gen_exclusive_by_reason with nothing in it
+NONE = dict.fromkeys(kd.DUP_GEN_EXCLUSIVE_REASONS, 0)
+
+
+def test_a_decoding_ranks_exclusive_duplicates_are_split_by_why_and_sum_to_the_total():
+    """dup_gen_exclusive_by_reason (readout): rB forked r0's chain at block 4, so r0's row [0, 4) is shared; rA
+    continues r0 exclusively -- [4, 8), private, moves; [0, 4) stays on the host (shared) while rA decodes. Once rA's
+    blocks land, [4, 12) are host-owned too (landed_during_decode). Each time the reasons sum to the total."""
+    page = 2 * kp.GRAIN_BYTES
+    p = Pool()
+    base = chain("s", 8)
+    p.turn("r0", base)
+    cb = chain("b", 8, base[:4 * kp.HASH_BYTES])
+    p.prefill("rB", cb, hit=0)
+    p.handoff("rB", cb, 0)
+    p.land_all("rB")
+    p.gen_end("rB")
+    ca = chain("a", 12, base)
+    assert p.prefill("rA", ca)["hit"] == 8
+    p.handoff("rA", ca, 8)
+    dup = p.d.dup_gen_bytes()
+    assert dup["exclusive"] == {"g/0": 4 * page} and dup["exclusive_by_reason"] == dict(NONE, shared=4 * page), dup
+    p.tick(1.0)
+    p.land_all("rA")
+    dup = p.d.dup_gen_bytes()
+    assert dup["exclusive"] == {"g/0": 12 * page}, dup
+    assert dup["exclusive_by_reason"] == dict(NONE, shared=4 * page, landed_during_decode=8 * page), dup
+    st = p.d.stats()
+    assert sum(st["dup_gen_exclusive_by_reason"].values()) == sum(st["dup_gen_exclusive_bytes"].values())
 
 
 @pytest.mark.parametrize("ablate", [(), ("I19", )])
