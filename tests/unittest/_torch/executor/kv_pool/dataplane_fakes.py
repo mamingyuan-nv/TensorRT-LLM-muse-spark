@@ -78,9 +78,9 @@ class FakeCuMemDriver:
     span): a copy touching base + x for modulus <= x < span touches base + x % modulus instead (a registration that
     wraps), `fail_create` (cuMemCreate runs out of memory), `host_room` (None, or how many more host creates fit
     before cuMemCreate runs out of memory) with `reclaim_frees` (what each `reclaim` call adds to it, in order;
-    every call is recorded in `reclaims`). GPUs: device d sits on host NUMA node `numa_of[d]`
-    (default d // 2, as on a GB300 node) with PCI bus id 0000:<0x10 + d>:00.0; `current` is the device of the
-    calling thread's current context (`use`)."""
+    every call is recorded in `reclaims`, its `by_contiguous` in `reclaim_contiguous`). GPUs: device d sits on host
+    NUMA node `numa_of[d]` (default d // 2, as on a GB300 node) with PCI bus id 0000:<0x10 + d>:00.0; `current` is
+    the device of the calling thread's current context (`use`)."""
 
     fabric: Dict[bytes, int] = {}
 
@@ -92,6 +92,7 @@ class FakeCuMemDriver:
         self.host_room: Optional[int] = None
         self.reclaim_frees: List[int] = []
         self.reclaims: List[Tuple[int, int]] = []
+        self.reclaim_contiguous: List[bool] = []
         self.free_bytes = 0  # mem_info's free device memory
         self.wrap: Optional[Tuple[int, int, int]] = None
         self.calls: List[tuple] = []
@@ -140,10 +141,11 @@ class FakeCuMemDriver:
         os.ftruncate(fd, size)
         return self._handle(fd, size, numa=numa, types=handle_types, device=self.current)
 
-    def reclaim(self, numa, nbytes):
+    def reclaim(self, numa, nbytes, by_contiguous=False):
         """arena.reclaim_node's stand-in: recorded; frees what `reclaim_frees` says next (host creates)."""
         self.calls.append(("reclaim", int(numa), int(nbytes)))
         self.reclaims.append((int(numa), int(nbytes)))
+        self.reclaim_contiguous.append(bool(by_contiguous))
         freed = self.reclaim_frees.pop(0) if self.reclaim_frees else 0
         if self.host_room is not None:
             self.host_room += freed

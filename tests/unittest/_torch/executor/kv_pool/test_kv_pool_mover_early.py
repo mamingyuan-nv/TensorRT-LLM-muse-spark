@@ -124,6 +124,8 @@ def test_a_top_up_short_of_memory_keeps_what_it_made_after_a_second_pass():
         drv.host_room = 1  # room for one more create only
         up = arena.top_up(0, 3, cards=[0, 1])
         assert (up["made_bytes"], up["oom_after_segments"], len(up["passes"])) == (SEG, 1, 2)
+        assert drv.reclaim_contiguous[-2:] == [False, True]  # the second pass by the contiguous shortfall
+        assert up["extra_pass"] == {"reclaim_gib": 0.0, "compact_gib": 0.0, "seconds": 0.0, "segments_gained": 0}
         assert arena.segments(0) == 3 and len(arena.export()["numa"]["0"]) == 3
     finally:
         arena.close()
@@ -186,6 +188,7 @@ def test_at_attach_a_node_short_of_the_plan_is_topped_up_and_the_top_up_reports_
         assert (up["asked_bytes"], up["made_bytes"], up["oom_after_segments"]) == (2 * SEG, 2 * SEG, None)
         assert up["vmstat"] == {"pgmigrate_success": 7, "compact_stall": 0} and up["s"] >= 0
         assert up["reclaim_s"] == 0.0 and up["compaction_s"] == 0.0 and "passes" not in up
+        assert up["extra_pass"] is None and arena.made[1]["top_up_extra_pass"] is None  # it never ran out
         assert drv.reclaims[-1] == (1, 2 * SEG)
         m = arena.made[1]
         assert (m["created_bytes"], m["shrunk"], m["topped_up_at_attach_bytes"], m["early_bytes"]) == (4 * SEG,
@@ -198,7 +201,7 @@ def test_at_attach_a_node_short_of_the_plan_is_topped_up_and_the_top_up_reports_
         arena.close()
 
 
-def test_a_top_up_at_attach_short_of_memory_keeps_the_node_shrunk_and_says_so():
+def test_a_top_up_at_attach_short_of_memory_keeps_the_node_shrunk_and_says_so(capsys):
     drv = FakeCuMemDriver()
     arena = cumem({0: 4 * SEG, 1: 2 * SEG}, drv)
     early_report = {"early_bytes": {0: 4 * SEG, 1: 2 * SEG}, "early_made": dict(arena.made)}
@@ -211,6 +214,9 @@ def test_a_top_up_at_attach_short_of_memory_keeps_the_node_shrunk_and_says_so():
         up = report["topped_up_at_attach"][1]
         assert up["made_bytes"] == SEG and up["asked_bytes"] == 2 * SEG and up["vmstat"] == {}
         assert arena.made[1]["shrunk"] and arena.made[1]["topped_up_at_attach_bytes"] == SEG
+        assert up["extra_pass"]["segments_gained"] == 0 and arena.made[1]["top_up_extra_pass"] == up["extra_pass"]
+        out = capsys.readouterr()
+        assert "top-up NUMA 1" in out.err + out.out and "extra pass: reclaim 0.0 GiB" in out.err + out.out
     finally:
         arena.close()
 
