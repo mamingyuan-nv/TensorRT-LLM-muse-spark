@@ -77,6 +77,13 @@ restart's `release(keep=True)` sends `lost` with scope `moved` first (moved_lost
 requests that ran no forward, so it is a defence). All of it is O(1) per request in the executor thread: what a bind
 moves is counted when its answer comes, on the directory thread.
 
+Per-request timeline (TIMELINE_ENV, off by default; the load-path diagnostic of the Plan B smoke). While on, each
+request's state carries a Timeline: the executor thread notes a few times into it (its admission, its passes, the
+send gate's question, its hand-off), the lookup, directory and loader threads theirs (lookup, bind, load, verdict), and
+once its life here ends -- hand-off, release, its state dropped -- the directory thread writes one line,
+`timeline {json}`: times in seconds from its arrival, its loads with their bytes by source, why the scheduler held it.
+No line is formatted on the executor thread. Off: no Timeline, no line, the stats line unchanged.
+
 CUDA is never imported here: the worker passes the stream orderings (`order_after`, `order_before`, `wait_ready`) as
 callables.
 """
@@ -94,7 +101,7 @@ import weakref
 from collections import OrderedDict, deque
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from . import check_pool_only
+from . import TIMELINE_ENV, check_pool_only
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
@@ -771,6 +778,50 @@ def gates_holding() -> int:
 # the context rank's pool
 
 
+class Timeline:
+    """TIMELINE_ENV: one request's pool life on this rank, in the pool's clock (monotonic) from its arrival here --
+    the first lookup the scheduler's gate or the connector queued (`t0`; `wall`: the epoch then, to line ranks up).
+    The executor thread only notes times (`mark`, a float into a dict) and counts; the pool's directory thread writes
+    the line (`line`) once the request's life here ended -- its hand-off, its release, its state dropped. Marks, in a
+    life's order: lookup_sent, lookup_answer (the lookup thread), admission (its first note_unit or bind: the
+    connector saw its allocation), bind_sent, bind_wait (the first `wait`: its end still landing), bind_reply (the
+    final answer; the directory thread), first_scheduled (the scheduler's admission note), first_pass / last_pass
+    (its passes' copy-on-save), verdict (its load's read-back verdict), ctx_done (the send gate's first question:
+    its context finished), handoff (executor), handoff_sent (the directory thread sent it), end. `loads`: each load
+    (the loader thread) with its start, bind_ready, copied, done, its pages and bytes by source -- local (this
+    machine's host arena), remote (another machine's), gen (a generation rank's HBM through the landing pad) -- ok
+    and why not. `held`: passes the scheduler held it, by its reason (page_refused, started_bound, token_budget,
+    ...), and when first and last."""
+
+    __slots__ = ("t0", "wall", "marks", "loads", "held", "held_first", "held_last", "binds", "bind_waits",
+                 "bind_status", "passes", "restarts", "end", "isl")
+
+    def __init__(self, t0: float, wall: float):
+        self.t0, self.wall = t0, wall
+        self.marks: Dict[str, float] = {}
+        self.loads: List[dict] = []
+        self.held: Dict[str, int] = {}
+        self.held_first = self.held_last = None
+        self.binds = self.bind_waits = self.passes = self.restarts = 0
+        self.bind_status = ""
+        self.end = ""
+        self.isl: Optional[int] = None
+
+    def mark(self, name: str, now: float, first: bool = True) -> None:
+        if not (first and name in self.marks):
+            self.marks[name] = now - self.t0
+
+    def line(self, st: "_Req", rank: int, machine: str, tokens_per_block: int) -> dict:
+        r = lambda x: None if x is None else round(float(x), 4)  # noqa: E731
+        return {"rid": st.rid, "drid": st.drid, "rank": rank, "machine": machine, "wall": round(self.wall, 3),
+                "isl": self.isl, "isl_blocks": st.blocks, "tpb": tokens_per_block, "end": self.end,
+                "t": {k: r(v) for k, v in sorted(self.marks.items(), key=lambda kv: kv[1])},
+                "binds": self.binds, "bind_waits": self.bind_waits, "bind_status": self.bind_status,
+                "loads": [{k: (r(v) if isinstance(v, float) else v) for k, v in load.items()} for load in self.loads],
+                "held": dict(self.held), "held_first": r(self.held_first), "held_last": r(self.held_last),
+                "passes": self.passes, "restarts": self.restarts}
+
+
 @dataclasses.dataclass(eq=False)
 class _Req:
     rid: int  # the connector's request id (this rank's key)
@@ -838,6 +889,7 @@ class _Req:
     move_blocks: int = 0
     computed: bool = False
     moved_sent: bool = False
+    tl: Optional[Timeline] = None  # TIMELINE_ENV: its timeline (None while off)
 
     @property
     def blocks(self) -> int:
@@ -901,7 +953,7 @@ class CtxPool:
                  check: Sequence[Sequence[int]] = (), mode: str = "unique", readback: float = 1.0,
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
-                 pad: Sequence[Sequence[int]] = (), load_is_move: bool = False):
+                 pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -924,6 +976,7 @@ class CtxPool:
         self.mode = mode
         self.readback = float(readback)
         self.load_is_move = bool(load_is_move) and mode == "unique"  # M4 (LOAD_IS_MOVE_ENV): `moved`, see the doc
+        self.timeline = bool(timeline)  # TIMELINE_ENV: each request's Timeline, its line at its end
         self.tun = tunables or CtxTunables()
         self._clock = clock
         self.tokens_per_block = int(layout.tokens_per_block)
@@ -1004,6 +1057,9 @@ class CtxPool:
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
             "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable"), 0)
+        if self.timeline:
+            self.counts.update(timelines=0, timeline_errors=0)
+            self._tl_page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
         self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_pull": 0.0,
                        "admission_stall_fa_full": 0.0, "save": 0.0}
         self._unmappable_seen: Set[Tuple[str, int]] = set()  # arenas a load could never map (logged once each)
@@ -1053,6 +1109,9 @@ class CtxPool:
         drid = str(int(urid)) if urid is not None else f"{self.machine}/{self.rank}/{int(rid)}"
         st = _Req(int(rid), None if urid is None else int(urid), drid, chain,
                   max(0, n - 1 if max_end is None else min(int(max_end), n)))
+        if self.timeline:
+            st.tl = Timeline(self._clock(), time.time())
+            st.tl.marks["arrival"] = 0.0
         self._req[st.rid] = st
         self._tombstones.pop(st.rid, None)  # a new incarnation (a restarted request) is no longer released
         while len(self._req) > self.tun.max_requests:
@@ -1186,6 +1245,8 @@ class CtxPool:
                 if st is None or not st.queued:
                     continue
                 chain, drid, max_end = st.chain, st.drid, st.max_end
+                if st.tl is not None:
+                    st.tl.mark("lookup_sent", self._clock())
             self.counts["lookups"] += 1
             started = time.perf_counter()
             reply, _ = self.directory.request("lookup", chain, rid=drid, max_end=max_end)
@@ -1197,6 +1258,8 @@ class CtxPool:
                 if st is None or not st.queued:
                     continue
                 if status in (OK, GONE, REFUSED):
+                    if st.tl is not None:
+                        st.tl.mark("lookup_answer", self._clock())
                     if status == OK:
                         st.answer = DirectoryLink.parse_lookup(reply, self._clock())
                         self.counts["answers"] += 1
@@ -1238,6 +1301,8 @@ class CtxPool:
             if st is None:
                 return
             self._kept.pop(st.rid, None)
+            if st.tl is not None:
+                st.tl.mark("admission", self._clock())
             if max_new is not None:
                 st.max_new = int(max_new)
             if st.end_block is None:
@@ -1275,6 +1340,8 @@ class CtxPool:
             if max_new is not None:
                 st.max_new = int(max_new)
             self._kept.pop(st.rid, None)
+            if st.tl is not None:
+                st.tl.mark("admission", self._clock())
             if st.bind_id and st.bind_load and st.bind_job is not None and st.bind_job["key"] == key:
                 return st.bind_id  # the same reservation listed again (a metadata rebuild): one bind
             if st.bind_id and st.bind_load:
@@ -1285,6 +1352,8 @@ class CtxPool:
 
     def _queue_bind_locked(self, st: _Req, hit: int, key=None) -> int:
         st.bind_id = next(self._binds)
+        if st.tl is not None:
+            st.tl.binds += 1
         st.bind_load = hit > 0
         st.bind_answer = None
         st.bind_event.clear()
@@ -1326,6 +1395,8 @@ class CtxPool:
                 fields = dict(job)
                 op = fields.pop("op")
                 self.directory.send(op, payload, **fields)
+            elif kind == "timeline":
+                self._write_timeline(job["st"])
             else:
                 self._run_bind(rid, job)
 
@@ -1344,6 +1415,8 @@ class CtxPool:
             if st is None or st.bind_id != job["bind"] or st.bind_answer is not None:
                 return  # released (or bound again) meanwhile
             payload = st.chain if job["chain"] else b""
+            if st.tl is not None:
+                st.tl.mark("bind_sent", self._clock())
         fields = {k: job[k] for k in ("rid", "hit", "from", "win_pages", "mode", "blocks")}
         if job["max_new"] is not None:
             fields["max_new"] = job["max_new"]
@@ -1402,6 +1475,9 @@ class CtxPool:
                                              f"{now - st.bind_started:.2f} s")
                     return
                 self.counts["bind_waits"] += 1
+                if st.tl is not None:
+                    st.tl.bind_waits += 1
+                    st.tl.mark("bind_wait", now)
                 # At least retry_s later: a remainder of the budget smaller than that (a float's rounding) would
                 # spin; past the deadline, the next answer ends the wait.
                 delay = max(self.tun.retry_s, min(wait_s, st.bind_started + self.tun.bind_wait_s - now))
@@ -1496,6 +1572,9 @@ class CtxPool:
         if st.write is None:
             st.write_final = True
             st.write_event.set()
+        if st.tl is not None:
+            st.tl.mark("bind_reply", self._clock(), first=False)
+            st.tl.bind_status = str(status)
 
     def take_bind(self, rid: int, timeout_s: Optional[float] = None) -> BindAnswer:
         """The loader's side: the final bind answer (waits, bounded; "unknown" past the bind deadline)."""
@@ -1557,9 +1636,13 @@ class CtxPool:
             st = self._state(rid)
             if st is not None and st.bind_load:
                 st.load_started = True
+            tl = st.tl if st is not None else None
+            if tl is not None:
+                tl.loads.append({"start": self._clock() - tl.t0})
         if st is None or not st.bind_load:
             return self._load_failed(st, "no bind for this request", reoffer=True)
         answer = self.take_bind(rid)
+        bind_ready = self._clock() if tl is not None else 0.0
         if answer.status != OK:
             return self._load_failed(st, f"bind {answer.status}: {answer.detail}", reoffer=answer.status != REFUSED)
         if st.snapshot and answer.win and len(answer.win) != len(st.snapshot):
@@ -1618,6 +1701,7 @@ class CtxPool:
             reason, reoffer = failure  # a bad check reached the directory from the mover (meta stage "pad")
             return self._load_failed(st, reason, reoffer=reoffer)
         self.ms["load_copy"].add((time.perf_counter() - copy_started) * 1e3)
+        copied = self._clock() if tl is not None else 0.0
         fa_blocks = sum(1 for g, _i, _b in loaded if g == self.fa_group)
         bucket = next((f"le_{b}" for b in LOAD_BUCKETS if fa_blocks <= b), f"over_{LOAD_BUCKETS[-1]}")
         with self._lock:
@@ -1634,8 +1718,19 @@ class CtxPool:
         with self._lock:
             st.readback_at = readback_started
             self._settle_locked(st)
+            if tl is not None and tl.loads:
+                tl.loads[-1] = self._timeline_load(tl, bind_ready, copied, loaded, answer)
         self._maybe_report()
         return LoadResult(True, pages=len(loaded), nbytes=nbytes, readback_pages=posted)
+
+    def _timeline_load(self, tl: Timeline, bind_ready: float, copied: float, loaded, answer) -> dict:
+        """Under self._lock (the loader thread, TIMELINE_ENV): a load's timeline entry, its bytes by source."""
+        by = {"local": 0, "remote": 0, "gen": 0}
+        for group, _page, bound in loaded:
+            where = "gen" if not bound.runs else ("local" if bound.runs[0].machine == self.machine else "remote")
+            by[where] += self._tl_page_bytes.get(group, 0)
+        return dict(tl.loads[-1], bind_ready=bind_ready - tl.t0, copied=copied - tl.t0, done=self._clock() - tl.t0,
+                    ok=True, pages=len(loaded), bind_s=round(float(answer.waited_s), 4), **by)
 
     def _gen_load(self, st: _Req, items: List[Tuple[GenRead, int, List[Tuple[int, int]]]], copier):
         """A load's pages held in generation ranks' HBM: pulled by this machine's mover into slices of the landing pad,
@@ -1876,13 +1971,17 @@ class CtxPool:
         self._maybe_report()  # the stats line on every executor's schedule, whether the rank loads or not
 
     @_hook("note_admission")
-    def note_admission(self, held: Sequence[int], admitted: Sequence[int]) -> None:
+    def note_admission(self, held: Sequence[int], admitted: Sequence[int],
+                       reasons: Optional[Mapping[int, str]] = None) -> None:
         """The V2 scheduler's pass (`_schedule_loop`): `held`, the first chunks it held because the GPU pool of
         prompt-length KV -- the full-attention pool -- had no room for them ("page_refused"); `admitted`, the context
         requests it scheduled. A request's stall runs from the first pass that held it to the pass that admitted it:
-        admission_stall_fa_full (requests), its _s (their waits summed) and _p99_s (per request)."""
+        admission_stall_fa_full (requests), its _s (their waits summed) and _p99_s (per request). `reasons`: every
+        request the pass held, with why (the timeline's `held`; read only while TIMELINE_ENV is on)."""
         now = self._clock()
         with self._lock:
+            if self.timeline:
+                self._timeline_admission_locked(held, admitted, reasons, now)
             for rid in held:
                 if int(rid) not in self._stalled:
                     self._stalled[int(rid)] = now
@@ -1901,6 +2000,21 @@ class CtxPool:
                     self.counts["admission_stall_fa_full"] += 1
                     self.wait_s["admission_stall_fa_full"] += now - since
                     self._stall_waits.add(now - since)
+
+    def _timeline_admission_locked(self, held, admitted, reasons, now: float) -> None:
+        """Under self._lock (TIMELINE_ENV): a pass's first scheduled and held requests into their timelines."""
+        for rid in admitted:
+            st = self._state(rid)
+            if st is not None and st.tl is not None:
+                st.tl.mark("first_scheduled", now)
+        for rid, why in (reasons.items() if reasons is not None else ((r, "page_refused") for r in held)):
+            st = self._state(rid)
+            if st is not None and st.tl is not None:
+                tl = st.tl
+                tl.held[str(why)] = tl.held.get(str(why), 0) + 1
+                tl.held_last = now - tl.t0
+                if tl.held_first is None:
+                    tl.held_first = tl.held_last
 
     def _kv_stats_locked(self) -> dict:
         r = lambda x: round(float(x), 3)  # noqa: E731
@@ -1941,6 +2055,9 @@ class CtxPool:
               "request restarts" + (" with a fresh lookup" if reoffer else " without the pool's prefix"))
         if st is not None:
             with self._lock:
+                if st.tl is not None and st.tl.loads and "done" not in st.tl.loads[-1]:
+                    st.tl.loads[-1] = dict(st.tl.loads[-1], done=self._clock() - st.tl.t0, ok=False,
+                                           why=reason[:120])
                 st.end_reason = st.end_reason or "load_failed"
                 if self._state(st.rid) is st:
                     self._return_grants_locked(st)
@@ -2091,6 +2208,8 @@ class CtxPool:
     def _settle_locked(self, st: _Req) -> None:
         if st.verdict is None and st.loaded and not st.readback_posting and st.readbacks <= 0:
             st.verdict = Verdict(True, "read back")
+        if st.verdict is not None and st.tl is not None:
+            st.tl.mark("verdict", self._clock())
         if st.verdict is not None and st.readback_at:
             self.ms["load_verdict"].add((time.perf_counter() - st.readback_at) * 1e3)
             st.readback_at = 0.0
@@ -2125,6 +2244,8 @@ class CtxPool:
         verdict past the verify timeout is bad (counted, `lost`)."""
         with self._lock:
             st = self._state(rid)
+            if st is not None and st.tl is not None:
+                st.tl.mark("ctx_done", self._clock())
             if st is None or not st.bind_load:
                 return Verdict(True, "no load")
             if st.verdict is not None:
@@ -2213,6 +2334,11 @@ class CtxPool:
                 return
             st.writes_inflight += 1  # nothing of this pass may land unseen past a `lost` (drained)
             step.holders.append(st)
+            if st.tl is not None:
+                now = self._clock()
+                st.tl.passes += 1
+                st.tl.mark("first_pass", now)
+                st.tl.mark("last_pass", now, first=False)
             if not st.computed:
                 st.computed = True  # a prefill pass of it ran (load-is-move's second condition, I14)
                 if st.move_blocks and not st.moved_sent:
@@ -2454,10 +2580,12 @@ class CtxPool:
     # ---- 5. hand-off, and the page-freeing paths ----
 
     @_hook("handoff")
-    def handoff(self, rid: int, peers: Sequence[Tuple[str, int, int]], max_new: Optional[int] = None) -> bool:
+    def handoff(self, rid: int, peers: Sequence[Tuple[str, int, int]], max_new: Optional[int] = None,
+                isl: Optional[int] = None) -> bool:
         """`release_transfer` succeeded (executor thread): the generation rank owns the request's blocks. Void after the
         request was released or lost (I8): nothing is sent. `max_new`: the request's maximum new tokens (the
-        directory's short-decode valve, 2.2 rule 5). Returns whether it was sent."""
+        directory's short-decode valve, 2.2 rule 5); `isl`: its prompt tokens (the timeline's). Returns whether it was
+        sent."""
         with self._lock:
             st = self._state(rid)
             if st is None or st.lost_sent:
@@ -2490,6 +2618,10 @@ class CtxPool:
                 fields["max_new"] = int(max_new)
             self.counts["handoffs"] += 1
             self._send_locked(st.rid, "handoff", **fields)
+            if st.tl is not None:  # its line goes right behind the hand-off, from the directory thread
+                st.tl.mark("handoff", self._clock())
+                st.tl.end, st.tl.isl = "handoff", None if isl is None else int(isl)
+                self._outbox.append(("timeline", st.rid, {"st": st}, b""))
         return True
 
     def note_end(self, rid: int, reason: str) -> None:
@@ -2523,6 +2655,9 @@ class CtxPool:
                 return True
             self.counts["kept"] += 1
             self._return_grants_locked(st)
+            if st.tl is not None:
+                st.tl.restarts += 1
+                st.tl.mark("restart", self._clock(), first=False)
             if st.moved_sent:  # its pages were the one copy of what it moved: gone with them, the run again recomputes
                 self.counts["moved_lost_restart"] += 1
                 self._send_locked(st.rid, "lost", rid=st.drid, why=str(reason or "restart"), side="ctx",
@@ -2557,6 +2692,28 @@ class CtxPool:
         st.bind_event.set()
         self._return_grants_locked(st)
         self._lost_locked(st, why)
+        if st.tl is not None and not st.tl.end:  # its line, from the directory thread (behind its `lost`)
+            st.tl.mark("end", self._clock())
+            st.tl.end = str(why)
+            self._outbox.append(("timeline", st.rid, {"st": st}, b""))
+
+    def _write_timeline(self, st: _Req) -> None:
+        """The directory thread (TIMELINE_ENV): the request's timeline line, once its life here ended."""
+        tl = st.tl
+        if tl is None:
+            return
+        try:
+            with self._lock:  # a copy (a late read-back's verdict may still note a time): the dumps runs outside
+                if tl.end == "handoff":
+                    tl.mark("handoff_sent", self._clock())  # the hand-off ran just before this job
+                rec = tl.line(st, self.rank, self.machine, self.tokens_per_block)
+            text = json.dumps(rec, separators=(",", ":"))
+        except Exception as exc:  # noqa: BLE001 - a readout: counted, never raised
+            self.counts["timeline_errors"] += 1
+            _warn(self.counts["timeline_errors"], f"rank {self.rank}: request {st.drid}'s timeline: {exc!r}")
+            return
+        self.counts["timelines"] += 1
+        _log("info", f"rank {self.rank}: timeline {text}")
 
     def _lost_locked(self, st: _Req, why: str) -> None:
         """Under self._lock: `lost` once (side ctx): the directory drops what only the request held and tombstones
@@ -2647,6 +2804,15 @@ class CtxPool:
             self._save_cv.notify_all()
         for t in self._threads:
             t.join(timeout=5.0)
+        if self.timeline:  # the lines the directory thread did not write, and those of requests still here
+            with self._lock:
+                left = [job["st"] for kind, _rid, job, _p in self._outbox if kind == "timeline"]
+                for st in self._req.values():
+                    if st.tl is not None and not st.tl.end:
+                        st.tl.end = "open_at_close"
+                        left.append(st)
+            for st in left:
+                self._write_timeline(st)
         if not self._final_logged:  # the last stats line, `final`: a run that did nothing says so too
             self._final_logged = True
             _log("info", f"rank {self.rank}: {dict(self.stats(), final=True)}")
@@ -2799,7 +2965,7 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     pool = CtxPool(directory=directory, mover=mover, layout=layout, machine=machine, rank=rank, local_arena=local,
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
                    ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits,
-                   pad=pad, load_is_move=s.load_is_move)
+                   pad=pad, load_is_move=s.load_is_move, timeline=s.timeline)
     if at_start:  # every arena this rank reads, mapped here, before it serves; the pool does not start otherwise
         try:
             summary = arenas.import_at_start(
@@ -2816,5 +2982,6 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
          f"{len(load_copiers)} loaders, load-is-move {'on' if pool.load_is_move else 'off'}"
-         + (" (inert: a read-back share below 1 moves nothing)" if pool.load_is_move and s.readback < 1.0 else ""))
+         + (" (inert: a read-back share below 1 moves nothing)" if pool.load_is_move and s.readback < 1.0 else "")
+         + (f", request timelines on ({TIMELINE_ENV})" if pool.timeline else ""))
     return pool.register()

@@ -38,7 +38,10 @@ index rebuilt per block, a busy-poll per page -- is put back in turn and must br
 with M4 load-is-move on (TRTLLM_KV_POOL_LOAD_IS_MOVE) as off; and a continuing request's `moved` -- one a bind, on the
 scheduler's admission note or its first pass -- adds at most M4_OPS_EXTRA operations to either hook, whether its load
 moved M4_SIZES' 256 or 1k blocks (O(1): what a bind moves is counted on the directory thread; the stored chain lands in
-real arena grains, half a MiB a page here, so the sizes stay below the others').
+real arena grains, half a MiB a page here, so the sizes stay below the others'). The request timeline
+(TRTLLM_KV_POOL_REQ_TIMELINE) adds at most TIMELINE_OPS_EXTRA operations to a request's gate, reservation, hand-off
+or release and TIMELINE_PASS_EXTRA to a pass, the same at 1k and 4k blocks; its lines are never written on the
+executor thread.
 
 `profile_request` is the same request under cProfile (a stall's first suspect list)."""
 
@@ -86,6 +89,11 @@ WALL_SLACK = 4.0  # a shared or slower CPU: the counts above are the strict part
 EXECUTOR_HOOKS = ("gate", "reserve", "pass", "handoff", "release")
 M4_OPS_EXTRA = 400  # operations M4's `moved` adds to the admission note or a pass at most, whatever the blocks moved
 M4_SIZES = (256, 1024)
+#: The request timeline (TRTLLM_KV_POOL_REQ_TIMELINE): operations it adds to one request's gate, reservation,
+#: hand-off or release at most, and to one pass -- a few times and counts noted, its line queued for the directory
+#: thread (measured 11-22: see the test)
+TIMELINE_OPS_EXTRA = 300
+TIMELINE_PASS_EXTRA = 150
 
 
 class Ops:
@@ -222,15 +230,15 @@ class CheapStream:
         pass
 
 
-def world_for(blocks: int, load_is_move: bool = False, segments: int = 2) -> World:
+def world_for(blocks: int, load_is_move: bool = False, segments: int = 2, timeline: bool = False) -> World:
     """A context rank whose ring holds a pass of CHUNK_BLOCKS full-attention pages (arena segments of BIG_SEG, which
     World and fake_cumem_export read at call time), whose device holds the request's pages and whose save copier
-    runs on a CheapStream; `load_is_move`: M4 on (the pool and the directory)."""
+    runs on a CheapStream; `load_is_move`: M4 on (the pool and the directory); `timeline`: request timelines on."""
     saved = ctx_fakes.SEG
     ctx_fakes.SEG = BIG_SEG
     try:
         w = World(slots=blocks + 8, ring_grains=CHUNK_BLOCKS + 8, segments=segments, load_is_move=load_is_move,
-                  tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0))
+                  timeline=timeline, tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0))
     finally:
         ctx_fakes.SEG = saved
     gps = BIG_SEG // GRAIN_BYTES
@@ -571,3 +579,56 @@ def test_load_is_move_adds_one_moved_a_bind_and_constant_executor_thread_work():
     for hook in ("admission", "pass"):  # O(1): what it adds does not grow with the blocks its load moved (a loop over
         # them would add at least 768 more at 1k than at 256; a few dozen operations either way are the noise)
         assert extra[(M4_SIZES[-1], hook)] <= extra[(M4_SIZES[0], hook)] + 200, extra
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the request timeline: a few times noted a hook, its line written off the executor thread
+
+
+@pytest.mark.parametrize("hand_off", [True, False], ids=["handed_off", "released"])
+def test_the_request_timeline_adds_a_constant_to_every_executor_thread_hook(store_config, monkeypatch, hand_off):
+    written_in_hooks = []
+    real_log = kc._log
+    current = {"ops": None}
+
+    def log(level, text):  # a timeline line written while a hook runs would be formatted on the executor thread
+        ops = current["ops"]
+        if " timeline " in text and ops is not None and ops.active:
+            written_in_hooks.append(text[:80])
+        real_log(level, text)
+
+    monkeypatch.setattr(kc, "_log", log)
+    extra, per_pass = {}, {}
+    w = world_for(1024)  # a counted run first: the first one traced in a process counts fewer operations
+    try:
+        drive(w, leader(w), Ops(count=True), 1024, hand_off=hand_off)
+    finally:
+        w.close()
+    for blocks in (1024, 4096):
+        runs = {}
+        for on in (False, True):
+            w = world_for(blocks, timeline=on)
+            gc.collect()
+            gc.disable()  # counted: the hooks' operations, not a collection's finalizers of the worlds before
+            try:
+                ops = current["ops"] = Ops(count=True)
+                drive(w, leader(w), ops, blocks, hand_off=hand_off)
+                runs[on] = (dict(ops.ops), list(ops.pass_ops))
+                assert w.pool.counts.get("timelines", 0) == int(on)  # its line went out (the directory thread)
+            finally:
+                gc.enable()
+                current["ops"] = None
+                w.close()
+                gc.collect()
+        (on_ops, on_pass), (off_ops, off_pass) = runs[True], runs[False]
+        for hook in set(on_ops) | set(off_ops):
+            if hook != "pass":
+                extra[(blocks, hook)] = on_ops.get(hook, 0) - off_ops.get(hook, 0)
+        per_pass[blocks] = max(a - b for a, b in zip(on_pass, off_pass))
+    print(f"\nTIMELINE extra operations {extra}, per pass {per_pass}")
+    assert written_in_hooks == [], written_in_hooks
+    assert all(v <= TIMELINE_OPS_EXTRA for v in extra.values()), extra
+    assert all(v <= TIMELINE_PASS_EXTRA for v in per_pass.values()), per_pass
+    for (blocks, hook), v in extra.items():  # O(1): the same at 4k blocks as at 1k (a few operations of noise)
+        if blocks == 4096:
+            assert v <= extra[(1024, hook)] + 50, extra
