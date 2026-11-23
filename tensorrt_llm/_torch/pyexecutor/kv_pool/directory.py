@@ -261,6 +261,9 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
   I54 a writer-side release -- `copied` drained, `lost` drained (I20), a stale `copied` -- frees grains quarantined
       to it as the checker of a check still running (a device arena: its writer checks its own write): they go back
       to the free list under the writer's read-back
+  I56 (`ctx_write_valve`, off by default) a context rank's window and FA writes are allocated without the room
+      valve: when its machine's arenas hold only units still landing (nothing free, nothing evictable), the new
+      end's window or rows are not written and the hand-off registers no end
 """
 
 import atexit
@@ -308,9 +311,11 @@ __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena"
 PULL_BAD_KEEP = 16
 PULL_BAD_RECENT_S = 60.0
 PULL_BAD_MOVES = 65536
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 54))  # (I27-I29:
+#: Hand-offs without a new end (Directory._no_end): the ends of the last NO_END_KEEP of them, for the repeats.
+NO_END_KEEP = 65536
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 54, 56))  # (I27-I29:
 #             pool-infra's C; I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I43: gen
-#             moves; I51: supersede; I52: long prefills; I54: a check's quarantine)
+#             moves; I51: supersede; I52: long prefills; I54: a check's quarantine; I55: C's; I56: ctx writes' valve)
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -355,6 +360,9 @@ MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "f
 #: Why a host segment a bind read stays on the host while its request is in flight (load-is-move: dup_ctx_inflight's
 #: `by_reason`, and the bind's `bind_keep_<reason>_blocks`): see Directory._keep_reason
 KEEP_REASONS = ("moving", "copy_mode", "inclusive", "tail_bind", "moving_other", "ancestor", "shared", "private")
+#: Why a decoding rank of an exclusive chain holds host-owned blocks too (dup_gen_exclusive_by_reason): they landed
+#: after its hand-off, or its bind kept them on the host (`_keep_reason`: ancestor, shared, moving_other), else other.
+DUP_GEN_EXCLUSIVE_REASONS = ("ancestor", "shared", "moving_other", "landed_during_decode", "other")
 #: How a generation rank's segments get to the host: it pre-copies them (d2h, its D2H push), or the movers pull them
 #: from its HBM through its gen source (pull, M1b) -- planned here, charged to its GPU's egress, yielding to reads.
 GEN_WRITEBACKS = ("d2h", "pull", "pull_lazy")
@@ -383,6 +391,11 @@ DEFAULTS = {
     #                        while its writer lives and it has grants, its window or tasks in flight (a long prefill)
     "write_cap_s": 1800.0,  # ... nor its writes timed out before its hand-off: up to this long (a writer that never
     #                        says; counted write_cap_timeouts, expired_at_cap)
+    "ctx_write_valve": False,  # a context rank's window and FA writes (its own machine's arenas, I15) that find no
+    #                            room there, even by evicting, give up the oldest still-landing leaf there that nobody
+    #                            reads and that is no end of their own chain (I56; counted ctx_write_room_voids,
+    #                            _win / _fa) -- else the new end is lost (win_no_room, fa_no_room). Off by default (it
+    #                            changes what is given up for room: a run decides); TRTLLM_KV_POOL_CTX_WRITE_VALVE=1 on
     "tomb_ttl_s": 900.0,
     "retired_ttl_s": 900.0,
     "retired_clean_s": 30.0,  # ... but one with nothing pending (every grain free or owned by a row) after this: the
@@ -835,13 +848,15 @@ _INT_TYPES = frozenset((int, bool))  # what JSON gives that isinstance(x, int) t
 
 
 class _Host:
-    __slots__ = ("arena", "runs", "pages", "gpp", "state", "readers", "inflight", "writer", "obj", "qrid", "qcheck")
+    __slots__ = ("arena", "runs", "pages", "gpp", "state", "readers", "inflight", "writer", "obj", "qrid", "qcheck",
+                 "qwhy")
 
     def __init__(self, arena: GrainArena, runs, pages: int, gpp: int, state: str, writer: str = ""):
         self.arena, self.runs, self.pages, self.gpp = arena, runs, pages, gpp
         self.state, self.readers, self.inflight, self.writer, self.obj = state, 0, 0, writer, None
         self.qrid = ""  # quarantined: the request of the task it was written for
         self.qcheck = False  # ... for a check still running: only its answer, or its checker's link, frees it
+        self.qwhy = ""  # ... and why (`_quarantine`: quarantined_grains_<why>, quarantined_now's by_cause)
 
     @property
     def machine(self) -> str:
@@ -893,7 +908,7 @@ class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
-                 "tail_resume", "book", "gen_moves")
+                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at")
 
     def __setattr__(self, name: str, value) -> None:
         if name in _REQ_REST_FIELDS:
@@ -1049,6 +1064,10 @@ class Directory:
         self._pull_bad: Deque[dict] = deque(maxlen=PULL_BAD_KEEP)
         self._moved_at: Dict[tuple, Tuple[float, str]] = {}
         self._rank_moved_at: Dict[Tuple[str, int], Tuple[float, str]] = {}
+        #: hand-offs without a new end: [hand-offs, blocks] by reason (and total, repeat), and the ends of the last
+        #: NO_END_KEEP of them -> their reason (a later turn through one of them is a repeat)
+        self._no_end_by: Dict[str, List[int]] = {}
+        self._no_end_keys: Dict[bytes, str] = {}
         self._pull_loop: Dict[str, int] = {}  # destination machine -> pull bytes ordered from its own gen ranks
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
@@ -1286,16 +1305,19 @@ class Directory:
             h.state = G_RELEASED
             self._code(h)
 
-    def _quarantine(self, h: _Host, to: str, rid: str = "", check: bool = False) -> None:
+    def _quarantine(self, h: _Host, to: str, rid: str = "", check: bool = False, why: str = "other") -> None:
         """A failed or timed-out transfer's grains: a late write may still land (I11) -- until `to` drains that task,
         or the request `rid` (its `lost` says drained), or its link closes. `check`: quarantined for a check still
         running (to its checker): no drain of `to` frees them -- a check's checker may be its writer (a device arena:
-        the writer's own read-back) -- only the check's answer (`landed`) or `to`'s link."""
+        the writer's own read-back) -- only the check's answer (`landed`) or `to`'s link. `why`: its cause
+        (quarantined_grains_<why>: since the start, like quarantined_grains; the stats line's quarantined_now: held
+        now)."""
         if h.state == G_FREE:
             return
         h.obj = None
         h.qcheck = check
         h.qrid = rid
+        h.qwhy = why
         if "I11" in self.ablate:
             self._free(h)
             return
@@ -1303,7 +1325,19 @@ class Directory:
         h.inflight = 0
         self._code(h)
         self.quarantine.setdefault(to or "", []).append(h)
-        self._count("quarantined_grains", sum(n for _, _, n in h.runs))
+        grains = sum(n for _, _, n in h.runs)
+        self._count("quarantined_grains", grains)
+        self._count(f"quarantined_grains_{why}", grains)
+
+    def _quarantined_now(self) -> dict:
+        """The grains quarantined now -- neither KV nor free -- and by cause (`_quarantine`'s `why`). The counter
+        quarantined_grains is since the start: what was ever quarantined, most of it given back since."""
+        by: Dict[str, int] = {}
+        for hosts in self.quarantine.values():
+            for h in hosts:
+                by[h.qwhy] = by.get(h.qwhy, 0) + sum(n for _, _, n in h.runs)
+        grains = sum(by.values())
+        return {"grains": grains, "bytes": grains * GRAIN_BYTES, "by_cause": dict(sorted(by.items()))}
 
     def _unquarantine(self, to: str, hosts: Optional[Iterable[_Host]] = None, check: bool = False) -> None:
         """`to`'s quarantined grains (all of them: its link closed; else `hosts` of them) go back. Grains held for a
@@ -1371,15 +1405,19 @@ class Directory:
             self._inflight_m[m[0]] -= m[1]
 
     def _alloc(self, cands: Sequence[Tuple[GrainArena, float]], pages: int, gpp: int, valve: Optional[str] = None,
-               last: Sequence[Tuple[GrainArena, float]] = (), kind: str = "write"):
+               last: Sequence[Tuple[GrainArena, float]] = (), kind: str = "write", keep: bytes = b""):
         """(arena, runs) for an object of `pages` pages. `cands`: (arena, weight) -- the writer's own arenas (I15), or
         a pull's destinations; `last`: a pull's source machine -- pull_source_rule room: taken when none of `cands`
         has free room, before any eviction, which is the pool's one LRU over both; evict: only when none of `cands`
         can, even by evicting. Each tier by `_alloc_once` (room, else the pool's oldest first). With `valve` (a
-        pre-copy or a pull of that request), when nothing is evictable either, the oldest unit still landing in a
-        candidate is given up for room (counted). None: no room."""
+        pre-copy, a pull or a context rank's write of that request), when nothing is evictable either, the oldest
+        unit still landing in a candidate is given up for room (counted; `keep`: a chain none of whose ends is given
+        up -- the writer's own). None: no room."""
         got = self._alloc_tiers(cands, last, pages, gpp, kind)
-        while got is None and valve is not None and self._void_for_room(valve, [a for a, _ in [*cands, *last]]):
+        while got is None and valve is not None and self._void_for_room(valve, [a for a, _ in [*cands, *last]], keep):
+            if kind.startswith("ctx_"):
+                self._count("ctx_write_room_voids")
+                self._count(f"ctx_write_room_voids_{kind[4:]}")
             got = self._alloc_tiers(cands, last, pages, gpp, kind)
         if got is None:
             self._count("alloc_no_room")
@@ -1400,9 +1438,10 @@ class Directory:
             got = self._alloc_once(last, pages, gpp, kind)
         return got
 
-    def _void_for_room(self, rid: str, arenas: Sequence[GrainArena] = ()) -> bool:
+    def _void_for_room(self, rid: str, arenas: Sequence[GrainArena] = (), keep: bytes = b"") -> bool:
         """Every grain is held by units that are still landing, so nothing is evictable and their last parts cannot
-        land: give up the oldest such leaf unit nobody reads (another request's first) that has grains in `arenas`.
+        land: give up the oldest such leaf unit nobody reads (another request's first) that has grains in `arenas`
+        and is no end of the chain `keep` (a context rank's write: the ends its request resumes and registers on).
         Its landed parts go back to the free list, its generation rank is told to release the rest."""
         best = None
         self._count("void_room_scans")
@@ -1418,6 +1457,8 @@ class Directory:
         for u in pool:
             if not u.live or u.kids or not u.pending or (u.win.host is not None and u.win.host.readers):
                 continue
+            if keep and u.end * HB <= len(keep) and keep[(u.end - 1) * HB:u.end * HB] == u.key:
+                continue  # an end of the writer's own chain: its rows are the prefix its new end needs
             own = self._own(u)
             if any(x.move_by is not None or (x.host is not None and x.host.readers) for x in own):
                 continue
@@ -1428,6 +1469,9 @@ class Directory:
                 continue  # nothing of it in the host: giving it up frees nothing
             if arenas and not any(self._touches(u, a) for a in arenas):
                 continue
+            if keep and not any(h is not None and h.inflight == 0 and (not arenas or h.arena in arenas)
+                                for h in [u.win.host] + [x.host for x in own]):
+                continue  # (a context rank's write: only a unit with landed grains there frees room for it now)
             key = (u.rid == rid, u.order, u.uid)
             if best is None or key < best[0]:
                 best = (key, u)
@@ -2032,6 +2076,7 @@ class Directory:
 
     def _dup_gen_walk(self):
         out: Dict[str, Dict[str, int]] = {"inclusive": {}, "exclusive": {}}
+        by = dict.fromkeys(DUP_GEN_EXCLUSIVE_REASONS, 0)
         for i, req in enumerate(list(self.reqs.values())):
             if i % self._slice_reqs == self._slice_reqs - 1:
                 yield
@@ -2039,11 +2084,32 @@ class Directory:
                 continue
             if not req.handed or req.ended or req.gen is None:
                 continue
-            host = sum(min(k, s.n) for s, k in self._walk(req.chain, req.n) if s.owner == HOST)
+            host = 0
+            unit, ancestors = req.resume, None
+            for s, k in self._walk(req.chain, req.n):
+                if s.owner != HOST:
+                    continue
+                n = min(k, s.n)
+                host += n
+                if req.inclusive:
+                    continue
+                if req.handed_at is not None and s.since > req.handed_at:
+                    why = "landed_during_decode"
+                elif unit is None:
+                    why = "other"
+                else:
+                    if ancestors is None:
+                        ancestors = self._ancestors(unit)
+                    why = self._keep_reason(req, unit, s, False, bool(req.tail_resume), ancestors,
+                                            req.unit.uid if req.unit is not None else None)
+                    why = why if why in DUP_GEN_EXCLUSIVE_REASONS else "other"
+                by[why] += n * self.fa_page_bytes
             if host:
                 side, key = out["inclusive" if req.inclusive else "exclusive"], f"{req.gen[0]}/{req.gen[1]}"
                 side[key] = side.get(key, 0) + host * self.fa_page_bytes
-        return {k: dict(sorted(v.items())) for k, v in out.items()}
+        res = {k: dict(sorted(v.items())) for k, v in out.items()}
+        res["exclusive_by_reason"] = by
+        return res
 
     def hold_stats(self) -> dict:
         """The hold valve's readout: per generation rank ("instance/rank") the bytes it holds now for the pool (ended
@@ -2156,7 +2222,17 @@ class Directory:
         out["by_reason"] = by
         return out
 
-    def _keep_reason(self, req: _Req, unit: Optional[_Unit], s: _Seg, inclusive: bool, tail_bind: bool) -> str:
+    @staticmethod
+    def _ancestors(unit: Optional[_Unit]) -> set:
+        """The uids of `unit`'s predecessors on its chain (its parents up; 4096 at most)."""
+        ancestors, p = set(), unit.parent if unit is not None else None
+        while p is not None and len(ancestors) < 4096:
+            ancestors.add(p.uid)
+            p = p.parent
+        return ancestors
+
+    def _keep_reason(self, req: _Req, unit: Optional[_Unit], s: _Seg, inclusive: bool, tail_bind: bool,
+                     ancestors: Optional[set] = None, mine: Optional[int] = None) -> str:
         """Why a host segment a request's bind read is not (yet) moved by load-is-move -- KEEP_REASONS: `moving` (this
         request moves it, at its `moved`: once its verdict is good and its first pass ran), `copy_mode`,
         `inclusive` (selective exclusivity kept the chain on the host), `tail_bind` (a resume inside a deeper end's
@@ -2173,13 +2249,11 @@ class Directory:
             return "tail_bind"
         if s.move_by is not None:
             return "moving_other"
-        others = s.units - ({unit.uid} if unit is not None else set())
-        if not others:
+        others = s.units - ({unit.uid} if unit is not None else set()) - ({mine} if mine is not None else set())
+        if not others:  # (`mine`: the request's own new end, once it handed off)
             return "private"
-        ancestors, p = set(), unit.parent if unit is not None else None
-        while p is not None and len(ancestors) < 4096:
-            ancestors.add(p.uid)
-            p = p.parent
+        if ancestors is None:  # (`ancestors`: the caller's, once per request)
+            ancestors = self._ancestors(unit)
         return "ancestor" if others <= ancestors else "shared"
 
     def read_rates(self) -> dict:
@@ -2504,9 +2578,9 @@ class Directory:
                 named = True
         self._retire(t)  # nothing of it is planned any more: its grains wait for the writer's drain (or copied)
         for _, h in t.parts:
-            self._quarantine(h, t.writer, t.rid)
+            self._quarantine(h, t.writer, t.rid, why="unplanned")
         for h in t.dropped:
-            self._quarantine(h, t.writer, t.rid)
+            self._quarantine(h, t.writer, t.rid, why="unplanned")
         self._count("unplanned_tasks")
         return 0 if named else t.tid
 
@@ -2774,6 +2848,7 @@ class Directory:
                 b.append((seg, off, n))
         t = _Host(h.arena, b, h.pages - pages, h.gpp, h.state, h.writer)
         t.readers, t.inflight = h.readers, h.inflight
+        t.qrid, t.qcheck, t.qwhy = h.qrid, h.qcheck, h.qwhy  # (a quarantined copy's tail stays held as it is)
         h.runs, h.pages = a, pages
         for hosts in self.quarantine.values():
             if h in hosts:
@@ -2894,6 +2969,8 @@ class Directory:
         r.gen_pages, r.gencopies, r.miss, r.granted, r.inclusive, r.ended_at = None, [], None, 0, False, None
         r.tail_resume = False  # its bind resumed inside a deeper end's rewind tail (`resume` is that end)
         r.gen_moves = []  # its bind's gen moves (`gen_move`): segments another rank holds that it takes along
+        r.gone_why = ""  # what of its writes went before its hand-off: win_no_room, fa_no_room, win_failed, win_refused
+        r.handed_at = None  # when it handed off
         self.reqs[rid] = r
         return r
 
@@ -2949,12 +3026,12 @@ class Directory:
             w, req.win = req.win, None
             t = w.task
             if t is not None and t.tid in self.tasks:
-                self._settle(t, drained, writer)
+                self._settle(t, drained, writer, why)
                 w.task = None
                 w.host = None
             self._drop_win(w)
         for t in list(req.tasks.values()):
-            self._settle(t, drained, writer)
+            self._settle(t, drained, writer, why)
         req.tasks = {}
         for s in self._gen_owned(req, (GEN, CTX)):
             if "I33" in self.ablate and s.owner == CTX and s.task is None:
@@ -2976,7 +3053,7 @@ class Directory:
         req.tasks[t.tid] = t
         return t
 
-    def _settle(self, t: _Task, drained: bool, sender: str) -> None:
+    def _settle(self, t: _Task, drained: bool, sender: str, why: str = "") -> None:
         """`t`'s request is gone: its grains are free once nothing can touch them. A check in flight keeps them
         quarantined to the mover until its answer; a planned copy to its writer until that writer drains (its
         `drained` covers its own copies only, never another rank's)."""
@@ -2984,10 +3061,11 @@ class Directory:
         for o, h in t.parts + [(None, x) for x in t.dropped]:
             if o is not None:
                 o.task = None
+            gone = "req_expired" if why == "expired" else "req_gone"  # (`why`: its request's end, `_kill_req`)
             if t.state in ("checking", "pulling"):
-                self._quarantine(h, t.checker, t.rid, check=True)
+                self._quarantine(h, t.checker, t.rid, check=True, why=f"{gone}_checking")
             elif t.state == "planned" and not (drained and t.writer == sender):
-                self._quarantine(h, t.writer, t.rid)
+                self._quarantine(h, t.writer, t.rid, why=f"{gone}_planned")
             else:
                 self._landed_io(h)
                 self._let_go(h)
@@ -3080,7 +3158,7 @@ class Directory:
                 self._count("owner_overwritten")  # only an ablated I1 gets here
             if o.owner == GEN and o.state != LEAVING:
                 self._backlog_add(o, -o.n)  # landed: off its generation rank's backlog
-            o.owner, o.host, o.task, o.gen, o.attempt, o.last_use = HOST, h, None, None, 0, now
+            o.owner, o.host, o.task, o.gen, o.attempt, o.last_use, o.since = HOST, h, None, None, 0, now, now
             for uid in o.units:
                 if uid in self.units:
                     if "I6" in self.ablate:  # (else its touch below pushes it into every arena it has grains in,
@@ -3141,10 +3219,11 @@ class Directory:
         context rank's write is given up)."""
         self._count(f"failed_{why}")
         check = t.state in ("checking", "pulling") and to == t.checker  # (a check timed out: it may still run)
+        cause = why if why.startswith(t.kind + "_") else f"{t.kind}_{why}"  # (pre / pull / win / fa)
         self._retire(t)  # first: what its losses void never settles it again
         lost = []
         for o, h in list(t.parts):
-            self._quarantine(h, to, t.rid, check)
+            self._quarantine(h, to, t.rid, check, cause)
             if t.kind == "win":
                 o.task = None
                 o.host = None
@@ -3154,6 +3233,7 @@ class Directory:
                     req = self.reqs.get(t.rid)
                     if req is not None and req.win is o:
                         req.win = None
+                        req.gone_why = req.gone_why or "win_failed"
                     self._drop_win(o)
                 continue
             if not self._current(t, o):
@@ -3168,7 +3248,7 @@ class Directory:
         for o in lost:  # after the retries (`_note`)
             self._lose(o, why, t.tid)
         for h in t.dropped:
-            self._quarantine(h, to, t.rid, check)
+            self._quarantine(h, to, t.rid, check, cause)
 
     # ---- grants ----
 
@@ -3889,14 +3969,24 @@ class Directory:
             b += n
         return out
 
+    def _ctx_valve(self, req: _Req) -> Optional[str]:
+        """The room valve of a context rank's writes for `req` (`ctx_write_valve`, I56), or None."""
+        return req.rid if self.ctx_write_valve and "I56" not in self.ablate else None
+
     def _win_write(self, req: _Req, pages: int, peer: str, now: float, tail=None) -> Optional[dict]:
         """The new end's window snapshot: written by the context rank into its own machine's arena (I15), its NUMA
-        node first; no room there after evicting there: no write (the request registers no end). `tail`: the bind's
+        node first; no room there after evicting there -- and, with the valve (`ctx_write_valve`), after giving up
+        the oldest still-landing leaf there: no write (the request registers no end). `tail`: the bind's
         `win_tail` -- the end's own rewind tail (None: not declared)."""
         cands = [(a, w) for a, w in self._writer_arenas(peer) if a.owner is None]  # the mover signs windows
-        got = self._alloc(cands, pages, self.win_grains)
+        got = self._alloc(cands, pages, self.win_grains, valve=self._ctx_valve(req), kind="ctx_win", keep=req.chain)
         if got is None:
             self._count("win_no_room")
+            self._count("win_no_room_" + ("no_arena" if not cands else "valve_off" if self._ctx_valve(req) is None
+                                          else "nothing_to_give_up"))
+            req.gone_why = req.gone_why or "win_no_room"
+            if self.record_events:  # (the world checks that nothing it could have given up was there: I56)
+                self._event("ctx_no_room", rid=req.rid, what="win", arenas=[a.key for a, _ in cands])
             return None
         arena, runs = got
         w = _Win()
@@ -3948,8 +4038,9 @@ class Directory:
 
     def _fa_writes(self, req: _Req, peer: str, now: float) -> List[list]:
         """Copy mode, and a unique chain predicted inclusive: the request's new FA blocks are written by the context
-        rank into its own machine's arena now (I15); what does not fit there after evicting there is not written
-        (those blocks register no end)."""
+        rank into its own machine's arena now (I15); what does not fit there after evicting there -- and, with the
+        valve (`ctx_write_valve`), after giving up the oldest still-landing leaves there -- is not written (those
+        blocks register no end: fa_no_room, its blocks)."""
         walk = self._walk(req.chain, req.n)
         if walk and walk[-1][1] < walk[-1][0].n:
             self._split(walk[-1][0], walk[-1][1])
@@ -3958,8 +4049,15 @@ class Directory:
         out = []
         fresh = self._new_run(req, start, CTX, now)
         for i, s in enumerate(fresh):
-            got = self._alloc(cands, s.n, self.fa_grains)
+            got = self._alloc(cands, s.n, self.fa_grains, valve=self._ctx_valve(req), kind="ctx_fa", keep=req.chain)
             if got is None:
+                self._count("fa_no_room")
+                self._count("fa_no_room_" + ("no_arena" if not cands else "valve_off" if self._ctx_valve(req) is None
+                                             else "nothing_to_give_up"))
+                self._count("fa_no_room_blocks", sum(x.n for x in fresh[i:]))
+                req.gone_why = req.gone_why or "fa_no_room"
+                if self.record_events:
+                    self._event("ctx_no_room", rid=req.rid, what="fa", arenas=[a.key for a, _ in cands])
                 for x in fresh[i:]:  # none of the rest is written either: no rows left behind
                     self._drop_seg(x)
                 break
@@ -4240,6 +4338,7 @@ class Directory:
             req = self.reqs.get(w.rid)
             if req is not None and req.win is w:
                 req.win = None
+                req.gone_why = req.gone_why or "win_refused"
             self._drop_win(w)
 
     def _on_handoff(self, msg: dict, payload: bytes) -> None:
@@ -4247,6 +4346,9 @@ class Directory:
         if self._tombstoned(rid):
             self._count("handoff_after_tomb")
             tomb = self.tombs.get(rid)
+            why = tomb[1] if tomb is not None else ""
+            self._no_end("after_tomb_" + (why if why in ("expired", "unverified", "handoff_refused") else "other"),
+                         int(msg.get("blocks") or 0))
             peer = msg.get("peer")
             if tomb is not None and tomb[1] == "expired" and "I52" not in self.ablate:  # its writes ended: what it
                 mine = [h for h in self.quarantine.get(peer, ()) if h.qrid == rid]  # wrote is free (it was
@@ -4257,15 +4359,19 @@ class Directory:
         req = self.reqs.get(rid)
         if req is None or req.handed:
             self._count("handoff_unknown" if req is None else "handoff_twice")
+            if req is None:  # (not a second one: the first hand-off decided)
+                self._no_end("unknown", int(msg.get("blocks") or 0))
             return
         if req.verify_bad:
             self._count("handoff_unverified")
+            self._no_end("unverified", self._no_end_blocks(req, req.n))
             self._kill(req, "unverified", True, req.peer)
             return
         try:  # from it on its writer signs every block: what it loaded or deduped or never signed is below (I22)
             signed_from = int(msg["signed_from"])
         except (KeyError, TypeError, ValueError):
             self._count("handoff_refused")  # never guessed: a hand-off without it is not taken
+            self._no_end("refused", self._no_end_blocks(req, req.n))
             self._kill(req, "handoff_refused", True, req.peer)
             return
         now = self.clock()
@@ -4273,7 +4379,7 @@ class Directory:
         gen = msg.get("gen") or ["", -1, ""]
         req.gen = (str(gen[0]), int(gen[1]), str(gen[2]) if len(gen) > 2 else "")
         req.gen_peer = req.gen_peer or self.gen_peers.get((req.gen[0], req.gen[1]))
-        req.handed = True
+        req.handed, req.handed_at = True, now
         n = min(req.n, int(msg.get("blocks", req.n) or req.n))
         loaded = int(msg.get("loaded", req.resume.end if req.resume is not None else 0) or 0)
         copy_mode = req.mode == "copy"
@@ -4297,7 +4403,8 @@ class Directory:
         walk = self._walk(req.chain, n) if req.mode != "copy" else []
         start = walk[-1][0].start + walk[-1][1] if walk else 0
         news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
-        if news and start < signed_from and "I22" not in self.ablate:
+        unsigned = news and start < signed_from and "I22" not in self.ablate
+        if unsigned:
             # Rows of [start, signed_from) went since its lookup, and its writer does not sign those blocks (it loaded
             # them, its save dedupe left them out as owned then, or a save of them was dropped): as this request's
             # rows they would wait for signatures that never come, and every end built on them meanwhile would go
@@ -4355,8 +4462,9 @@ class Directory:
             path = [s for s, _ in walk] + fresh
         else:
             path = [s for s, _ in self._walk(req.chain, n)]
-        if req.win is not None and req.win.state != LEAVING and not req.sig_bad and path and \
-                sum(s.n for s in path) == n:
+        win_ok = req.win is not None and req.win.state != LEAVING
+        whole = bool(path) and sum(s.n for s in path) == n
+        if win_ok and not req.sig_bad and whole:
             self._new_unit(req, path, now)
         elif req.win is not None:
             w, req.win = req.win, None
@@ -4365,6 +4473,8 @@ class Directory:
             self._drop_unused(req)  # no new end: its rows (written by the context rank already, or fresh) go
             if msg.get("short_tail"):
                 self._short_tail_lost(req, n)
+            self._no_end(self._no_end_reason(req, win_ok, whole, unsigned, bool(msg.get("short_tail"))),
+                         self._no_end_blocks(req, n), req.chain, req.n, (signed_from, loaded))
         self._attach_gen(req)  # its gen_end came first
         self._plan_hand(now)
         if req.ended:
@@ -4388,6 +4498,63 @@ class Directory:
         if n > reach:
             self._count("short_tail_blocks", n - reach)
             self._remember(self._gone, req.chain[reach * HB:(reach + 1) * HB], ("short_tail", n - reach))
+
+    def _no_end_reason(self, req: _Req, win_ok: bool, whole: bool, unsigned: bool, short_tail: bool) -> str:
+        """Why a hand-off registered no new end -- the first of: duplicate (the end is registered already), sig_bad (a
+        refused or conflicting signature), short_tail (its window snapshot lacked the bottom of its rewind tail), its
+        window gone (win_no_room, win_failed, win_refused; no_window: none was written), unsigned_prefix (I22: rows
+        below its writer's signed_from went since its lookup), fa_no_room (its context rank's rows were not written
+        for room), ctx_rows_gone (they went since: copy mode or predicted inclusive), rows_gone."""
+        u = self.by_end.get(req.chain[(req.n - 1) * HB:req.n * HB]) if req.n else None
+        if win_ok and not req.sig_bad and whole and u is not None and u.live:
+            return "duplicate"
+        if req.sig_bad:
+            return "sig_bad"
+        if short_tail:
+            return "short_tail"
+        if not win_ok:
+            return req.gone_why if req.gone_why.startswith("win_") else "no_window"
+        if unsigned:
+            return "unsigned_prefix"
+        if req.gone_why == "fa_no_room":
+            return "fa_no_room"
+        return "ctx_rows_gone" if req.mode == "copy" or req.predicted == "inclusive" else "rows_gone"
+
+    @staticmethod
+    def _no_end_blocks(req: _Req, n: int) -> int:
+        """What a next turn of the chain misses for a hand-off without a new end: its blocks past the end it
+        resumed (while that end lives)."""
+        base = req.resume.end if req.resume is not None and req.resume.live else 0
+        return max(0, n - base)
+
+    def _no_end(self, reason: str, blocks: int, chain: bytes = b"", n: int = 0, at: Sequence[int] = ()) -> None:
+        """A hand-off that registered no new end (readout): handoff_no_end_<reason> and its blocks, on the stats line
+        (`handoff_no_end`). One whose chain passes, at one of the points `at` (its writer's signed_from, its loaded
+        point), through the end of an earlier hand-off without one is a repeat (handoff_no_end_repeat_<reason>): a
+        conversation that missed the pool once and misses it every turn since."""
+        by = self._no_end_by
+        for k in ("total", reason):
+            got = by.setdefault(k, [0, 0])
+            got[0] += 1
+            got[1] += blocks
+        self._count("handoff_no_end")
+        self._count("handoff_no_end_blocks", blocks)
+        self._count(f"handoff_no_end_{reason}")
+        self._count(f"handoff_no_end_{reason}_blocks", blocks)
+        if not chain:
+            return
+        if any(0 < b <= len(chain) // HB and chain[(b - 1) * HB:b * HB] in self._no_end_keys for b in at):
+            got = by.setdefault("repeat", [0, 0])
+            got[0] += 1
+            got[1] += blocks
+            self._count("handoff_no_end_repeat")
+            self._count(f"handoff_no_end_repeat_{reason}")
+        if 0 < n <= len(chain) // HB:
+            key = chain[(n - 1) * HB:n * HB]
+            self._no_end_keys.pop(key, None)
+            self._no_end_keys[key] = reason
+            if len(self._no_end_keys) > NO_END_KEEP:
+                self._no_end_keys.pop(next(iter(self._no_end_keys)))
 
     def _unhold(self, req: _Req) -> None:
         """I19: a gen_end that came before the hand-off was answered "hold everything" ([0, n)), and the rank lets go
@@ -5220,7 +5387,8 @@ class Directory:
             if o is not None and o.task is t:
                 o.task = None
             if how == "unsafe":
-                self._quarantine(h, t.writer, t.rid, check=True)  # (its read may still write: the mover's word)
+                self._quarantine(h, t.writer, t.rid, check=True, why="pull_unsafe")  # (its read may still write: the
+                #                                                                        mover's word)
             else:
                 self._landed_io(h)
                 if how == "read" or not self._resv_give(t.rid, h):
@@ -5285,7 +5453,8 @@ class Directory:
             if o is not None and o.task is t:
                 o.task = None
             if how == "unsafe":
-                self._quarantine(h, t.writer, t.rid, check=True)  # (its read may still write: the mover's word)
+                self._quarantine(h, t.writer, t.rid, check=True, why="pull_unsafe")  # (its read may still write:
+                #                                                                        the mover's word)
             else:
                 self._landed_io(h)
                 if how in ("bad", "accept") or not self._resv_give(t.rid, h):
@@ -5943,6 +6112,15 @@ class Directory:
           pull_loopback_share (all machines: the share of pulled bytes whose destination is their source machine);
           counts pull_on_source / pull_off_source (pull tasks on their source rank's own machine, NIC loopback, or
           not), pull_source_fallback (chains no other machine could take), pull_source_waits.
+        - handoff_no_end {reason: [hand-offs, blocks]}: hand-offs that registered no new end, by why
+          (`_no_end_reason`, and the early ones: after_tomb_<why>, unknown, unverified, refused), with total and
+          repeat (a chain through an earlier such hand-off's end: a conversation that keeps missing the pool);
+          ctx_write_room {voids (still-landing units a context rank's write gave up for room, I56), win_no_room,
+          fa_no_room, fa_no_room_blocks}.
+        - quarantined_now {grains, bytes, by_cause}: grains quarantined now (neither KV nor free), by why -- the
+          failed task's <kind>_<why> (win_timeout, pre_copy_timeout, pull_check_timeout, ...), unplanned (I20),
+          req_expired / req_gone _checking / _planned (its request ended with a write or check in flight),
+          pull_unsafe; the counters quarantined_grains(_<why>) are since the start (most of it given back since).
         - The hold valve (pull mode, `hold_valve`): hold {"instance/rank": {held_bytes (ended decodes' pages the
           rank still owns, not landed), budget_bytes (min(hold_share x its FA pool, P x hold_s)), over, p50, p99
           (of held_bytes, sampled every hold_sample_s)}}; hold_total {held_bytes, budget_bytes, over, p50, p99} (all
@@ -5975,7 +6153,11 @@ class Directory:
           (gc.get_freeze_count(): what the server froze out of the collector's passes), beside the table sizes.
         - What the pool holds twice (each a "duplicate": bytes held in two places at once, one of them the pool's):
           - dup_gen_inclusive_bytes / dup_gen_exclusive_bytes {gen rank}: host-owned blocks a decoding rank holds too
-            (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains.
+            (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains;
+            dup_gen_exclusive_by_reason {DUP_GEN_EXCLUSIVE_REASONS}: the exclusive ones' bytes by why -- landed after
+            its hand-off (landed_during_decode), else why its bind kept them on the host (ancestor: only the continued
+            end's predecessors use them too, the ancestor-only move rule's lever; shared; moving_other), else other
+            (no continued end, or a reason that should not occur: private) -- summing to dup_gen_exclusive_bytes.
           - dup_gen_gen_bytes {gen rank}: blocks a decoding rank holds that another generation rank owns (its copy,
             not landed yet): two gen HBM copies of one block.
           - dup_old_end_win_bytes {bytes, ends}: windows on the host of ends a registered successor continues while it
@@ -6041,9 +6223,11 @@ class Directory:
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
+                "quarantined_now": self._quarantined_now(),
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
                 "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
+                "dup_gen_exclusive_by_reason": dup["exclusive_by_reason"],
                 "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
                 "dup_ctx_inflight_bytes": walks["dup_ctx"], "pull_inflow_Bps": pull_in,
                 "machines": dict(sorted(machines.items())),
@@ -6055,6 +6239,11 @@ class Directory:
                 "lost_resume_points": counts.get("lost_resume_points", 0),
                 "handoff_unsigned_prefix": {"requests": counts.get("handoff_unsigned_prefix", 0),
                                             "blocks": counts.get("handoff_unsigned_prefix_blocks", 0)},
+                "handoff_no_end": {k: list(v) for k, v in sorted(self._no_end_by.items())},
+                "ctx_write_room": {"voids": counts.get("ctx_write_room_voids", 0),
+                                   "win_no_room": counts.get("win_no_room", 0),
+                                   "fa_no_room": counts.get("fa_no_room", 0),
+                                   "fa_no_room_blocks": counts.get("fa_no_room_blocks", 0)},
                 "handoff_refused": counts.get("handoff_refused", 0),
                 "bind_wait_by": {k[len("bind_wait_"):]: v for k, v in sorted(counts.items())
                                  if k.startswith("bind_wait_") and k != "bind_wait_s"},
@@ -6730,6 +6919,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if rule and "pull_source_rule" not in options:
         options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm) | never (no
         #                                     NIC loopback pull), read once
+    if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
+        options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:

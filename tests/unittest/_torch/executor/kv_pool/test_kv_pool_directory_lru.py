@@ -17,7 +17,7 @@ arena the pool's oldest evictable unit goes, whichever candidate it is in (I40);
 own machine only when no other machine has free room for it, before any eviction -- the old rule, pull_source_rule
 evict: only when no other machine can take it, even by evicting (I41); the stats line's per-arena eviction ages and
 inflow, the per-machine pull inflow, the duplicate counters; the smoke's arena cap; the context ranks' host_prefix
-question.
+question; a context rank's writes that find no room giving up the oldest still-landing unit there (I56).
 The randomized directory world checks both rules on every seed (its LRU world)."""
 
 __extra_import_path__ = ["."]
@@ -577,3 +577,95 @@ def test_a_full_host_prefix_query_costs_the_directory_a_fraction_of_a_millisecon
     print(f"\nHOST PREFIX {sum(lengths)} blocks in {len(chains)} chains: p50 {took[10] * 1e3:.3f} ms, "
           f"max {took[-1] * 1e3:.3f} ms")
     assert took[10] < 5e-3
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 7. a context rank's writes give way to still-landing units (I56, `ctx_write_valve`: off by default; gap audit #14
+# item 1)
+
+
+def test_by_default_a_window_write_with_no_room_gives_nothing_up():
+    """ctx_write_valve is off by default (a behaviour change: a run decides): as before, no window, no new end."""
+    p = Pool(segments=1, gps=16)
+    landing_turn(p, "r0", chain("a", 8))
+    c1 = chain("b", 8)
+    answer = p.prefill("r1", c1)
+    p.handoff("r1", c1, answer["hit"])
+    assert answer["write"] is None and p.unit(c1, 8) is None and p.d.counts.get("win_no_room_valve_off") == 1
+    assert not p.d.counts.get("ctx_write_room_voids")
+
+
+def landing_turn(p: Pool, rid: str, c: bytes) -> None:
+    """A turn handed off whose rows its generation rank still holds (not pre-copied): a unit still landing, its
+    window in the context machine's arena (m0)."""
+    answer = p.prefill(rid, c)
+    p.handoff(rid, c, answer["hit"])
+    u = p.unit(c, len(c) // kp.HASH_BYTES)
+    assert u is not None and u.pending and u.win.host.machine == "m0"
+
+
+@pytest.mark.parametrize("ablate", [(), ("I56", )])
+def test_a_window_write_with_no_room_gives_up_the_oldest_landing_unit(ablate):
+    """m0 holds one window (14 of its 16 grains), r0's, still landing: nothing free, nothing evictable. r1's window
+    write gives r0's unit up for room (void_room, ctx_write_room_voids_win) and r1's end registers. I56 ablated: no
+    window (win_no_room), no new end (handoff_no_end_win_no_room)."""
+    p = Pool(ablate=ablate, segments=1, gps=16, ctx_write_valve=True)
+    c0, c1 = chain("a", 8), chain("b", 8)
+    landing_turn(p, "r0", c0)
+    answer = p.prefill("r1", c1)
+    p.handoff("r1", c1, answer["hit"])
+    if ablate:
+        assert answer["write"] is None and p.unit(c1, 8) is None and p.unit(c0, 8) is not None
+        assert p.d.counts.get("win_no_room_valve_off") == 1 and p.d.counts.get("handoff_no_end_win_no_room") == 1
+        return
+    assert p.unit(c1, 8) is not None and p.unit(c0, 8) is None
+    assert p.d.counts.get("ctx_write_room_voids_win") == 1 and p.d.counts.get("void_room") == 1
+    assert not p.d.counts.get("handoff_no_end") and p.d.stats()["ctx_write_room"]["voids"] == 1
+
+
+def test_a_window_write_never_gives_up_an_end_of_its_own_chain():
+    """m0 holds two windows, both still landing: r0's (older) and rx's. r1 continues r0's chain -- its writer signs
+    only its new blocks (r0's rows, owned at its lookup, are left out) -- so giving r0 up would leave its hand-off
+    no prefix to register on (unsigned_prefix): the valve takes rx's instead, and r1's end registers on r0's rows."""
+    p = Pool(segments=1, gps=32, ctx_write_valve=True)
+    c0, cx = chain("a", 8), chain("x", 8)
+    landing_turn(p, "r0", c0)
+    landing_turn(p, "rx", cx)
+    c1 = chain("a", 12, c0)
+    assert p.lookup("r1", c1)["fa"] == 8
+    b, _ = p.bind("r1", 0)
+    assert b["write"] is not None and p.unit(c0, 8) is not None and p.unit(cx, 8) is None
+    p.sign("r1", c1, 8, 4)
+    p.win("r1", b["write"])
+    p.handoff("r1", c1, 0, signed_from=8)
+    assert p.unit(c1, 12) is not None and not p.d.counts.get("handoff_no_end")
+
+
+@pytest.mark.parametrize("ablate", [(), ("I56", )])
+def test_copy_mode_fa_writes_with_no_room_give_up_the_oldest_landing_unit(ablate):
+    """Copy mode: r1's context rank writes its window (14 grains) and its 8 new FA blocks (2 rows of 8 grains) into
+    m0, which the landing windows of r0 and r0b fill (28 of 32 grains). The valve gives r0 up for the window, r0b
+    for the rows; r1's end registers. I56 ablated: neither its window nor its rows are written (win_no_room, then
+    fa_no_room: 8 blocks), no new end."""
+    p = Pool(ablate=ablate, segments=1, gps=32, ctx_write_valve=True)
+    c0, c0b, c1 = chain("a", 8), chain("a2", 8), chain("b", 8)
+    landing_turn(p, "r0", c0)
+    landing_turn(p, "r0b", c0b)
+    p.lookup("r1", c1)
+    b, _ = p.bind("r1", 0, mode="copy")
+    if ablate:
+        assert b["write"] is None and not b["fa_write"] and p.unit(c0, 8) is not None
+        assert p.d.counts.get("fa_no_room_blocks") == 8 and p.d.counts.get("fa_no_room_valve_off") == 1
+        p.sign("r1", c1, 0, 8)
+        p.handoff("r1", c1, 0)
+        assert p.unit(c1, 8) is None and p.d.counts.get("handoff_no_end_win_no_room") == 1
+        return
+    assert b["write"] is not None and len(b["fa_write"]) == 2 and p.unit(c0, 8) is None and p.unit(c0b, 8) is None
+    assert (p.d.counts.get("ctx_write_room_voids_win"), p.d.counts.get("ctx_write_room_voids_fa")) == (1, 1)
+    p.sign("r1", c1, 0, 8)
+    p.win("r1", b["write"])
+    for t in b["fa_write"]:
+        p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "tasks": [t[0]]})
+        p.land(t[0])
+    p.handoff("r1", c1, 0)
+    assert p.unit(c1, 8) is not None and not p.d.counts.get("fa_no_room")

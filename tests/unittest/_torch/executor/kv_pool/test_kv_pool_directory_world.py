@@ -114,6 +114,9 @@ Checked at the moment it happens:
   long      a long prefill (`long_prefill`: minutes, its window written as late) registers its end at its
             hand-off: never expired meanwhile, its writes never timed out before it (I52) -- unless rows it
             registers on went meanwhile (long_rows_gone: its resumed prefix, or its own bind-written rows)
+  ctxroom   a context rank's window or FA write that finds no room on its machine finds no unit still landing there
+            that it could give up -- one with landed grains there, a leaf nobody reads, nothing of it moving or held
+            for pull_lazy, no end of the writer's own chain (I56: the valve gave every such unit up first)
   drop      M3: every hand-off asks to drop its chain (want_drop); drop_ok goes out only when that hand-off registered
             the request's end, live -- never for one that registered none (a refused or conflicting signature, its
             window gone, an unsigned prefix, a duplicate), whose context rank's copy may be the only one
@@ -777,6 +780,32 @@ class World:
             self.fail("quota", f"epoch {m['quota_epoch']} of {GEN_INSTANCE} answered quota_bps {m['quota_bps']} and "
                                f"{self.quotas[('bps', ) + key]}")
 
+    def _ctx_room(self, e: dict) -> None:
+        """(I56) A context rank's window or FA write found no room on its machine: no unit still landing there held
+        landed grains it could have given up -- a leaf nobody reads, nothing of it moving or held on its rank for
+        pull_lazy, no end of the writer's own chain."""
+        self.count("ctx_no_room")
+        if not self.d.ctx_write_valve:  # (its option off: as before -- nothing to check)
+            return
+        req = self.d.reqs.get(e["rid"])
+        keys = {tuple(k) for k in e["arenas"]}
+        chain = req.chain if req is not None else b""
+        for u in self.d.units.values():
+            if not u.live or u.kids or not u.pending or (u.win.host is not None and u.win.host.readers):
+                continue
+            if chain and u.end * H <= len(chain) and chain[(u.end - 1) * H:u.end * H] == u.key:
+                continue
+            own = [x for x in u.path if x.units == {u.uid}]
+            if any(x.move_by is not None or (x.host is not None and x.host.readers) for x in own):
+                continue
+            if self.d.gen_writeback == "pull_lazy" and any(
+                    x.owner == kp.GEN and self.d._pull_only(x, held=True, unsigned=True) for x in own):
+                continue
+            hosts = [h for h in [u.win.host] + [x.host for x in own] if h is not None]
+            if any(h.inflight == 0 and h.arena.key in keys for h in hosts):
+                self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room on {sorted(keys)} while the end "
+                                     f"at {u.end} (still landing, read by nobody) held landed grains there")
+
     def _event(self, kind: str, e: dict) -> None:
         if kind == "lazy_select":
             return self._lazy_selected(e)
@@ -816,6 +845,8 @@ class World:
                                     f"its chain ({e['need']} grains)")  # offered machine has free room for it
         if kind == "pull_place":
             self.count("pulls_on_source" if e["dest"] == e["source"] else "pulls_off_source")
+        if kind == "ctx_no_room":
+            self._ctx_room(e)
         if kind == "lazy_drop" and any(x in e["cause"] for x in ("room", "evicted", "lazy_lag")):
             self.fail("lazy_drop", f"{e['rid']}'s held finished chain lost blocks [{e['start']}, "
                                    f"{e['start'] + e['n']}) for {e['cause']}: never dropped while held")
@@ -1015,6 +1046,10 @@ class World:
         elif op == "verified":
             self._on_verified(r, m)
 
+    def _return_target(self, r: Req, task: int) -> None:
+        self.count("targets_returned")
+        self.send(r.ctx, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "failed": [task], "drained": [task]})
+
     def _bind(self, r: Req, frm: int) -> None:
         self.send(r.ctx, "dir", {"op": "bind", "seq": self._ask(), "rid": r.rid, "hit": r.want, "from": frm,
                                  "win_pages": WIN_PAGES, "max_new": r.max_new})
@@ -1026,8 +1061,16 @@ class World:
             return self._ctx_done(r)
         if m.get("write") and r.write is None:
             r.write = m["write"]
+        elif m.get("write") and m["write"]["task"] != r.write["task"]:
+            self._return_target(r, m["write"]["task"])  # (ctx_side: this rank writes the one it got first)
         if m.get("fa_write") and r.fa_write is None:
             r.fa_write = m["fa_write"]
+        elif m.get("fa_write"):
+            known = {t[0] for t in r.fa_write}
+            for t in m["fa_write"]:
+                if t[0] not in known:  # (... and the full-attention targets it got first: a later bind's new
+                    self._return_target(r, t[0])  # targets go back, failed and drained -- ctx_side's
+                    #                               targets_returned)
         sigs = kp.unpack_u64(p)
         if m.get("grant"):
             self._load(r, m, sigs)
@@ -2056,6 +2099,13 @@ CHASE = dict(roomy=True, every_source=True, chase=10, pull=False, options={"prec
 #: the pool's 30 s win_timeout_s and 120 s lookup_ttl_s (this world's 1.5 and 8 s, x20 and x15) --, their windows
 #: written that late; roomy (their windows always have room)
 LONG = dict(roomy=True, long_prefill=(650, 1000))
+#: ... with every chain's first pulls deferred from its hand-off (pull_plan_hand_tasks 0): chains land later, so a
+#: context machine's arena fills with units still landing -- the perf worker's trace of seed 5 (gap audit #14 item 1:
+#: s18t1's FA write found 0 free, 0 evictable grains there)
+LONG_DEFER = dict(LONG, options={"pull_plan_hand_tasks": 0, "ctx_write_valve": True})
+#: The context ranks' write valve (I56, `ctx_write_valve`: off in the pool by default, so off in the other worlds --
+#: it changes which units go for room, and with it their exposure): its own arms
+CTX_VALVE = {"ctx_write_valve": True}
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2127,11 +2177,11 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-#: Not in this generic ablation: I31, I37, I40, I41, I51 and I52 have worlds of their own here; load-is-move's I32 and
-#: I33 (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real
-#: context side -- this world plays no context rank's read-back or passes; I54 (a writer that checks its own device
-#: arena write, cancelled meanwhile) by test_kv_pool_directory_genread.py and the device arm's cancel cases.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I52", "I54")  # (I43: gen moves of
+#: Not in this generic ablation: I31, I37, I40, I41, I51, I52 and I56 have worlds of their own here; load-is-move's
+#: I32 and I33 (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with
+#: the real context side -- this world plays no context rank's read-back or passes; I54 (a writer that checks its own
+#: device arena write, cancelled meanwhile) by test_kv_pool_directory_genread.py and the device arm's cancel cases.
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I52", "I54", "I56")  # (I43: gen moves of
 #                                         keepers, pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
 #: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
 #: writes there), so these worlds are d2h on every seed
@@ -2181,6 +2231,33 @@ def test_a_long_prefill_registers_its_end(seed):
     w = World(seed, **LONG).run()
     assert w.stats.get("long_registered", 0) >= 2, w.stats
     assert not w.d.counts.get("write_cap_timeouts") and not w.d.counts.get("expired_at_cap"), w.d.counts
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_long_prefill_registers_its_end_with_its_pulls_deferred(seed):
+    """LONG_DEFER: the context ranks' writes give the oldest still-landing units up for room (I56) -- every turn of
+    the long sessions registers its end; I56 ablated, seed 5's s18t1 lost its FA rows at its bind (fa_no_room) and
+    registered none (long; the valve's arms below catch I56 on every seed: ctxroom)."""
+    w = World(seed, **LONG_DEFER).run()
+    assert w.stats.get("long_registered", 0) >= 2, w.stats
+
+
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_world_with_the_ctx_write_valve_keeps_every_invariant(seed, device):
+    """CTX_VALVE (and the device world with it): every check holds -- among them ctxroom, no context rank's write
+    lost for room while a still-landing unit it could give up held landed grains there --, and the valve gave units
+    up for room."""
+    w = World(seed, device=device, options=CTX_VALVE).run()
+    assert w.d.counts.get("ctx_write_room_voids") and w.stats.get("ctx_no_room"), (w.d.counts, w.stats)
+
+
+@pytest.mark.parametrize("world", ["generic", "long_defer"])
+def test_without_the_ctx_write_valve_a_context_rank_loses_new_ends_it_had_room_for(world):
+    """I56 ablated -- a context rank's writes allocated without the valve --: a window or FA write finds no room while
+    a still-landing unit it could have given up held landed grains on its machine, on every seed (ctxroom)."""
+    kw = dict(options=CTX_VALVE) if world == "generic" else LONG_DEFER
+    assert set(_caught("I56", **kw).values()) == {"ctxroom"}
 
 
 def test_with_the_old_deadlines_a_long_prefill_registers_no_end():
