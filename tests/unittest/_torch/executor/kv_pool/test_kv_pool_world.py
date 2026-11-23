@@ -2059,7 +2059,7 @@ class World:
                 self.fail("reach", f"after the drain: {reach}")
             for c in self.ctx:
                 for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "remote_task_refused",
-                            "rollback_resumes", "rollback_blocks"):
+                            "rollback_resumes", "rollback_blocks", "short_tail_ends"):
                     self.count(f"ctx_{key}", c.pool.counts[key])
                 if c.pool.pad.in_use() != c.pool.counts["pad_retired"]:
                     self.fail("stuck", f"{c.peer}: {c.pool.pad.in_use()} landing pad slices still out")
@@ -2436,6 +2436,8 @@ def rollback_world(seed: int, **kw) -> "World":
     # the context ranks' stats line counts each bind inside a tail; the directory took them as such
     assert 0 < w.stats.get("ctx_rollback_resumes", 0) <= w.stats["rollback_binds"], w.stats
     assert w.d.counts.get("rollback_binds", 0) > 0 and w.d.counts.get("rollback_lookups", 0) > 0, w.d.counts
+    # turns shorter than the tail past their resume point: flagged by their ranks, counted by the directory
+    assert 0 < w.d.counts.get("short_tail_ends", 0) <= w.stats.get("ctx_short_tail_ends", 0), (w.stats, w.d.counts)
     return w
 
 

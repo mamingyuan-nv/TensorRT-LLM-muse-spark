@@ -303,8 +303,11 @@ THETA_EVERY_S, DEMAND_WINDOW_S = 5.0, 30.0
 THETA_UP, THETA_DOWN, THETA_MIN = 1.5, 1.25, float(1 << 30)
 DEMAND_HIGH, DEMAND_LOW = 0.9, 0.8
 #: Why a block the pool had was recomputed (G1b): each such block counts under exactly one of these at its hand-off
-#: (`miss_<reason>`; `miss_other_unsigned` is the part of `other` whose writer signature never came).
-MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "failed_load", "stale_delete", "other")
+#: (`miss_<reason>`; `miss_other_unsigned` is the part of `other` whose writer signature never came). short_tail: a
+#: turn's new blocks the pool never registered -- its end's snapshot lacked the bottom of its rewind tail (the turn
+#: computed fewer blocks than the tail past its resume point; the hand-off's `short_tail`).
+MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "failed_load", "stale_delete", "other",
+                "short_tail")
 #: How a generation rank's segments get to the host: it pre-copies them (d2h, its D2H push), or the movers pull them
 #: from its HBM through its gen source (pull, M1b) -- planned here, charged to its GPU's egress, yielding to reads.
 GEN_WRITEBACKS = ("d2h", "pull", "pull_lazy")
@@ -3601,6 +3604,8 @@ class Directory:
             self._drop_win(w)
         if req.unit is None:
             self._drop_unused(req)  # no new end: its rows (written by the context rank already, or fresh) go
+            if msg.get("short_tail"):
+                self._short_tail_lost(req, n)
         self._attach_gen(req)  # its gen_end came first
         self._plan_pulls(now)
         if req.ended:
@@ -3613,6 +3618,17 @@ class Directory:
                 self._count("drop_ok_withheld")  # duplicate's): its copy may be the only one
         self._count("handoffs")
         self._maybe_done(req)
+
+    def _short_tail_lost(self, req: _Req, n: int) -> None:
+        """A hand-off whose new end was not registered because its snapshot lacked the bottom of its rewind tail: its
+        new blocks -- past the run the tables hold -- go unregistered (short_tail_ends, short_tail_blocks); a later
+        turn that recomputes them counts them as miss_short_tail."""
+        walk = self._walk(req.chain, n)
+        reach = walk[-1][0].start + walk[-1][1] if walk else 0
+        self._count("short_tail_ends")
+        if n > reach:
+            self._count("short_tail_blocks", n - reach)
+            self._remember(self._gone, req.chain[reach * HB:(reach + 1) * HB], ("short_tail", n - reach))
 
     def _unhold(self, req: _Req) -> None:
         """I19: a gen_end that came before the hand-off was answered "hold everything" ([0, n)), and the rank lets go
