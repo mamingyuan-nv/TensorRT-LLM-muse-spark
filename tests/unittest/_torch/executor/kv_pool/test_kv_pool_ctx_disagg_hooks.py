@@ -22,6 +22,7 @@ CPU harness stands in for the disaggregation package, so the tree's coordinator.
 
 __extra_import_path__ = ["."]
 
+import __future__
 import ast
 import collections
 import importlib.util
@@ -192,7 +193,11 @@ def sender_method(name):
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Sender")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
     namespace = {"time": time}
-    exec(compile(ast.Module([fn], []), path, "exec"), namespace)
+    # Postponed annotations, as transfer.py has them: Python 3.12 evaluates a def's annotations as it runs (the
+    # extracted def names RecvReqInfo, not in this namespace); 3.14 defers them -- read once here, as 3.12 would.
+    exec(compile(ast.Module([fn], []), path, "exec", flags=__future__.annotations.compiler_flag, dont_inherit=True),
+         namespace)
+    getattr(namespace[name], "__annotations__", None)
     return namespace[name], cls
 
 
