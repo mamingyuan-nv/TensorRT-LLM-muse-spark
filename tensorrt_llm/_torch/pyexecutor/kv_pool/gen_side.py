@@ -261,6 +261,16 @@ MAX_RELEASES = 8  # release_block_pages calls one step makes at most (one per la
 #: at least this many ticks; the guard behind it is `update_batch` (py_executor hands update_resources a batch without
 #: a request whose pages this pool gave back, counted): never a crash, and no change to KVCacheManagerV2.
 RELEASE_AFTER_TICKS = 3
+#: The copy path's breaker (smoke 2143404). A failed batch's request is planned again after a back-off (retry_s,
+#: doubling to retry_max_s), never at once; after this many failed batches in a row -- or one failure that says the
+#: CUDA context of the copy thread cannot copy (`fatal_copy_error`) -- the path is broken for good: no batch is issued
+#: again, every request this rank pre-copies is given up (`lost`: the directory voids its unit, the rank frees its
+#: pages) and none is held from then on. Counted: issue_failed, issue_failed_fatal, issue_failed_undrained,
+#: copy_path_broken (on the stats line), not_pooled_copy_path_broken.
+ISSUE_FAIL_MAX = 3
+#: Driver errors after which the copy thread's context cannot be trusted again: out of memory (no context or event for
+#: it), an invalid or destroyed context, an illegal address, a launch failure, unknown.
+FATAL_DRIVER_CODES = frozenset((2, 201, 700, 709, 719, 999))
 POOLED_WINDOWS = 10  # completed step windows whose steps the pooled p99s cover
 #: At most this many copies in one step's driver batch call (2127844: ~5k copies a step cost +0.08 % with the GIL
 #: released in the call, ~20k +1.0 %): a step whose quota would need more takes fewer pages, the rest waits.
@@ -660,17 +670,43 @@ def merge_copies(d: np.ndarray, s: np.ndarray, z: np.ndarray) -> Tuple[np.ndarra
 # the copy engine
 
 
+class CudaDriverError(RuntimeError):
+    """A CUDA driver call of the copy path failed: `code` is its CUresult (FATAL_DRIVER_CODES: the path is broken)."""
+
+    def __init__(self, code: int, what: str):
+        super().__init__(f"{what} returned {int(code)}")
+        self.code = int(code)
+
+
+def copy_retry_s(run: int, tun: "GenTunables") -> float:
+    """How long a request whose batch failed waits before it is planned again: retry_s after the first failed batch
+    in a row, doubling with each one after it, at most retry_max_s (a batch that runs ends the run)."""
+    return min(tun.retry_max_s, tun.retry_s * 2.0**max(0, int(run) - 1))
+
+
+def fatal_copy_error(exc: BaseException) -> bool:
+    """Whether a failed batch says the copy thread's CUDA context cannot copy any more: a driver error in
+    FATAL_DRIVER_CODES, or any failure of its CUDA events (none can be made or recorded on that thread: nothing it
+    issues could ever be confirmed run) -- 2143404's ranks 1-3, whose copy thread ran on device 0."""
+    code = getattr(exc, "code", None)
+    if code is not None:
+        return int(code) in FATAL_DRIVER_CODES
+    return "cudaEvent" in str(exc)
+
+
 class DriverBatchCopy:
     """`cuMemcpyBatchAsync` of the CUDA 13 driver (the `_v2` symbol) through ctypes (phase 1, dep_kvcm_gpu.py): the
     copy plan stays three numpy arrays and the call runs without the GIL -- always: the function comes from
     `ctypes.CDLL`, whose foreign calls release it (2127844: ~20k copies a step cost +1.0 % released, +21.5 % and p99
     +70 % held, as `ctypes.PyDLL` would). Source order: the stream; flag: prefer the copy engines over SM copies (the
-    decode's kernels keep every SM). `self_test(device)` must pass before use. `fn`: a stand-in with the call's
-    shape (tests)."""
+    decode's kernels keep every SM). `self_test(device)` must pass before use. `synchronize(stream)`
+    (cuStreamSynchronize) is what BatchCopier's drain after a failed issue falls back to, and how the copy path
+    confirms nothing of a failed batch still writes. A failed call raises CudaDriverError. `fn`, `sync_fn`: stand-ins
+    with the calls' shapes (tests; `sync_fn` is looked up at the first synchronize)."""
 
     takes_arrays = True
 
-    def __init__(self, fn=None):
+    def __init__(self, fn=None, sync_fn=None):
         import ctypes
 
         class _Loc(ctypes.Structure):  # CUmemLocation: type + union {int id; ...} (8 bytes)
@@ -689,6 +725,7 @@ class DriverBatchCopy:
                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
         self._ctypes = ctypes
         self._fn = fn
+        self._sync = sync_fn
         self._attr = _Attr(1, _Loc(0, 0), _Loc(0, 0), 1)
         self._idx = (ctypes.c_size_t * 1)(0)
 
@@ -703,8 +740,19 @@ class DriverBatchCopy:
         rc = int(self._fn(d.ctypes.data, s.ctypes.data, z.ctypes.data, len(z), self._ctypes.byref(self._attr),
                           self._idx, 1, int(stream)))
         if rc != 0:
-            raise RuntimeError(f"cuMemcpyBatchAsync_v2 returned {rc}")
+            raise CudaDriverError(rc, "cuMemcpyBatchAsync_v2")
         return "driver"
+
+    def synchronize(self, stream: int) -> None:
+        """Every copy queued on `stream` ran (cuStreamSynchronize, without the GIL); raises CudaDriverError."""
+        if self._sync is None:
+            fn = self._ctypes.CDLL("libcuda.so.1").cuStreamSynchronize
+            fn.restype = self._ctypes.c_int
+            fn.argtypes = [self._ctypes.c_void_p]
+            self._sync = fn
+        rc = int(self._sync(int(stream)))
+        if rc != 0:
+            raise CudaDriverError(rc, "cuStreamSynchronize")
 
     def self_test(self, device_index: int) -> Optional[str]:
         """Scattered device pieces -> pinned host through this path, compared byte for byte; None = ok, else why."""
@@ -877,6 +925,24 @@ class StepLog:
 # the data path: how a step's pieces reach the host (the seam between the schedule and the bytes)
 
 
+class _Once:
+    """A batch's one outcome: its `then` (every copy ran) or its failure (a failed issue, a failed wait), whichever
+    claims it first -- never both (they may come on different threads)."""
+
+    __slots__ = ("_lock", "_done")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._done = False
+
+    def claim(self) -> bool:
+        with self._lock:
+            if self._done:
+                return False
+            self._done = True
+            return True
+
+
 class D2HPush:
     """The pre-copy's data path: this rank's copy engine pushes D2H into this machine's arena (C2C), one
     `BatchCopier.submit` per step's batch on the copy thread, `copied` only after the batch's event (`then=`). The
@@ -890,20 +956,28 @@ class D2HPush:
     - `submit(pieces)` (executor thread, never blocks): one step's pieces [(task, first page, end page)];
     - `report(rid, tids)`: the message telling the directory those tasks' bytes are in place;
     - `batch_pages`: the most pages one step may hand over; `pump(wait)` (threads off: the tests); `close(deadline)`:
-      nothing is issued any more and everything issued ran."""
+      nothing is issued any more and everything issued ran.
+    `on_thread` runs first on the copy thread: it makes the engine's CUDA device current there (a new thread's is
+    device 0: on any other rank its first event would make a context on another rank's GPU, 2143404); failing, the
+    thread issues nothing. `sync()` waits for every copy on the stream: after a failed issue, nothing of it still
+    writes only once it returned (without it -- stand-in engines -- the copier's own drain is trusted)."""
 
     kind = "d2h"
 
     def __init__(self, copier: BatchCopier, arenas, template: "CopyTemplate", *, name: str = "kvpool-gen-copy",
-                 threads: bool = True):
+                 threads: bool = True, on_thread: Optional[Callable[[], None]] = None,
+                 sync: Optional[Callable[[], None]] = None):
         self.copier = copier
         self.arenas = arenas
+        self._on_thread = on_thread
+        self._sync = sync
+        self.thread_error: Optional[str] = None  # `on_thread` failed: nothing is issued from the copy thread
         self.template = template
         self.batch_pages = max(MIN_BATCH_PAGES, int(getattr(copier, "batch_pages", MIN_BATCH_PAGES)))
         self._name = name
         self._threads = bool(threads)
         self._queue: "queue.Queue[Optional[list]]" = queue.Queue()
-        self._issued: Deque[Any] = deque()  # tickets submitted and not waited for (threads off)
+        self._issued: Deque[Any] = deque()  # (ticket, pieces, outcome) submitted and not waited for (threads off)
         self._closed = False
         self._pool: Optional["GenPool"] = None
         self._thread: Optional[threading.Thread] = None
@@ -966,13 +1040,18 @@ class D2HPush:
     # ---- the copy thread ----
 
     def _loop(self) -> None:
+        if self._on_thread is not None:
+            try:
+                self._on_thread()
+            except Exception as exc:  # noqa: BLE001 - no CUDA device here: every batch fails, unissued
+                self.thread_error = f"{type(exc).__name__}: {exc}"
         while True:
             pieces = self._queue.get()
             if pieces is None:
                 return
-            ticket = self._issue(pieces)
-            if ticket is not None:
-                self._wait_issued(ticket)
+            issued = self._issue(pieces)
+            if issued is not None:
+                self._wait_issued(issued)
 
     def _issue(self, pieces: List[Tuple["_Task", int, int]]):
         """One step's batch: one `BatchCopier.submit` (one driver batch call); `then` only after every copy ran.
@@ -980,6 +1059,10 @@ class D2HPush:
         pool = self._pool
         if self._closed:
             pool._pieces_unissued(pieces)
+            return None
+        if self.thread_error is not None:
+            pool._pieces_failed(pieces, RuntimeError(f"the copy thread has no CUDA device: {self.thread_error}"),
+                                drained=True, fatal=True)
             return None
         try:
             k = self.template.copies_per_page
@@ -995,9 +1078,27 @@ class D2HPush:
             self.copies_total += int(z.size)
             self.copies_max = max(self.copies_max, int(z.size))
             ends = np.asarray([z.size], dtype=np.int64)  # one batch: one driver call for the step
-            return self._submit(self.copier, (d, s, z, ends), then=lambda ticket: pool._pieces_ran(pieces))
-        except Exception as exc:  # noqa: BLE001 - the copier drained the stream before raising
-            pool._pieces_failed(pieces, exc)
+            once = _Once()
+            ticket = self._submit(self.copier, (d, s, z, ends),
+                                  then=lambda ticket: once.claim() and pool._pieces_ran(pieces))
+        except Exception as exc:  # noqa: BLE001 - whether the copier could drain the stream: `_drained_after`
+            pool._pieces_failed(pieces, exc, drained=self._drained_after(exc))
+            return None
+        return ticket, pieces, once
+
+    def _drained_after(self, exc: BaseException) -> bool:
+        """After a failed issue: True once nothing of the batch can still write. BatchCopier drained the stream
+        before raising when it could record an event of its own; `sync` confirms it whatever happened (a copy thread
+        whose events fail leaves no event to drain by). False: the stream could not be drained."""
+        if self._sync is None:
+            return True
+        try:
+            self._sync()
+            return True
+        except Exception as sync_exc:  # noqa: BLE001 - counted by the pool: its grains stay quarantined
+            _log("error", f"{self._name}: the stream could not be drained after a failed batch ({exc}): "
+                 f"{type(sync_exc).__name__}: {sync_exc}")
+            return False
             return None
 
     def _submit(self, copier, plan, *, then):
@@ -1006,11 +1107,13 @@ class D2HPush:
         dsts, srcs, sizes, ends = plan
         return copier.submit(dsts, srcs, sizes, page_ends=ends, then=then)
 
-    def _wait_issued(self, ticket) -> None:
+    def _wait_issued(self, issued) -> None:
+        ticket, pieces, once = issued
         try:
             self.copier.wait(ticket)
-        except RuntimeError:
-            pass  # a failed submit: `_pieces_failed` handled it
+        except Exception as exc:  # noqa: BLE001 - issued, and its wait failed: the context broke under it
+            if once.claim():
+                self._pool._pieces_failed(pieces, exc, drained=self._drained_after(exc), fatal=True)
 
     def _grain_addresses(self, t: "_Task") -> np.ndarray:
         """This process's address of every grain of the task, in page order."""
@@ -1211,7 +1314,9 @@ class GenPool:
     (base, stride, size) of each device region of the full-attention group; `arenas`: remote.RemoteArenas with this
     machine's arena set (the only one written); `copier`: remote.BatchCopier on this rank's pre-copy stream (no
     `limits`: it must never sleep), under the default data path, D2HPush; `path`: another data path with D2HPush's
-    calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank."""
+    calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank; `copy_thread_init`
+    (the copy thread's first call: its CUDA device) and `copy_sync` (waits for the copy stream: a failed batch's
+    drain) go to D2HPush."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
@@ -1222,7 +1327,8 @@ class GenPool:
                  spans_now: Optional[Callable[[], List[List[int]]]] = None, step_log: Optional[StepLog] = None,
                  step_times: Optional[Callable[[], Tuple[int, Optional[float], Optional[float]]]] = None,
                  writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False,
-                 in_flight: Optional[Callable[[], Any]] = None):
+                 in_flight: Optional[Callable[[], Any]] = None, copy_thread_init: Optional[Callable[[], None]] = None,
+                 copy_sync: Optional[Callable[[], None]] = None):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1244,7 +1350,11 @@ class GenPool:
         self.page_bytes = page_bytes
         self.model = DecodeModel(step_s=self.tun.step_s)
         self.path = path if path is not None else D2HPush(copier, arenas, self.template,
-                                                          name=f"kvpool-gen-copy-{self.gen[1]}", threads=threads)
+                                                          name=f"kvpool-gen-copy-{self.gen[1]}", threads=threads,
+                                                          on_thread=copy_thread_init, sync=copy_sync)
+        self._copy_broken: Optional[str] = None  # why the copy path is broken (ISSUE_FAIL_MAX); None: it copies
+        self._issue_fail_run = 0  # failed batches since the last one that ran
+        self._undrained = False  # a failed batch's stream could not be drained: no drain is reported from now on
         self._batch_cap = int(self.path.batch_pages)
         # The per-step quota: the fallback (the same on every rank) until a plan answer brings an epoch.
         self._quota_bps = float(quota_gibps) * (1 << 30)  # the rate: the schedule and the short-decode check only
@@ -1443,6 +1553,12 @@ class GenPool:
                 return
             rid = int(request.py_request_id)
             if rid in self._reqs:
+                return
+            if self._copy_broken is not None:  # nothing would pre-copy it: the directory voids its unit now
+                self._count("not_pooled_copy_path_broken")
+                with self._lock:
+                    self._note_done_locked(rid)
+                self._queue_lost(pool_rid(request), "copy_path_broken")
                 return
             blocks = int(getattr(request, "py_prompt_len", 0) or 0) // self.tokens_per_block
             if blocks <= 0:
@@ -1692,7 +1808,7 @@ class GenPool:
         out = []
         pieces = None
         with self._lock:
-            if not self._batch_open and not self._closed and not self._step_quiet:
+            if not self._batch_open and not self._closed and not self._step_quiet and self._copy_broken is None:
                 pieces = self._take_pieces_locked()
                 if pieces:
                     self._batch_open = True
@@ -2173,6 +2289,7 @@ class GenPool:
     def _pieces_ran(self, pieces: List[Tuple[_Task, int, int]]) -> None:
         """Every copy of a step's batch ran: tasks whose last pages these were are reported (the path's `copied`)."""
         with self._lock:
+            self._issue_fail_run = 0
             done: Dict[_Req, List[int]] = {}
             for t, lo, hi in pieces:
                 st = t.req
@@ -2199,12 +2316,23 @@ class GenPool:
             self._batch_open = False
             self._cv.notify_all()
 
-    def _pieces_failed(self, pieces: List[Tuple[_Task, int, int]], exc: BaseException) -> None:
-        """Issuing a batch failed part way (the copier drained the stream first: nothing of it still writes): its
-        tasks are failed -- grains quarantined, planned again (I11) -- and then drained."""
+    def _pieces_failed(self, pieces: List[Tuple[_Task, int, int]], exc: BaseException, drained: bool = True,
+                       fatal: Optional[bool] = None) -> None:
+        """Issuing a batch failed part way. Its tasks are failed -- grains quarantined, their blocks planned again
+        after a back-off, never at once (I11) -- and drained only if nothing of the batch can still write
+        (`drained`: the stream was drained); else no drain is reported from this rank again, and its grains stay
+        quarantined. ISSUE_FAIL_MAX failed batches in a row, or one fatal failure (`fatal_copy_error`, or a stream
+        that could not be drained), break the copy path (`_break_copy_path_locked`)."""
+        fatal = (fatal_copy_error(exc) if fatal is None else bool(fatal)) or not drained
         n = self._count("issue_failed")
+        if fatal:
+            self._count("issue_failed_fatal")
+        if not drained:
+            self._count("issue_failed_undrained")
         _warn(n, f"rank {self.gen[1]}: a pre-copy batch failed: {type(exc).__name__}: {exc}", "error")
         with self._lock:
+            if not drained:
+                self._undrained = True
             failed: Dict[_Req, List[int]] = {}
             for t, _, _ in pieces:
                 t.inflight -= 1
@@ -2214,16 +2342,47 @@ class GenPool:
                     failed.setdefault(t.req, []).append(t.tid)
                     t.req.blocks_state[t.first:t.first + t.count] = NEED
                     t.req.tasks.pop(t.tid, None)
+            self._issue_fail_run += 1
+            retry_at = self._clock() + copy_retry_s(self._issue_fail_run, self.tun)
             for st, tids in failed.items():
                 self._outbox.append(("copied", {"rid": st.urid, "failed": tids}))
-                self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
+                self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))  # (withheld once undrained)
                 if st.state in ("live", "held"):
-                    self._ask_locked(st, self._clock())
+                    self._ask_locked(st, retry_at)
+            if fatal or self._issue_fail_run >= ISSUE_FAIL_MAX:
+                self._break_copy_path_locked(f"{type(exc).__name__}: {exc}" + (
+                    "" if fatal else f" ({self._issue_fail_run} failed batches in a row)"))
             self._flush_drains_locked(pieces)  # tasks retired while in flight, requests given up meanwhile
             for t, _, _ in pieces:
                 self._settle_locked(t.req)
             self._batch_open = False
             self._cv.notify_all()
+
+    def _break_copy_path_locked(self, why: str) -> None:
+        """The copy path cannot copy any more: no batch is issued again; every request this rank pre-copies is given
+        up -- `lost`, so the directory voids its unit; a held one goes back to the executor at once, a live one is
+        freed at its end as usual -- and none is pooled from now on (`on_received`)."""
+        if self._copy_broken is not None:
+            return
+        self._copy_broken = why
+        self._count("copy_path_broken")
+        _log("error", f"rank {self.gen[1]}: the pre-copy path is broken ({why}): no batch is issued any more; every "
+             "request this rank pre-copies is given up (lost) and its pages freed, and none is held from now on")
+        for st in list(self._reqs.values()):
+            if st.state not in ("live", "held"):
+                continue
+            self._lose_locked(st, "copy_path_broken")
+            self._count("lost_copy_path_broken")
+            if not st.lost_sent:
+                st.lost_sent = True
+                drained = st.inflight == 0
+                if not drained:
+                    st.owe_drained = [t.tid for t in st.tasks.values()]
+                self._outbox.append(("lost", {"rid": st.urid, "why": "copy_path_broken", "side": "gen",
+                                              "drained": drained}))
+            self._settle_locked(st)
+        self._heap.clear()
+        self._cv.notify_all()
 
     # ---- the directory's pushes (its client's receiver thread) ----
 
@@ -2347,7 +2506,22 @@ class GenPool:
                 if not self._outbox:
                     return
                 op, fields = self._outbox.popleft()
-            self.directory.send(op, **fields)
+                if self._undrained and fields.get("drained"):
+                    fields = self._withhold_drain_locked(op, fields)
+            if fields is not None:
+                self.directory.send(op, **fields)
+
+    def _withhold_drain_locked(self, op: str, fields: dict) -> Optional[dict]:
+        """A failed batch's stream could not be drained: whatever it wrote may still land, so this rank says drained
+        of nothing again -- the directory keeps those grains quarantined (until this rank's link closes)."""
+        if op == "lost":
+            self._count("drains_withheld")
+            return dict(fields, drained=False)
+        if op == "copied":
+            self._count("drains_withheld", len(fields.get("drained") or ()))
+            rest = {k: v for k, v in fields.items() if k != "drained"}
+            return rest if set(rest) - {"rid"} else None
+        return fields
 
     def _handle(self, item: tuple, now: float) -> None:
         kind = item[0]
@@ -2371,7 +2545,7 @@ class GenPool:
         elif kind == "lost":
             _, urid, why, drained = item
             self._count("lost_sent")
-            self.directory.send("lost", rid=urid, why=why, side="gen", drained=bool(drained))
+            self.directory.send("lost", rid=urid, why=why, side="gen", drained=bool(drained) and not self._undrained)
         elif kind == "deficit":
             with self._lock:
                 tails = [st for st in self._held.values() if st.state == "held"]
@@ -2402,7 +2576,8 @@ class GenPool:
             if not drained:
                 st.owe_drained = [t.tid for t in st.tasks.values()]
         self._count("lost_sent")
-        self.directory.send("lost", rid=st.urid, why=st.reason or "lost", side="gen", drained=drained)
+        self.directory.send("lost", rid=st.urid, why=st.reason or "lost", side="gen",
+                            drained=drained and not self._undrained)
 
     def _send_end(self, st: _Req, now: float) -> None:
         """`gen_end`: the request ended. The answer's `hold` is what the pool needs from this rank at this moment:
@@ -2728,6 +2903,7 @@ class GenPool:
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
                 "writeback": self.writeback, "lazy": lazy,
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
+                "copy_path_broken": self._copy_broken,
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "permille_hist": sparse(self._held_hist)},
                 "quota": {"epoch": self._quota_epoch, "bytes": int(self._quota_bytes), "pages": self._step_pages,
@@ -2954,6 +3130,22 @@ def create_for_executor(executor) -> Optional[GenPool]:
         sched = getattr(batch, "scheduled_requests", None) if batch is not None else None
         return {int(r.py_request_id) for r in (getattr(sched, "generation_requests", None) or ())}
 
+    copy_stream = int(stream.cuda_stream)
+
+    def bind_copy_thread() -> None:
+        """The copy thread runs on this rank's GPU: its events (the CUDA runtime) and its driver copies in this GPU's
+        context. A new thread's device is 0 -- on any other rank its first event made a context on rank 0's GPU,
+        out of memory there, and left the thread a destroyed context (2143404: 709 on every copy after it)."""
+        torch.cuda.set_device(device_index)
+        try:
+            from cuda.bindings import runtime as cudart
+        except ImportError:
+            from cuda import cudart
+        err = cudart.cudaSetDevice(int(device_index))
+        err = err[0] if isinstance(err, tuple) else err
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"cudaSetDevice({device_index}) failed: {err}")
+
     pool = GenPool(directory=directory, layout=layout, fa_regions=regions, machine=machine, gen=(str(instance), rank),
                    arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
                                                      batch_pages=cap, max_inflight=2),
@@ -2963,7 +3155,8 @@ def create_for_executor(executor) -> Optional[GenPool]:
                                                  source.error or "not described"),
                    spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
-                   in_flight=in_flight)
+                   in_flight=in_flight, copy_thread_init=bind_copy_thread,
+                   copy_sync=lambda: engine.synchronize(copy_stream))
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "

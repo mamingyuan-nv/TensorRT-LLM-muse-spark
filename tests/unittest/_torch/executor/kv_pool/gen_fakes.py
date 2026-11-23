@@ -355,6 +355,19 @@ class FakeSource:
         pass
 
 
+def copy_sync(drain: Optional[str], stream: StreamOrderedCopies):
+    """GenWorld's `drain` as a pool's copy_sync: None, every copy queued on `stream` run ("ok"), or 709 ("fail")."""
+    if drain is None:
+        return None
+    if drain == "ok":
+        return lambda: stream.wait(len(stream.issued))
+
+    def fails():
+        raise gs.CudaDriverError(709, "cuStreamSynchronize")
+
+    return fails
+
+
 class GenWorld:
     """The real Directory with a context machine m0 (its mover, the context rank played by hand) and a generation
     machine m1 (its mover, `ranks` generation ranks of instance "g"), on a fake clock. Each rank has a Device, a
@@ -367,14 +380,18 @@ class GenWorld:
     pull_lazy pools report their room from their managers' two pool groups (`win_slots` window pages a rank,
     `win_pages` a request; `window_release`: release_block_pages takes window groups; `release_window`: the pools'
     RELEASE_WINDOW_ENV); `index_rows`: each manager's IndexMapper rows; `readable`: the ranks name a gen source
-    without pulls too."""
+    without pulls too. The copy path's faults (test_kv_pool_gen_copy_faults.py): `engine_for(stream)` /
+    `events_for(stream)` wrap a rank's copy stream as its copier's engine / events; `drain`: the pools' copy_sync --
+    None (none: the copier's own drain is trusted), "ok" (it runs every copy queued on the stream), "fail" (it raises
+    709)."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
                  strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None,
                  partial_release: bool = False, writeback: str = "d2h", directory_writeback: Optional[str] = None,
                  win_slots: Optional[int] = None, win_pages: int = 2, window_release: bool = False,
                  release_window: bool = False, pullers=(GEN_MACHINE, ), index_rows: int = 1024,
-                 readable: Optional[bool] = None, **directory_options):
+                 readable: Optional[bool] = None, engine_for=None, events_for=None, drain: Optional[str] = None,
+                 **directory_options):
         self.t = 100.0
         self.partial_release = partial_release  # the KV caches have release_block_pages (the M1 C++ image)
         self.writeback = writeback
@@ -423,7 +440,9 @@ class GenWorld:
                                   fingerprint=self.fp, layout=doc, name=f"gen:g:{r}", **source)  # one NUMA node
             link = gs.GenDirectory(client, timeout_s=0.05)
             client.on_message = link.pushed
-            copier = kr.BatchCopier(10 + r, engine=self.streams[r], events=self.streams[r], batch_pages=64,
+            stream = self.streams[r]
+            copier = kr.BatchCopier(10 + r, engine=stream if engine_for is None else engine_for(stream),
+                                    events=stream if events_for is None else events_for(stream), batch_pages=64,
                                     max_inflight=4)
             regions = [(a, n, n) for a, n in device.regions(FA, 0)]
             scale = 1.0 if clock_scales is None else float(clock_scales[r])  # a rank whose steps measure longer
@@ -436,7 +455,7 @@ class GenWorld:
                               tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
                               wall=lambda: self.t, strict=strict, pool_pages=slots,
                               source=FakeSource() if readable else None, writeback=writeback, groups=groups,
-                              release_window=release_window)
+                              release_window=release_window, copy_sync=copy_sync(drain, stream))
             link.on_landed = pool.on_directory_message
             self.devices.append(device)
             self.kvms.append(kvm)
