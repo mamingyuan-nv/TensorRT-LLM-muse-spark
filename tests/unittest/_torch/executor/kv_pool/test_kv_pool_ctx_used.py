@@ -20,7 +20,9 @@ request's own recompute became the one copy under another writer's signatures, e
 load_done, moved and handoff names the full-attention blocks the request's loads actually wrote, `[[first, count],
 ...]` ([] when nothing came from the pool): a load_done its load's, moved and handoff the union of its loads since it
 last ran again. Reuse below `first`, in the middle of a chain, a load cut short, two loads in one run, a failed load,
-a stale grant and a request that loads nothing are each checked."""
+a stale grant and a request that loads nothing are each checked. The hand-off's `local` names what the rank's own
+reuse tree served -- below its bind's `first`, else below note_unit's first `computed_from` -- never a block in
+`used` (the directory counts only what is in neither as recomputed)."""
 
 __extra_import_path__ = ["."]
 
@@ -99,6 +101,7 @@ def test_reuse_below_first_is_never_in_used_and_m4_moves_only_what_the_load_wrot
         assert w.pool.counts["moved_blocks"] == 3  # the move pages it loaded, not the bind's 8
         hand_off(w, 10, 110, hashes, 10)
         assert one(w, "handoff")["used"] == [[5, 3]]
+        assert one(w, "handoff")["local"] == [[0, 5]]  # 2175988's R: [[0, 3062]]
         every_message_says_used(w)
     finally:
         w.close()
@@ -116,6 +119,7 @@ def test_reuse_in_the_middle_of_a_chain_leaves_a_hole_in_used():
         assert w.pool.counts["bound_unloaded_blocks"] == 3
         hand_off(w, 10, 110, hashes, 8)
         assert one(w, "handoff")["used"] == [[0, 3], [6, 2]]
+        assert one(w, "handoff")["local"] == []  # bound from 0: nothing below `first`
         every_message_says_used(w)
     finally:
         w.close()
@@ -224,3 +228,46 @@ def test_runs_merge_sorted_and_disjoint():
     assert kc.merge_runs([(5, 3)], [(0, 2), (2, 1)], [(7, 4)]) == ((0, 3), (5, 6))
     assert kc.merge_runs([(4, 0)], []) == ()
     assert kc.used_field(((0, 3), (5, 6))) == [[0, 3], [5, 6]]
+
+
+def test_a_request_without_a_load_names_what_it_did_not_compute_local_and_one_never_told_says_nothing():
+    """A request whose tree covered the pool's resume point binds no load: note_unit's first `computed_from` (the
+    scheduler's computed position) is where its prefill started -- later ones (each pass's) change nothing."""
+    w = World()
+    try:
+        hashes = chain(12, 59)
+        w.store(hashes, 6)
+        w.pool.lookup_ahead(10, 110, hashes, len(hashes) - 1)
+        w.pump()
+        w.pool.note_unit(10, len(hashes), snapshot_blocks(len(hashes)), computed_from=7)
+        w.pool.note_unit(10, len(hashes), snapshot_blocks(len(hashes)), computed_from=9)  # a later pass's
+        w.pump()
+        hand_off(w, 10, 110, hashes, 7)
+        got = one(w, "handoff")
+        assert got["used"] == [] and got["local"] == [[0, 7]]
+        w.pool.lookup_ahead(20, 120, chain(12, 60), 11)  # the connector never told it: no `local` at all
+        w.pump()
+        w.pool.note_unit(20, 12, snapshot_blocks(12))
+        w.pump()
+        hand_off(w, 20, 120, chain(12, 60), 0)
+        assert "local" not in one(w, "handoff", "120")
+        every_message_says_used(w)
+    finally:
+        w.close()
+
+
+def test_a_run_again_forgets_where_the_first_run_started():
+    w = World()
+    try:
+        hashes = chain(12, 61)
+        w.store(hashes, 8)
+        assert resume(w, 10, 110, hashes, 5, 8).ok
+        assert w.pool.release(10, "restart", keep=True)
+        w.pump()
+        w.pool.note_unit(10, len(hashes), snapshot_blocks(len(hashes)), computed_from=2)  # it runs again from 2
+        w.pump()
+        hand_off(w, 10, 110, hashes, 2)
+        got = one(w, "handoff")
+        assert got["used"] == [] and got["local"] == [[0, 2]]
+    finally:
+        w.close()

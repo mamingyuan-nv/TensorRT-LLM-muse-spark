@@ -77,6 +77,8 @@ Checked at the moment it happens:
             when it was read (I2, I16; 2175988's eight tasks)
   gen_bytes (every few steps) every segment a generation request owns is, in the pages its rank still holds for
             it, the truth: the bytes its signatures name (2175988: a rank's own recompute under another writer's)
+  local     a context rank's hand-off names as `local` exactly the blocks its rank's reuse tree served, and as `used`
+            none of them
 At the end (a drain without new turns): no request is stuck on either side, no generation rank holds pages,
 nothing is quarantined, every landing pad slice is back -- one retired for an unsafe read too, once that read ended
 (`stuck`) --, no grain is orphaned, nothing the host holds is unreachable or stranded (Directory.orphan_bytes,
@@ -837,6 +839,7 @@ class Turn:
         #: whether its lookup's answer is ignored (LOCAL_PROBE_STEP's third turn: its tree and a recompute)
         self.first = 0
         self.local_only = False
+        self.served = 0  # ... the blocks its rank's tree served this run (its hand-off's `local`)
 
 
 class PadCheckedCopies(StreamOrderedCopies):
@@ -1434,6 +1437,11 @@ class World:
         out = self.d.handle(msg, payload)
         e["out"] = out_digest(out)
         self.trace.append(e)
+        if r is not None and op == "handoff" and src.startswith("ctx:"):
+            want = [[0, r.served]] if r.served else []
+            if msg.get("local") != want or any(f < r.served for f, _n in msg.get("used") or ()):
+                self.fail("local", f"{rid}'s hand-off says local {msg.get('local')} used {msg.get('used')}: its rank's "
+                                   f"tree served blocks [0, {r.served}), and nothing below that came from the pool")
         if r is not None and op == "handoff":
             never = [b for b in range(int(msg.get("signed_from", -1)), r.n) if b not in self.signed.get(rid, ())]
             if never:
@@ -2196,6 +2204,7 @@ class World:
         # a turn that runs again notes its own again (the connector's new request state)
         t.own_tail = kc.end_tail(self.tail, t.n, end) if self.tail else None
         local = self._tree_prefix(c, t) if self.local_tree and t.unit is None else 0
+        t.served = local
         if t.local_only:
             end, t.unit = 0, None  # its lookup's answer ignored: its tree and a recompute (fa_known stays the pool's)
         if local >= end and self.tail:  # it computes from its tree's prefix: its own tail is at most that far
@@ -2213,7 +2222,8 @@ class World:
                 self.count("rollback_binds")
         else:
             t.end = 0  # nothing loaded: its tree's prefix (if any), then its own prefill
-            c.pool.note_unit(t.rid, t.n, self.snap(t.n, t.own_tail), max_new=t.max_new, tail=t.own_tail)
+            c.pool.note_unit(t.rid, t.n, self.snap(t.n, t.own_tail), max_new=t.max_new, tail=t.own_tail,
+                             computed_from=local)  # (the connector's computed position: the hand-off's `local`)
             t.state, t.cur = "prefill", local
 
     def _load(self, c: CtxRank, t: Turn) -> None:
@@ -3138,8 +3148,9 @@ LOCAL_EXERCISED = ("local_reuse_turns", "local_variant_blocks", "local_variants_
 #: probe's chain is seldom the host's turn after turn; 2175988's eager pull is the eager-pull arm's, e7fdeef251)
 LOCAL_ARMS = {"d2h": {}, "m4": {"load_is_move": True}}
 #: What catches a tree's variant made the one copy: the context pages M4 moved (m4_bytes), the generation pages a
-#: hand-off gave it to (gen_bytes), a land pull of them (pull_bad), a next turn's read-back of them (load).
-LOCAL_CAUGHT_BY = ("m4_bytes", "gen_bytes", "pull_bad", "load")
+#: hand-off gave it to (gen_bytes), a land pull of them (pull_bad), a next turn's read-back of them (load) -- and,
+#: first, the hand-off's own `used` naming blocks its tree served (local).
+LOCAL_CAUGHT_BY = ("local", "m4_bytes", "gen_bytes", "pull_bad", "load")
 
 
 @pytest.mark.parametrize("arm", sorted(LOCAL_ARMS))
