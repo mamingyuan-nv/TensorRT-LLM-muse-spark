@@ -31,8 +31,9 @@ generation ranks run gen_side.py's rules: a block is held until a hold or a task
 left lets it go; a needed one goes only on a `landed` row (task-0, or the first row about a live task -- later ones are
 stale); its copies queue at its budget; a request is released once none of its blocks is needed and no write of it runs,
 its tasks never retired reported drained (drained_at_forget), and one answered `gone` drains every task it still has in
-one message, once none of its copies runs. Odd seeds write back by pull (M1b): the context machines' movers land pulls
-from the ranks' HBM (refused, failed, unsafe -- written later anyway --, slow, corrupted on the wire). The lazy world
+one message, once none of its copies runs. Odd seeds write back by pull (M1b): every machine's mover lands pulls from
+the ranks' HBM in its own arena -- the generation machine's too, as the gate configures them -- (refused, failed,
+unsafe -- written later anyway --, slow, corrupted on the wire). The lazy world
 writes back by pull_lazy, its pulls as faulty: each rank has LAZY_FA full-attention and LAZY_WIN window pages, a
 request's admission waits until both groups have its pages (its need reported, decaying) and keeps them until the
 request is released whole, so a finished chain the directory holds on its rank takes room from the next admissions;
@@ -90,7 +91,11 @@ Checked at the moment it happens:
   lazy_order pull_lazy: no chain is selected while an older held finished chain of its rank (by gen_end) is not (I26)
   lazy_count pull_lazy: under one room report a rank's chains are selected at most as many as that report asks for --
             its short groups' high marks over its pages per held finished request -- whatever landed since (a
-            chain that left the rank counts until a report shows its pages free, I30)
+            chain that left the rank counts until a report shows its pages free, I30; LAZY_ROOM_MUTE: a rank's
+            reports held back a while, its chains landing meanwhile)
+  halfland  a chain that began landing by pull never waits for room for the rest of it: its room was reserved whole
+            at its first pull (I31; but a chain larger than every destination arena, or one an unsafe pull left
+            short: its quarantined grains)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
 At the end (after a drain without new turns):
@@ -161,6 +166,11 @@ ROOMY_SEGMENTS = {"c0": 8, "c1": 8, "g0": 30}
 LAZY_SEGMENTS = {"c0": 6, "c1": 6, "g0": 12}
 LAZY_FA, LAZY_WIN, LAZY_WIN_REQ = 320, 20, 2
 LAZY_NEED_HALF_LIFE_S = 1.0  # a refused admission's need halves this often (the pool's 10 s, scaled)
+LAZY_RELEASE_STEPS = 2  # a released request's pages are free this many steps later (its rank's next steps)
+#: ... and the steps each rank's room reports are held back (a slow link): its chains land meanwhile, the report in
+#: the directory's hand older than every one of those landings
+LAZY_ROOM_MUTE = (range(100, 2000, 200), range(200, 2000, 200))
+LAZY_ROOM_MUTE_STEPS = 40
 #: ... and its paced sessions (`Session.probe`), PROBE_WAIT steps at most for an end to land
 PROBES = ("land", "fast", "land", "fast", "fast", "fast")
 #: ... and the small world's: two turning once their end landed whole, so every seed supersedes an end there too (a turn
@@ -195,7 +205,7 @@ LAZY_OPTS = dict(lazy_low=0.10, lazy_band=0.10, lazy_recheck_s=0.05, lazy_series
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
               check_slow=0.1, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
               idle=0.12, abandon=0.05, late_sig=0.25, sig_dropped=0.04, pull_refused=0.04, pull_failed=0.04,
-              pull_unsafe=0.02, pull_slow=0.04, pull_corrupt=0.03, late_handoff=0.08)
+              pull_unsafe=0.02, pull_slow=0.04, pull_corrupt=0.04, late_handoff=0.08)
 
 
 class Violation(AssertionError):
@@ -313,7 +323,8 @@ class Req:
 class World:
 
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
-                 options=None, predict: bool = True, roomy: bool = False, lazy: bool = False):
+                 options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
+                 pullers: str = "all", segments=None, every_source: bool = False):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.t = 0.0
@@ -321,11 +332,11 @@ class World:
         self.pull = lazy or seed % 2 == 1  # odd seeds: M1b -- the context machines' movers pull from gen HBM
         mode = "pull_lazy" if lazy else "pull" if self.pull else "d2h"
         self.d = kd.Directory(FP, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
-                              **dict(OPTS, gen_writeback=mode, **(LAZY_OPTS if lazy else {}), **(options or {})))
+                              **dict(OPTS, gen_writeback=mode, **{**(LAZY_OPTS if lazy else {}), **(options or {})}))
         if not predict:  # every unique chain a candidate at its bind (the counter check)
             self.d._predict = lambda *args, **kw: "candidate"
         self.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}
-        self.segments = ROOMY_SEGMENTS if roomy else LAZY_SEGMENTS if lazy else SEGMENTS
+        self.segments = dict(ROOMY_SEGMENTS if roomy else LAZY_SEGMENTS if lazy else SEGMENTS, **(segments or {}))
         self.per = {m: self.segments[m] // NUMAS[m] for m in MACHINES}  # segments per NUMA node
         self.arena = {m: np.zeros(self.segments[m] * GPS * GW, np.uint8) for m in MACHINES}
         self.busy = {m: np.zeros(self.segments[m] * GPS, np.int32) for m in MACHINES}
@@ -364,6 +375,8 @@ class World:
         self.room_sent = [None] * len(GEN_PEERS)
         self.dir_ended = {}  # rid -> the order the directory handled its first gen_end in
         self.selected = set()
+        self.pulled = set()  # rids a pull order went out for (their chains began landing)
+        self.quarantined = set()  # rids a pull of which could still write (unsafe, slow): a reservation's shortfall
         self.sel_under = {}  # rank -> (the room report the directory last heard from it, chains selected under it)
         self.ask_seq = 0
         self.stats = {}
@@ -372,13 +385,15 @@ class World:
         for m in MACHINES:
             self._dir(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": FP,
                                   "export": dict(export(m, self.per[m], GPS, numas=NUMAS[m]),
-                                                 writeback=m in CTX_PEERS)})
+                                                 writeback=pullers == "all" or (m in CTX_PEERS) == (
+                                                     pullers == "ctx"))})
         for m, peer in CTX_PEERS.items():
             self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
         self.sourced = []  # per rank: whether its hello names a gen source (pulls and gen reads need one)
         for r, peer in enumerate(GEN_PEERS):
-            source = None if (r == 1 and seed % 4 == 3) else {"kind": "nixl", "name": peer, "desc": "00", "spans": [],
-                                                         "regions": {str(FA): [[0, FA_W, FA_W]]}, "page_bytes": FA_W}
+            sourced = every_source or lazy or not (r == 1 and seed % 2 == 1)  # (pull seeds: rank 1 never read)
+            source = {"kind": "nixl", "name": peer, "desc": "00", "spans": [],
+                      "regions": {str(FA): [[0, FA_W, FA_W]]}, "page_bytes": FA_W} if sourced else None
             self.sourced.append(source is not None)
             self._dir(peer, {"op": "hello", "seq": 0, "role": "gen", "machine": "g0", "instance": GEN_INSTANCE,
                              "rank": r, "numa": GEN_NUMA[r], "fingerprint": FP, "gen_source": source})
@@ -595,6 +610,7 @@ class World:
                 if self.lazy and m["rid"] not in self.selected:
                     self.fail("lazy_eager", f"a pull of {m['rid']}, a chain never selected: pull_lazy pulls only a "
                                             "short rank's held chains")
+                self.pulled.add(m["rid"])
                 rank, nbytes = int(m["source"]["rank"]), len(m["pages"]) * PAGE_BYTES
                 self._egress(rank, nbytes, pull=True)
                 self._pace(rank, nbytes)
@@ -660,6 +676,10 @@ class World:
     def _event(self, kind: str, e: dict) -> None:
         if kind == "lazy_select":
             return self._lazy_selected(e)
+        if kind == "pull_no_room" and e["rid"] in self.pulled and e["rid"] not in self.quarantined and \
+                not e["oversize"]:  # (a chain larger than every destination arena goes segment by segment)
+            self.fail("halfland", f"{e['rid']}'s chain began landing and has no room for blocks [{e['start']}, "
+                                  f"{e['start'] + e['n']}): its landed parts and its held rest wait for each other")
         if kind == "lazy_drop" and any(x in e["cause"] for x in ("room", "evicted", "lazy_lag")):
             self.fail("lazy_drop", f"{e['rid']}'s held finished chain lost blocks [{e['start']}, "
                                    f"{e['start'] + e['n']}) for {e['cause']}: never dropped while held")
@@ -700,7 +720,7 @@ class World:
         rank, rid = int(e["gen"].rsplit("/", 1)[1]), e["rid"]
         rep = self.d._room.get(e["gen"])
         short = rep is not None and any(
-            rep[f"{g}total_pages"] > 0 and rep[f"{g}free_pages"] < max(LAZY_OPTS["lazy_low"], rep[f"{g}need_pages"] /
+            rep[f"{g}total_pages"] > 0 and rep[f"{g}free_pages"] < max(self.d.lazy_low, rep[f"{g}need_pages"] /
                                                                        rep[f"{g}total_pages"]) * rep[f"{g}total_pages"]
             for g in ("", "win_"))
         if not short:
@@ -721,20 +741,19 @@ class World:
                 self.fail("lazy_order", f"{rid} selected on gen rank {rank} before the older held chain {q.rid}")
         self.selected.add(rid)
 
-    @staticmethod
-    def _lazy_want(rep: dict):
+    def _lazy_want(self, rep: dict):
         """The chains a room report asks for, from the report alone: per short group, its high mark's pages over the
         rank's pages per held finished request; None when it names no held pages (every held chain)."""
         want = 0
         for g in ("", "win_"):
             total, free = rep[f"{g}total_pages"], rep[f"{g}free_pages"]
-            low = max(LAZY_OPTS["lazy_low"], rep[f"{g}need_pages"] / total) if total > 0 else 0.0
+            low = max(self.d.lazy_low, rep[f"{g}need_pages"] / total) if total > 0 else 0.0
             if total <= 0 or free >= low * total:
                 continue
             if not rep["held_finished"] or not rep[f"{g}held_finished_pages"]:
                 return None
             per = rep[f"{g}held_finished_pages"] / rep["held_finished"]
-            want = max(want, math.ceil((min(1.0, low + LAZY_OPTS["lazy_band"]) * total - free) / per))
+            want = max(want, math.ceil((min(1.0, low + self.d.lazy_band) * total - free) / per))
         return want
 
     def _gi(self, m: str, numa: int, seg: int, off: int) -> int:
@@ -782,8 +801,10 @@ class World:
 
     # ---- the context side ----
 
-    def _start(self, s: Session, dup: bool = False) -> None:
-        rid = f"s{s.sid}t{s.turns}" + ("d" if dup else "")
+    def _start(self, s: Session, dup: str = "") -> None:
+        """A turn of session `s`; `dup`: the request id of a retry running at once (its turn's id + "d", fixed when
+        the retry was made: the turn may have ended and the next begun by the time it starts)."""
+        rid = dup or f"s{s.sid}t{s.turns}"
         r = Req(rid, s, s.chain, self.rng.choice(sorted(CTX_PEERS)))
         r.decode_steps = self.rng.randint(4, 60)  # one token a step; half run to max_new, the rest stop early
         r.max_new = r.decode_steps * (1 if self.rng.random() < 0.5 else self.rng.randint(2, 4))
@@ -795,7 +816,7 @@ class World:
         if not dup:
             s.busy = True
             if self.rng.random() < FAULTS["dup"]:
-                self.later(self.rng.randint(0, 4), self._start, s, True)
+                self.later(self.rng.randint(0, 4), self._start, s, rid + "d")
             if self.rng.random() < FAULTS["fork"] and len(self.sessions) < 40:
                 for _ in range(self.rng.randint(1, 3)):
                     cut = self.rng.randint(SYS_BLOCKS, max(SYS_BLOCKS, r.n - 1))
@@ -1169,7 +1190,10 @@ class World:
         shortness flipped or its number of held finished requests changed, at least every 1 s, never two within
         0.1 s. In the drain every admission needs all: every held chain is pulled (the run ends with nothing held)."""
         drain = self.t >= self.steps * STEP
+        step = int(round(self.t / STEP))
         for rank, peer in enumerate(GEN_PEERS):
+            if any(a <= step < a + LAZY_ROOM_MUTE_STEPS for a in LAZY_ROOM_MUTE[rank]):
+                continue  # its reports held back a while (the cadence goes on after)
             held = [r for r in self.reqs.values() if r.gen == peer and r.alloc is not None and r.ended]
             need = {}
             for g, total in (("fa", LAZY_FA), ("win", LAZY_WIN)):
@@ -1467,10 +1491,11 @@ class World:
         self._gen_finish(r)
 
     def _gen_finish(self, r: Req) -> None:
-        """Released (gen_side's `_forget`): its tasks never retired are reported drained."""
+        """Released (gen_side's `_forget`): its tasks never retired are reported drained; its pages free for the next
+        admissions a step or two later (pull_lazy: gen_side releases at its step after the rows)."""
         if not r.done_gen:
             r.done_gen = True
-            self._free_pages(r)
+            self.later(LAZY_RELEASE_STEPS, self._free_pages, r)
             if r.tasks:  # never retired (never issued, or copied and never landed): nothing writes now
                 self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": sorted(r.tasks)})
                 self.count("drained_at_forget", len(r.tasks))
@@ -1525,6 +1550,7 @@ class World:
             self._hold(machine, gr, 1, f"pull {m['task']}")
         if roll < FAULTS["pull_refused"] + FAULTS["pull_failed"] + FAULTS["pull_unsafe"]:
             self.count("pull_unsafe")  # it answers at once; its write still comes, later, with anything in it
+            self.quarantined.add(m["rid"])
             self.send(peer, "dir", self._pull_answer(m, "unsafe", False, [], []))
             return self.later(self.rng.randint(20, 60), self._pull_write, peer, m, want, grs,
                               [b"\xee" * FA_W] * len(grs), False)
@@ -1540,6 +1566,7 @@ class World:
         slow = roll < sum(FAULTS[k] for k in ("pull_refused", "pull_failed", "pull_unsafe", "pull_slow"))
         if slow:
             self.count("pull_slow")  # read now, written and answered past its deadline
+            self.quarantined.add(m["rid"])
         self.later(self.rng.randint(70, 100) if slow else self.rng.randint(1, 4), self._pull_write, peer, m, want,
                    grs, datas, True, g["bad"])
 
@@ -1758,6 +1785,8 @@ class World:
         held = {to: len(hs) for to, hs in self.d.quarantine.items() if hs}
         if held:
             self.fail("quarantine", f"grains still quarantined after the drain: {held}")
+        if self.d._resv:
+            self.fail("stuck", f"pull reservations left after the drain: {sorted(self.d._resv)[:5]}")
         stuck = [r.rid for r in self.reqs.values() if not r.done_gen]
         if stuck:
             self.fail("stuck", f"{len(stuck)} requests never finished: {stuck[:5]}")
@@ -1790,6 +1819,12 @@ LAZY_COVERAGE = ("lazy_pull_chains", "lazy_chains_landed", "lazy_short_episodes"
                  "pull_refused", "pull_failed", "pull_bad")
 #: pull_lazy's invariants, each caught in the lazy world by its own check (the d2h / pull world's are the others)
 LAZY_CAUGHT_BY = {"I23": "lazy_eager", "I24": "release", "I25": "lazy_drop", "I26": "lazy_order", "I30": "lazy_count"}
+#: The tight world of the whole-chain reservation (I31): pull_lazy, only the generation machine's mover landing pulls,
+#: into arenas of two segments a NUMA node (a few chains each), 24 sessions, every rank read through a gen source and
+#: short while under 35 % free. Placed segment by segment, chains half land there on every seed (halfland); reserved
+#: whole, every one lands.
+TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_source=True,
+             options={"lazy_low": 0.35})
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1861,9 +1896,23 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-@pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY])
+@pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY and i != "I31"])
 def test_randomized_world_fails_with_each_invariant_ablated(invariant):
     _caught(invariant)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_tight_world_lands_every_chain_whole(seed):
+    """The tight world (TIGHT): chains wait whole for room -- the rank's next chains go meanwhile -- and every chain
+    that began landing finishes (halfland); nothing is reserved after the drain (stuck)."""
+    w = World(seed, **TIGHT).run()
+    assert w.d.counts.get("pull_chains_reserved") and w.d.counts.get("pull_chain_waits"), w.d.counts
+    assert not w.d._resv and w.d.stats()["pull_landed_by"]["g0"]["tasks"] == w.d.counts["pull_landed"]
+
+
+def test_without_the_reservation_a_tight_world_half_lands_chains():
+    """I31 ablated -- placed segment by segment -- chains half land in the tight world on every seed (halfland)."""
+    assert set(_caught("I31", **TIGHT).values()) == {"halfland"}
 
 
 @pytest.mark.parametrize("invariant", sorted(LAZY_CAUGHT_BY))
