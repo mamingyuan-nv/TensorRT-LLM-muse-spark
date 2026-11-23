@@ -403,6 +403,92 @@ class HandGen:
 # a context rank, wired up
 
 
+class ReuseTree:
+    """A KV cache manager's reuse tree as the C++ image's KVCacheManager walks it (kvCacheManager.cpp:
+    dropCommittedBlocks / probeReuse), for the context side's tree sample on CPU. A block is its key -- a chain hash:
+    it names its whole prefix -- below its parent's, with its pages, one per pool group ({FA_PG: slot, WIN_PG: slot}).
+    `commit(keys)` adds a chain's blocks (one already there stays); `hold(keys)` / `unhold(keys)` count a request on
+    the path it matched; `evict(n)` drops up to n of the oldest unheld leaves (a dropped block takes its subtree).
+    `drop_committed_blocks(scope, tokens, ranges)` walks the full-block path of `tokens` (one key a block): with no
+    range it only walks (every call in `calls`, `dropped` 0); `probe_reuse(scope, tokens)` answers the matched
+    tokens (`tokens_per_block` a block). `impl` is the tree itself; the readout's `_stats_life_cycle_metadata` /
+    `_get_storage_statistics(level)` give each pool group's evictable pages (the unheld blocks) at `slot_bytes`."""
+
+    FA_PG, WIN_PG = 0, 1
+    LEVEL = "gpu"
+
+    def __init__(self, tokens_per_block: int = TPB, slot_bytes=None):
+        self.impl = self
+        self.tokens_per_block = tokens_per_block
+        self.nodes: Dict[bytes, dict] = {}  # key -> {"parent", "holds", "kids", "at"}
+        self.calls: List[tuple] = []
+        self.slot_bytes = slot_bytes or {self.FA_PG: 1 << 20, self.WIN_PG: 1 << 19}
+        self._tick = itertools.count()
+
+    def path(self, keys: Sequence[bytes]) -> List[bytes]:
+        out, parent = [], None
+        for key in keys:
+            b = self.nodes.get(bytes(key))
+            if b is None or b["parent"] != parent:
+                break
+            out.append(bytes(key))
+            parent = bytes(key)
+        return out
+
+    def commit(self, keys: Sequence[bytes]) -> None:
+        parent = None
+        for key in keys:
+            key = bytes(key)
+            if key not in self.nodes:
+                self.nodes[key] = {"parent": parent, "holds": 0, "kids": set(), "at": next(self._tick)}
+                if parent is not None:
+                    self.nodes[parent]["kids"].add(key)
+            parent = key
+
+    def hold(self, keys: Sequence[bytes]) -> None:
+        for key in self.path(keys):
+            self.nodes[key]["holds"] += 1
+
+    def unhold(self, keys: Sequence[bytes]) -> None:
+        for key in self.path(keys):
+            self.nodes[key]["holds"] -= 1
+
+    def _drop(self, key: bytes) -> None:
+        todo, parent = [key], self.nodes[key]["parent"]
+        if parent is not None:
+            self.nodes[parent]["kids"].discard(key)
+        while todo:
+            todo.extend(self.nodes.pop(todo.pop())["kids"])
+
+    def evict(self, n: int) -> int:
+        done = 0
+        while done < n:
+            leaves = [(b["at"], k) for k, b in self.nodes.items() if not b["kids"] and not b["holds"]]
+            if not leaves:
+                break
+            self._drop(min(leaves)[1])
+            done += 1
+        return done
+
+    def drop_committed_blocks(self, reuse_scope, input_tokens, block_ranges) -> dict:
+        self.calls.append(("walk", reuse_scope, [bytes(k) for k in input_tokens], list(block_ranges)))
+        assert list(block_ranges) == [], "the tree sample only walks"
+        return {"matched_blocks": len(self.path(input_tokens)), "dropped": 0, "held": 0, "unqueued": 0}
+
+    def probe_reuse(self, reuse_scope, input_tokens) -> int:
+        self.calls.append(("probe", reuse_scope, [bytes(k) for k in input_tokens]))
+        return len(self.path(input_tokens)) * self.tokens_per_block
+
+    # the GPU pool readout (CtxPool.note_iteration)
+    def _stats_life_cycle_metadata(self):
+        return {0: (self.FA_PG, None, "attention"), 1: (self.WIN_PG, WINDOW_TOKENS, "attention")}
+
+    def _get_storage_statistics(self, level):
+        evictable = sum(1 for b in self.nodes.values() if not b["holds"])
+        return [SimpleNamespace(unavailable=0, evictable=evictable, free=0, slot_sizes=[self.slot_bytes[pg]])
+                for pg in (self.FA_PG, self.WIN_PG)]
+
+
 class World:
     """The real Directory (fake clock, debug: its invariants checked after every message) with this context rank's
     machine m0 (its mover, its export carrying this rank's ring, check area and landing pad; `gen_source`: the
@@ -529,12 +615,14 @@ class World:
     # ---- a first turn ----
 
     def store(self, hashes: Sequence[bytes], end: int, *, seed: int = 1, rid: Optional[int] = None,
-              slot_base: int = 40, land: bool = True, first: int = 0) -> Dict[Tuple[int, int], bytes]:
+              slot_base: int = 40, land: bool = True, first: int = 0,
+              chain_key=None) -> Dict[Tuple[int, int], bytes]:
         """A turn of `end` blocks of `hashes` through the pool that loads nothing -- lookup, the write bind, chunks of
         FA pages as large as the ring, the window snapshot in the last, the signing, the hand-off -- and the
         generation rank's landing: the end unit at `end` is registered with real bytes. FA blocks below `first` are
-        the pool's already (an earlier turn's: never signed again). Device pages slot_base + block. Returns
-        {(group, block): bytes} of what it wrote."""
+        the pool's already (an earlier turn's: never signed again). Device pages slot_base + block. `chain_key`: the
+        hand-off's chain key builder (increment 2's tree sample). Returns {(group, block): bytes} of what it
+        wrote."""
         rid = 900 + seed if rid is None else rid
         urid = 9000 + seed
         blocks = [bytes(h) for h in hashes[:end]]
@@ -556,7 +644,8 @@ class World:
             self.pool.snapshot([request_transfers(rid, pages)])
             self.pool.complete_saves()
         self.pump()
-        assert self.pool.handoff(rid, [("g", 0, urid)], max_new=64)
+        assert self.pool.handoff(rid, [("g", 0, urid)], max_new=64,
+                                 **({"chain_key": chain_key} if chain_key is not None else {}))
         self.pump()
         if land:
             self.gen.land(str(urid), {b: data[(FA, b)] for b in range(first, end)})

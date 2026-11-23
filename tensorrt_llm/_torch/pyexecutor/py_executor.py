@@ -4641,6 +4641,24 @@ class PyExecutor:
         pool.note_iteration(self.kv_cache_manager, GPU_LEVEL,
                             len(self.active_requests) + in_transfer)
 
+    def _kv_pool_after_launch(self) -> None:
+        """The unified KV pool's gap after a launch (TRTLLM_KV_POOL on a context rank; nothing otherwise): past this
+        iteration's launch -- after the deferred closes, never inside a step -- the context pool's increment-2 tree
+        sample walks one chain once a minute (kv_pool/ctx_side.CtxPool.after_launch). Read-only."""
+        on = getattr(self, "_kv_pool_gap", None)
+        if on is None:
+            from .kv_pool import POOL_ENV
+            on = self._kv_pool_gap = os.environ.get(POOL_ENV,
+                                                    "off").strip() not in ("", "off")
+        if not on:
+            return
+        from .kv_pool.ctx_side import active
+        pool = active()
+        if pool is None:
+            return
+        from .kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+        pool.after_launch(self.kv_cache_manager, GPU_LEVEL)
+
     def _release_unused_connector_reservations(
             self, scheduled_batch: Optional[ScheduledRequests] = None) -> None:
         connector = getattr(self, "kv_connector_manager", None)
@@ -5287,6 +5305,7 @@ class PyExecutor:
                             if self.dwdp_manager is not None:
                                 self.dwdp_manager.prefetch_first_layers()
                             batch_outputs = self._forward_step(scheduled_batch)
+                        self._kv_pool_after_launch()
 
                         # None: _forward_step hit an exception and
                         # _handle_errors already failed the affected requests
@@ -6283,6 +6302,7 @@ class PyExecutor:
                     # previous iteration here, after this iteration's forward
                     # step is queued and before waiting for the previous one.
                     self.kv_cache_manager.flush_deferred_closes()
+                self._kv_pool_after_launch()
 
                 if self.previous_batch is not None and should_process_previous_batch:
                     if ht is not None:
