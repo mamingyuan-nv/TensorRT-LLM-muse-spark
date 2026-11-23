@@ -492,6 +492,9 @@ DEFAULTS = {
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
+    "stats_pass_s": 20.0,  # ... a pass starts at most this often (the line, every stats_every_s, shows the last
+    #                         whole one: walks_age_s); 0: one after the other, as before (stage 2b-pull: the walks
+    #                         were 70 % of the tick's time at the M1x3 shape, a pass every ~0.3 s)
     "stats_slice_ms": 2.0,  # the stats line's table walks (unique_bytes, dup_*_bytes, the ranks' oldest segment not
     #                         landed) run this long a tick, a pass over a few seconds, the line showing the last whole
     #                         pass (walks_age_s); 0, debug, or the last line: all at once, as before
@@ -1847,6 +1850,8 @@ class Directory:
         if self.stats_slice_ms <= 0 or self.debug:
             return
         if self._pass is None:
+            if self._sliced is not None and self.clock() - self._sliced["t1"] < self.stats_pass_s:
+                return
             self._pass = self._stats_pass()
         deadline = time.perf_counter() + self.stats_slice_ms / 1e3
         try:

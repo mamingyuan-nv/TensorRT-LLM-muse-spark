@@ -257,6 +257,28 @@ def test_a_copied_naming_a_window_write_is_ignored_not_checked():
     assert t0 not in p.d.tasks and p.d.counts["landed_tasks"] == 1
 
 
+def test_the_stats_walks_start_a_pass_at_most_every_stats_pass_s():
+    """Stage 2b's M1x3 bench: the walks restarted a pass as soon as one ended -- 2 ms of every tick, 70 % of the
+    tick's time, for a line every 60 s. A pass starts at most every stats_pass_s (0: back to back, as before)."""
+    p = Pool(debug=False, stats_pass_s=5.0)
+    for i in range(3):
+        p.turn(f"r{i}", chain(f"c{i}", 12))
+    p.tick(0.1)
+    first = p.d._sliced
+    assert first is not None and p.d._pass is None
+    for _ in range(40):  # 4 s: no pass
+        p.tick(0.1)
+        assert p.d._sliced is first and p.d._pass is None
+    for _ in range(15):
+        p.tick(0.1)
+    assert p.d._sliced is not first and p.d._sliced["t0"] - first["t1"] >= 5.0
+    q = Pool(debug=False, stats_pass_s=0.0)
+    q.tick(0.1)
+    one = q.d._sliced
+    q.tick(0.1)
+    assert q.d._sliced is not one  # (back to back)
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:
