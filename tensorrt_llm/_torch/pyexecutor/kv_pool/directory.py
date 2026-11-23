@@ -153,6 +153,14 @@ by the generation rank when its pre-copy is due: grains of its own machine) -> `
 -> `landed` (the host becomes the owner; the generation rank may release those pages, I2) -> `gen_end` (what it
 must hold) -> tombstone (I8). When the new end has landed whole, the end it continued is deleted (I13).
 
+The rewind (mainline's TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL; a context rank's lookup carries its connector's
+`tail`, ctx_side REWIND_TAIL_ENV): an end's window snapshot holds the windows of every point up to `tail` blocks
+below it, so a lookup whose chain leaves the tables at a point inside the tail of a live end that shares the chain up
+to there resumes at that point (`unit`: that end, an owned window first), not at an end further back. Its bind names
+that end: the chain's blocks up to the point and that end's window are read, nothing moves (M4 included), and the
+end stays when the request's own end lands (the chain leaves its path: no supersede). A point whose window only two
+ends' snapshots would hold together resumes at the exact end below it, counted (rollback_union_needed).
+
 `ablate` (tests only) names invariants whose enforcement is switched off, to prove the tests see each one:
   I1 stale reports (retired tasks, newer versions) applied     I8 no tombstones: a late hand-off finds the request
   I2 the generation rank released at `copied`, before the check    still bound
@@ -229,6 +237,10 @@ __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena"
 
 INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41))  # (I27-I29: pool-infra's C; I32-I33:
 #                                       M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU)
+#: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
+#: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
+#: (counted: rollback_scan_capped).
+TAIL_SCAN = 1024
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -587,7 +599,8 @@ class _Unit:
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
-                 "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at")
+                 "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
+                 "tail_resume")
 
 
 class _Grant:
@@ -2059,6 +2072,7 @@ class Directory:
         r.gen, r.gen_peer, r.handed, r.unit, r.owned, r.tasks = None, None, False, None, [], {}
         r.ended, r.verify_bad, r.dead, r.expected_end, r.predicted = False, False, False, None, None
         r.gen_pages, r.gencopies, r.miss, r.granted, r.inclusive, r.ended_at = None, [], None, 0, False, None
+        r.tail_resume = False  # its bind resumed inside a deeper end's rewind tail (`resume` is that end)
         self.reqs[rid] = r
         return r
 
@@ -2519,12 +2533,14 @@ class Directory:
         req.peer, req.at = msg.get("peer"), now
         n = req.n
         max_end = min(int(msg.get("max_end", n - 1)), n)
+        tail = max(0, int(msg.get("tail", 0) or 0))  # the rank's rewind tail, blocks (0: exact ends only)
         walk = self._walk(req.chain, n)
         fa = host = resume = ready = 0
         wait_s = worst = 0.0
         all_host = True
         segs, keep = [], 0
         all_ready = True
+        resume_unit = None
         for s, k in walk:
             owned = s.owner == HOST and s.state == OWNED
             gen = None if owned else self._gen_readable(s)
@@ -2555,13 +2571,78 @@ class Directory:
             wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
             if all_ready and win_owned:
                 ready = fa
+        point = min(fa, max_end)
+        seg = self._seg_at(walk, point) if tail and point > resume else None  # (an end at the point: that one)
+        if seg is not None:
+            # The rewind (mainline's WINDOW_REWIND_TAIL): an end at most `tail` blocks deeper than where this chain
+            # leaves the tables holds, in its window snapshot, the window of every point of that tail -- so the
+            # request resumes at that point (`unit`: the end whose window it reads), not at an end further back.
+            u, deeper = self._tail_end(seg, point, tail)
+            if u is not None:
+                self._touch(u, now)
+                win_owned = u.win.state == OWNED
+                resume, keep, resume_unit = point, len(segs), u
+                wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
+                self._count("rollback_lookups")
+                if all_ready and win_owned:
+                    ready = point
+            else:
+                self._union_needed(point, resume, deeper, tail, max(0, int(msg.get("window", 0) or 0)))
         if ready == resume:
             wait_s = 0.0
         self._count("lookup_resume" if resume else "lookup_miss")
         if resume > ready:
             self._count("lookup_wait")
+        extra = {} if resume_unit is None else {"unit": resume_unit.uid, "unit_end": resume_unit.end}
         self._reply(msg, OK, rid=rid, blocks=n, fa=fa, host=host, resume=resume, ready=ready, wait_s=round(wait_s, 3),
-                    segs=segs[:keep])
+                    segs=segs[:keep], **extra)
+
+    @staticmethod
+    def _seg_at(walk: List[Tuple["_Seg", int]], point: int) -> Optional["_Seg"]:
+        """The segment of a chain's walk that holds the chain's block `point - 1` (every end on its path shares the
+        chain's blocks up to `point`), or None."""
+        for s, k in walk:
+            if s.start < point <= s.start + k:
+                return s
+        return None
+
+    @staticmethod
+    def _tail_holds(end: int, point: int, tail: int) -> bool:
+        """Whether the window snapshot of an end at `end` -- the end's window and its rewind tail, as the context
+        ranks write it (the connector's endpoint unit) -- holds the window of a resume at `point` on its path."""
+        return end - tail <= point <= end
+
+    def _tail_end(self, seg: "_Seg", point: int, tail: int) -> Tuple[Optional["_Unit"], Optional[int]]:
+        """(a live end on whose path `seg` lies -- the segment holding the chain's block `point - 1` -- and whose
+        rewind tail holds `point`, one whose window is owned first; else the end block of the nearest such end that
+        is deeper than its tail reaches, for the union readout). At most TAIL_SCAN of the segment's units are looked
+        at (counted past that)."""
+        best, deeper = None, None
+        for i, uid in enumerate(seg.units):
+            if i >= TAIL_SCAN:
+                self._count("rollback_scan_capped")
+                break
+            u = self.units.get(uid)
+            if u is None or not u.live or u.win.state == LEAVING:
+                continue
+            if not self._tail_holds(u.end, point, tail):
+                if u.end > point and (deeper is None or u.end < deeper):
+                    deeper = u.end
+                continue
+            if u.win.state == OWNED:
+                return u, None
+            best = best or u
+        return best, (None if best is not None else deeper)
+
+    def _union_needed(self, point: int, resume: int, deeper: Optional[int], tail: int, window: int) -> None:
+        """The open item (coordinator, 22:4x): no single end's snapshot holds the window of `point`, but the exact end
+        the lookup falls back to (`resume`) and the nearest deeper end on the path (at `deeper`) would together --
+        the window [point - window, point) starts inside the first one's snapshot and the second one's reaches down
+        to the first one's end. Counted (rollback_union_needed, and the blocks such a resume would gain), never
+        served. `window`: the rank's window below a point in blocks, sinks aside (0: not counted)."""
+        if window and resume and deeper is not None and point - window < resume and deeper - tail - window <= resume:
+            self._count("rollback_union_needed")
+            self._count("rollback_union_blocks", point - resume)
 
     def _on_bind(self, msg: dict, payload: bytes) -> None:
         rid, peer = str(msg.get("rid")), msg.get("peer")
@@ -2587,15 +2668,30 @@ class Directory:
         frm = int(msg.get("from", 0))
         walk = self._walk(req.chain, req.n)
         unit = None
-        if want > 0:
+        tail_uid = msg.get("unit")  # a point in a deeper end's rewind tail: that end's window (the lookup's `unit`)
+        if want > 0 and tail_uid is not None:
+            u = self.units.get(int(tail_uid))
+            seg = self._seg_at(walk, want)
+            # still that end, still on this chain's path up to the point (it may have gone since the lookup: a bind
+            # short of it then, the load-failure path)
+            if u is not None and u.live and u.win.state != LEAVING and seg is not None and u.uid in seg.units:
+                unit = u
+            else:
+                self._count("rollback_bind_gone")
+        elif want > 0:
             for s, k in walk:
                 if k == s.n and s.start + s.n == want:
                     u = self.by_end.get(s.hashes[-HB:])
                     if u is not None and u.live and u.end == want and u.win.state != LEAVING:
                         unit = u
                     break
-        if req.mode != "copy" and frm == 0 and req.predicted is None:
-            req.predicted = self._predict(req, unit, walk, want, int(msg.get("max_new") or 0))
+        tail_bind = unit is not None and unit.end != want  # reads [0, want) of the chain and that end's window
+        if tail_bind:
+            self._count("rollback_binds")
+        if unit is not None:
+            req.tail_resume = tail_bind
+        if req.mode != "copy" and frm == 0 and req.predicted is None:  # (a tail bind moves nothing)
+            req.predicted = self._predict(req, None if tail_bind else unit, walk, want, int(msg.get("max_new") or 0))
         inclusive = req.predicted == "inclusive"
         g = _Grant()
         g.gid, g.rid, g.reads, g.moves, g.pinned, g.loaded, g.handed, g.dead, g.peer = (
@@ -2633,8 +2729,9 @@ class Directory:
                         self._gen_read(g, s, greads)
                         gsigs.append(s.sigs)
                         gpages.append((s, s.n))
-                        req.sigs[s.start * SIG_BYTES:(s.start + s.n) * SIG_BYTES] = s.sigs
-                        req.known[s.start:s.start + s.n] = b"\x01" * s.n
+                        use = min(s.n, want - s.start)  # a tail bind's last segment: only up to its point
+                        req.sigs[s.start * SIG_BYTES:(s.start + use) * SIG_BYTES] = s.sigs[:use * SIG_BYTES]
+                        req.known[s.start:s.start + use] = b"\x01" * use
                         s.last_use = now
                         continue
                     if gen == "unsigned":  # its writer's sig is not in yet (the mover's own connection): wait
@@ -2649,7 +2746,7 @@ class Directory:
                 self._read(h)
                 self._count_read(h)
                 s.last_use = now
-                move = not inclusive and self._moves(req, unit, s)
+                move = not inclusive and not tail_bind and self._moves(req, unit, s)  # a tail bind never moves
                 if move:
                     s.move_by = rid
                     g.moves.append((s, h))
@@ -2661,8 +2758,9 @@ class Directory:
                 sigs.append(s.sigs)
                 pages.append((s, s.n))
                 if s.full():
-                    req.sigs[s.start * SIG_BYTES:(s.start + s.n) * SIG_BYTES] = s.sigs
-                    req.known[s.start:s.start + s.n] = b"\x01" * s.n
+                    use = min(s.n, want - s.start)  # a tail bind's last segment: only up to its point
+                    req.sigs[s.start * SIG_BYTES:(s.start + use) * SIG_BYTES] = s.sigs[:use * SIG_BYTES]
+                    req.known[s.start:s.start + use] = b"\x01" * use
             win = None
             if frm <= want and wait is None and hit == want:
                 w = unit.win
@@ -3232,7 +3330,11 @@ class Directory:
         self.units[u.uid] = u
         self.by_end[key] = u
         self._touch(u, now, force=True)
-        src = req.resume if req.resume is not None and req.resume.live and req.resume is not u else None
+        # The end it continues goes once this one landed (I13) -- not one whose tail it resumed in: its chain leaves
+        # that end's path before that end's block, so the end stays for whoever continues it (mainline's exact
+        # endpoint GC keeps it too).
+        src = req.resume if req.resume is not None and req.resume.live and req.resume is not u and \
+            not req.tail_resume else None
         if src is not None and "I13" in self.ablate:
             self._supersede(src, u)  # I13 ablated: the old end goes before the new one landed
         elif src is not None:
