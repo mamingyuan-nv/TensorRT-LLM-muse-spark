@@ -36,6 +36,7 @@ import types
 import numpy as np
 import pytest
 from dataplane_fakes import FakeCuMemDriver, load_kv_pool
+from child_reaper import no_child_outlives_its_test  # noqa: F401, E402
 
 xxhash = pytest.importorskip("xxhash")
 pytestmark = pytest.mark.cpu_only
