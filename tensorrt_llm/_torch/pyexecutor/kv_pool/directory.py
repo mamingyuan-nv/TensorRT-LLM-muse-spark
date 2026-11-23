@@ -86,8 +86,11 @@ Write-back by pull (M1b, `gen_writeback` pull; shapes settled with the data-plan
 writer signed, of a rank whose hello named a gen source, is never that rank's to pre-copy while some mover takes land
 pulls (its hello export said `writeback`: its arena is registered with its NIXL agent). Once the first gen_end named
 the pages, a `pull` order {task, rid, version, group, machine, land, pages, source {instance, rank, generation,
-pages}, timeout_s} goes to such a mover -- of the machine with the most free grains among those with less than
-`pull_inflight_bytes` in flight -- the writer signatures as payload, at most `pull_task_bytes` a task, round-robin
+pages}, timeout_s} goes to such a mover -- of a machine with less than `pull_inflight_bytes` in flight, by the room
+rule below, its source rank's own machine last (NIC loopback costs the gen GPU more than a read from another machine:
+it takes the chain only when no other machine can, even by evicting, and never while another is only busy; counted
+pull_source_fallback; with `pull_near` on, no such rule) -- the writer signatures as payload, at most
+`pull_task_bytes` a task, round-robin
 over the gen ranks, at most the instance's budget P per GPU (a bucket of `pull_task_bytes`), never in the instance's
 quiet part, and only while the gen GPU's egress bucket stays at least half full (reads first). The pull holds
 the copy's read count (I16); its timeout_s is shorter than its deadline. Its `landed` (`pull`): read and ok -> the
@@ -129,11 +132,15 @@ request; one with scope `moved` (a failed load's restart, the request runs again
 recomputed, counted (load_move_lost_blocks by cause); load_move_extents / _blocks count the segments moved this way,
 load_move_bytes the host bytes they freed (now, peak).
 
-Room. Allocation never waits on its own: no room in the writer's arena -> evict whole leaf units that have grains
-there, oldest by last real use first (one age heap per arena). When every grain there belongs to units that are still
-landing, nothing is evictable and their last parts cannot land; a pre-copy then gives up the oldest such leaf unit
-nobody reads (`void_room`, counted; its generation rank is told to release those pages), else answers `wait`. The
-world test reaches that state.
+Room. Allocation never waits on its own. Among its candidate arenas (a writer's: its own machine's, I15; a pull's:
+the pulling machines', its source's last) the one with the most weighted free grains that has room takes it; when
+none has room, the pool is one LRU (I40): the oldest evictable unit at the top of any candidate's age heap (one heap
+per arena, by last real use) goes, one unit at a time, until a candidate has room -- ties by weight, then key; a pull
+with `pull_near` on lets its tier decide among the tops within `lru_near_s` of the oldest. So no arena churns while
+another's units go stale: the per-arena eviction ages (stats `arenas`) stay close. When every grain there belongs to
+units that are still landing, nothing is evictable and their last parts cannot land; a pre-copy (or a pull) then
+gives up the oldest such leaf unit nobody reads (`void_room`, counted; its generation rank is told to release those
+pages), else answers `wait`. The world test reaches that state.
 
 Life of a request (unique mode): `lookup` (no read count, refreshes ages) -> `bind` (read counts; per segment move or
 copy: only a private segment of the unit the request continues moves, 2.2 rule 3, none of a chain predicted
@@ -180,6 +187,10 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
       request's standing, owned by pages the rank freed
   I37 a revoked device arena is answered `revoked` at once, as it was: its rows still read, its writes running, new
       ones still placed there -- in memory its owner then unmaps
+  I40 no room in any candidate: the one first by weight and key evicts until it fits, then the next (as before the
+      pool's one LRU) -- that arena churns while the others' older units go stale
+  I41 a pull's destinations by free grains alone: its source rank's machine (NIC loopback, the costlier gen tax)
+      taken like any other, not only when no other machine can take the chain
 """
 
 import gc
@@ -216,8 +227,8 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37))  # (I27-I29: pool-infra's C; I32-I33: M4's;
-#                                                                             I34-I36: M3's; I37-I39: lever D's)
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41))  # (I27-I29: pool-infra's C; I32-I33:
+#                                       M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU)
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -313,7 +324,12 @@ DEFAULTS = {
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
     "pull_near": False,  # own tray first: a pull lands near its source rank -- free grains weighted 4 on its own
     #                      machine (NIC loopback), 2 in its NVLink domain (`domains`; unknown: never), 1 elsewhere
-    #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line)
+    #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line).
+    #                      Off: the source rank's machine last (`_plan_pulls`)
+    "lru_near_s": 10.0,  # the pool's one LRU: with pull_near, a pull's tier decides among the candidates whose oldest
+    #                      evictable units are within this many seconds of the oldest one
+    "arena_cap_gib": 0.0,  # > 0: each host arena (machine, NUMA node) holds at most this many GiB -- the grains past
+    #                        it reserved at its export (TRTLLM_KV_POOL_ARENA_CAP_GIB; a smoke's pressure); 0: all
     "device_fa": False,  # lever D: a context rank's FA writes (fa_write) may go to its machine's device arenas, its
     #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
     "load_is_move": False,  # M4: a moving segment's host copy goes once its load is verified and its request's first
@@ -355,6 +371,7 @@ class GrainArena:
         self.forward = [-1] * self.segments  # each segment's forwarding card (the export's), -1 if none
         self.owner: Optional[str] = None  # a device arena's rank (its objects go when it leaves)
         self.arena_id = self.machine  # the export's key: the machine, or "<machine>/gpu<d>" for a device arena
+        self.reserved = 0  # grains never on the free lists (the export's rings and check areas, a cap)
         for s in range(self.segments):
             self._insert(s * self.gps, self.gps)
         for seg, off, count in reserved:
@@ -363,6 +380,21 @@ class GrainArena:
     @property
     def total(self) -> int:
         return self.segments * self.gps
+
+    @property
+    def usable(self) -> int:
+        """Grains an object may ever get here: all but the reserved ones."""
+        return self.total - self.reserved
+
+    def cap(self, grains: int) -> int:
+        """Reserve every free grain at or past index `grains` (a cap on what this arena holds); the grains reserved."""
+        n = 0
+        for s, k in sorted(self._len.items()):
+            lo = max(s, int(grains))
+            if lo < s + k:
+                self._carve(lo, s + k - lo)
+                n += s + k - lo
+        return n
 
     def _insert(self, start: int, length: int) -> None:
         self._len[start] = length
@@ -386,6 +418,7 @@ class GrainArena:
                 if s + n > start + count:
                     self._insert(start + count, s + n - start - count)
                 self.state[start:start + count] = RESERVED
+                self.reserved += count
                 return
         raise ValueError(f"{self.key}: reserved grains [{start}, {start + count}) are not free")
 
@@ -642,11 +675,16 @@ class Directory:
         self._gone: Dict[bytes, Tuple[str, int]] = {}  # a lost row's key -> (miss reason, blocks), oldest first
         self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
+        self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
+        self._inflow: Dict[Tuple[str, int], int] = {}  # arena -> bytes allocated there so far (every object)
+        self._pull_in: Dict[str, int] = {}  # machine -> pull bytes ordered into it so far
+        self._inflow_at: Tuple[float, Dict, Dict] = (self.clock(), {}, {})  # the stats line's last (t, inflow, pull)
         self._read_bytes: Dict[str, int] = {}  # "machine" / "machine/card" -> bytes granted to readers so far
         self.egress = GenEgress(self.gen_egress_bps, self.gen_egress_burst, clock)  # per gen GPU, all readers
         self._pull_queue: Dict[str, deque] = {}  # gen "instance/rank" -> its segments waiting for a pull (M1b)
         self._pull_reads: Dict[int, List[_GenCopy]] = {}  # a pull task -> the gen copies it reads
         self._resv: Dict[str, _Host] = {}  # rid -> the room reserved for the rest of its chain's pulls (I31)
+        self._resv_grow_q: set = set()  # rids whose chain's rest grew past its reservation (`_resv_grow`)
         self.domains: Dict[str, Optional[str]] = {}  # machine -> its NVLink domain "<cluster>/<clique>" (None: two
         #                                              of its ranks named different ones); absent: unknown
         self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
@@ -889,19 +927,32 @@ class Directory:
                 a = self.arenas[(machine, numa)] = GrainArena(machine, numa, segments, seg_bytes // grain,
                                                               reserved.get(numa, ()))
                 a.forward = (forward.get(numa, []) + [-1] * segments)[:segments]
+                if self.arena_cap_gib > 0:  # a smoke's pressure: what is past the cap is never handed out
+                    capped = a.cap(int(self.arena_cap_gib * (1 << 30)) // grain)
+                    if capped:
+                        self._count("arena_capped_grains", capped)
 
     def _arenas_of(self, machine: str) -> List[GrainArena]:
         return [a for (m, _), a in sorted(self.arenas.items()) if m == machine]
 
-    def _alloc(self, cands: Sequence[Tuple[GrainArena, float]], pages: int, gpp: int, valve: Optional[str] = None):
-        """(arena, runs) for an object of `pages` pages. `cands`: (arena, weight) -- the writer's own arenas (I15). The
-        candidate with the most weighted free grains that has room; else whole leaf units with grains in the best-
-        weighted candidate go, oldest first (I7), then in the next. With `valve` (a pre-copy of that request), when
-        nothing there is evictable either, the oldest unit still landing in a candidate is given up for room
-        (counted). None: no room."""
-        got = self._alloc_once(cands, pages, gpp)
-        while got is None and valve is not None and self._void_for_room(valve, [a for a, _ in cands]):
-            got = self._alloc_once(cands, pages, gpp)
+    def _alloc(self, cands: Sequence[Tuple[GrainArena, float]], pages: int, gpp: int, valve: Optional[str] = None,
+               last: Sequence[Tuple[GrainArena, float]] = (), kind: str = "write"):
+        """(arena, runs) for an object of `pages` pages. `cands`: (arena, weight) -- the writer's own arenas (I15), or
+        a pull's destinations; `last`: candidates taken only when none of `cands` can, even by evicting (a pull's
+        source machine). Each tier by `_alloc_once` (room, else the pool's oldest first). With `valve` (a pre-copy or
+        a pull of that request), when nothing is evictable either, the oldest unit still landing in a candidate is
+        given up for room (counted). None: no room."""
+        got = self._alloc_tiers(cands, last, pages, gpp, kind)
+        while got is None and valve is not None and self._void_for_room(valve, [a for a, _ in [*cands, *last]]):
+            got = self._alloc_tiers(cands, last, pages, gpp, kind)
+        if got is None:
+            self._count("alloc_no_room")
+        return got
+
+    def _alloc_tiers(self, cands, last, pages: int, gpp: int, kind: str):
+        got = self._alloc_once(cands, pages, gpp, kind) if cands else None
+        if got is None and last:
+            got = self._alloc_once(last, pages, gpp, kind)
         return got
 
     def _void_for_room(self, rid: str, arenas: Sequence[GrainArena] = ()) -> bool:
@@ -930,19 +981,63 @@ class Directory:
         self._void(best[1], "room")
         return True
 
-    def _alloc_once(self, cands: Sequence[Tuple[GrainArena, float]], pages: int, gpp: int):
+    def _alloc_once(self, cands: Sequence[Tuple[GrainArena, float]], pages: int, gpp: int, kind: str = "write"):
+        """(arena, runs) among `cands`, or None: the candidate with the most weighted free grains that has room; else
+        the pool's oldest first (I40) -- the oldest evictable unit at the top of any candidate's age heap goes, one
+        unit at a time, until a candidate has room. Ties by weight, then key; a pull with `pull_near` lets its tier
+        decide among the tops within `lru_near_s` of the oldest. I40 ablated (and I7, whose eviction is per object):
+        the candidate first by weight and key evicts until it fits, then the next."""
         need = pages * gpp
+        a = self._fit(cands, need)
+        if a is None:
+            if "I40" in self.ablate or "I7" in self.ablate:
+                a = self._evict_in_order(cands, need)
+            else:
+                a = self._evict_oldest(cands, need, kind == "pull" and self.pull_near)
+        if a is None:
+            return None
+        self._inflow[a.key] = self._inflow.get(a.key, 0) + need * GRAIN_BYTES
+        return a, a.alloc(pages, gpp)
+
+    @staticmethod
+    def _fit(cands: Sequence[Tuple[GrainArena, float]], need: int) -> Optional[GrainArena]:
         fits = [(a.free * w, a) for a, w in cands if a.free >= need]
-        if fits:
-            _, a = max(fits, key=lambda x: (x[0], x[1].key))
-            return a, a.alloc(pages, gpp)
+        return max(fits, key=lambda x: (x[0], x[1].key))[1] if fits else None
+
+    def _evict_in_order(self, cands: Sequence[Tuple[GrainArena, float]], need: int) -> Optional[GrainArena]:
+        """I40 / I7 ablated: the candidate first by weight and key evicts until it fits, then the next."""
         for a, _ in sorted(cands, key=lambda x: (-x[1], x[0].key)):
-            while a.free < need and self._evict_one(a):
+            while a.free < need and self._evict_one(a, cands):
                 pass
             if a.free >= need:
-                return a, a.alloc(pages, gpp)
-        self._count("alloc_no_room")
+                return a
         return None
+
+    def _evict_oldest(self, cands: Sequence[Tuple[GrainArena, float]], need: int,
+                      near: bool) -> Optional[GrainArena]:
+        """The pool's one LRU over `cands` (none of which has room): evict the oldest unit at the top of their heaps,
+        one at a time, until one has room; that one. With `near` (pull_near) the heaviest-weighted among the tops
+        within `lru_near_s` of the oldest goes first."""
+        while True:
+            tops = []
+            for a, w in cands:
+                u = self._heap_top(a)
+                if u is not None:
+                    tops.append((u.last_use, -w, a.key, a, u))
+            if not tops:
+                return None
+            if near:
+                oldest = min(t[0] for t in tops)
+                pick = min((t for t in tops if t[0] <= oldest + self.lru_near_s), key=lambda t: (t[1], t[0], t[2]))
+            else:
+                pick = min(tops, key=lambda t: t[:3])
+            if len(tops) > 1:
+                self._count("evict_lru_choices")  # an eviction that chose among candidate arenas
+            if not self._evict_one(pick[3], cands, pick[4]):
+                return None
+            a = self._fit(cands, need)
+            if a is not None:
+                return a
 
     def _writer_arenas(self, peer: Optional[str], numa_only: bool = False,
                        device: bool = False) -> List[Tuple[GrainArena, float]]:
@@ -1331,6 +1426,59 @@ class Directory:
                 side[key] = side.get(key, 0) + host * self.fa_page_bytes
         return {k: dict(sorted(v.items())) for k, v in out.items()}
 
+    def dup_gen_gen_bytes(self) -> Dict[str, int]:
+        """Blocks a decoding rank holds (its whole chain, from its hand-off to its gen_end) that another generation
+        rank owns -- that rank's own copy, not landed yet --, per holding rank ("instance/rank")."""
+        out: Dict[str, int] = {}
+        for req in self.reqs.values():
+            if not req.handed or req.ended or req.gen is None:
+                continue
+            mine = (str(req.gen[0]), int(req.gen[1]))
+            n = 0
+            for s, k in self._walk(req.chain, req.n):
+                owner = (s.gencopy.gen if s.gencopy is not None else (str(s.gen[0]), int(s.gen[1])) if s.gen else
+                         None) if s.owner == GEN else None
+                if owner is not None and tuple(owner) != mine:
+                    n += min(k, s.n)
+            if n:
+                key = f"{mine[0]}/{mine[1]}"
+                out[key] = out.get(key, 0) + n * self.fa_page_bytes
+        return dict(sorted(out.items()))
+
+    def dup_old_end_win_bytes(self) -> Dict[str, int]:
+        """The host windows of ends a registered successor continues while that successor still lands (each goes once
+        it landed whole, I13): bytes and ends."""
+        olds = {v.source.uid for v in self.units.values()
+                if v.live and v.pending and v.source is not None and v.source.live}
+        held = [self.units[uid] for uid in olds if uid in self.units and self.units[uid].win.host is not None]
+        return {"bytes": sum(u.win.pages for u in held) * self.win_grains * GRAIN_BYTES, "ends": len(held)}
+
+    def dup_ctx_inflight_bytes(self) -> Dict[str, int]:
+        """Host-owned blocks a request's binds served (its loaded prefix) and the host window of the end it resumed,
+        while the request is not handed off: its context rank holds them too. Per context rank, and `total` with a
+        block or window two requests loaded counted once."""
+        out: Dict[str, int] = {}
+        fa: Dict[int, int] = {}  # id(segment) -> the most of it any request loaded
+        wins: Dict[int, int] = {}  # id(unit) -> its window's bytes
+        win_bytes = self.win_grains * GRAIN_BYTES
+        for req in self.reqs.values():
+            if req.handed or req.dead or not req.granted:
+                continue
+            n = 0
+            for s, k in self._walk(req.chain, min(req.granted, req.n)):
+                if s.owner == HOST and s.state == OWNED:
+                    n += k * self.fa_page_bytes
+                    fa[id(s)] = max(fa.get(id(s), 0), k)
+            u = req.resume
+            if u is not None and u.live and u.win.host is not None:
+                n += u.win.pages * win_bytes
+                wins[u.uid] = u.win.pages * win_bytes
+            if n:
+                out[str(req.peer)] = out.get(str(req.peer), 0) + n
+        out = dict(sorted(out.items()))
+        out["total"] = sum(fa.values()) * self.fa_page_bytes + sum(wins.values())
+        return out
+
     def read_rates(self) -> dict:
         """Bytes per second granted to readers since the last call, per machine and per forwarding card."""
         now = self.clock()
@@ -1393,11 +1541,9 @@ class Directory:
         return (u.win.host is not None and u.win.host.arena is arena) or any(
             s.host is not None and s.host.arena is arena for s in self._own(u))
 
-    def _evict_one(self, arena: GrainArena) -> bool:
-        """The oldest whole leaf unit with grains in `arena` that nobody reads and nothing lands into goes (I7, I17),
-        its window with its FA (I18): nothing of an end is ever stranded."""
-        if "I7" in self.ablate:
-            return self._evict_object(arena)
+    def _heap_top(self, arena: GrainArena) -> Optional[_Unit]:
+        """The oldest whole leaf unit with grains in `arena` that nobody reads and nothing lands into (I7, I17), or
+        None. It stays in the heap (stale entries go: a unit voided, or touched since)."""
         heap = self._heaps.get(arena.key)
         skipped = []
         found = None
@@ -1407,34 +1553,56 @@ class Directory:
             if u is None or u.seq != item[2]:
                 self._entries -= 1
                 continue
-            if self._evictable(u) and self._touches(u, arena):
-                found = u
-                self._entries -= 1
-                break
             if (u.win.host is not None and u.win.host.arena is arena) or any(
                     x.host is not None and x.host.arena is arena for x in u.path):
-                skipped.append(item)  # not now: it may be later
+                skipped.append(item)  # (the one found, or not now: it may be later)
+                if self._evictable(u) and self._touches(u, arena):
+                    found = u
+                    break
             else:
                 self._entries -= 1  # nothing of it is here any more (a landing here pushes it again)
         for item in skipped:
             heapq.heappush(heap, item)
+        return found
+
+    def _evictable_grains(self, arena: GrainArena) -> int:
+        """The grains of `arena` evictions could free now (whole leaf units nobody reads: their window and own rows
+        there) -- the measure the tests check I41 by (record_events)."""
+        n = 0
+        for u in self.units.values():
+            if self._evictable(u):
+                hosts = [u.win.host] + [s.host for s in self._own(u)]
+                n += sum(k for h in hosts if h is not None and h.arena is arena for _, _, k in h.runs)
+        return n
+
+    def _evict_one(self, arena: GrainArena, cands: Sequence[Tuple[GrainArena, float]] = (),
+                   unit: Optional[_Unit] = None) -> bool:
+        """`unit`, else the oldest whole leaf unit with grains in `arena` that nobody reads and nothing lands into,
+        goes (I7, I17), its window with its FA (I18): nothing of an end is ever stranded. `cands`: the arenas the
+        allocation could use (the evict event's alternatives)."""
+        if "I7" in self.ablate:
+            return self._evict_object(arena)
+        found = unit if unit is not None else self._heap_top(arena)
         if found is None:
             return False
         if "I18" in self.ablate:  # the window on its own age: the end's FA stays behind
             self._count("evicted_windows_alone")
             self._drop_win(found.win)
             return True
-        self._evict(found, "local", arena.machine, arena)
+        self._evict(found, "local", arena.machine, arena, [a for a, _ in cands])
         return True
 
-    def _evict(self, u: _Unit, how: str, machine: str, arena: Optional[GrainArena] = None) -> None:
+    def _evict(self, u: _Unit, how: str, machine: str, arena: Optional[GrainArena] = None,
+               among: Sequence[GrainArena] = ()) -> None:
         own = self._own(u)
         grains = sum(n for _, _, n in u.win.host.runs) + sum(n for s in own for _, _, n in s.host.runs)
-        if self.record_events:
+        if self.record_events:  # the alternatives: what was evictable in any arena the allocation could use
+            arenas = list(among) or ([arena] if arena is not None else [])
             alts = [x.key for x in self.units.values()
-                    if x is not u and self._evictable(x) and (arena is None or self._touches(x, arena))]
+                    if x is not u and self._evictable(x) and (not arenas or any(self._touches(x, a) for a in arenas))]
             self._event("evict", key=u.key, end=u.end, how=how, machine=machine, last_use=u.last_use, uid=u.uid,
-                        alts=alts, removed=[s.key for s in own], rows=own)
+                        alts=alts, removed=[s.key for s in own], rows=own,
+                        arena=list(arena.key) if arena is not None else None, among=len(arenas))
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
         if "I17" in self.ablate:  # regardless of what descends from it: its whole path goes, the chain's head too
@@ -1443,6 +1611,8 @@ class Directory:
                     self._drop_seg(x, "evicted")
         age = self.clock() - u.last_use
         self._evict_ages.append(age)
+        if arena is not None:
+            self._evict_age_by.setdefault(arena.key, deque(maxlen=4096)).append(age)
         if age < self.min_age_s:
             self._count("evicted_young")
         self._void(u, "evicted")
@@ -3349,6 +3519,9 @@ class Directory:
         `pull_inflight_bytes` in flight; each takes its bytes from its gen GPU's egress only if the bucket stays at
         least half full (a gen_reads grant, the next turn's first token, never waits for a pull)."""
         self._resv_trim()
+        for rid in sorted(self._resv_grow_q):
+            self._resv_grow(rid)
+        self._resv_grow_q.clear()
         pullers = self._pullers()
         if not pullers or not self._pull_queue:
             return
@@ -3388,9 +3561,18 @@ class Directory:
                     busy.add(key)  # reads first: this rank's pulls wait for the bucket
                     continue
                 near = self._pull_near(s) if self.pull_near else None
-                dests = [(a, near.get(m, 1.0) if near else 1.0) for m in sorted(pullers)
-                         if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes
+                src = self._pull_source(s)
+                offered = [m for m in sorted(pullers) if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes]
+                cands = [(a, near.get(m, 1.0) if near else 1.0) for m in offered
                          for a in self._arenas_of(m) if a.owner is None]
+                # its source rank's machine last (I41): only when no other can take the chain, even by evicting --
+                # and not while another is only busy (its pulls in flight at the cap: it may take it next round)
+                held_back = src is not None and any(m != src and m not in offered for m in pullers)
+                if near or "I41" in self.ablate or src is None:
+                    dests, last = cands, []
+                else:
+                    dests = [c for c in cands if c[0].machine != src]
+                    last = [] if held_back else [c for c in cands if c[0].machine == src]
                 resv = self._resv.get(s.rid)
                 if resv is not None and (resv.arena.machine not in pullers or resv.pages < s.n):
                     self._resv_free(s.rid)  # its mover left, or an unsafe pull's grains are quarantined: anew
@@ -3403,12 +3585,14 @@ class Directory:
                 else:
                     # no room after evicting there: the room valve (ends still landing fill the destinations, and
                     # only these pulls would land them) -- else wait
-                    got = self._place_chain(s, dests) if dests else None
+                    got = self._place_chain(s, dests, last, src, cands, held_back) if dests or last else None
                     if got is None:
+                        if held_back and not dests:
+                            self._count("pull_source_waits")  # only its source machine is free to take it now
                         waits = waiting.setdefault(key, set())
                         waits.add(s.rid)
                         behind = [x for x in q if x.rid not in waits]
-                        if not dests or not behind:
+                        if not (dests or last) or not behind:
                             busy.add(key)
                             continue
                         q.rotate(-q.index(behind[0]))  # no head-of-line block: a chain that fits, or that has
@@ -3424,6 +3608,9 @@ class Directory:
                 if near:
                     tier = {4.0: "own", 2.0: "domain"}.get(near.get(arena.machine, 1.0), "elsewhere")
                     self._count(f"pull_near_{tier}")
+                if src is not None:  # every pull task: on its source rank's own machine (NIC loopback), or not
+                    self._count("pull_on_source" if arena.machine == src else "pull_off_source")
+                self._pull_in[arena.machine] = self._pull_in.get(arena.machine, 0) + nbytes
                 self._pull_task(s, arena, runs, pullers[arena.machine], now)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
@@ -3435,12 +3622,16 @@ class Directory:
             return float(self.pull_task_bytes)
         return min(float(self.pull_task_bytes), b[0] + max(0.0, now - b[1]) * self._state(instance)["B"])
 
+    def _pull_source(self, s: _Seg) -> Optional[str]:
+        """The machine of the rank whose HBM a pull of `s` reads (its gen copy's), None if unknown."""
+        cp = s.gencopy
+        return (self.peers.get(self.gen_peers.get(cp.gen), {}).get("machine") or None) if cp is not None else None
+
     def _pull_near(self, s: _Seg) -> Dict[str, float]:
         """`pull_near`: a pull's destination weights by machine -- 4 for its source rank's own (the rank whose HBM it
         reads, its gen copy's: NIC loopback), 2 for one in the same NVLink domain (known for both: `domains`), the
         rest 1 (absent: unknown, never near)."""
-        cp = s.gencopy
-        src = self.peers.get(self.gen_peers.get(cp.gen), {}).get("machine") if cp is not None else None
+        src = self._pull_source(s)
         if not src:
             return {}
         domain = self.domains.get(src)
@@ -3462,24 +3653,34 @@ class Directory:
             return 0
         return sum(x.n for x in self._gen_owned(req) if x.task is None and self._pull_only(x, unsigned=True))
 
-    def _place_chain(self, s: _Seg, dests):
+    def _place_chain(self, s: _Seg, dests, last=(), src: Optional[str] = None, cands=(), held_back: bool = False):
         """(arena, runs) for the pull of `s`, the first of its chain's (or one its reservation no longer covers): room
         for all of the chain still to pull in one destination arena -- the rest reserved for its later segments --,
-        else None: the chain waits whole (pull_chain_waits) and nothing of it lands meanwhile. A chain larger than
-        every destination arena goes segment by segment (pull_chain_oversize). I31 ablated: room for `s` alone."""
+        in `dests`, else in `last` (its source machine's), else None: the chain waits whole (pull_chain_waits) and
+        nothing of it lands meanwhile. A chain larger than every destination arena goes segment by segment
+        (pull_chain_oversize). I31 ablated: room for `s` alone. `src`, `cands` (every destination offered) and
+        `held_back` only feed the event the tests check I41 by."""
         need = max(s.n, self._chain_rest(s.rid))
         whole = "I31" not in self.ablate and s.rid not in self._by_segment and \
-            need * self.fa_grains <= max(a.total for a, _ in dests)
+            need * self.fa_grains <= max(a.usable for a, _ in [*dests, *last])
         if "I31" not in self.ablate and not whole and s.rid not in self._by_segment:
             self._count("pull_chain_oversize")
             self._by_segment.add(s.rid)  # (and stays so: its first segments may land before the rest would fit)
-        got = self._alloc(dests, need if whole else s.n, self.fa_grains, valve=s.rid)
+        pages = need if whole else s.n
+        others = [{"arena": list(a.key), "room": a.free + self._evictable_grains(a)} for a, _ in cands
+                  if a.machine != src] if self.record_events and src is not None else None
+        got = self._alloc(dests, pages, self.fa_grains, valve=s.rid, last=last, kind="pull")
         if got is None:
             self._count("pull_chain_waits" if whole else "pull_no_room")
             self._event("pull_no_room", rid=s.rid, start=s.start, n=s.n, chain=need if whole else 0,
                         oversize="I31" not in self.ablate and not whole)
             return None
         arena, runs = got
+        if last and dests and arena.machine == src:
+            self._count("pull_source_fallback")  # other machines were offered, none could take it, even by evicting
+        if others is not None:
+            self._event("pull_place", rid=s.rid, start=s.start, need=pages * self.fa_grains, dest=arena.machine,
+                        source=src, held_back=held_back, others=others)
         if whole and need > s.n:
             mine, rest = self._split_runs(runs, s.n * self.fa_grains)
             self._resv[s.rid] = _Host(arena, rest, need - s.n, self.fa_grains, G_WRITING,
@@ -3625,6 +3826,30 @@ class Directory:
         it is the movers' (again) -- in pull_lazy only once its chain is selected."""
         if s.task is None and s.gencopy is not None and self._pull_only(s) and self._pull_wanted(s):
             self._pull_queue.setdefault("/".join(map(str, s.gencopy.gen)), deque()).append(s)
+            if s.rid in self._resv:  # its chain's reservation takes its room before the next pulls are placed
+                self._resv_grow_q.add(s.rid)
+
+    def _resv_grow(self, rid: str) -> None:
+        """Blocks came back to the pulls of a chain whose room is reserved (a pre-copy of them ended without landing):
+        their room joins the reservation, in the same arena by the room rule there -- the room valve too, as for any
+        pull --, so the chain still lands whole (I31). No room there even so, counted (pull_resv_short): its pulls
+        take what is left, then are placed anew. (From `_plan_pulls`, never inside the failure that let them go.)"""
+        r = self._resv.get(rid)
+        short = self._chain_rest(rid) - r.pages if r is not None and "I31" not in self.ablate else 0
+        if short <= 0:  # (a late sig's blocks, say: counted at the reservation already)
+            return
+        got = self._alloc([(r.arena, 1.0)], short, self.fa_grains, valve=rid, kind="pull")
+        if got is None or self._resv.get(rid) is not r:
+            if got is not None:
+                got[0].release(got[1])  # (the valve gave up its own chain meanwhile)
+            self._count("pull_resv_short")
+            self._event("pull_resv_short", rid=rid, n=short)  # (a known gap, as an unsafe pull's shortfall)
+            return
+        _, runs = got
+        r.arena.set_state(runs, CODE[G_WRITING])
+        r.runs = list(r.runs) + list(runs)
+        r.pages += short
+        self._count("pull_resv_grown")
 
     def _pull_wanted(self, s: _Seg) -> bool:
         """Whether a pull-only segment goes to the pull queue now: always in pull mode; in pull_lazy only when its
@@ -4021,18 +4246,45 @@ class Directory:
                               "kept_host": c.get("moved_kept_host", 0)}}
 
     def stats(self) -> dict:
+        """The stats line (every `stats_every_s`, and at the end). Besides the tables' sizes and the counters:
+        - arenas {"<machine>/<numa>" or a device arena's id: {free, total, reserved (grains), fill (used share of what
+          is not reserved), evict_p10_s / evict_p50_s (the ages of the last 4096 units evicted for room there: the
+          pool's one LRU keeps them close across arenas), inflow_Bps (bytes allocated there per second since the last
+          line: every object)}}; pull_inflow_Bps {machine: pull bytes ordered into it per second since then};
+          counts pull_on_source / pull_off_source (pull tasks on their source rank's own machine, NIC loopback, or
+          not), pull_source_fallback (chains no other machine could take), pull_source_waits.
+        - What the pool holds twice (each a "duplicate": bytes held in two places at once, one of them the pool's):
+          - dup_gen_inclusive_bytes / dup_gen_exclusive_bytes {gen rank}: host-owned blocks a decoding rank holds too
+            (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains.
+          - dup_gen_gen_bytes {gen rank}: blocks a decoding rank holds that another generation rank owns (its copy,
+            not landed yet): two gen HBM copies of one block.
+          - dup_old_end_win_bytes {bytes, ends}: windows on the host of ends a registered successor continues while it
+            still lands -- each goes once its successor landed whole (I13); meanwhile the chain has two windows.
+          - dup_ctx_inflight_bytes {context rank, total}: host-owned blocks a request's binds served (and the window
+            of the end it resumed) while it is not handed off yet -- its context rank's HBM holds them too; `total`
+            counts a block two requests loaded once."""
         free = sum(a.free for a in self.arenas.values())
         total = sum(a.total for a in self.arenas.values())
         per_msg = {op: round(c[1] / c[0] * 1e6, 1) for op, c in self.cpu.items() if c[0]}
         ages = sorted(self._evict_ages)
         counts = self.counts
+        now = self.clock()
+        t0, inflow0, pull0 = self._inflow_at
+        dt = max(now - t0, 1e-9)
+        self._inflow_at = (now, dict(self._inflow), dict(self._pull_in))
         fill: Dict[str, Dict[str, int]] = {}  # grains per arena -- "<machine>/<numa>", or "<machine>/gpu<d>" for a
         for a in self.arenas.values():  # device arena: the readout's minimum fill over arenas
             f = fill.setdefault(a.arena_id if a.owner is not None else f"{a.machine}/{a.numa}",
-                                {"free": 0, "total": 0, "reserved": 0})
+                                {"free": 0, "total": 0, "reserved": 0, "inflow_Bps": 0})
             f["free"] += a.free
             f["total"] += a.total
             f["reserved"] += int(np.count_nonzero(a.state == RESERVED))
+            f["inflow_Bps"] += round((self._inflow.get(a.key, 0) - inflow0.get(a.key, 0)) / dt)
+            f["fill"] = round(1 - f["free"] / max(1, f["total"] - f["reserved"]), 4)
+            evicted = sorted(self._evict_age_by.get(a.key) or ())
+            f["evict_p10_s"] = round(evicted[len(evicted) // 10], 3) if evicted else None
+            f["evict_p50_s"] = round(evicted[len(evicted) // 2], 3) if evicted else None
+        pull_in = {m: round((n - pull0.get(m, 0)) / dt) for m, n in sorted(self._pull_in.items())}
         dup = self.dup_gen_bytes()
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
@@ -4041,6 +4293,8 @@ class Directory:
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
                 "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
+                "dup_gen_gen_bytes": self.dup_gen_gen_bytes(), "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
+                "dup_ctx_inflight_bytes": self.dup_ctx_inflight_bytes(), "pull_inflow_Bps": pull_in,
                 **self.reachability(),
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
@@ -4362,6 +4616,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["debug"] = True
     if os.environ.get("TRTLLM_KV_POOL_PULL_NEAR", "").strip() == "1" and "pull_near" not in options:
         options["pull_near"] = True  # read once at the start
+    cap = os.environ.get("TRTLLM_KV_POOL_ARENA_CAP_GIB", "").strip()
+    if cap and "arena_cap_gib" not in options:
+        options["arena_cap_gib"] = float(cap)  # a smoke's pressure: each host arena at most this many GiB
     if os.environ.get("TRTLLM_KV_POOL_DEVICE_FA", "").strip() == "1" and "device_fa" not in options:
         options["device_fa"] = True  # lever D, read once at the start
     writeback = os.environ.get("TRTLLM_KV_POOL_GEN_WRITEBACK", "").strip()  # mover.GEN_WRITEBACK_ENV, the same

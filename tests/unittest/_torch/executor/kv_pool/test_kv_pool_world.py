@@ -2090,7 +2090,10 @@ def test_a_signing_ring_range_reused_before_the_mover_read_it_is_caught():
 NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every mover pulls): chains seldom half land; the "
                          "directory world's tight world catches it on every seed",
                   "I37": "no device arena here (lever D's data side is not wired into this world yet): the directory "
-                         "world's device world catches it on every seed"}
+                         "world's device world catches it on every seed",
+                  "I40": "few allocations here choose among arenas (a context machine's one NUMA node, pre-copies on "
+                         "their GPU's): the directory world's LRU world catches it on every seed",
+                  "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed"}
 
 
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(

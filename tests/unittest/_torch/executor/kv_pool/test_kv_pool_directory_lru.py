@@ -1,0 +1,235 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The pool's one LRU (kv_pool/directory.py, increment 2 of 60_FINAL_CAPACITY_ARCH.md): with no room in any candidate
+arena the pool's oldest evictable unit goes, whichever candidate it is in (I40); a pull lands on its source rank's
+own machine only when no other machine can take it (I41); the stats line's per-arena eviction ages and inflow, the
+per-machine pull inflow, the duplicate counters; the smoke's arena cap.
+The randomized directory world checks both rules on every seed (its LRU world)."""
+
+__extra_import_path__ = ["."]
+
+import pytest
+from directory_fakes import FP, Pool, chain, kd, kp
+
+pytestmark = pytest.mark.cpu_only
+
+H = kp.HASH_BYTES
+GIB = 1 << 30
+
+
+def handed(p: Pool, rid: str, n: int = 8, gen: int = 0, base: bytes = b"") -> bytes:
+    c = chain(rid, n, base)
+    p.prefill(rid, c)
+    p.handoff(rid, c, 0, gen=gen)
+    return c
+
+
+def pulls(p: Pool, dest: str):
+    return [(m, pl) for d, m, pl in p.box if d == dest and m["op"] == "pull"]
+
+
+def landed(p: Pool, order: dict, peer: str):
+    return p.send({"op": "landed", "peer": peer, "task": order["task"], "rid": order["rid"],
+                   "version": order["version"], "group": order["group"], "pages": len(order["pages"]), "pull": "read",
+                   "ok": True, "mismatch": [], "mismatch_pages": 0, "bad": [], "bad_pages": 0, "nonfinite": 0,
+                   "regions": [["e4m3", 0]], "read_s": 0.01, "mover": peer[3:]})
+
+
+def pool(**options) -> Pool:
+    options.setdefault("quiet_s", 0.0)
+    return Pool(gen_writeback="pull", **options)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1. the pool's one LRU (I40)
+
+
+class _Arena:  # a candidate as `_evict_oldest` sees it: its key, machine and free grains
+    def __init__(self, machine: str, free: int = 0):
+        self.key, self.machine, self.free = (machine, 0), machine, free
+
+
+class _Unit:
+    def __init__(self, last_use: float):
+        self.last_use = last_use
+
+
+@pytest.mark.parametrize("gap, near, first", [(5.0, False, "m0"), (5.0, True, "m1"), (20.0, True, "m0")])
+def test_the_pools_oldest_goes_first_and_pull_near_only_breaks_a_near_tie(gap, near, first):
+    """Neither candidate has room. The oldest unit at the top of either heap goes first -- m0's, `gap` s older than
+    m1's -- one unit at a time until one has room. With pull_near (m1 the source rank's own machine, weight 4) its
+    tier decides only among tops within lru_near_s (10 s) of the oldest: m1's at 5 s, m0's at 20 s."""
+    d = kd.Directory(FP)
+    m0, m1 = _Arena("m0"), _Arena("m1")
+    tops = {m0.key: [_Unit(100.0), _Unit(130.0)], m1.key: [_Unit(100.0 + gap), _Unit(140.0)]}
+    order = []
+    d._heap_top = lambda a: tops[a.key][0] if tops[a.key] else None
+
+    def evict(a, cands=(), unit=None):
+        assert unit is tops[a.key][0]
+        order.append(a.machine)
+        tops[a.key].pop(0)
+        a.free += 4  # each unit frees 4 grains: two evictions in one arena make room for 8
+        return True
+
+    d._evict_one = evict
+    got = d._evict_oldest([(m0, 1.0), (m1, 4.0 if near else 1.0)], 8, near)
+    assert order[0] == first and got.free >= 8 and order.count(got.machine) == 2, order
+    assert d.counts["evict_lru_choices"] == len(order)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2. a pull's source machine last (I41)
+
+
+@pytest.mark.parametrize("ablate", [(), ("I41", )])
+def test_a_pull_lands_off_its_source_machine_though_the_source_has_more_room(ablate):
+    """Both machines' movers pull; m1 -- the source rank's own machine (its HBM read by NIC loopback) -- has more
+    free grains than m0, which also holds the request's window. The pull lands on m0 (pull_off_source); I41 ablated,
+    by free grains alone, on m1."""
+    p = pool(ablate=ablate, pullers=("m0", "m1"))
+    c = handed(p, "r1")
+    assert p.d.arenas[("m1", 0)].free > p.d.arenas[("m0", 0)].free
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    dest = {m["machine"] for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1")}
+    assert dest == ({"m1"} if ablate else {"m0"}), dest
+    counts = p.d.counts
+    assert counts.get("pull_on_source", 0) == (2 if ablate else 0) and counts.get("pull_off_source", 0) == (
+        0 if ablate else 2) and not counts.get("pull_source_fallback")
+    assert c
+
+
+def test_a_chain_no_other_machine_can_take_lands_on_its_source_machine():
+    """m0 holds a first chain's room whole (its reservation: nothing there is evictable); the next chain fits nowhere
+    else -- it lands on its source rank's machine, counted (pull_source_fallback)."""
+    p = pool(pullers=("m0", "m1"))
+    handed(p, "r1", n=46)  # (m0: 128 grains, its window 14 and its chain 92 of them)
+    p.gen_end("r1", generation=3, pages={"1": list(range(100, 146))})
+    assert {m["machine"] for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1")} == {"m0"}
+    p.box.clear()
+    handed(p, "r2", n=8, gen=1)  # (another rank: its pulls do not queue behind r1's; its window takes 14 of
+    assert p.d.arenas[("m0", 0)].free < 16  # m0's 22 free grains, its chain needs 16)
+    p.gen_end("r2", gen=1, generation=3, pages={"1": list(range(200, 208))})
+    assert {m["machine"] for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1")} == {"m1"}
+    assert p.d.counts["pull_source_fallback"] == 1 and p.d.counts["pull_on_source"] == 2
+
+
+def test_a_pull_waits_for_a_busy_machine_rather_than_land_on_its_source():
+    """m0's pulls in flight are at its cap (pull_inflight_bytes): the next chain waits for it -- m1, its source
+    rank's machine, is not offered meanwhile (pull_source_waits) -- and lands on m0 once m0's pull landed."""
+    p = pool(pullers=("m0", "m1"), pull_inflight_bytes=4 << 20)
+    handed(p, "r1", n=4)
+    p.gen_end("r1", generation=3, pages={"1": list(range(100, 104))})
+    first = pulls(p, "mv:m0")
+    assert len(first) == 1 and not pulls(p, "mv:m1")
+    p.box.clear()
+    handed(p, "r2", n=4)
+    p.gen_end("r2", generation=3, pages={"1": list(range(200, 204))})
+    assert not pulls(p, "mv:m0") and not pulls(p, "mv:m1") and p.d.counts.get("pull_source_waits")
+    landed(p, first[0][0], "mv:m0")
+    p.tick(0.0)
+    assert [m["rid"] for m, _ in pulls(p, "mv:m0")] == ["r2"] and not pulls(p, "mv:m1")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 3. the stats line
+
+
+def test_the_stats_line_shows_each_arenas_eviction_ages_inflow_and_the_pull_inflow_per_machine():
+    p = pool(pullers=("m0", ), segments=1, gps=64)
+    st = p.d.stats()
+    assert st["arenas"]["m0/0"]["evict_p50_s"] is None and st["arenas"]["m0/0"]["fill"] == 0.0
+    assert st["pull_inflow_Bps"] == {}
+    for i in range(4):
+        p.t = 100.0 + 10 * i
+        c = handed(p, f"r{i}", n=12)
+        p.gen_end(f"r{i}", generation=3, pages={"1": list(range(100 * i, 100 * i + 12))})
+        for m, _ in pulls(p, "mv:m0"):
+            landed(p, m, "mv:m0")
+        p.box.clear()
+    p.t = 200.0
+    st = p.d.stats()
+    a = st["arenas"]["m0/0"]
+    assert p.d.counts.get("evicted_local") and a["evict_p50_s"] >= a["evict_p10_s"] > 0, a
+    assert a["inflow_Bps"] > 0 and 0 < a["fill"] <= 1 and st["pull_inflow_Bps"]["m0"] > 0, st["pull_inflow_Bps"]
+    assert p.d.stats()["arenas"]["m0/0"]["inflow_Bps"] == 0  # (per second since the last line: nothing since)
+    assert c
+
+
+def test_an_arena_cap_reserves_what_is_past_it():
+    """arena_cap_gib (TRTLLM_KV_POOL_ARENA_CAP_GIB, a smoke's pressure): each host arena hands out at most that
+    much; the rest is reserved at its export."""
+    cap = 40 * kp.GRAIN_BYTES / GIB
+    p = Pool(arena_cap_gib=cap, segments=2, gps=64)
+    a = p.d.arenas[("m0", 0)]
+    assert a.usable == 40 and a.free == 40 and p.d.counts["arena_capped_grains"] == 2 * (128 - 40)
+    st = p.d.stats()["arenas"]["m0/0"]
+    assert st["reserved"] == 88 and st["free"] == 40 and st["fill"] == 0.0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 4. what the pool holds twice
+
+
+def test_a_bound_request_counts_the_host_blocks_it_loaded_until_its_hand_off():
+    p = Pool()
+    c = chain("s", 8)
+    p.turn("r1", c)
+    assert p.d.dup_ctx_inflight_bytes() == {"total": 0}
+    c2 = chain("s", 12, c)
+    p.lookup("r2", c2)
+    b, _ = p.bind("r2", 8)
+    win = p.unit(c, 8).win.pages * p.d.win_grains * kp.GRAIN_BYTES
+    want = 8 * p.d.fa_page_bytes + win
+    assert p.d.dup_ctx_inflight_bytes() == {"ctx0": want, "total": want}
+    p.load_done("r2", b["grant"])
+    assert p.d.dup_ctx_inflight_bytes()["total"] == want  # its HBM still holds them: until its hand-off
+    p.sign("r2", c2, 8, 4)
+    p.win("r2", b["write"])
+    p.handoff("r2", c2, 8)
+    assert p.d.dup_ctx_inflight_bytes() == {"total": 0}
+
+
+def test_an_old_ends_window_counts_while_its_successor_lands():
+    p = Pool()
+    c = chain("s", 8)
+    p.turn("r1", c)
+    c2 = chain("s", 12, c)
+    p.prefill("r2", c2, hit=8)
+    p.handoff("r2", c2, 8)
+    assert p.unit(c2, 12).pending and p.unit(c2, 12).source is p.unit(c, 8)
+    win = p.unit(c, 8).win.pages * p.d.win_grains * kp.GRAIN_BYTES
+    assert p.d.dup_old_end_win_bytes() == {"bytes": win, "ends": 1}
+    p.land_all("r2")
+    assert p.unit(c, 8) is None and p.d.dup_old_end_win_bytes() == {"bytes": 0, "ends": 0}  # superseded
+
+
+def test_a_decoding_rank_counts_blocks_another_gen_rank_owns():
+    """r0's blocks are its gen rank 0's (not landed); r1 continues r0's chain, reads them from rank 0's HBM and is
+    handed to rank 1: while r1 decodes, rank 1 holds blocks rank 0 owns -- two gen copies."""
+    p = Pool()
+    c0 = handed(p, "r0", n=8, gen=0)
+    p.gen_end("r0", generation=3, pages={"1": list(range(10, 18))})
+    c1 = chain("s", 12, c0)
+    p.lookup("r1", c1)
+    b, _ = p.bind("r1", 8)
+    assert sum(r[1] for r in b["gen_reads"]) == 8, b
+    p.load_done("r1", b["grant"])
+    p.sign("r1", c1, 8, 4)
+    p.win("r1", b["write"])
+    p.handoff("r1", c1, 8, gen=1)
+    assert p.d.dup_gen_gen_bytes() == {"g/1": 8 * p.d.fa_page_bytes}
+    p.gen_end("r1", gen=1)
+    assert p.d.dup_gen_gen_bytes() == {}
