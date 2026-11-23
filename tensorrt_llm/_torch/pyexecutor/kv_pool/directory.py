@@ -264,6 +264,7 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
 """
 
 import atexit
+import bisect
 import gc
 import hashlib
 import heapq
@@ -364,6 +365,7 @@ ROOM_FIELDS = ("total_pages", "free_pages", "need_pages", "held_finished_pages",
 HB = HASH_BYTES
 CODE = {G_FREE: 0, G_WRITING: 1, G_OWNED: 2, G_READ: 3, G_RELEASED: 4, G_QUARANTINED: 5}
 RESERVED = 6  # grains an export keeps out of the free lists (rings, check areas)
+EVICT_AGE_EDGES = (30.0, 120.0, 240.0, 300.0, 600.0)  # the stats line's evict_age_hist_s buckets (s)
 _ZERO_SIG = bytes(SIG_BYTES)
 
 DEFAULTS = {
@@ -1002,6 +1004,7 @@ class Directory:
         self._gone: Dict[bytes, Tuple[str, int]] = {}  # a lost row's key -> (miss reason, blocks), oldest first
         self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
+        self._evict_hist = [0] * (len(EVICT_AGE_EDGES) + 1)  # ... every one since the start, by EVICT_AGE_EDGES
         self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
         self._evict_end_by: Dict[Tuple[str, int], deque] = {}  # ... their ages by the client's clock (`_touch` client)
         self._inflow: Dict[Tuple[str, int], int] = {}  # arena -> bytes allocated there so far (every object)
@@ -2329,6 +2332,7 @@ class Directory:
                     self._drop_seg(x, "evicted")
         age = self.clock() - u.last_use
         self._evict_ages.append(age)
+        self._evict_hist[bisect.bisect_right(EVICT_AGE_EDGES, age)] += 1
         if arena is not None:  # every arena the eviction frees grains in (its window's, its own rows'): the age of
             end_age = self.clock() - getattr(u, "client", u.last_use)  # (... and by the client's clock)
             for key in {h.arena.key for h in [u.win.host] + [s.host for s in own] if h is not None} | {arena.key}:
@@ -6029,7 +6033,8 @@ class Directory:
                              "small_s": self.demote_small_s},
                 "evict_age_s": {"p50": round(ages[len(ages) // 2], 3), "p10": round(ages[len(ages) // 10], 3)}
                 if ages else None, "evicted_young": counts.get("evicted_young", 0),
-                "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
+                "evicted_young_hist_s": self._young_hist(ages), "evict_age_hist_s": self.evict_age_hist(),
+                "read_bps": self.read_rates(),
                 "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
                 "gen_egress": self.egress.stats(),
                 "domains": dict(sorted(self.domains.items())),
@@ -6057,6 +6062,15 @@ class Directory:
         for op, (v, most) in sorted(self._lat.items()):
             k = len(v) - int(0.99 * (len(v) - 1))  # (the p99 is the k-th largest: no sort of all 4096)
             out[op] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
+        return out
+
+    def evict_age_hist(self) -> Dict[str, int]:
+        """Every LRU eviction since the start by its age (s since the unit's last real use): 0-30, 30-120, 120-240,
+        240-300, 300-600, 600+ -- the share at 300 s or more, the client's cap, is the M1x3 readout's."""
+        lo, out = 0.0, {}
+        for hi, n in zip(EVICT_AGE_EDGES + (None,), self._evict_hist):
+            out[f"{lo:g}-{hi:g}" if hi is not None else f"{lo:g}+"] = n
+            lo = hi
         return out
 
     def _young_hist(self, ages: List[float]) -> Dict[str, int]:

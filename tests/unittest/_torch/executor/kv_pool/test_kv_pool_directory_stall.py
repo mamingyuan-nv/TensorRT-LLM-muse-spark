@@ -369,6 +369,16 @@ def test_the_servers_log_lines_are_written_off_its_thread_in_order():
     assert "".join(x for x in f.lines if x != "\n") == "abcdef" and w.written == 6 and w.waited >= 1
 
 
+def test_the_stats_line_counts_evictions_by_age_since_the_start():
+    """evict_age_hist_s: every LRU eviction since the start by its age, 0-30 / 30-120 / 120-240 / 240-300 /
+    300-600 / 600+ s (the M1x3 readout's share at 300 s or more, the client's cap)."""
+    p = Pool(debug=False)
+    for age in (0.0, 29.9, 30.0, 299.0, 300.0, 1e4):
+        p.d._evict_hist[kd.bisect.bisect_right(kd.EVICT_AGE_EDGES, age)] += 1
+    assert p.d.stats()["evict_age_hist_s"] == {"0-30": 2, "30-120": 1, "120-240": 0, "240-300": 1, "300-600": 1,
+                                                "600+": 1}
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:
