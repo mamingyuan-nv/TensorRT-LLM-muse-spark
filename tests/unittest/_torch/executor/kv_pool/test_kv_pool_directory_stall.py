@@ -32,7 +32,7 @@ def test_a_clean_retired_task_goes_after_retired_clean_s_a_quarantined_one_stays
     p = Pool(retired_clean_s=5.0)
     p.turn("r1", chain("a", 8))  # its pre-copies landed: retired, nothing pending
     clean = set(p.d.retired)
-    assert clean
+    assert clean and p.d.stats()["retired"] == len(clean)
     c2 = chain("b", 8)
     p.prefill("r2", c2)
     p.handoff("r2", c2, 0)
@@ -86,6 +86,7 @@ def test_the_stats_line_shows_per_message_p99_and_max_and_the_collectors_pauses(
     assert set(st["msg_us"]) >= {"lookup", "bind", "handoff", "gen_end", "precopy_plan", "copied", "landed", "tick"}
     assert all(v["p99"] is not None and v["max"] >= v["p99"] > 0 for v in st["msg_us"].values()), st["msg_us"]
     assert set(st["gc"]) == {"count", "total_ms", "max_ms", "by_generation"}
+    assert st["gc_frozen"] == gc.get_freeze_count() and st["retired"] == len(p.d.retired)
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():

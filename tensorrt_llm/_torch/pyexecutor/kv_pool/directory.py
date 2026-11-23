@@ -4603,7 +4603,9 @@ class Directory:
           budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have done).
         - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, and
           in `tick` ("tick"), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
-          by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere).
+          by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere);
+          retired (the retired-task table: flat once clean tasks go after retired_clean_s) and gc_frozen
+          (gc.get_freeze_count(): what the server froze out of the collector's passes), beside the table sizes.
         - What the pool holds twice (each a "duplicate": bytes held in two places at once, one of them the pool's):
           - dup_gen_inclusive_bytes / dup_gen_exclusive_bytes {gen rank}: host-owned blocks a decoding rank holds too
             (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains.
@@ -4642,6 +4644,7 @@ class Directory:
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
+                "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
                 "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(),
