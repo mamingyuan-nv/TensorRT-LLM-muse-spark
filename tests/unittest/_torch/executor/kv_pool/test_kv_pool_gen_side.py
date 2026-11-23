@@ -596,6 +596,47 @@ def test_the_start_moves_earlier_when_the_measured_rate_does(world):
     assert w.t - handed <= 10.0 / 2 - 1.1 + 10.0 / 4  # re-checked halfway: well before the 8.9 s first predicted
 
 
+def test_a_request_ending_before_its_scheduled_check_asks_for_its_plan_in_one_chain(world):
+    """A request has at most one plan ask due at a time, the earliest one asked for. A long decode's first check is
+    due halfway to its pre-copy start; it ends long before that and stays held (its landings wait), and its end, the
+    gen_end answer and that check each ask for its plan: one `precopy_plan` goes out and the other two are folded
+    into it (counted), never a second chain of asks."""
+    w = world(pages_per_step=4, lead_s=0.0)
+    req = w.request(24, blocks=8, max_new=400)  # a 20 s decode: its first check ~10 s after the hand-off
+    w.receive(req)
+    w.step(2)
+    assert not w.clients[0].ops("precopy_plan")
+    w.movers[GEN_MACHINE].hold = True  # its landings wait: it is still held when that check comes due
+    assert not w.terminate(req)
+    w.step(int(12.0 / STEP_S))
+    assert len(w.clients[0].ops("precopy_plan")) == 1
+    assert w.pool.counts["plan_asks_folded"] == 2 and w.pool.counts["held"] == 1 and not w.freed_rids
+    w.movers[GEN_MACHINE].hold = False
+    w.movers[GEN_MACHINE].release()
+    w.until(lambda: w.freed_rids == [24])
+    assert landed_all(w, 24) and w.kvms[0].early == [] and len(w.clients[0].ops("precopy_plan")) == 1
+
+
+def test_while_its_plan_is_answered_wait_an_ended_request_asks_once_per_wait(world):
+    """The same with its hand-off not at the directory yet: every ask is answered wait (as with no room), and the
+    request's one chain asks once per wait (each step here), before and after its first check comes due -- its end,
+    the gen_end answer and that check do not each keep a chain of asks going."""
+    w = world(pages_per_step=4, lead_s=0.0)
+    req = w.request(25, blocks=8, max_new=400, handoff=False)
+    w.receive(req)
+    w.step(2)
+    assert not w.terminate(req)
+    w.step(1)
+    asked = len(w.clients[0].ops("precopy_plan"))
+    steps = int(12.0 / STEP_S)  # past the first check
+    w.step(steps)
+    assert steps <= len(w.clients[0].ops("precopy_plan")) - asked <= steps + 1
+    assert w.pool.counts["plan_wait"] >= steps and w.pool.counts["plan_asks_folded"] == 2
+    w.handoff("25", 8, max_new=400)
+    w.until(lambda: w.freed_rids == [25])
+    assert landed_all(w, 25) and w.kvms[0].early == []
+
+
 def plan_blocks(w, rid):
     """Every block the directory's plan answers gave this request's tasks, sorted."""
     return sorted(b for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == str(rid)

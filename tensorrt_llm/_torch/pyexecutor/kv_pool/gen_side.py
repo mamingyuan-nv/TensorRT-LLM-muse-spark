@@ -68,8 +68,10 @@ time; its pre-copy starts at that finish less its bytes over the quota less TRTL
 re-sorted every live chain on every pass; here each request is checked when its start is near, else again halfway
 there with the rate measured by then (a few checks per request, none per step). A decode too short for its bytes
 (`short_decode`, spec 2.2 rule 5's case) starts at once and is counted (whether such a chain is exclusive at all is
-the directory's theta). Copies go earliest predicted finish first; ended requests' tails before them (oldest end
-first; after a refused admission, earliest landing first).
+the directory's theta). A request has at most one `precopy_plan` ask due, the earliest one asked for: its end, the
+gen_end answer, a re-plan or a check that comes due later fold into it (`plan_asks_folded`), so it never runs two
+chains of asks. Copies go earliest predicted finish first; ended requests' tails before them (oldest end first;
+after a refused admission, earliest landing first).
 
 The per-step quota (I9; coordinator 11-22) is the directory's, one value per instance epoch: `precopy_plan` answers
 carry `quota_bytes` / `quota_epoch` (the instance's budget x the shortest step its ranks reported, in 4 MiB units);
@@ -1168,6 +1170,8 @@ class _Req:
     started: bool = False  # its first `precopy_plan` went out (the schedule is no longer consulted)
     more: bool = False  # the last plan left pages: asked again once its copies ran
     asking: bool = False
+    ask_at: Optional[float] = None  # when its one due `precopy_plan` ask is (None: none is due; `_ask_locked`)
+    ask_token: int = 0  # that ask's number: a queued ask with another one was replaced by an earlier ask
     backoff: float = 0.0
     inflight: int = 0  # batch pieces reading its pages, not run yet
     taken: bool = False
@@ -1387,6 +1391,20 @@ class GenPool:
     def _schedule_locked(self, at: float, kind: str, obj) -> None:
         heapq.heappush(self._due, (float(at), next(self._seq), kind, obj))
         self._cv.notify_all()
+
+    def _ask_locked(self, st: _Req, at: float) -> None:
+        """A `precopy_plan` ask for `st` at `at`. A request has at most one ask due, the earliest one asked for: an
+        ask's answer schedules whatever has to follow it (the next check; a re-ask after wait, backoff or its copies),
+        so a later one besides it would only start a second chain of asks. The one not kept is counted as folded;
+        a queued one an earlier ask replaced is skipped when it comes due."""
+        at = float(at)
+        if st.ask_at is not None:
+            self._count("plan_asks_folded")
+            if st.ask_at <= at:
+                return
+        st.ask_token += 1
+        st.ask_at = at
+        self._schedule_locked(at, "ask", (st, st.ask_token))
 
     def _violation(self, what: str) -> None:
         n = self._count("audit_violations")
@@ -2175,7 +2193,7 @@ class GenPool:
                 if st.more and st.state in ("live", "held") and not st.asking and not any(
                         x.state in ("planned", "queued", "issued") for x in st.tasks.values()):
                     st.more = False
-                    self._schedule_locked(self._clock(), "ask", st)  # `left` > 0: the next part, now
+                    self._ask_locked(st, self._clock())  # `left` > 0: the next part, now
                 self._settle_locked(st)
             self._count("batches")
             self._batch_open = False
@@ -2200,7 +2218,7 @@ class GenPool:
                 self._outbox.append(("copied", {"rid": st.urid, "failed": tids}))
                 self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
                 if st.state in ("live", "held"):
-                    self._schedule_locked(self._clock(), "ask", st)
+                    self._ask_locked(st, self._clock())
             self._flush_drains_locked(pieces)  # tasks retired while in flight, requests given up meanwhile
             for t, _, _ in pieces:
                 self._settle_locked(t.req)
@@ -2277,7 +2295,7 @@ class GenPool:
                 st.tasks.pop(t.tid, None)
             if replan and st.state in ("live", "held"):
                 self._count("replans")
-                self._schedule_locked(self._clock(), "ask", st)
+                self._ask_locked(st, self._clock())
             self._settle_locked(st)
             self._queue_release_locked(st)
             self._cv.notify_all()
@@ -2311,7 +2329,7 @@ class GenPool:
                     break
                 _, _, kind, obj = heapq.heappop(self._due)
             if kind == "ask":
-                self._ask_plan(obj, now)
+                self._ask_plan(obj[0], obj[1], now)
             elif kind == "build":
                 self._build(obj, now)
             elif kind == "end":
@@ -2340,7 +2358,7 @@ class GenPool:
                                         self._quota_bps, self.lead_s)
                 if st.short:
                     self._count("short")
-                self._schedule_locked(self._next_check_locked(st, now), "ask", st)
+                self._ask_locked(st, self._next_check_locked(st, now))
         elif kind == "end":
             st = item[1]
             if st.state == "lost":
@@ -2348,7 +2366,7 @@ class GenPool:
                 return
             with self._lock:
                 if st.state == "held" and not st.planned_all and not st.asking and not st.more:
-                    self._schedule_locked(now, "ask", st)  # an ended request's pre-copy is due at once
+                    self._ask_locked(st, now)  # an ended request's pre-copy is due at once
             self._send_end(st, now)
         elif kind == "lost":
             _, urid, why, drained = item
@@ -2424,7 +2442,7 @@ class GenPool:
                 st.blocks_state[~want & ~in_task & (st.blocks_state == UNKNOWN)] = DONE
                 st.blocks_state[want & (st.blocks_state == UNKNOWN)] = NEED
                 if (want & (st.blocks_state == NEED) & ~in_task).any() and not st.asking and not st.more:
-                    self._schedule_locked(now, "ask", st)  # (with `more`: asked once the plan's copies ran)
+                    self._ask_locked(st, now)  # (with `more`: asked once the plan's copies ran)
                 self._settle_locked(st)
             elif status == "gone":  # the directory has nothing of it: release everything, drain every task
                 self._count("gen_end_gone")
@@ -2438,14 +2456,17 @@ class GenPool:
                 if st.state == "held":
                     self._schedule_locked(now + st.backoff, "end", st)
 
-    def _ask_plan(self, st: _Req, now: float) -> None:
+    def _ask_plan(self, st: _Req, token: int, now: float) -> None:
         with self._lock:
+            if token != st.ask_token:
+                return  # an earlier ask replaced this one (`_ask_locked`; counted then)
+            st.ask_at = None
             if st.state not in ("live", "held") or st.asking:
                 return
             if st.state == "live" and not st.started:
                 at = self._next_check_locked(st, now)
                 if at > now:
-                    self._schedule_locked(at, "ask", st)
+                    self._ask_locked(st, at)
                     return
             st.asking = True
             st.started = True
@@ -2471,7 +2492,7 @@ class GenPool:
                 st.backoff = 0.0
                 self._on_plan_locked(st, reply, now)
             elif status == "wait":  # the hand-off is not registered yet, or no room
-                self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
+                self._ask_locked(st, now + float(reply.get("wait_s") or self.tun.plan_wait_s))
             elif status == "gone":  # the directory has nothing of it: nothing to keep, every task owed its drain
                 self._drain_unretired_locked(st)
                 if st.state == "held":
@@ -2482,7 +2503,7 @@ class GenPool:
                 self._settle_locked(st)
             else:  # unknown (no answer in time / the link broke) or refused: asked again, never "absent"
                 st.backoff = min(self.tun.retry_max_s, max(self.tun.retry_s, 2 * st.backoff))
-                self._schedule_locked(now + st.backoff, "ask", st)
+                self._ask_locked(st, now + st.backoff)
 
     def _note_quota_locked(self, reply: Mapping[str, Any]) -> None:
         """An answer's quota epoch and its quiet schedule: kept if newer than every one seen (answers to different
@@ -2539,7 +2560,7 @@ class GenPool:
         if int(reply.get("left") or 0):
             st.more = True  # asked again once these copies ran (`_pieces_ran`)
             if not st.tasks:
-                self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
+                self._ask_locked(st, now + float(reply.get("wait_s") or self.tun.plan_wait_s))
             return
         st.planned_all = True
         st.blocks_state[st.blocks_state == UNKNOWN] = DONE  # in no task: the host keeps them, they are not ours
@@ -2549,7 +2570,7 @@ class GenPool:
         if ((st.blocks_state == NEED) & ~covered).any():
             # Refused earlier and in no task of this answer: asked again until a plan covers them (never dropped).
             self._count("plan_missing_blocks")
-            self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
+            self._ask_locked(st, now + float(reply.get("wait_s") or self.tun.plan_wait_s))
         self._settle_locked(st)
 
     def _build(self, t: _Task, now: float) -> None:
@@ -2574,7 +2595,7 @@ class GenPool:
                     self._outbox.append(("copied", {"rid": t.req.urid, "failed": [t.tid]}))
                     self._outbox.append(("copied", {"rid": t.req.urid, "drained": [t.tid]}))
                     if t.req.state in ("live", "held"):
-                        self._schedule_locked(now + self.tun.arena_retry_s, "ask", t.req)
+                        self._ask_locked(t.req, now + self.tun.arena_retry_s)
             return
         with self._lock:
             if t.state != "planned":
