@@ -201,6 +201,29 @@ def test_a_pull_takes_its_source_machines_free_room_before_any_eviction(rule):
         pool(pull_source_rule="nearest")
 
 
+def test_with_rule_never_no_pull_lands_on_its_source_machine():
+    """pull_source_rule never (the stage-2a gate's 188 mismatching pages were all NIC loopback pulls; coordinator
+    11-23: correctness first): the setup of the fallback test above -- m0 holds r1's room whole, r2's chain fits
+    nowhere else -- r2 is not pulled onto m1, its source rank's machine: it waits (pull_source_excluded), and no pull
+    lands on its source. With pull_near (its source machine first) the rule is refused."""
+    p = pool(pullers=("m0", "m1"), pull_source_rule="never")
+    handed(p, "r1", n=46)  # (m0: 128 grains, its window 14 and its chain 92 of them)
+    p.gen_end("r1", generation=3, pages={"1": list(range(100, 146))})
+    assert {m["machine"] for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1")} == {"m0"}
+    p.box.clear()
+    handed(p, "r2", n=8, gen=1)
+    assert p.d.arenas[("m0", 0)].free < 16
+    p.gen_end("r2", gen=1, generation=3, pages={"1": list(range(200, 208))})
+    p.tick(0.1)
+    assert not [m for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1") if m["machine"] == "m1"]
+    counts = p.d.counts
+    assert counts.get("pull_source_excluded", 0) >= 1 and not counts.get("pull_on_source")
+    assert not counts.get("pull_source_fallback") and counts.get("pull_off_source", 0) >= 1
+    assert p.d.stats()["machines"]["m1"]["loopback_bytes"] == 0
+    with pytest.raises(ValueError, match="pull_near"):
+        pool(pull_source_rule="never", pull_near=True)
+
+
 def test_a_pull_waits_for_a_busy_machine_rather_than_land_on_its_source():
     """m0's pulls in flight are at its cap (pull_inflight_bytes): the next chain waits for it -- m1, its source
     rank's machine, is not offered meanwhile (pull_source_waits) -- and lands on m0 once m0's pull landed."""
