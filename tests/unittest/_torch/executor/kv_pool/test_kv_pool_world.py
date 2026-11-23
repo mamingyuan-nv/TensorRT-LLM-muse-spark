@@ -265,7 +265,7 @@ FORK_WAIT_S = 1.5
 #: blocks of 32 tokens in the pool, here ROLLBACK_TAIL blocks of 4). Every end's window snapshot holds its window and
 #: the tail below it -- the windows of every point in [end - tail, end] (`World.snap`) --, every context rank's lookups
 #: carry the tail (CtxPool.set_rewind_tail), and a session's next turn rewrites the last k blocks of its prompt (with
-#: ROLLBACK_REWRITE's odds; k from 1 to two past the tail), then adds 1 to tail + 4 blocks: a turn that adds fewer
+#: ROLLBACK_REWRITE's odds; k from 1 to two past the tail), then adds 0 to tail + 4 blocks: a turn that adds fewer
 #: than the tail past its resume point never held the bottom of its own end's tail (only the window it loaded and what
 #: it computed), so its window is given up -- no new end, as the connector's endpoint unit is. Each seed's first
 #: rewrites of a registered end take ROLLBACK_PLAN's depths -- the tail's edge and one past it, by construction --,
@@ -1630,10 +1630,10 @@ class World:
         t.done, t.done_at = True, self.t
         t.sess.busy = False
         t.sess.turns -= 1
-        if answered:
+        if answered:  # (n - 1 new blocks: _chain counts the block it starts from)
             keep = t.sess.hashes[:len(t.sess.hashes) - self._rewrite(t)]
-            grow = self.rng.randint(1, self.tail + 4) if self.tail else self.rng.randint(1, 4)
-            t.sess.hashes = keep + self._chain(f"s{self.seed}-{t.sess.sid}-{t.rid}".encode(), grow + 1, keep[-1:])[1:]
+            n = self.rng.randint(1, self.tail + 5) if self.tail else self.rng.randint(1, 4)
+            t.sess.hashes = keep + self._chain(f"s{self.seed}-{t.sess.sid}-{t.rid}".encode(), n, keep[-1:])[1:]
         t.sess.next_at = self.t + self.rng.randint(0, 20) * STEP
 
     def _rewrite(self, t: Turn) -> int:
