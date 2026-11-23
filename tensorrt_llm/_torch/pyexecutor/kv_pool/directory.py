@@ -494,6 +494,8 @@ DEFAULTS = {
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
+    "void_index": True,  # the room valve (`_void_for_room`) looks among the units still landing (`_landing`), not all
+    #                      (2b-pull's Grace replay: 520k calls, each a pass over every unit); False: over all, as before
     "stats_pass_s": 20.0,  # ... a pass starts at most this often (the line, every stats_every_s, shows the last
     #                         whole one: walks_age_s); 0: one after the other, as before (stage 2b-pull: the walks
     #                         were 70 % of the tick's time at the M1x3 shape, a pass every ~0.3 s)
@@ -960,6 +962,8 @@ class Directory:
         # of its rows or its request changes (`book`), all of it when a peer, a mover or an arena does
         self._rest: Optional[Dict[str, Tuple[int, int]]] = {} if self.pull_plan_cache else None
         self._rest_key = None
+        self._landing: Dict[int, _Unit] = {}  # every unit with a part still landing (and some that landed since: the
+        #                                       room valve's pass drops them -- `_void_for_room`)
         self._pullers_c: Tuple = (None, {})  # (the tables' versions, `_pullers`)
         self._arenas_c: Tuple = (None, {})  # (the arenas' version, machine -> its arenas by key)
         self._inflight_m: Dict[str, int] = {}  # machine -> pull bytes in flight into it (pull_plan_cache)
@@ -1400,7 +1404,17 @@ class Directory:
         land: give up the oldest such leaf unit nobody reads (another request's first) that has grains in `arenas`.
         Its landed parts go back to the free list, its generation rank is told to release the rest."""
         best = None
-        for u in self.units.values():
+        self._count("void_room_scans")
+        if self.void_index:
+            pool = []
+            for uid, u in list(self._landing.items()):
+                if self.units.get(uid) is not u or not u.live or not u.pending:
+                    del self._landing[uid]  # landed, or gone: a unit's next landing part puts it back
+                else:
+                    pool.append(u)
+        else:
+            pool = self.units.values()
+        for u in pool:
             if not u.live or u.kids or not u.pending or (u.win.host is not None and u.win.host.readers):
                 continue
             own = self._own(u)
@@ -2563,6 +2577,7 @@ class Directory:
                 u = self.units.get(uid)
                 if u is not None:
                     u.pending += 1
+                    self._landing[uid] = u
 
     def _complete(self, u: _Unit) -> None:
         """Every part of `u` is owned by the host: the end it continued may go now (I13). Evictable from now on: back
@@ -2700,6 +2715,7 @@ class Directory:
             u.path.insert(u.path.index(s) + 1, t)
             if t.state != OWNED:
                 u.pending += 1
+                self._landing[uid] = u
         if s.host is not None:
             h1, h2 = self._split_host(s.host, k)
             s.host, t.host = h1, h2
@@ -4431,6 +4447,8 @@ class Directory:
         for s in path:
             s.units.add(u.uid)
         u.pending = sum(1 for s in path if s.state != OWNED) + (0 if u.win.state == OWNED else 1)
+        if u.pending:
+            self._landing[u.uid] = u
         req.win.unit = u
         req.unit = u
         self.units[u.uid] = u
@@ -6127,6 +6145,7 @@ class Directory:
                     assert self.segs.get(s.key) is s and uid in s.units, f"unit {uid}: a path segment is gone"
                 want = sum(1 for s in u.path if s.state != OWNED) + (0 if u.win.state == OWNED else 1)
                 assert u.pending == want, f"unit {uid}: pending {u.pending}, counted {want}"
+                assert not want or self._landing.get(uid) is u, f"unit {uid}: landing, not in _landing"
             w = u.win
             assert w.state in (LANDING, OWNED), f"unit {uid}: window {w.state}"
             if w.host is not None:

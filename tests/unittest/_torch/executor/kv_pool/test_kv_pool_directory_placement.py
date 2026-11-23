@@ -307,6 +307,41 @@ def test_small_end_demotion_lowers_what_deep_conversations_recompute(seed):
 # the directory's time per message at one M1x3 arm's shape (blocker #2's microbench)
 
 #: One M1x3 arm: 7 context machines of 4 ranks, 4 generation machines of 4 ranks (one DEP16 instance), 22 arenas of
+#: a world whose arenas fill with chains still landing: the room valve gives one up hundreds of times a run
+VALVE = dict(gps=512, segs=1, first=(200, 400), grow=(20, 60))
+
+
+def _valve_messages(shape: dict, seed: int, **options):
+    """Every message the directory sent in a valve-world run, in order, and how often the valve looked."""
+    w = PlacementWorld(shape, seed, steps=800, **dict(VALVE, **options))
+    out, handle, tick = [], w.d.handle, w.d.tick
+
+    def keep(got):
+        out.extend((dest, repr(m), bytes(p)) for dest, m, p in got)
+        return got
+
+    w.d.handle = lambda msg, payload=b"": keep(handle(msg, payload))
+    w.d.tick = lambda now=None: keep(tick(now))
+    w.run()
+    return out, w.d.counts.get("void_room_scans", 0)
+
+
+@pytest.mark.parametrize("shape", ["stage1", "m1x3"])
+def test_the_room_valve_on_its_landing_index_decides_as_over_every_unit_where_it_is_busy(shape):
+    """void_index (the room valve looks among the units still landing) against void_index False (over every unit)
+    in the valve world: the very same messages on all 8 seeds, the valve looking hundreds of times (2b-pull's Grace
+    replay: 520k looks, each a pass over every unit)."""
+    looks = 0
+    for seed in range(8):
+        every, _ = _valve_messages(STAGE1 if shape == "stage1" else M1X3, seed, void_index=False)
+        index, n = _valve_messages(STAGE1 if shape == "stage1" else M1X3, seed)
+        first = next((i for i, (a, b) in enumerate(zip(every, index)) if a != b), min(len(every), len(index)))
+        assert every == index, f"{shape} seed {seed}: {len(every)} / {len(index)} messages, the first differing {first}"
+        looks += n
+        print(f"\n[void index] {shape} seed {seed}: {len(every)} messages identical, {n} valve looks")
+    assert looks >= 100
+
+
 #: 256 GiB (8 GiB segments of 0.5 MiB grains); chains of 600-1400 blocks (1 MiB pages, 32-block segments), 20-80 more
 #: a turn, decodes of 2-10 s, idle gaps of 10 s; P 4 GiB/s a gen GPU (the gates' fixed P), quiet 2 s of every 30 s.
 #: KVPOOL_DIR_BENCH=old: the planner as it was (no caches, a plan at every event, a one-task bucket, a plan ask every
