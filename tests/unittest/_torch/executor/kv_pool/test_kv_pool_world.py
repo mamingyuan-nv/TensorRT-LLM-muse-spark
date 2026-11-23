@@ -135,6 +135,30 @@ LOCAL_PROBE_STEP its client replays the incident on every seed: turns on ranks c
 and a recompute over the pool's blocks; cancelled, it registers nothing: reason=none in 2175988), c3, c2, c -- whose
 tree holds the variant under the pool's resume point (local_probe_variants_bound; LOCAL_PROBE_RANKS).
 
+The landed-after-H2D arm (World(landed_early=True), d2h, M4 and the local tree with M4; M1x3's load path): the context
+ranks' LANDED_AFTER_H2D -- a load is ok once its H2D ran (the worker's after_readback and landed callbacks: landed
+before the read-back's wait), and the executor's round asks take_bad_verdicts, whose requests' passes are void. Checked
+besides:
+  poison    no block a turn computed over a load whose verdict was bad (a corrupted host copy) is ever signed
+What this world cannot reach: a pass before its load's verdict. Its movers answer read-backs in-line, and a rank's
+check area -- ring 16, check 8, pad 8 grains: one 32-grain segment -- holds one slice of a read-back, so a verdict
+answered later than the load leaves a larger read-back no slice ("no free check area"). The hold of what such a pass
+would publish, and its ablation, are test_kv_pool_ctx_landed.py's (held until good, dropped when bad).
+
+The partial-tail arm (World(partial_tail=True), d2h, M4, pull_lazy and the local tree with M4): every prompt ends in a
+partial block (1 to TPB - 1 tokens past its last full block: Truth.partial) -- computed, handed to the generation rank
+with the rest, never saved, no chain hash names it -- and every decode step writes its token's KV into the page after
+the prompt (the partial block, then the next): output-token KV, which the pool never holds. The checks above judge it
+(gen_bytes, pull_bad, bytes); with the decode's writes one block early -- into the prompt's last full block -- it fails
+on every seed.
+
+The partial-release arm (World(partial_release=True), d2h, M4, pull_lazy, pull_lazy with window release at holds, and
+the local tree with M4): the generation ranks' caches are the M1 C++ image's (gen_fakes.ReleasingKvCache:
+release_block_pages gives a block range's pages back and the next owner writes over them at once), so GenPool gives a
+held request's landed blocks back while it holds the rest -- and, release_window, its window groups at the hold. The
+checks above judge it (release: never a page the directory still needs; gen_read, gen_bytes, pull_bad); with a
+release one block past the range it asked for, it fails on every seed.
+
 The rollback arm (World(tail=ROLLBACK_TAIL), both topologies, and with M4): every end's window snapshot holds its
 window and the rewind tail below it, the context ranks' lookups carry the tail (CtxPool.set_rewind_tail), and
 sessions rewrite the last blocks of their prompts (ROLLBACK_REWRITE, ROLLBACK_PLAN: the tail's edge and one past it
@@ -445,6 +469,11 @@ class Truth:
     def with_nan(data: bytes) -> bytes:
         return data[:17] + b"\x7f" + data[18:]  # one e4m3 NaN in the first region
 
+    def partial(self, h: bytes, tokens: int) -> bytes:
+        """The partial block after the chain's last full block `h`, `tokens` of it: no chain hash names it, nothing
+        saves it."""
+        return page_data(FA, _seed_of(bytes(h) + b"tail" + bytes([tokens])))
+
     @staticmethod
     def variant(data: bytes, rank: int) -> bytes:
         """Context rank `rank`'s own recompute of a block: valid, finite KV, bitwise another than the truth (a finite
@@ -576,7 +605,12 @@ class MoverSim:
         header = dict(header, task=tid, machine=self.machine)
         if header.get("kind") == "sign" and header.get("group") == FA:  # what this request's writer signs
             first = int(header["meta"]["first"])
-            self.w.signed.setdefault(str(header["rid"]), set()).update(range(first, first + len(header["pages"])))
+            blocks = set(range(first, first + len(header["pages"])))
+            self.w.signed.setdefault(str(header["rid"]), set()).update(blocks)
+            bad = blocks & self.w.poisoned.get(str(header["rid"]), set())
+            if bad and self.w.pad_violation is None:
+                self.w.pad_violation = ("poison", f"t={self.w.t:.2f}: {header['rid']} signs blocks {sorted(bad)[:4]} "
+                                        "it computed over a load whose verdict was bad")
         if header.get("kind") in ("readback", "pull"):  # answered at once: a loader waits for them in-line
             self._run(header, payload, on_result)
         else:
@@ -840,6 +874,7 @@ class Turn:
         self.first = 0
         self.local_only = False
         self.served = 0  # ... the blocks its rank's tree served this run (its hand-off's `local`)
+        self.tail_tokens = 0  # the partial-tail arm: its prompt's tokens past its last full block (never saved)
 
 
 class PadCheckedCopies(StreamOrderedCopies):
@@ -890,7 +925,7 @@ class CtxRank:
             local_arena=world.arenas[machine], arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, mode="unique",
             readback=1.0, threads=False, clock=lambda: world.t, limits=self.limits, pad=pad,
-            load_is_move=world.m4,
+            load_is_move=world.m4, landed_after_h2d=world.landed_early,
             tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5, check_take_s=0.05,
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=0.05 if world.pad_faults else 2.0, retry_s=STEP,
@@ -1001,7 +1036,8 @@ class GenRank:
         copier = kr.BatchCopier(300 + rank, engine=self.stream, events=self.events, batch_pages=64, max_inflight=4)
         arenas = kr.RemoteArenas(machine, device=None, start=False)
         arenas.set_local(world.arenas[machine])
-        self.kvm = FakeKvManager(world, rank, self.device, **({"win_slots": LAZY_WIN_SLOTS} if world.lazy else {}))
+        self.kvm = FakeKvManager(world, rank, self.device, window_release=world.release_window,
+                                 **({"win_slots": LAZY_WIN_SLOTS} if world.lazy else {}))
         regions = [(a, n, n) for a, n in self.device.regions(FA, 0)]
         lazy = dict(writeback="pull_lazy", groups=gs.PoolGroups(layers={FA: (FA_PG, False), WIN: (WIN_PG, True)},
                                                                 fa=FA_PG, win=(WIN_PG, ), stats=self.kvm.stats))
@@ -1011,7 +1047,8 @@ class GenRank:
                                                        retry_s=STEP, retry_max_s=4 * STEP,
                                                        lost_hold_s=WORLD_LOST_HOLD_S),
                                threads=False, clock=lambda: world.t, wall=lambda: world.t, strict=False,
-                               pool_pages=GEN_SLOTS, source=Readable(), **(lazy if world.lazy else {}),
+                               pool_pages=GEN_SLOTS, source=Readable(), release_window=world.release_window,
+                               **(lazy if world.lazy else {}),
                                copy_sync=self.claim_drain if "gen_unconfirmed_drain" in world.ablate
                                else self.drain_stream, lost_ack=world.gen_lost_ack,
                                ablate=world.ablate & {"gen_break_frees_named", "gen_lost_frees_before_ack"})
@@ -1063,11 +1100,17 @@ class World:
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
                  load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False,
                  pad_h2d_fails: bool = False, pad_faults: bool = False, pull_parts: bool = False,
-                 gen_lost_ack: Optional[bool] = None, local_tree: bool = False, early_demote: bool = False):
+                 gen_lost_ack: Optional[bool] = None, local_tree: bool = False, early_demote: bool = False,
+                 partial_release: bool = False, release_window: bool = False, partial_tail: bool = False,
+                 landed_early: bool = False):
         """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
         several segments of one chain, the real Mover answering a verdict a part. `local_tree`: the local-tree arm
-        (the module doc). `early_demote` (#4, off by default in the pool: its own arm -- it moves what the LRU takes,
-        and with it the other arms' exposure)."""
+        (the module doc). `early_demote` (#4, off by default in the pool: its own arm -- it moves what the LRU
+        takes, and with it the other arms' exposure). `partial_release`: the generation ranks' KV caches take
+        release_block_pages (the M1 C++ image's: GenPool gives back a held request's landed blocks while it holds the
+        rest), `release_window` their
+        window groups too, released at holds (RELEASE_WINDOW_ENV; 2175988 and M1x3 run both). `partial_tail`: the
+        partial-tail arm, `landed_early` the landed-after-H2D arm (the module doc)."""
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
@@ -1164,7 +1207,13 @@ class World:
         self.ended: set = set()  # generation request ids whose decode ended (FakeKvManager's ReleasingKvCache)
         self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
         self.corrupted: set = set()  # block hashes whose host copy the world flipped a bit of
-        self.partial_release = False
+        self.partial_release = bool(partial_release)  # the generation ranks' caches take release_block_pages
+        self.release_window = bool(release_window)  # ... window groups too, released at holds (RELEASE_WINDOW_ENV)
+        self.partial_tail = bool(partial_tail)  # every prompt ends in a partial block its decode appends to
+        #: the context ranks' LANDED_AFTER_H2D (the landed-after-H2D arm); `poisoned`: rid -> the blocks a turn
+        #: computed over a load whose verdict turned bad (never to be signed: `poison`)
+        self.landed_early = bool(landed_early)
+        self.poisoned: Dict[str, set] = {}
         self.gen_source = NicSource(self) if self.lazy or self.pad_faults else FakeGenSource()  # every context
         #                                                                    machine's mover pulls
         #                                                                    generation HBM through it
@@ -1913,6 +1962,8 @@ class World:
                 if roll < 0:
                     t.fault = fault
                     break
+        if self.partial_tail:
+            t.tail_tokens = self.rng.randint(1, TPB - 1)
         if t.fault == "corrupt":
             self._corrupt(t)
         if t.fault == "lookup_down":
@@ -2186,14 +2237,20 @@ class World:
         saves = [x for x in saves if x.pages]
         if saves:
             c.pool.snapshot(saves)
+        if self.landed_early:  # the executor's round: a bad verdict voids its request's pass (judged at `_verdict`)
+            for rid in c.pool.take_bad_verdicts():
+                t = self.turns.get(int(rid))
+                if t is not None and t in c.turns and t.state == "prefill":
+                    t.state = "verdict"
+                    self.count("bad_verdicts_taken")
         c.pool.pump_lookups()
         c.pool.pump_outbox()
 
     def _admit(self, c: CtxRank, t: Turn) -> None:
-        if len(c.free_fa) < t.n or len(c.free_win) < t.n:
+        if len(c.free_fa) < t.n + (1 if t.tail_tokens else 0) or len(c.free_win) < t.n:
             return  # no pages for it yet: admitted later (its answer stays)
         answer = c.pool.answer(t.rid)
-        t.fa_slots = [c.free_fa.pop() for _ in range(t.n)]
+        t.fa_slots = [c.free_fa.pop() for _ in range(t.n + (1 if t.tail_tokens else 0))]  # (and its partial block)
         t.win_slots = [c.free_win.pop() for _ in range(t.n)]
         t.fa_known = answer.fa_blocks
         end, _outcome = kc.pool_resume(answer, t.n, rewind_blocks=0, fallback=True, wait_budget_s=0.3)
@@ -2203,7 +2260,7 @@ class World:
         # its own end's tail: at most what it computes past its resume point (the connector's, ctx_side.end_tail) --
         # a turn that runs again notes its own again (the connector's new request state)
         t.own_tail = kc.end_tail(self.tail, t.n, end) if self.tail else None
-        local = self._tree_prefix(c, t) if self.local_tree and t.unit is None else 0
+        local = self._tree_prefix(c, t) if self.local_tree else 0
         t.served = local
         if t.local_only:
             end, t.unit = 0, None  # its lookup's answer ignored: its tree and a recompute (fa_known stays the pool's)
@@ -2220,8 +2277,10 @@ class World:
             t.state = "binding"
             if t.unit is not None:
                 self.count("rollback_binds")
+                if local:  # a point inside a deeper end's tail, below `first` its rank's own tree (the M1x3 mix)
+                    self.count("local_rollback_binds")
         else:
-            t.end = 0  # nothing loaded: its tree's prefix (if any), then its own prefill
+            t.end, t.unit = 0, None  # nothing loaded: its tree's prefix (if any), then its own prefill
             c.pool.note_unit(t.rid, t.n, self.snap(t.n, t.own_tail), max_new=t.max_new, tail=t.own_tail,
                              computed_from=local)  # (the connector's computed position: the hand-off's `local`)
             t.state, t.cur = "prefill", local
@@ -2232,7 +2291,11 @@ class World:
         win = [b for b in snapshot_blocks(t.end) if b >= t.first]
         pages = [(FA, t.hashes[b], t.fa_slots[b]) for b in range(t.first, t.end)] + \
             [(WIN, t.hashes[b], t.win_slots[b]) for b in win]
-        result = c.pool.load(t.rid, pages, c.load_copier)
+        if self.landed_early:  # the worker's two callbacks (its page-reuse wait and the in-pass landing)
+            result = c.pool.load(t.rid, pages, c.load_copier, after_readback=lambda rid: self.count("readback_marks"),
+                                 landed=lambda: self.count("landed_early"))
+        else:
+            result = c.pool.load(t.rid, pages, c.load_copier)
         c.load_stream.fail_on_call = None
         if not result.ok:
             t.restarted = True
@@ -2271,6 +2334,8 @@ class World:
             if b >= t.fa_known:  # owned blocks are never listed again (the save dedupe)
                 pages.append((t.hashes[b], FA, t.fa_slots[b]))
         t.cur = hi
+        if hi >= t.n and t.tail_tokens:  # its partial block: computed, never saved (no chain hash names it)
+            c.device.write(FA, t.fa_slots[t.n], self.truth.partial(t.hashes[-1], t.tail_tokens))
         if hi >= t.n:  # its end's snapshot: of what it holds -- the window it loaded, and what it computed
             held = max(0, t.end - WINDOW_BLOCKS)
             pages += [(t.hashes[b], WIN, t.win_slots[b]) for b in self.snap(t.n, t.own_tail) if b >= held]
@@ -2308,6 +2373,15 @@ class World:
             corrupt = self.corrupted & {bytes(h) for h in t.hashes[:t.end]}
             if not corrupt:
                 self.fail("load", f"request {t.drid}'s read-back failed with no fault injected: {v.reason}")
+            if self.landed_early:  # what it computed over that load: never published (held, then dropped)
+                computed = set(range(t.end, t.cur))
+                self.poisoned[t.drid] = computed
+                bad = computed & self.signed.get(t.drid, set())
+                if bad:
+                    self.fail("poison", f"{t.drid} signed blocks {sorted(bad)[:4]} it computed over a load whose "
+                                        "verdict was bad")
+                if t.cur > t.end:
+                    self.count("poison_held")
             c.pool.note_end(t.rid, "verify_failed")
             c.pool.release(t.rid, "freed")
             self.count("verify_caught")
@@ -2384,7 +2458,7 @@ class World:
         elif len(g.kvm._free_slots) < need:
             return  # the generation rank has no pages for it yet: sent later
         cache = g.kvm.admit(t.rid, need)
-        for b in range(t.n):
+        for b in range(len(t.fa_slots)):  # (its partial block too)
             g.device.write(FA, cache.pages[FA][b], c.device.read(FA, t.fa_slots[b]))
         t.gen, t.state = g, "sent"
         if t.fault == "not_received":
@@ -2398,7 +2472,8 @@ class World:
         c.turns.remove(t)
         c.freeing.append((t.fa_slots, t.win_slots))
         c.freed.append(t.drid)
-        t.greq = SimpleNamespace(py_request_id=t.rid, py_prompt_len=t.n * TPB + 1, py_max_new_tokens=t.max_new,
+        t.greq = SimpleNamespace(py_request_id=t.rid, py_prompt_len=t.n * TPB + (t.tail_tokens or 1),
+                                 py_max_new_tokens=t.max_new,
                                  py_decoding_iter=1, is_generation_only_request=True,
                                  py_disaggregated_params=SimpleNamespace(disagg_request_id=t.rid))
         t.decode_left = t.max_new if t.fault != "late_handoff" else 2
@@ -2424,6 +2499,8 @@ class World:
                 continue
             t.greq.py_decoding_iter += 1
             t.decode_left -= 1
+            if self.partial_tail:
+                self._decode_write(g, t)
             early = t.fault in ("gen_cancel", "not_received") and t.decode_left < t.max_new - 1
             if t.decode_left <= 0 or early:
                 if t.fault == "gen_cancel":
@@ -2455,6 +2532,27 @@ class World:
             if g.stream.calls > calls:  # a batch of this rank took it
                 g.undrained_armed = False
                 self.count("gen_undrained_faults")
+
+    def _decode_block(self, t: Turn) -> int:
+        """The partial-tail arm: the block the turn's next output token's KV goes into -- its partial block, then the
+        ones after it (never one of its prompt's full blocks)."""
+        return t.n + (t.tail_tokens + t.greq.py_decoding_iter - 2) // TPB
+
+    def _decode_write(self, g: GenRank, t: Turn) -> None:
+        """A decode step's KV: one token's bytes into the page of `_decode_block` (the first one after the prompt
+        its partial block), on the generation rank -- output-token KV, which the pool never holds."""
+        cache = g.kvm.kv_cache_map.get(t.rid)
+        if cache is None or cache.closed:
+            return
+        b = min(self._decode_block(t), len(cache.pages[FA]) - 1)
+        slot = cache.pages[FA][b] if b >= 0 else -1
+        if slot < 0:
+            return
+        data = bytearray(g.device.read(FA, slot))
+        k = (t.tail_tokens + t.greq.py_decoding_iter) % TPB * (PAGE // TPB)
+        data[k] = (data[k] + 1) % 0x7F  # (a finite e4m3 byte)
+        g.device.write(FA, slot, bytes(data))
+        self.count("decode_writes")
 
     def _gen_free(self, g: GenRank, rid: int) -> None:
         """The generation rank frees the request's pages (the next owner writes over them at once)."""
@@ -3524,3 +3622,141 @@ def test_with_every_end_s_tail_forced_back_to_the_full_tail_the_rollback_world_f
     monkeypatch.setattr(kc, "end_tail", lambda tail, end_block, computed_from: tail)
     caught = rollback_fails_on_every_seed(tmp_path, monkeypatch)
     assert set(caught.values()) == {"short_tail"}, caught
+
+
+#: The rollback arm with the local trees (M1x3 runs both): what it exercises on every seed -- binds at a point inside a
+#: deeper end's tail with blocks below `first` from the rank's own tree among them. Not the edge lookup: a turn its
+#: tree served computes fewer blocks, so its end's own tail is shorter and ROLLBACK_PLAN's rewrite one past the edge
+#: falls elsewhere on some seeds (the edge's off-by-one is caught without the trees, on every seed).
+LOCAL_ROLLBACK_EXERCISED = tuple(k for k in ROLLBACK_EXERCISED if k != "rollback_edge_lookups") + (
+    "local_rollback_binds", "local_variants_bound", "local_probe_turn6")
+
+
+@pytest.mark.parametrize("m4", (False, True))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_rollback_world_with_local_trees_keeps_every_invariant(seed, m4):
+    """Rollback decides where a turn resumes from the pool's answer while its rank may hold its own, bitwise other
+    bytes below it (the local tree, Truth.variant for its recomputes): every check holds, binds inside a deeper end's
+    tail take blocks below `first` from the tree on every seed, and none of them moves anything (rollback_move)."""
+    w = World(seed, tail=ROLLBACK_TAIL, local_tree=True, load_is_move=m4).run()
+    print(f"\n[world rollback+local {seed} m4={m4}] {w.stats}")
+    missing = [k for k in LOCAL_ROLLBACK_EXERCISED if not w.stats.get(k)]
+    assert not missing, f"seed {seed} m4={m4} did not exercise {missing}"
+    assert 0 < w.stats.get("ctx_rollback_resumes", 0) <= w.stats["rollback_binds"], w.stats
+
+
+#: The ablations the rollback world with the local trees catches on all eight seeds: I60's (a resume's tree variant
+#: moved: gen_bytes) and the rewind tail off (exact ends only: answer). The rollback arm's other three stay its own
+#: (caught there without the trees on every seed): the tail one block too deep needs the edge lookup the trees move off
+#: some seeds, and with the trees a turn may serve the point's window -- or a whole short turn -- itself, so the window
+#: pages one block off and the full-tail forcing went uncaught on one seed each (5 and 4, 11-23).
+ROLLBACK_ABLATIONS = {"no_tail": lambda mp: mp.setenv(REWIND_TAIL_ENV, "0"), "I60": None}
+
+
+@pytest.mark.parametrize("ablation", sorted(ROLLBACK_ABLATIONS))
+def test_with_the_local_trees_each_rollback_ablation_is_still_caught_on_every_seed(tmp_path, monkeypatch, ablation):
+    """The rewind tail off, and I60 ablated, in the rollback world with the local trees: caught on all eight seeds
+    (ROLLBACK_ABLATIONS)."""
+    if ROLLBACK_ABLATIONS[ablation] is not None:
+        ROLLBACK_ABLATIONS[ablation](monkeypatch)
+    caught = rollback_fails_on_every_seed(tmp_path, monkeypatch, local_tree=True,
+                                          **({"ablate": {"I60"}} if ablation == "I60" else {}))
+    print(f"\n[rollback+local ablated {ablation}] {caught}")
+
+
+PARTIAL_ARMS = {"d2h": {}, "m4": {"load_is_move": True}, "pull_lazy": {"gen_writeback": "pull_lazy"},
+                "pull_lazy_window": {"gen_writeback": "pull_lazy", "release_window": True},
+                "local_m4": {"load_is_move": True, "local_tree": True}}
+
+
+def _partial_counts(gens) -> dict:
+    out = {k: sum(g.pool.counts.get(k, 0) for g in gens) for k in ("partial_release_calls", "partial_release_pages",
+                                                                   "partial_release_errors",
+                                                                   "partial_release_unsupported")}
+    out["window_pages"] = sum(sum(g.pool._window_released.values()) for g in gens)
+    return out
+
+
+@pytest.mark.parametrize("arm", sorted(PARTIAL_ARMS))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_partial_release_world_keeps_every_invariant(seed, arm):
+    """release_block_pages as the M1 C++ image has it (2175988 and M1x3): every check holds, partial releases ran on
+    every seed and never failed, and with release_window the window groups went back at holds."""
+    w = World(seed, partial_release=True, **PARTIAL_ARMS[arm])
+    gens = list(w.gen)
+    w.run()
+    got = _partial_counts(gens)
+    print(f"\n[world partial {arm} {seed}] {got}")
+    assert got["partial_release_calls"] > 0 and not got["partial_release_errors"], got
+    assert not got["partial_release_unsupported"], got
+    assert bool(got["window_pages"]) == bool(PARTIAL_ARMS[arm].get("release_window")), got
+
+
+@pytest.mark.parametrize("arm", ("d2h", "pull_lazy_window"))
+def test_a_partial_release_one_block_past_its_range_is_caught_on_every_seed(monkeypatch, arm):
+    """The ablation (2175988's first suspect, an off-by-one in the partial release): release_block_pages gives back one
+    block more than it was asked for -- a page the directory still needs from that rank, or another pull's still to
+    read -- caught on all eight seeds."""
+    import gen_fakes
+
+    real = gen_fakes.ReleasingKvCache.release_block_pages
+
+    def one_past(self, group, begin, end):
+        return real(self, group, begin, min(int(end) + 1, len(self.pages[group])))
+
+    monkeypatch.setattr(gen_fakes.ReleasingKvCache, "release_block_pages", one_past)
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, partial_release=True, **PARTIAL_ARMS[arm]).run()
+            missed.append(seed)
+        except Violation:
+            pass
+    assert not missed, f"partial release {arm}: one block past the range went uncaught on seeds {missed}"
+
+
+TAIL_ARMS = {"d2h": {}, "m4": {"load_is_move": True}, "pull_lazy": {"gen_writeback": "pull_lazy"},
+             "local_m4": {"load_is_move": True, "local_tree": True}}
+
+
+@pytest.mark.parametrize("arm", sorted(TAIL_ARMS))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_partial_tail_world_keeps_every_invariant(seed, arm):
+    """Prompts that are not whole blocks, and decode steps that write their KV after them (M1x3's every request):
+    every check holds, and the decode wrote on every seed."""
+    w = World(seed, partial_tail=True, **TAIL_ARMS[arm]).run()
+    print(f"\n[world partial-tail {arm} {seed}] {w.stats}")
+    assert w.stats.get("decode_writes", 0) > 0 and w.stats.get("handoffs", 0) > 0, w.stats
+
+
+@pytest.mark.parametrize("arm", ("d2h", "pull_lazy"))
+def test_a_decode_writing_into_the_prompt_s_last_full_block_is_caught_on_every_seed(monkeypatch, arm):
+    """The ablation: the decode's KV one block early -- into the prompt's last full block, a page the pool holds as
+    that block's copy (an off-by-one between the prompt's tokens and its blocks) -- caught on all eight seeds."""
+    monkeypatch.setattr(World, "_decode_block", lambda self, t: t.n - 1)
+    caught, missed = {}, []
+    for seed in SEEDS:
+        try:
+            World(seed, partial_tail=True, **TAIL_ARMS[arm]).run()
+            missed.append(seed)
+        except Violation as v:
+            caught[seed] = v.check
+    print(f"\n[partial-tail ablated {arm}] {caught}")
+    assert not missed, f"partial tail {arm}: a decode into the last full block went uncaught on seeds {missed}"
+
+
+EARLY_ARMS = {"d2h": {}, "m4": {"load_is_move": True}, "local_m4": {"load_is_move": True, "local_tree": True}}
+
+
+@pytest.mark.parametrize("arm", sorted(EARLY_ARMS))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_landed_after_h2d_world_keeps_every_invariant(seed, arm):
+    """M1x3's load path, landed after the H2D (the module doc: what this world cannot reach): every check holds,
+    poison among them, and every seed's loads landed early and called the worker's callbacks."""
+    w = World(seed, landed_early=True, **EARLY_ARMS[arm])
+    ctx = list(w.ctx)
+    w.run()
+    got = {k: sum(c.pool.counts.get(k, 0) for c in ctx) for k in ("landed_early", "bad_verdicts", "good_verdicts")}
+    print(f"\n[world landed-early {arm} {seed}] {got} {w.stats}")
+    assert got["landed_early"] > 0 and w.stats.get("landed_early", 0) == got["landed_early"], (got, w.stats)
+    assert w.stats.get("readback_marks", 0) > 0, w.stats
