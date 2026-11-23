@@ -246,8 +246,10 @@ class DisaggTransferCoordinator:
         if pool is None:
             return
         if succeeded:
+            manager = self._kv_cache_manager  # the chain key: increment 2's tree sample (built only at the hand-off)
             pool.handoff(request.request_id, peers, max_new=getattr(request, "py_max_new_tokens", None),
-                         isl=getattr(request, "prompt_len", None))
+                         isl=getattr(request, "prompt_len", None),
+                         chain_key=lambda: ctx_side.chain_key(manager, request))
         else:
             pool.note_end(
                 request.request_id, "timeout" if getattr(request, "py_kv_transfer_timed_out", False) else "send_failed"

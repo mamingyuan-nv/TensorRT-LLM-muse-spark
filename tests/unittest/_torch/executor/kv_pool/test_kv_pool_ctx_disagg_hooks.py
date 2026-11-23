@@ -23,8 +23,10 @@ CPU harness stands in for the disaggregation package, so the tree's coordinator.
 __extra_import_path__ = ["."]
 
 import ast
+import collections
 import importlib.util
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -63,7 +65,7 @@ def load_coordinator(monkeypatch):
 class Coordinated:
     """A coordinator over recording stand-ins (transceiver, transfer manager, registry, effects)."""
 
-    def __init__(self, module, requests):
+    def __init__(self, module, requests, kv_cache_manager=None):
         self.calls = []
         self.requests = list(requests)
         transceiver = SimpleNamespace(
@@ -82,7 +84,8 @@ class Coordinated:
                                       ("fail", [r.request_id for r in reqs])),
                                   stage_transfer_response=lambda *a: None, fail_fatal=lambda why: None)
         self.coordinator = module.DisaggTransferCoordinator(
-            transceiver=transceiver, transfer_manager=transfers, kv_cache_manager=SimpleNamespace(),
+            transceiver=transceiver, transfer_manager=transfers,
+            kv_cache_manager=SimpleNamespace() if kv_cache_manager is None else kv_cache_manager,
             dist=SimpleNamespace(world_size=1, rank=0), effects=effects, registry=registry,
             enable_attention_dp=False, force_terminate_ctx_for_partial_reuse=False)
 
@@ -228,3 +231,36 @@ def test_a_request_cancelled_while_held_is_not_put_back(monkeypatch):
         assert c.coordinator._kv_pool_gate.holding() == 0 and c.coordinator._kv_pool_gate.counts["stale"] == 1
     finally:
         w.close()
+
+
+def test_the_hand_off_carries_the_request_s_chain_key_into_the_tree_sample(monkeypatch):
+    """Increment 2's tree sample: a successful send hands off with the request's chain key as the context's KV cache
+    manager committed it (ctx_side.chain_key, built at the hand-off while the tokens are still there); a manager
+    that commits nothing gives none."""
+    scope = collections.namedtuple("ReuseScope", "lora_id salt")
+    monkeypatch.setattr(sys.modules["tensorrt_llm.runtime.kv_cache_manager_v2"], "ReuseScope", scope, raising=False)
+    kvm = SimpleNamespace(enable_block_reuse=True, tokens_per_block=4, _reuse_token_source=lambda r: list(r.tokens),
+                          _augment_tokens_for_block_reuse=lambda t, r, start=0, end=None: t[start:end],
+                          _derive_reuse_salt=lambda salt: None)
+    for manager, want in ((kvm, 1), (SimpleNamespace(), 0)):
+        w = pool_world(monkeypatch)
+        try:
+            w.pool.register()
+            module = load_coordinator(monkeypatch)
+            hashes = loaded(w, 1, 501, 6)
+            req = ctx_request(1, 501)
+            req.prompt_len, req.tokens, req.lora_task_id, req.cache_salt = 40, list(range(41)), None, None
+            c = Coordinated(module, [req], kv_cache_manager=manager)
+            c.coordinator.send_completed_context([req])
+            w.mover.run_held()
+            c.coordinator.poll_progress_when_idle()
+            kc.handoff_table().note(501, "gen0", 2, 501)
+            c.coordinator.release_transfer(req)
+            ring = list(w.pool._dup_ring)
+            assert len(ring) == want
+            if want:
+                (key_scope, tokens, blocks, chain_bytes), = ring
+                assert (key_scope, tokens, blocks) == (scope(None, None), list(range(40)), 10)
+                assert chain_bytes == b"".join(bytes(h) for h in hashes)
+        finally:
+            w.close()

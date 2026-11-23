@@ -1075,6 +1075,32 @@ def test_the_executor_and_the_v2_scheduler_feed_the_readouts_only_with_the_pool_
         sv2.__file__).read()
 
 
+def test_the_executor_calls_the_pool_in_the_gap_after_a_launch_only_with_the_pool_on(monkeypatch):
+    """PyExecutor._kv_pool_after_launch: the context pool's gap hook (increment 2's tree sample), decided once per
+    executor; nothing with the pool off or without a context pool; called right after the overlap loop's deferred
+    closes and right after the other loop's _forward_step -- past the launch, never inside a step."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+
+    py_executor = pytest.importorskip("tensorrt_llm._torch.pyexecutor.py_executor")
+    seen = []
+    monkeypatch.setattr(kc, "_ACTIVE", SimpleNamespace(after_launch=lambda kv, level: seen.append((kv, level))))
+    monkeypatch.setenv("TRTLLM_KV_POOL", "off")
+    executor = SimpleNamespace(kv_cache_manager="kv")
+    py_executor.PyExecutor._kv_pool_after_launch(executor)
+    assert seen == [] and executor._kv_pool_gap is False  # decided once: off
+    executor = SimpleNamespace(kv_cache_manager="kv")
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    py_executor.PyExecutor._kv_pool_after_launch(executor)
+    assert seen == [("kv", GPU_LEVEL)]
+    monkeypatch.setattr(kc, "_ACTIVE", None)
+    py_executor.PyExecutor._kv_pool_after_launch(executor)
+    assert len(seen) == 1  # no context pool in this process: nothing
+    src = open(py_executor.__file__).read()
+    assert src.count("self._kv_pool_after_launch()") == 2
+    assert "self.kv_cache_manager.flush_deferred_closes()\n                self._kv_pool_after_launch()" in src
+    assert "batch_outputs = self._forward_step(scheduled_batch)\n                        self._kv_pool_after_launch()" in src
+
+
 def test_the_reference_arm_saves_a_pass_through_the_store_and_compares_a_load_with_its_copy(monkeypatch, tmp_path):
     """kv_pool_reference_check on CPU (CUDA's streams, events, batch copy and device reads stood in for; the GPU
     smoke runs the same flow on GPU 0): the store's save side registered next to the pool, one pass copied into the

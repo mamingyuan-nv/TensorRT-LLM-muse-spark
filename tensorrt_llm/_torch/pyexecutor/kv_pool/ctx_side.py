@@ -84,6 +84,13 @@ once its life here ends -- hand-off, release, its state dropped -- the directory
 `timeline {json}`: times in seconds from its arrival, its loads with their bytes by source, why the scheduler held it.
 No line is formatted on the executor thread. Off: no Timeline, no line, the stats line unchanged.
 
+Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4; always on with the pool, read-only): the stats line's
+tree_bytes / tree_win_bytes are the GPU pool groups' evictable pages -- this rank's reuse tree -- at the last
+note_iteration; tree_host_dup_bytes is the share of them the host holds too, from a sample: every DUP_EVERY_S the
+last DUP_CHAINS hand-offs' chain keys (`chain_key`, taken at the hand-off) are walked in the tree, one in the gap
+after each launch (`after_launch`: the C++ image's drop_committed_blocks with no range only walks), and their tree
+prefixes' host-owned prefixes asked of the directory (`host_prefix`) from the directory thread.
+
 CUDA is never imported here: the worker passes the stream orderings (`order_after`, `order_before`, `wait_ready`) as
 callables.
 """
@@ -125,6 +132,7 @@ __all__ = [
     "WriteTarget",
     "active",
     "carve_rank_areas",
+    "chain_key",
     "gates_holding",
     "handoff_table",
     "pool_resume",
@@ -148,10 +156,16 @@ GEN_PIECE_MIB_ENV = "TRTLLM_KV_POOL_GEN_PIECE_MIB"  # one pull of a gen rank's H
 #: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
 GEN_READ_BPS = 24e9
 REPORT_INTERVAL_S = 60.0
+#: Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4): every DUP_EVERY_S the reuse-tree prefixes of this
+#: rank's last DUP_CHAINS handed-off chains are walked -- one a gap after a launch (`after_launch`) -- and their
+#: host-owned prefixes asked of the directory (`host_prefix`, one request, off the executor thread):
+#: tree_host_dup_bytes is the share of their tree blocks the host holds too, times the tree's full-attention bytes.
+DUP_EVERY_S = 60.0
+DUP_CHAINS = 32
 #: The executor-thread hooks whose time per call the stats line reports (hook_ms); a call over SLOW_HOOK_MS is counted
 #: (slow_hooks) and warned about with its time.
 HOOKS = ("pending", "answer_now", "note_unit", "bind", "snapshot", "verdict", "handoff", "release", "note_iteration",
-         "note_admission")
+         "note_admission", "dup")
 SLOW_HOOK_MS = 50.0
 LOG_FIRST = 20  # rate-limited warnings: the first ones, then every LOG_EVERY-th
 LOG_EVERY = 1000
@@ -763,6 +777,35 @@ def handoff_table() -> HandoffTable:
     return _HANDOFF
 
 
+def chain_key(kv_cache_manager, request) -> Optional[Tuple[Any, Any, int]]:
+    """(reuse scope, prompt tokens, full blocks) of a context request's chain as KVCacheManagerV2 committed it
+    (try_commit_blocks: the request's ReuseScope -- lora task, the salt of its cache_salt -- and its augmented prompt
+    tokens), to walk the reuse tree with once the request is gone (increment 2's tree sample): the tokens are copied
+    (the manager's view dies with the request). None while the manager commits nothing (block reuse off, a manager
+    that does not publish reuse, a dummy request), for a prompt without a full block, or a manager without those
+    helpers. Executor thread, at the hand-off."""
+    if not getattr(kv_cache_manager, "enable_block_reuse", False) or \
+            not getattr(kv_cache_manager, "_can_publish_block_reuse", True) or \
+            getattr(request, "is_dummy_request", False):
+        return None
+    source = getattr(kv_cache_manager, "_reuse_token_source", None)
+    augment = getattr(kv_cache_manager, "_augment_tokens_for_block_reuse", None)
+    salt = getattr(kv_cache_manager, "_derive_reuse_salt", None)
+    tokens_per_block = int(getattr(kv_cache_manager, "tokens_per_block", 0) or 0)
+    if not (callable(source) and callable(augment) and callable(salt)) or tokens_per_block <= 0:
+        return None
+    prompt = int(getattr(request, "prompt_len", 0) or 0)
+    tokens = augment(source(request), request, start=0, end=prompt)
+    blocks = len(tokens) // tokens_per_block
+    if blocks <= 0:
+        return None
+    tokens = list(tokens) if isinstance(tokens, (list, tuple)) else tokens.copy()
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope  # the scope type create_kv_cache took
+
+    return ReuseScope(lora_id=getattr(request, "lora_task_id", None),
+                      salt=salt(getattr(request, "cache_salt", None))), tokens, blocks
+
+
 def active() -> Optional["CtxPool"]:
     """This process's context pool once its worker registered the layout, else None."""
     return _ACTIVE
@@ -1056,7 +1099,8 @@ class CtxPool:
             "reference_bad",
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
-            "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable"), 0)
+            "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable",
+            "dup_samples", "dup_key_errors", "dup_walk_errors", "dup_query_failed", "dup_unsupported"), 0)
         if self.timeline:
             self.counts.update(timelines=0, timeline_errors=0)
             self._tl_page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
@@ -1083,6 +1127,13 @@ class CtxPool:
         self._kv_iterations = 0
         self._kv_line_at = clock()
         self._stalled: "OrderedDict[int, float]" = OrderedDict()  # request -> first pass that held it
+        #: increment 2's tree sample (DUP_EVERY_S): the last hand-offs' (scope, tokens, blocks, chain), this window's
+        #: chains still to walk and their tree prefixes, and the last sample: {chains, tree_blocks, dup_blocks, at}
+        self._dup_ring: Deque[Tuple[Any, Any, int, bytes]] = deque(maxlen=DUP_CHAINS)
+        self._dup_walk: List[Tuple[Any, Any, int, bytes]] = []
+        self._dup_got: List[Tuple[bytes, int]] = []
+        self._dup_at = clock()
+        self._dup_result: Optional[Dict[str, Any]] = None
         self._stall_waits = Samples()
         self._threads: List[threading.Thread] = []
         if threads:
@@ -1397,6 +1448,8 @@ class CtxPool:
                 self.directory.send(op, payload, **fields)
             elif kind == "timeline":
                 self._write_timeline(job["st"])
+            elif kind == "host_prefix":
+                self._run_host_prefix(job)
             else:
                 self._run_bind(rid, job)
 
@@ -2581,11 +2634,19 @@ class CtxPool:
 
     @_hook("handoff")
     def handoff(self, rid: int, peers: Sequence[Tuple[str, int, int]], max_new: Optional[int] = None,
-                isl: Optional[int] = None) -> bool:
+                isl: Optional[int] = None,
+                chain_key: Optional[Callable[[], Optional[Tuple[Any, Any, int]]]] = None) -> bool:
         """`release_transfer` succeeded (executor thread): the generation rank owns the request's blocks. Void after the
         request was released or lost (I8): nothing is sent. `max_new`: the request's maximum new tokens (the
-        directory's short-decode valve, 2.2 rule 5); `isl`: its prompt tokens (the timeline's). Returns whether it was
-        sent."""
+        directory's short-decode valve, 2.2 rule 5); `isl`: its prompt tokens (the timeline's). `chain_key`: what
+        builds the request's chain key (module `chain_key`, while its tokens are still there): the chain joins
+        increment 2's tree sample. Returns whether it was sent."""
+        key = None
+        if chain_key is not None:
+            try:
+                key = chain_key()
+            except Exception:  # noqa: BLE001 - a readout: one chain less in the sample, counted
+                self.counts["dup_key_errors"] += 1
         with self._lock:
             st = self._state(rid)
             if st is None or st.lost_sent:
@@ -2622,7 +2683,95 @@ class CtxPool:
                 st.tl.mark("handoff", self._clock())
                 st.tl.end, st.tl.isl = "handoff", None if isl is None else int(isl)
                 self._outbox.append(("timeline", st.rid, {"st": st}, b""))
+            if key is not None:
+                self._dup_ring.append((key[0], key[1], int(key[2]), st.chain))
         return True
+
+    # ---- increment 2: the reuse tree's bytes the host holds too ----
+
+    def after_launch(self, kv_cache_manager, level=None) -> None:
+        """The gap after a launch (PyExecutor._kv_pool_after_launch, executor thread): every DUP_EVERY_S, increment 2's
+        tree sample -- the last DUP_CHAINS hand-offs, one chain walked a gap (`_dup_step`); nothing otherwise."""
+        if not self._dup_walk:
+            now = self._clock()
+            if now - self._dup_at < DUP_EVERY_S:
+                return
+            self._dup_at = now
+            with self._lock:
+                self._dup_walk, self._dup_got = list(self._dup_ring), []
+            if not self._dup_walk:
+                return
+        self._dup_step(kv_cache_manager)
+
+    @_hook("dup")
+    def _dup_step(self, kv_cache_manager) -> None:
+        """One chain of the sample walked in the reuse tree: its full blocks still there along its token path -- the C++
+        image's drop_committed_blocks with no range, which only walks (nothing is dropped), else probe_reuse's match.
+        The last walk of a window queues the directory's `host_prefix` question for those prefixes."""
+        scope, tokens, blocks, chain = self._dup_walk.pop()
+        impl = getattr(kv_cache_manager, "impl", kv_cache_manager)
+        walk, probe = getattr(impl, "drop_committed_blocks", None), getattr(impl, "probe_reuse", None)
+        matched = 0
+        try:
+            if callable(walk):
+                matched = int(walk(scope, tokens, [])["matched_blocks"])
+            elif callable(probe):
+                matched = int(probe(scope, tokens)) // self.tokens_per_block
+            else:  # a manager that cannot say: no sample this window (nothing to scale)
+                self.counts["dup_unsupported"] += 1
+                self._dup_walk, self._dup_got = [], []
+                return
+        except Exception as exc:  # noqa: BLE001 - a readout: that chain counts as gone from the tree
+            self.counts["dup_walk_errors"] += 1
+            _warn(self.counts["dup_walk_errors"], f"rank {self.rank}: the tree sample's walk failed: {exc!r}")
+        matched = min(matched, int(blocks), len(chain) // HASH_BYTES)
+        if matched > 0:
+            self._dup_got.append((chain[:matched * HASH_BYTES], matched))
+        if self._dup_walk:
+            return
+        got, self._dup_got = self._dup_got, []
+        with self._lock:
+            if got:
+                self._outbox.append(("host_prefix", None, {"got": got}, b""))
+                self._lock.notify_all()
+            else:  # nothing of the sample is in the tree: nothing of it is a duplicate
+                self._dup_result = {"chains": 0, "tree_blocks": 0, "dup_blocks": 0, "at": self._clock()}
+                self.counts["dup_samples"] += 1
+
+    def _run_host_prefix(self, job: dict) -> None:
+        """The directory thread: the host-owned prefixes of the sample's tree prefixes (`host_prefix`): its result."""
+        got = job["got"]
+        lengths = [n for _, n in got]
+        reply, _ = self.directory.request("host_prefix", b"".join(c for c, _ in got), lengths=lengths)
+        host = reply.get("host") if reply.get("status") == OK else None
+        if not isinstance(host, list) or len(host) != len(lengths):
+            self.counts["dup_query_failed"] += 1
+            _warn(self.counts["dup_query_failed"], f"rank {self.rank}: host_prefix answered "
+                  f"{reply.get('status')} {reply.get('error', '')}: no tree duplicate sample this window")
+            return
+        dup = sum(min(max(int(h), 0), n) for h, n in zip(host, lengths))
+        with self._lock:
+            self._dup_result = {"chains": len(lengths), "tree_blocks": sum(lengths), "dup_blocks": dup,
+                                "at": self._clock()}
+            self.counts["dup_samples"] += 1
+
+    def _dup_fields(self) -> dict:
+        """The stats line's increment-2 fields: tree_bytes / tree_win_bytes (the GPU pool groups' evictable pages at
+        the last note_iteration), tree_host_dup_bytes (the last sample's share times tree_bytes; None before one) and
+        the sample behind it."""
+        with self._lock:
+            res = None if self._dup_result is None else dict(self._dup_result)
+            gib = {name: (values or {}).get("evictable_gib") for name, values in self._kv_now.items()}
+        as_bytes = lambda g: None if g is None else int(round(float(g) * (1 << 30)))  # noqa: E731
+        tree = as_bytes(gib.get("fa"))
+        dup = None
+        if res is not None and tree is not None:
+            dup = int(tree * res["dup_blocks"] / res["tree_blocks"]) if res["tree_blocks"] else 0
+        sample = None if res is None else {"chains": res["chains"], "tree_blocks": res["tree_blocks"],
+                                           "dup_blocks": res["dup_blocks"],
+                                           "age_s": round(self._clock() - res["at"], 1)}
+        return {"tree_bytes": tree, "tree_win_bytes": as_bytes(gib.get("window")), "tree_host_dup_bytes": dup,
+                "tree_host_dup_sample": sample}
 
     def note_end(self, rid: int, reason: str) -> None:
         """Why a request is about to free its pages (send_failed, timeout, cancelled, error, ...), for `release`."""
@@ -2758,7 +2907,7 @@ class CtxPool:
                 "hook_ms": {k: v.quantiles() for k, v in self.hook_ms.items()},
                 "save_bytes": self.counts["save_bytes"], "save_pass_ms": ms["save_pass"],
                 "save_gbps": round(self.counts["save_bytes"] / max(self.wait_s["save"], 1e-9) / 1e9, 3),
-                "events": self._event_counts(), "cumem_serving": self.cumem_serving()}
+                "events": self._event_counts(), "cumem_serving": self.cumem_serving(), **self._dup_fields()}
 
     def _event_counts(self) -> dict:
         """The save and load copiers' CUDA events (remote.CudaEvents) by flag set: created, reused, destroyed, free,
