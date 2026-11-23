@@ -254,6 +254,8 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
   I51 ends completing on one landing taken successor first, and a superseded end that never completed leaves the
       end it continued: an end, its successor and theirs land together -> the oldest stays, neither superseded nor
       a leaf (stranded_sources), pinned until the newest end goes
+  I52 a context rank's window and FA writes timed out win_timeout_s after their bind, its request expired after
+      lookup_ttl_s whatever it writes, its grains freed at once: a prefill longer than that registers no end
   I54 a writer-side release -- `copied` drained, `lost` drained (I20), a stale `copied` -- frees grains quarantined
       to it as the checker of a check still running (a device arena: its writer checks its own write): they go back
       to the free list under the writer's read-back
@@ -297,9 +299,9 @@ from .victim import VictimBook  # noqa: E402
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 54))  # (I27-I29:
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 54))  # (I27-I29:
 #             pool-infra's C; I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I43: gen
-#             moves; I51: supersede; I54: a check's quarantine)
+#             moves; I51: supersede; I52: long prefills; I54: a check's quarantine)
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -363,8 +365,11 @@ DEFAULTS = {
     "plan_due_s": 30.0,  # a planned copy not reported by then: timed out (quarantined, I11), planned again
     "check_timeout_s": 30.0,  # a landing check not answered by then: the same
     "sig_wait_s": 10.0,  # a landing waits this long for the writer's signatures, then counts as a mismatch
-    "win_timeout_s": 30.0,  # a window write not signed by then is void
-    "lookup_ttl_s": 120.0,  # a looked-up or bound request that never hands off is forgotten after this long
+    "win_timeout_s": 30.0,  # a window or FA write not reported this long after its request's hand-off is void
+    "lookup_ttl_s": 120.0,  # a looked-up or bound request that never hands off is forgotten after this long -- not
+    #                        while its writer lives and it has grants, its window or tasks in flight (a long prefill)
+    "write_cap_s": 1800.0,  # ... nor its writes timed out before its hand-off: up to this long (a writer that never
+    #                        says; counted write_cap_timeouts, expired_at_cap)
     "tomb_ttl_s": 900.0,
     "retired_ttl_s": 900.0,
     "retired_clean_s": 30.0,  # ... but one with nothing pending (every grain free or owned by a row) after this: the
@@ -3600,12 +3605,34 @@ class Directory:
         self._bump(w)
         w.host = self._new_host(arena, runs, pages, self.win_grains, peer)
         w.host.obj = w
-        t = self._new_task("win", req, peer, arena, req.n, now + self.win_timeout_s)
+        t = self._new_task("win", req, peer, arena, req.n, self._write_deadline(now))
         t.parts.append((w, w.host))
         t.count = pages
         w.task = t
         req.win = w
         return self._write_info(w)
+
+    def _write_deadline(self, now: float) -> float:
+        """A context rank's write of a request that has not handed off: no wall-clock deadline while its writer lives
+        (a prefill can run for minutes: GL16-11 2116487, 1.7 % over 30 s, the longest 701 s) -- `write_cap_s` at
+        most; its hand-off times it (`_writes_due`). I52 ablated: win_timeout_s from now."""
+        return now + (self.win_timeout_s if "I52" in self.ablate else self.write_cap_s)
+
+    def _writes_due(self, req: _Req, now: float) -> None:
+        """`req` handed off: what its context rank still has to report of its writes is due win_timeout_s from now."""
+        for t in req.tasks.values():
+            if t.kind in ("win", "fa") and t.state == "planned":
+                t.deadline = min(t.deadline, now + self.win_timeout_s)
+
+    def _writing(self, req: _Req) -> bool:
+        """`req` has not handed off, its writer lives and it has grants, tasks or a window (in flight, or landed and
+        its hand-off on its way): a long prefill, not a forgotten request."""
+        return req.peer in self.peers and bool(req.grants or req.tasks or (req.win is not None and
+                                                                          req.win.state != LEAVING))
+
+    @staticmethod
+    def _age_bucket(age: float) -> str:
+        return "le30s" if age <= 30 else "le120s" if age <= 120 else "le600s" if age <= 600 else "gt600s"
 
     @staticmethod
     def _write_info(w: _Win) -> dict:
@@ -3638,7 +3665,7 @@ class Directory:
             arena, runs = got
             h = self._new_host(arena, runs, s.n, self.fa_grains, peer)
             h.obj = s
-            t = self._new_task("fa", req, peer, arena, s.start, now + self.win_timeout_s)  # written with the window
+            t = self._new_task("fa", req, peer, arena, s.start, self._write_deadline(now))  # written with the window
             t.parts.append((s, h))
             t.count = s.n
             s.task = t
@@ -3918,6 +3945,13 @@ class Directory:
         rid = str(msg.get("rid"))
         if self._tombstoned(rid):
             self._count("handoff_after_tomb")
+            tomb = self.tombs.get(rid)
+            peer = msg.get("peer")
+            if tomb is not None and tomb[1] == "expired" and "I52" not in self.ablate:  # its writes ended: what it
+                mine = [h for h in self.quarantine.get(peer, ()) if h.qrid == rid]  # wrote is free (it was
+                if mine:  # quarantined to it at the expiry)
+                    self._count("expired_handoff_unquarantined", len(mine))
+                    self._unquarantine(peer, mine)
             return
         req = self.reqs.get(rid)
         if req is None or req.handed:
@@ -3934,6 +3968,7 @@ class Directory:
             self._kill(req, "handoff_refused", True, req.peer)
             return
         now = self.clock()
+        self._writes_due(req, now)
         gen = msg.get("gen") or ["", -1, ""]
         req.gen = (str(gen[0]), int(gen[1]), str(gen[2]) if len(gen) > 2 else "")
         req.gen_peer = req.gen_peer or self.gen_peers.get((req.gen[0], req.gen[1]))
@@ -5097,6 +5132,12 @@ class Directory:
             if t.tid not in self.tasks:
                 continue
             if t.state == "planned":
+                if t.kind in ("win", "fa"):
+                    req = self.reqs.get(t.rid)
+                    if req is not None and not req.handed and "I52" not in self.ablate:
+                        self._count("write_cap_timeouts")  # its writer said nothing for write_cap_s
+                    if t.kind == "win":
+                        self._count(f"failed_win_timeout_bind_{self._age_bucket(now - t.at)}")
                 self._fail(t, "copy_timeout" if t.kind != "win" else "win_timeout", t.writer)
             elif t.state == "sigwait":
                 self._refuse(t, "sig_timeout", give_up=True)
@@ -5106,7 +5147,14 @@ class Directory:
                 self._pull_done(t, {"pull": "unsafe"}, "timeout")
         stale = [r for r in self.reqs.values() if not r.handed and now - r.at > self.lookup_ttl_s]
         for r in stale:
-            self._kill(r, "expired", True, r.peer)
+            if "I52" in self.ablate:
+                self._kill(r, "expired", True, r.peer)  # (its grains free at once, whatever still writes them)
+                continue
+            if self._writing(r) and now - r.at <= self.write_cap_s:
+                continue  # a long prefill: kept (its writes are due at its hand-off)
+            if now - r.at > self.write_cap_s:
+                self._count("expired_at_cap")
+            self._kill(r, "expired", False, r.peer)  # its planned writes' grains quarantined to its writer
         while self._tomb_q and now - self._tomb_q[0][0] > self.tomb_ttl_s:
             _, rid = self._tomb_q.popleft()
             t = self.tombs.get(rid)

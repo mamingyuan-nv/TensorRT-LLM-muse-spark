@@ -111,6 +111,9 @@ Checked at the moment it happens:
             to it: pull_resv_short)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
+  long      a long prefill (`long_prefill`: minutes, its window written as late) registers its end at its
+            hand-off: never expired meanwhile, its writes never timed out before it (I52) -- unless rows it
+            registers on went meanwhile (long_rows_gone: its resumed prefix, or its own bind-written rows)
   drop      M3: every hand-off asks to drop its chain (want_drop); drop_ok goes out only when that hand-off registered
             the request's end, live -- never for one that registered none (a refused or conflicting signature, its
             window gone, an unsigned prefix, a duplicate), whose context rank's copy may be the only one
@@ -291,7 +294,7 @@ class Session:
         #: the roomy world's paced sessions: "land" -- the next turn once the end the last one registered landed
         #: whole (its successor supersedes it); "fast" -- at once, every writer sig late (the bind waits for it);
         #: "chase" -- at once, on the other generation rank: it reads its last turn's blocks there, before they
-        #: landed, and the two ends often land on one landing (I51)
+        #: landed, and the two ends often land on one landing (I51); "long" -- a prefill of minutes (I52)
         self.probe = probe
         self.after = None  # "land": the request whose end the next turn waits for
 
@@ -354,10 +357,12 @@ class World:
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
                  pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
-                 pull=None, numas=None, chase: int = 0):
+                 pull=None, numas=None, chase: int = 0, long_prefill=()):
         """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
         (NUMAS by default); `chase`: sessions of their own whose next turn starts at its last one's decode end, on
-        the other generation rank (`Session.probe` "chase")."""
+        the other generation rank (`Session.probe` "chase"); `long_prefill`: per value a session of its own whose
+        turns prefill that many steps more -- their windows written that late, their hand-offs too (probe "long":
+        no fault of the context side hits them, so each such turn must register its end)."""
         self.rng = random.Random(seed)
         self.numas = dict(NUMAS, **(numas or {}))
         self.device = device  # lever D: each context rank lends its GPU's spare HBM (device_fa), and gives it back
@@ -453,6 +458,11 @@ class World:
             self._new_session(b"", (50 + 100 * i) * STEP, probe=kind)  # their rows
         for i in range(chase):  # (turning all along)
             self._new_session(b"", (20 + 30 * i) * STEP, probe="chase").turns = 255
+        self.long_extra = {}  # sid -> the steps its turns' prefills take more (`long_prefill`)
+        for i, extra in enumerate(long_prefill):
+            ls = self._new_session(b"", (10 + 20 * i) * STEP, probe="long")
+            ls.turns = 2
+            self.long_extra[ls.sid] = int(extra)
 
     # ---- plumbing ----
 
@@ -503,6 +513,9 @@ class World:
             self.dir_ended[rid] = self.t
         if op == "handoff":
             self.handoff_seen.add(rid)
+            if r is not None and r.sess.probe == "long":  # (I52) its rows, as the hand-off finds them: the resumed
+                walk = self.d._walk(r.chain, r.n)  # prefix (and its own, written at the bind when predicted inclusive)
+                r.rows_gone = (walk[-1][0].start + walk[-1][1] if walk else 0) < (r.n if r.fa_write else r.hit)
             if r is not None and not tomb and rid in self.d.reqs:
                 before = self._selective_inputs(msg)
         elif op == "precopy_plan" and msg.get("step_s"):
@@ -546,11 +559,24 @@ class World:
                 u = self.d.by_end.get(r.chain[(r.n - 1) * H:r.n * H])
                 if u is not None and u.live and u.rid == rid:
                     self.use[u.key] = now
+        if op == "handoff" and r is not None and r.sess.probe == "long" and r.write is not None:  # (I52) a prefill
+            #                                          of minutes that was given a window registers its end
+            u = self.d.by_end.get(r.chain[(r.n - 1) * H:r.n * H])
+            if not tomb and getattr(r, "rows_gone", False) and (u is None or not u.live):
+                self.count("long_rows_gone")  # rows it registers on went meanwhile (the end it resumed, to the LRU; its
+                #                               own, to a turn of its chain handed off later): nothing to register
+            elif tomb or u is None or not u.live or u.end != r.n:
+                self.fail("long", f"{rid}'s prefill ({self.long_extra[r.sess.sid]} steps more) registered no end ("
+                                  + ("expired before its hand-off" if tomb else f"counts {self._long_counts()}") + ")")
+            self.count("long_registered")
         if op in ("handoff", "lost"):
             self.pinned.pop(rid, None)
         if op == "lost":
             self.lost_seen.add(rid)
         self._after(out)
+
+    def _long_counts(self) -> dict:
+        return {k: v for k, v in self.d.counts.items() if "timeout" in k or "expired" in k or "win_" in k}
 
     def _selective_inputs(self, msg: dict):
         """What the selective rule must use at this hand-off, from the world's own view: the instance's threshold,
@@ -947,14 +973,18 @@ class World:
         self.send(r.ctx, "dir", {"op": "lookup", "seq": self._ask(), "rid": rid}, r.chain)
         if not dup:
             s.busy = True
-            if self.rng.random() < FAULTS["dup"]:
-                self.later(self.rng.randint(0, 4), self._start, s, rid + "d")
-            if self.rng.random() < FAULTS["fork"] and len(self.sessions) < 40:
+            if s.probe != "long" and self.rng.random() < FAULTS["dup"]:  # (a long prefill: no duplicate, no fork --
+                self.later(self.rng.randint(0, 4), self._start, s, rid + "d")  # its end must register)
+            if s.probe != "long" and self.rng.random() < FAULTS["fork"] and len(self.sessions) < 40:
                 for _ in range(self.rng.randint(1, 3)):
                     cut = self.rng.randint(SYS_BLOCKS, max(SYS_BLOCKS, r.n - 1))
                     self._new_session(s.chain[:cut * H], self.t + self.rng.randint(0, 30) * STEP, parent=s)
-        if self.rng.random() < FAULTS["cancel_ctx"]:
+        if self._roll(r) < FAULTS["cancel_ctx"]:
             self.later(self.rng.randint(1, 25), self._ctx_cancel, r)
+
+    def _roll(self, r: Req) -> float:
+        """A fault roll of `r`'s context side: never a fault for a long prefill's turn (it must register its end)."""
+        return 1.0 if r.sess.probe == "long" else self.rng.random()
 
     def _ask(self) -> int:
         self.ask_seq += 1
@@ -1030,7 +1060,7 @@ class World:
         for first, count, _, rank, generation, gp in m.get("gen_reads") or ():
             for i in range(count):  # from that rank's HBM into this machine's landing pad, checked before use
                 pages.append((("fa", first + i), ("gen", rank, generation), gp[str(FA)][i]))
-        bad = self.rng.random() < FAULTS["h2d"]
+        bad = self._roll(r) < FAULTS["h2d"]
         r.grants[gid] = {"pages": pages, "sigs": sigs, "bad": bad, "ok": None, "left": len(pages)}
         r.loads_pending += 1
         for what, machine, gr in pages:
@@ -1112,7 +1142,7 @@ class World:
         r.prefilled = True
         hit = 0 if r.fallback else r.want
         r.hit = hit
-        nan = self.rng.random() < FAULTS["nan"] and hit < r.n
+        nan = self._roll(r) < FAULTS["nan"] and hit < r.n
         for b in range(r.n):
             if b < hit:
                 r.fa[b] = r.loaded[("fa", b)]
@@ -1125,7 +1155,7 @@ class World:
             cuts = sorted({hit, r.n} | ({self.rng.randint(hit, r.n)} if r.n - hit > 2 else set()))
             for lo, hi in zip(cuts, cuts[1:]):
                 if hi > lo:
-                    roll = self.rng.random() if r.sess.probe != "fast" else FAULTS["sig_dropped"]  # (fast: late)
+                    roll = self._roll(r) if r.sess.probe != "fast" else FAULTS["sig_dropped"]  # (fast: late)
                     if roll < FAULTS["sig_dropped"]:  # its save was dropped for lack of ring grains: never signed
                         self.count("sig_dropped")
                         continue
@@ -1146,7 +1176,7 @@ class World:
             self.later(self.rng.randint(1, 3), self._d2h_fa, r, t, grs, [r.fa[t[2] + i] for i in range(t[3])])
         if r.write is not None:
             w = r.write
-            nanw = self.rng.random() < FAULTS["nan_win"]
+            nanw = self._roll(r) < FAULTS["nan_win"]
             datas = []
             for i in range(w["pages"]):
                 data = bytearray(true_win(r.chain[(r.n - 1) * H:r.n * H], i))
@@ -1157,8 +1187,8 @@ class World:
             for gr in grs:
                 self._hold(w["machine"], gr, 1, f"window D2H {r.rid}")
             r.d2h_pending += 1
-            self.later(self.rng.randint(1, 3), self._d2h_win, r, w, grs, datas)
-        self.later(self.rng.randint(2, 6), self._ctx_handoff, r)
+            self.later(self.rng.randint(1, 3) + self.long_extra.get(r.sess.sid, 0), self._d2h_win, r, w, grs, datas)
+        self.later(self.rng.randint(2, 6) + self.long_extra.get(r.sess.sid, 0), self._ctx_handoff, r)
 
     def _hold(self, machine: str, gr, delta: int, what: str) -> None:
         self.busy[machine][gr] += delta
@@ -1214,7 +1244,7 @@ class World:
         for gr in grs:
             self._hold(m, gr, -1, f"window signing {r.rid}")
         r.win_sign_pending -= 1
-        width = self.rng.random() < FAULTS["width"]
+        width = self._roll(r) < FAULTS["width"]
         regions = [nan_win(x, width) for x in datas]
         per = [[regions[0][k][0], sum(rg[k][1] for rg in regions)] for k in range(2)]
         nonfinite = sum(c for _, c in per)
@@ -1255,7 +1285,7 @@ class World:
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
                "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new,
                "want_drop": True}  # (M3: it would drop its chain once the pool registered it -- `drop`)
-        if self.rng.random() < FAULTS["tx_fail"]:
+        if self._roll(r) < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True
             r.done_gen = True
@@ -1265,7 +1295,7 @@ class World:
             r.done_ctx = True
             self._session_next(r)
             return
-        late = self.rng.randint(15, 60) if self.rng.random() < FAULTS["late_handoff"] else 0
+        late = self.rng.randint(15, 60) if self._roll(r) < FAULTS["late_handoff"] else 0
         if late:  # the context rank's link to the directory is slow: a short decode may end first
             self.count("late_handoff")
         self.send(r.ctx, "dir", msg, extra=late)
@@ -2013,6 +2043,10 @@ LRU_I40 = dict(LRU, sessions=32, options={})
 #: blocks there; pre-copies slow (d2h): an end and the one it continued often complete on one landing (2-9 times a
 #: seed)
 CHASE = dict(roomy=True, every_source=True, chase=10, pull=False, options={"precopy_gibps": 0.1})
+#: The long-prefill world (I52): two sessions of their own whose prefills take 6.5 and 10 s here -- 130 and 200 s at
+#: the pool's 30 s win_timeout_s and 120 s lookup_ttl_s (this world's 1.5 and 8 s, x20 and x15) --, their windows
+#: written that late; roomy (their windows always have room)
+LONG = dict(roomy=True, long_prefill=(650, 1000))
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2084,12 +2118,12 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-#: Not in this generic ablation: I31, I37, I40, I41 and I51 have worlds of their own here; load-is-move's I32 and I33
-#: (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real
+#: Not in this generic ablation: I31, I37, I40, I41, I51 and I52 have worlds of their own here; load-is-move's I32 and
+#: I33 (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real
 #: context side -- this world plays no context rank's read-back or passes; I54 (a writer that checks its own device
 #: arena write, cancelled meanwhile) by test_kv_pool_directory_genread.py and the device arm's cancel cases.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I54")  # (I43: gen moves of keepers,
-#                                                pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I52", "I54")  # (I43: gen moves of
+#                                         keepers, pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
 #: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
 #: writes there), so these worlds are d2h on every seed
 D2H_ONLY = ("I2", "I12", "I20", "I21", "I22")
@@ -2129,6 +2163,22 @@ def test_successor_first_strands_ends_in_a_chase_world():
     """I51 ablated -- ends completing together taken successor first, no walk up the line --: the end two turns
     back stays under the newest, neither superseded nor a leaf, on every seed (strand)."""
     assert set(_caught("I51", **CHASE).values()) == {"strand"}
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_long_prefill_registers_its_end(seed):
+    """The long-prefill world (LONG): every check holds, and every turn of the two long sessions -- 130 s and 200 s
+    prefills at the pool's timeouts -- registers its end at its hand-off (long)."""
+    w = World(seed, **LONG).run()
+    assert w.stats.get("long_registered", 0) >= 2, w.stats
+    assert not w.d.counts.get("write_cap_timeouts") and not w.d.counts.get("expired_at_cap"), w.d.counts
+
+
+def test_with_the_old_deadlines_a_long_prefill_registers_no_end():
+    """I52 ablated -- a window write timed out win_timeout_s after its bind, a request expired at lookup_ttl_s
+    whatever it writes, its grains freed at once --: a long prefill registers no end, or its late window write lands
+    in grains handed out again, on every seed (long, freed)."""
+    assert set(_caught("I52", **LONG).values()) <= {"long", "freed", "handout"}
 
 
 @pytest.mark.parametrize("seed", SEEDS)

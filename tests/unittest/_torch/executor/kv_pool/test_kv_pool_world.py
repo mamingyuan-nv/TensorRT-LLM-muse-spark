@@ -2436,6 +2436,8 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                   "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed",
                   "I51": "an end and the one it continued seldom complete on one landing here, and this world has no "
                          "check of its own for it: the directory world's chase world catches it on every seed",
+                  "I52": "no prefill here outlasts the write deadline: the directory world's long-prefill world "
+                         "catches it on every seed",
                   "I54": "no device arena here: the unit test and the device arm's cancel-during-read-back cases "
                          "catch it"}
 
