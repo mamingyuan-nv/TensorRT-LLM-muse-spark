@@ -81,7 +81,8 @@ Checked at the moment it happens:
   egress    what bind grants from a gen GPU's HBM, all readers together, stays within rate x window + burst; a
             pull (M1b, odd seeds) leaves at least half of the burst for the reads
   quiet     no pull of a gen GPU's HBM is granted in its instance's quiet part (the write-back pauses; reads go on)
-  pace      a gen GPU's pulls stay within the instance's budget P x window + a pull task
+  pace      a gen GPU's pulls stay within the instance's budget P x window + its bucket (max(a pull task, P x
+            pull_burst_s) + P x quiet_s: a burst and what a quiet part held back)
   unsigned  a generation rank is planned a pre-copy of no block of its request that the request's writer did not
             sign -- one it loaded, or whose save it dropped -- unless it moved there with its signatures (I22)
   pull      a pull order carries its blocks' writer signatures; no block is planned a pre-copy while a live pull of
@@ -219,7 +220,8 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
             record_events=True, precopy_gibps=0.3, budget_min_gibps=0.02, quota_unit=QUOTA_UNIT,
             precopy_step_s=STEPS_S[0], quiet_period_s=0.3, quiet_s=0.02, tax_every_s=0.3, theta_every_s=0.05,
             demand_window_s=0.3, theta_min=float(1 << 20), gen_egress_bps=3e8, gen_egress_burst=float(12 << 20),
-            hold_valve=False)  # (the hold valve: its own world below -- these worlds' exposure is tuned without it)
+            hold_valve=False,  # (the hold valve: its own world below -- these worlds' exposure is tuned without it)
+            pull_burst_s=0.0025, pull_plan_gap_s=0.0001, pull_recheck_s=0.05)  # (the planner's pacing, scaled 1/100)
 #: ... and the lazy world's: its marks (the pool's), a held request's plan every 5 steps, the held series each 10
 LAZY_OPTS = dict(lazy_low=0.10, lazy_band=0.10, lazy_recheck_s=0.05, lazy_series_s=0.1)
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
@@ -699,12 +701,13 @@ class World:
 
     def _pace(self, rank: int, nbytes: int) -> None:
         """M1b's write-back as the budget loop runs it: no pull of a gen GPU in its instance's quiet part (the tax's
-        baseline), and its pulls within the instance's budget P x the window + a pull task."""
+        baseline), and its pulls within the instance's budget P x the window + its bucket: max(a pull task, P x
+        pull_burst_s) + P x quiet_s -- a burst, and what a quiet part held back."""
         st = self.d._inst[GEN_INSTANCE]
         period, quiet, t0 = self.d._quiet(GEN_INSTANCE)
         if (self.t - t0) % period < quiet:
             self.fail("quiet", f"a pull of gen rank {rank}'s HBM was granted in its instance's quiet part")
-        burst = float(self.d.pull_task_bytes)
+        burst = max(float(self.d.pull_task_bytes), st["B"] * self.d.pull_burst_s) + st["B"] * self.d.quiet_s
         level, at = self.paced.get(rank, (burst, self.t))
         level = min(burst, level + (self.t - at) * st["B"]) - nbytes
         if level < -1e-6:
@@ -2128,3 +2131,50 @@ def test_a_world_with_the_hold_valve_keeps_every_invariant(seed):
     assert c.get("sel_hold_predicted_chains", 0) > 0 and c.get("sel_release_chains", 0) > 0, c
     assert w.stats.get("hold_binds", 0) > 0, w.stats  # (the `hold` check saw the valve at work)
     assert set(w.d.stats()["hold"]) == {f"{GEN_INSTANCE}/{r}" for r in range(len(GEN_PEERS))}, w.d.stats()["hold"]
+
+
+def _plans(**world) -> list:
+    """Every message the directory sent in a world run, in order (its plans, answers and notices)."""
+    w = World(**world)
+    out = []
+    handle, tick, gone = w.d.handle, w.d.tick, w.d.peer_gone
+
+    def keep(got):
+        out.extend((dest, repr(msg), bytes(payload)) for dest, msg, payload in got)
+        return got
+
+    w.d.handle = lambda msg, payload=b"": keep(handle(msg, payload))
+    w.d.tick = lambda now=None: keep(tick(now))
+    w.d.peer_gone = lambda peer: keep(gone(peer))
+    w.run()
+    return out
+
+
+#: The planner's caches against full replanning (blocker #2's gate): the generic world (odd seeds pull), every seed
+#: pulling with a plan at every landing, hand-off and gen_end (pull_plan_gap_s 0), and the lazy world.
+PLAN_WORLDS = {"world": {}, "pull_every_event": {"pull": True, "options": {"pull_plan_gap_s": 0.0}},
+               "lazy": {"lazy": True}}
+
+
+@pytest.mark.parametrize("kind", sorted(PLAN_WORLDS))
+def test_the_planners_caches_plan_exactly_as_full_replanning(kind):
+    """pull_plan_cache (the pulling movers, each machine's arenas, each chain's rest to pull, each machine's pull
+    bytes in flight) against pull_plan_cache False (every one recomputed at every use, as before): the directory sends
+    the very same messages -- every pull order, plan, answer and notice, in the same order -- on all 8 seeds."""
+    world = PLAN_WORLDS[kind]
+    for seed in SEEDS:
+        cold = dict(world, options=dict(world.get("options", {}), pull_plan_cache=False))
+        full, cached = _plans(seed=seed, **cold), _plans(seed=seed, **world)
+        n = sum(1 for _, m, _ in full if "'op': 'pull'" in m)
+        first = next((i for i, (a, b) in enumerate(zip(full, cached)) if a != b), min(len(full), len(cached)))
+        assert full == cached, f"{kind} seed {seed}: {len(full)} / {len(cached)} messages, the first differing {first}"
+        print(f"\n[plans] {kind} seed {seed}: {len(full)} messages identical, {n} pull orders")
+
+
+def test_a_chain_rest_cache_that_misses_its_rows_changes_seen(monkeypatch):
+    """The gate has teeth: with a segment's changes never forgetting its chain's cached rest (no watched field), the
+    cached planner's messages differ from full replanning's on some seed of the pulling world."""
+    monkeypatch.setattr(kd, "_REST_FIELDS", frozenset())
+    world = PLAN_WORLDS["pull_every_event"]
+    cold = dict(world, options=dict(world["options"], pull_plan_cache=False))
+    assert any(_plans(seed=seed, **cold) != _plans(seed=seed, **world) for seed in SEEDS)

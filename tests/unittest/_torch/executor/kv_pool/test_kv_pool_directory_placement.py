@@ -31,9 +31,12 @@ what the new rule costs: about a quarter of the pulls at the stage-1 shape, abou
 
 __extra_import_path__ = ["."]
 
+import gc
 import heapq
 import itertools
+import os
 import random
+import time
 
 import pytest
 from directory_fakes import FA, FP, GEN_SOURCE, WIN, chain, export, kd, kp, sig_of
@@ -58,7 +61,8 @@ class PlacementWorld:
     order. Run for `steps`, the arenas read at the end."""
 
     def __init__(self, shape: dict, seed: int, steps: int = 3000, small_share: float = 0.0, deep_gap: float = 60.0,
-                 gap=(0.5, 2.0), first=(24, 48), grow=(4, 12), decode=(5, 40), idle: float = 60.0, **options):
+                 gap=(0.5, 2.0), first=(24, 48), grow=(4, 12), decode=(5, 40), idle: float = 60.0, gps: int = 0,
+                 segs: int = 0, **options):
         """`small_share` (the demotion world): that share of new sessions is one short turn (SMALL blocks) that never
         comes back, the rest deep (DEEP blocks first) and back after deep_gap x uniform(*gap) steps, 4-12 turns; 0:
         every session as described above. `computed` records every turn's (time, blocks computed, blocks)."""
@@ -77,7 +81,7 @@ class PlacementWorld:
         self.ctx, self.gens = [], []
         for m in shape["ctx"] + shape["gen"]:
             self.ask({"op": "hello", "peer": f"mv:{m}", "role": "mover", "machine": m, "fingerprint": FP,
-                      "export": dict(export(m, SEGS, GPS, numas=2), writeback=True)})
+                      "export": dict(export(m, segs or SEGS, gps or GPS, numas=2), writeback=True)})
         for m in shape["ctx"]:
             for i in range(shape["ctx_ranks"]):
                 peer = f"ctx:{m}:{i}"
@@ -279,3 +283,55 @@ def test_small_end_demotion_lowers_what_deep_conversations_recompute(seed):
     c = st["counts"]
     assert c.get("evicted_demoted") and not st_off["counts"].get("evicted_demoted")
     assert c.get("evicted_young", 0) <= st_off["counts"].get("evicted_young", 0)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the directory's time per message at one M1x3 arm's shape (blocker #2's microbench)
+
+#: One M1x3 arm: 7 context machines of 4 ranks, 4 generation machines of 4 ranks (one DEP16 instance), 22 arenas of
+#: 256 GiB (8 GiB segments of 0.5 MiB grains); chains of 600-1400 blocks (1 MiB pages, 32-block segments), 20-80 more
+#: a turn, decodes of 2-10 s, idle gaps of 10 s; P 4 GiB/s a gen GPU (the gates' fixed P), quiet 2 s of every 30 s.
+#: KVPOOL_DIR_BENCH=old: the planner as it was (no caches, a plan at every event, a one-task bucket, a plan ask every
+#: plan_eta_s) -- the before; =steps:N: run N steps (default 5000).
+BENCH_SHAPE = dict(M1X3, ctx_ranks=4, sessions=400)
+BENCH = dict(segment_blocks=32, quiet_s=2.0, quiet_period_s=30.0, pull_gibps_fixed=4.0, first=(600, 1400),
+             grow=(20, 80), decode=(40, 200), idle=200.0, gps=16384, segs=32)
+OLD_PLANNER = dict(pull_plan_cache=False, pull_plan_gap_s=0.0, pull_burst_s=0.0, pull_recheck_s=0.0)
+
+
+@pytest.mark.skipif(not os.environ.get("KVPOOL_DIR_BENCH"), reason="the microbench (minutes): KVPOOL_DIR_BENCH=1")
+def test_the_directory_answers_every_message_within_2_ms_p99_at_the_m1x3_shape():
+    env = os.environ["KVPOOL_DIR_BENCH"]
+    steps = int(env.split("steps:")[1]) if "steps:" in env else 5000
+    opts = dict(BENCH, **(OLD_PLANNER if env.startswith("old") else {}))
+    w = PlacementWorld(BENCH_SHAPE, 0, steps=steps, **opts)
+    tick, ticks = w.d.tick, itertools.count(1)
+
+    def freezing_tick(now=None):  # (as the server: its collector policy, what survived frozen every 2 s)
+        if next(ticks) % 40 == 0:
+            gc.freeze()
+        return tick(now)
+
+    w.d.tick = freezing_tick
+    thresholds = gc.get_threshold()
+    kd.gc_probe()
+    try:
+        t0 = time.perf_counter()
+        st = w.run()
+        wall = time.perf_counter() - t0
+    finally:
+        kd.gc_unprobe()
+        gc.unfreeze()
+        gc.set_threshold(*thresholds)
+    c = st["counts"]
+    cpu = {op: n for op, n in ((op, v[1]) for op, v in w.d.cpu.items())}
+    turns = len(w.computed)
+    print(f"\n[bench] {'old' if env.startswith('old') else 'new'} planner, {steps} steps: wall {wall:.0f} s, "
+          f"directory {sum(cpu.values()):.1f} s ({1e3 * sum(cpu.values()) / max(1, turns):.2f} ms a turn, {turns} "
+          f"turns); segments {st['segments']}, ends {st['units']}, requests {st['requests']}, pulls "
+          f"{c.get('pull_tasks')}, evicted {c.get('evicted_local')}, host_used {st['host_used']}, pull_wait_s "
+          f"{st['pull_wait_s']}, splits {c.get('splits')}, gc {st['gc']}\n[bench] msg_us {st['msg_us']}\n[bench] "
+          f"us_per_msg {st['us_per_msg']}")
+    if not env.startswith("old"):
+        slow = {op: v["p99"] for op, v in st["msg_us"].items() if v["p99"] is not None and v["p99"] > 2000}
+        assert not slow, slow
