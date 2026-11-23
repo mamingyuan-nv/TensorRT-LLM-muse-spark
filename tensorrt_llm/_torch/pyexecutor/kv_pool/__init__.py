@@ -64,6 +64,12 @@ REWIND_TAIL_ENV = "TRTLLM_KV_POOL_REWIND_TAIL"
 #: host copies only after it, and a bad one restarts the request (take_bad_verdicts, SendGate's restart) -- its
 #: grants given up, counted; a page the read-back reads is reused only once it ran (the worker's after_readback).
 LANDED_AFTER_H2D_ENV = "TRTLLM_KV_POOL_LANDED_AFTER_H2D"
+#: Increment 8, the readable ctx copy (off unless 1; the same switch on the directory and every context rank): after a
+#: hand-off the context rank's FA pages of the chain stay readable over its NIC until the chain landed on the host --
+#: its source (`ctx_source`: the KV pool and the FA generation words registered with a NIXL agent, the victim
+#: lender's when it lends), the hand-off's `copy` (each block's page and generation word), the pages raised to
+#: priority 90 in the reuse tree and lowered to its 35 at `copy_done` or after CTX_COPY_S (ctx_side.CtxPool).
+CTX_COPY_ENV = "TRTLLM_KV_POOL_CTX_COPY"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")
