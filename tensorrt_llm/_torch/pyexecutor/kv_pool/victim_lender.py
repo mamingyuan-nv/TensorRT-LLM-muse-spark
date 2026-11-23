@@ -159,6 +159,11 @@ class VictimLender:
         self._pg: Dict[int, int] = {}  # layer group -> pool group (the storage statistics' index)
         self._words: Dict[int, Any] = {}  # layer group -> the generation words (ctypes u64 array)
         self.lent: Dict[int, int] = {}  # tag -> layer group, landed and queued (revocable)
+        self._queued: Dict[int, int] = collections.Counter()  # layer group -> how many of `lent` (kept with it)
+        #: per group the last tick's (in-flight, free, tree) pages and this tick's pages taken back: what the rank's
+        #: growth took, free slots then tree pages then victims (counts grew_free / grew_tree / grew_victims)
+        self._prev: Dict[int, Tuple[int, int, int]] = {}
+        self._revoked_now: Dict[int, int] = collections.Counter()
         self.held: Dict[int, int] = {}  # tag -> layer group, borrowed for a copy still running
         self.moves: Deque[Tuple[float, dict]] = collections.deque()  # (when it came, victim_move)
         self.frees: Deque[List[int]] = collections.deque()
@@ -241,6 +246,7 @@ class VictimLender:
         self.log(f"rank {self.rank}: victim lending off: {why}")
         lent, tags = sorted(self.lent), sorted(self.lent) + sorted(self.held)
         self.lent, self.held = {}, {}
+        self._queued.clear()
         self.moves.clear()
         self.pending.clear()
         try:
@@ -290,7 +296,13 @@ class VictimLender:
 
     def _revoked(self, impl) -> None:
         tags = [int(t) for t in impl.take_revoked_external_pages() or ()]
-        mine = [t for t in tags if self.lent.pop(t, None) is not None]
+        mine = []
+        for t in tags:
+            g = self.lent.pop(t, None)
+            if g is not None:
+                mine.append(t)
+                self._queued[g] -= 1
+                self._revoked_now[g] += 1
         if mine:
             self.counts["revoked"] += len(mine)
             self.send("victim_lost", tags=mine)
@@ -300,7 +312,7 @@ class VictimLender:
         if mine:
             impl.release_external_pages(mine, self.stream)
             for t in mine:
-                self.lent.pop(t, None)
+                self._queued[self.lent.pop(t)] -= 1
             self.counts["freed"] += len(mine)
 
     def _landed(self, impl) -> None:
@@ -327,6 +339,7 @@ class VictimLender:
                 for o in m["objects"]:
                     for t in o["tags"]:
                         self.lent[t] = o["group"]
+                    self._queued[o["group"]] += len(o["tags"])
                     objects.append({"key": o["key"], "version": o["version"],
                                     "slots": [[s, gen, t] for s, gen, t in zip(o["slots"], words[id(o)], o["tags"])]})
                 self.send("victim_landed", task=m["msg"].get("task"), ok=True, objects=objects)
@@ -422,11 +435,20 @@ class VictimLender:
         stats = kv_cache_manager._get_storage_statistics(level)
         held = collections.Counter(self.held.values())  # pages of copies still running: a step's moves at most
         for g in self.groups:
-            self.p99[g].add(max(0, int(stats[self._pg[g]].unavailable) - held[g]))  # the rank's own in-flight pages
+            st = stats[self._pg[g]]
+            now_ = (max(0, int(st.unavailable) - held[g]), int(st.free), max(0, int(st.evictable) - self._queued[g]))
+            self.p99[g].add(now_[0])  # the rank's own in-flight pages
+            prev = self._prev.get(g)
+            if prev is not None and now_[0] > prev[0]:  # it grew: what it took (approximate: releases overlap)
+                self.counts["grew_free"] += max(0, prev[1] - now_[1])
+                self.counts["grew_tree"] += max(0, prev[2] - now_[2])
+                self.counts["grew_victims"] += self._revoked_now[g]
+            self._prev[g] = now_
+        self._revoked_now.clear()
         now = self.clock()
         if now - self._offer_at < float(self.opt["offer_min_s"]):
             return
-        queued = collections.Counter(self.lent.values())
+        queued = self._queued
         count_below = getattr(kv_cache_manager.impl, "num_evictable_pages_below", None)
         pages, total = {}, {}
         for g in self.groups:

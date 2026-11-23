@@ -144,12 +144,14 @@ class FakeKVCM:
         self.revoked.append(t)
 
     def allocate(self, g, n):
-        """The rank's allocation of `n` slots: free ones first, then the oldest unheld lent ones (revoked)."""
+        """The rank's allocation of `n` slots: free ones first, then its reuse tree's pages (35), then the oldest
+        unheld lent ones (80: revoked)."""
         got = 0
-        for i, st in enumerate(self.state[g]):
-            if got < n and st == "free":
-                self.state[g][i] = "rank"
-                got += 1
+        for want in ("free", "tree"):
+            for i, st in enumerate(self.state[g]):
+                if got < n and st == want:
+                    self.state[g][i] = "rank"
+                    got += 1
         while got < n:
             t = next((t for t in self.queue if self.tags[t][0] == g), None)
             if t is None:
@@ -349,6 +351,23 @@ def test_between_offers_a_tick_only_samples_its_in_flight_pages(monkeypatch):
     assert len(r.ops("lend_offer")) == 2 and len(taken) == 4
     assert r.ops("lend_offer")[-1]["inflight_p99"] == {str(g): real(p, 64 if g == FA else 32)
                                                        for g, p in r.lender.p99.items()}
+
+
+def test_what_the_ranks_growth_took_free_slots_then_tree_pages_then_victims():
+    """Reported on the stats line (grew_free / grew_tree / grew_victims; M1 lead 11-22: a gate's victims arm shows
+    what each excess took): between two ticks the rank's in-flight pages grew by what it took from free slots, from
+    its reuse tree (35) and from victims taken back (80) -- in that order."""
+    r = lending()
+    r.kvcm.state[FA] = ["rank"] * 40 + ["tree"] * 4 + ["free"] * 20
+    r.move(1, [("aa", FA, 10, 0)])
+    r.tick(2)  # copied, landed: 10 victims queued, 10 slots still free
+    assert r.kvcm.state[FA].count("queued") == 10 and r.kvcm.state[FA].count("free") == 10
+    r.tick()  # the baseline sample
+    assert r.kvcm.allocate(FA, 10 + 4 + 3) == 17  # every free slot, the tree's pages, then 3 victims
+    r.tick()
+    st = r.lender.stats()
+    assert (st["grew_free"], st["grew_tree"], st["grew_victims"]) == (10, 4, 3) and st["revoked"] == 3
+    assert r.lender._queued[FA] == 7 == sum(1 for g in r.lender.lent.values() if g == FA)
 
 
 def test_before_enough_samples_the_p99_is_the_larger_of_their_max_and_the_default_share():
