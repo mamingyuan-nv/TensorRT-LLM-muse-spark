@@ -98,7 +98,8 @@ def test_a_pull_that_lands_makes_the_host_the_owner_and_lets_the_rank_release():
         landed(p, m)
     assert p.seg(c, 0).owner == p.seg(c, 4).owner == "host" and p.seg(c, 0).host.machine == "m0"
     rows = [r for d, m, _ in p.box if d == "gen0" and m["op"] == "landed" for r in m["tasks"]]
-    assert sorted(rows) == [[0, 0, 4, False, False], [0, 4, 4, False, False]]  # task-0 rows: not the rank's tasks
+    assert sorted(rows) == [[0, 0, 4, False, False, "pull"], [0, 4, 4, False, False, "pull"]]  # task-0 rows (not
+    #                                                                       the rank's tasks), the cause: a pull landed
     assert p.d.counts["pull_landed"] == 2
     assert p.gen_end("r1")["hold"] == [] and p.unit(c, 8).pending == 0
 
@@ -185,7 +186,7 @@ def test_a_pull_that_fails_again_loses_its_chain_and_the_rank_never_writes_it():
     assert p.d.counts["pull_lost_after_retry"] == 1 and p.d.counts["pull_lost_after_retry_blocks"] == 4
     assert p.seg(c, 0) is None and p.unit(c, 8) is None
     rows = [r for d, x, _ in p.box if d == "gen0" and x["op"] == "landed" for r in x["tasks"]]
-    assert [0, 0, 4, False, False] in rows  # (given up: the rank releases those pages)
+    assert [0, 0, 4, False, False, "lost"] in rows  # (given up: the rank releases those pages)
     assert p.plan("r1")["tasks"] == []
 
 
@@ -291,8 +292,8 @@ def test_pulls_go_at_the_instance_budget_p():
 
 def test_pulls_pause_in_the_quiet_part_and_reads_go_on():
     """The quiet part pauses the write-back only: no pull of the instance's GPUs is granted, a gen read is (counted:
-    how much of the baseline reads are); after it the pulls go."""
-    p = pool(quiet_s=2.0)
+    how much of the baseline reads are); after it the pulls go (gen moves off: the reader would take them along)."""
+    p = pool(quiet_s=2.0, gen_move=False)
     p.d.wall = lambda: p.t
     p.d._state("g")["t0"] = p.t - 1.0  # 1 s into a 2 s quiet part
     c = handed(p)

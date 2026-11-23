@@ -122,6 +122,17 @@ inclusive: nothing of its prefix moves, its delta is the rank's, late. P can be 
 (`pull_gibps_fixed`, TRTLLM_KV_POOL_PULL_GIBPS_FIXED; the gates' 4 GiB/s makes the budget min(10 % of the FA pool,
 8 GiB)): the tax loop then computes and shows its taxes and counts what it would have done, and P stays.
 
+Gen moves (pull mode, `gen_move`; the coordinator 11-22 on G1b's superseded chains: the next turn often binds before
+the last one landed). A next turn's bind reads the end it continues where it is; the segments of it that only that
+end uses, still on the rank that decoded it and not being pulled, are taken along by the load: never pulled from
+there (`_pullable`). At the turn's exclusive hand-off they are its rank's -- that rank holds the whole chain now --
+and the old rank releases them (once their gen reads are done, I16); they land from the new rank with the rest of
+the chain. An inclusive hand-off, or a turn lost before it, leaves them where they are, pulled from there. In
+pull_lazy (with load-is-move only: the colleague's keepers) a keeper is taken along the same way; and with load-is-move
+a `moved` that names the grant that read it makes it the context request's at once (its old rank releases it then,
+M4's one copy) and the generation rank's at the hand-off. Task-0 rows name why a rank may release blocks: pull (a pull
+of them landed), moved, lost.
+
 Lazy write-back (`gen_writeback` pull_lazy; the coordinator 11-22, the colleague's measured mechanism). A finished
 chain stays on its generation rank as the one copy -- held there, readable through gen_reads -- until the rank needs
 the room: no pull at gen_end. Each rank reports its room per GPU pool group (`room`: full attention and window,
@@ -229,6 +240,7 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
       ones still placed there -- in memory its owner then unmaps
   I40 no room in any candidate: the one first by weight and key evicts until it fits, then the next (as before the
       pool's one LRU) -- that arena churns while the others' older units go stale
+  I43 a keeper a next turn's load took along stays held by its old rank (never told to release it)
   I41 a pull's destinations by free grains alone: its source rank's machine (NIC loopback, the costlier gen tax)
       taken like any other, not only once no other machine has free room for the chain
   I51 ends completing on one landing taken successor first, and a superseded end that never completed leaves the
@@ -274,8 +286,9 @@ from .victim import VictimBook  # noqa: E402
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 51))  # (I27-I29: pool-infra's C;
-#                       I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I51: supersede)
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51))  # (I27-I29: pool-infra's
+#             C; I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I43: gen moves;
+#             I51: supersede)
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -417,6 +430,9 @@ DEFAULTS = {
     #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
     "load_is_move": False,  # M4: a moving segment's host copy goes once its load is verified and its request's first
     #                         pass ran (`moved`), not at the hand-off (the env's TRTLLM_KV_POOL_LOAD_IS_MOVE=1)
+    "gen_move": True,  # pull mode: a next turn that reads its resumed end's private segments from the rank still
+    #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
+    #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
     "stats_audit_every": 10,  # the stats line's full-table audit -- orphan_bytes and reachability (unreachable_bytes,
     #                           stranded_windows, stranded_fa_heads) -- on every this many lines (the first, the last
@@ -715,7 +731,7 @@ class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
-                 "tail_resume")
+                 "tail_resume", "gen_moves")
 
 
 class _Grant:
@@ -834,6 +850,8 @@ class Directory:
         self._resv_wait_t0: Dict[str, float] = {}  # rid -> when its chain first found no room for all of it (I31)
         self._resv_waits: deque = deque(maxlen=4096)  # seconds from that to its first pull's placement
         self._sig_q: deque = deque()  # pull: (decode end, rid) -- its rank's blocks still unsigned by then + sig_wait_s
+        self._gen_move_t0: Dict[str, float] = {}  # gen_move: rid -> when its bind first took gen-held blocks along
+        self._move_release: deque = deque(maxlen=4096)  # ... seconds from that to the old rank's release note
         #                               are given up (`_sig_timeouts`): no gen-side write would check them
         self.domains: Dict[str, Optional[str]] = {}  # machine -> its NVLink domain "<cluster>/<clique>" (None: two
         #                                              of its ranks named different ones); absent: unknown
@@ -942,7 +960,7 @@ class Directory:
         return req.gen_peer
 
     def _note(self, rid: str, tid: int, first: int, count: int, ok: bool, retry: bool,
-              dest: Optional[str] = "") -> None:
+              dest: Optional[str] = "", cause: Optional[str] = None) -> None:
         """Addressed now (or to `dest`, resolved earlier): the request may be tombstoned before the call ends, its rank
         must still hear it. A rank retires a task on the first row about it that is not ok, or on its own when the
         task failed there, and ignores every row naming a task it does not have: a block released after the first
@@ -959,30 +977,36 @@ class Directory:
                 tid, ok = 0, False
             elif not ok:
                 t.named = True
-        rows.append([tid, first, count, bool(ok), bool(retry)])
+        rows.append([tid, first, count, bool(ok), bool(retry)] + ([cause] if cause and not tid else []))
         if tid and not ok and not retry:
-            rows.append([0, first, count, False, False])
+            rows.append([0, first, count, False, False] + ([cause] if cause else []))
 
-    def _release(self, s: _Seg, tid: int, ok: bool) -> None:
+    def _release(self, s: _Seg, tid: int, ok: bool, cause: Optional[str] = None, t0: Optional[float] = None) -> None:
         """The generation rank may release `s`'s pages (`ok`: they landed; else the pool gave them up). Its gen copy
-        is readable no more; while gen_reads still hold the copy, the note waits for the last load_done (I16)."""
+        is readable no more; while gen_reads still hold the copy, the note waits for the last load_done (I16). A
+        task-0 row names its `cause` (pull: a pull of it landed; moved: a next turn's load took it along; lost: given
+        up); `t0` (a move's): when its taker's bind was, for gen_move_release_s."""
         cp, s.gencopy = s.gencopy, None
         if cp is not None:
             cp.live = False
             if cp.readers and "I16" not in self.ablate:
-                cp.pending = (self._gen_dest(s.rid), tid, ok)
+                cp.pending = (self._gen_dest(s.rid), tid, ok, cause, t0)
                 self._count("release_held")
                 return
-        self._note(s.rid, tid, s.start, s.n, ok, False)
+        if t0 is not None:
+            self._move_release.append(self.clock() - t0)
+        self._note(s.rid, tid, s.start, s.n, ok, False, cause=cause)
 
     def _gen_unread(self, cp: _GenCopy) -> None:
         """A gen read of `cp` ended (load_done, or its reader's link closed): the last one lets a held release go."""
         cp.readers -= 1
         if cp.readers > 0 or cp.pending is None:
             return
-        dest, tid, ok = cp.pending
+        dest, tid, ok, cause, t0 = cp.pending
         cp.pending = None
-        self._note(cp.rid, tid, cp.first, len(cp.pages), ok, False, dest)
+        if t0 is not None:
+            self._move_release.append(self.clock() - t0)
+        self._note(cp.rid, tid, cp.first, len(cp.pages), ok, False, dest, cause=cause)
         src = self.reqs.get(cp.rid)
         if src is not None:
             src.gencopies = [x for x in src.gencopies if x.live or x.readers or x.pending]
@@ -1526,8 +1550,9 @@ class Directory:
     def _selective(self, req: _Req, moving: List[_Seg], delta: int, expected: float, copy_mode: bool,
                    now: float) -> bool:
         """Selective exclusivity at the hand-off (phase 1's rule; protocol.FIELDS handoff). The chain's private bytes
-        are its moving segments' plus `delta`, the turn's new blocks (0 when the bind had the context rank write
-        them). Inclusive: a chain predicted so at the bind (the generation rank owns nothing of it), copy mode (the
+        are its moving segments' (host copies that would go; with `gen_move`, also what its bind took along from the
+        rank that held them) plus `delta`, the turn's new blocks (0 when the bind had the context rank write them).
+        Inclusive: a chain predicted so at the bind (the generation rank owns nothing of it), copy mode (the
         bind's `mode: copy`), a hand-off without max_new. Else exclusive -- the host copies of the moving segments
         go, the rank owns the whole private chain and pre-copies it at the per-step quota, past its decode's end if
         need be (no deadline: what has not landed stays readable on the rank) -- when the private bytes x the
@@ -1724,7 +1749,7 @@ class Directory:
                 cps = self._pull_reads.get(t.tid) or ()
                 key = "/".join(map(str, cps[0].gen)) if cps else "?"
                 old[key] = old.get(key, 0) + 1
-        waits, resv = sorted(self._pull_waits), sorted(self._resv_waits)
+        waits, resv, moved = sorted(self._pull_waits), sorted(self._resv_waits), sorted(self._move_release)
         waiting = [now - t0 for t0 in self._resv_wait_t0.values()]
         v = sorted(self._held_total_series)
         total = {"held_bytes": self._held_total * self.fa_page_bytes, "budget_bytes": int(self._hold_budget_sum()),
@@ -1735,6 +1760,7 @@ class Directory:
         return {"hold": ranks, "hold_total": total,
                 "sel_inclusive_share": round(inclusive / chains, 4) if chains else None,
                 "pull_wait_s": {"p50": pct(waits, 0.5), "p99": pct(waits, 0.99), "n": len(waits)},
+                "gen_move_release_s": {"p50": pct(moved, 0.5), "p99": pct(moved, 0.99), "n": len(moved)},
                 "pull_resv_wait_s": {"p50": pct(resv, 0.5), "p99": pct(resv, 0.99), "max": pct(resv, 1.0),
                                      "n": len(resv), "waiting": len(waiting),
                                      "oldest_s": round(max(waiting), 3) if waiting else None},
@@ -2084,7 +2110,7 @@ class Directory:
         if s.owner == GEN and s.rid is not None:
             if t is not None and t.kind == "pre" and t.state == "planned" and self.tasks.get(t.tid) is t and not tid:
                 tid = self._unplan(t)
-            self._release(s, tid, False)  # the pool gave these blocks up: release them (once nobody reads them)
+            self._release(s, tid, False, "lost")  # the pool gave these blocks up: release them (once nobody reads)
         if s.owner == VICTIM and self.victims is not None:
             self.victims.drop(s)  # its lent pages go back to the lender
         self._let_go(s.host)
@@ -2344,6 +2370,9 @@ class Directory:
             req = self.reqs.get(s.rid)
             if req is not None and s in req.owned:
                 req.owned.insert(req.owned.index(s) + 1, t)
+        mover = self.reqs.get(s.move_by) if s.owner == GEN and s.move_by is not None else None
+        if mover is not None and s in mover.gen_moves:  # (its tail goes along with the same load)
+            mover.gen_moves.append(t)
         for req in self.reqs.values():
             for gid, pages in req.loads.items():
                 for i, (o, n) in enumerate(pages):
@@ -2419,6 +2448,7 @@ class Directory:
         if s not in req.owned:
             req.owned.append(s)
         self._count("moved_segments")
+        self._count("prefix_rewrite_bytes", s.n * self.fa_page_bytes)  # (off the host now: written there again)
 
     def _load_moved(self, s: _Seg, req: _Req) -> bool:
         """`s` is one of the request's load-is-move segments: its context pages are the one copy (`_to_ctx`)."""
@@ -2473,6 +2503,7 @@ class Directory:
         self._by_segment.discard(rid)
         self._pull_wait_t0.pop(rid, None)
         self._resv_wait_t0.pop(rid, None)
+        self._gen_move_t0.pop(rid, None)
         if "I8" in self.ablate:
             return
         self.tombs[rid] = (now, why)
@@ -2487,6 +2518,7 @@ class Directory:
         r.ended, r.verify_bad, r.dead, r.expected_end, r.predicted = False, False, False, None, None
         r.gen_pages, r.gencopies, r.miss, r.granted, r.inclusive, r.ended_at = None, [], None, 0, False, None
         r.tail_resume = False  # its bind resumed inside a deeper end's rewind tail (`resume` is that end)
+        r.gen_moves = []  # its bind's gen moves (`gen_move`): segments another rank holds that it takes along
         self.reqs[rid] = r
         return r
 
@@ -2533,6 +2565,11 @@ class Directory:
                     s.move_by = None
             if g.loaded:
                 self._unpin(g)
+        for s in req.gen_moves:  # what it would have taken along is pulled from where it is
+            if s.move_by == req.rid:
+                s.move_by = None
+                self._pull_again(s)
+        req.gen_moves = []
         if req.win is not None and req.win.unit is None:
             w, req.win = req.win, None
             t = w.task
@@ -2675,7 +2712,7 @@ class Directory:
             self._code(h)
             self._bump(o)
             if t.kind == "pull":  # not the rank's task: a task-0 row lets it release them
-                self._release(o, 0, False)
+                self._release(o, 0, False, "pull")
             else:
                 self._release(o, t.tid, True)
             self._set_owned(o)
@@ -2775,6 +2812,66 @@ class Directory:
         if "I14" in self.ablate:
             return True
         return unit is not None and s.units == {unit.uid}
+
+    def _gen_moves(self, req: _Req, unit: Optional[_Unit], s: _Seg, inclusive: bool) -> bool:
+        """`gen_move` (pull mode; pull_lazy with load-is-move: a keeper): a gen-held segment this bind reads, private
+        to the end it continues, the movers' to pull and not being pulled now, goes along with the load instead of
+        being pulled from its rank."""
+        mode = self.gen_writeback == "pull" or (self.gen_writeback == "pull_lazy" and self.load_is_move)
+        return self.gen_move and mode and not inclusive and s.owner == GEN and s.task is None and \
+            self._moves(req, unit, s) and self._pull_only(s, held=True)
+
+    def _gen_move(self, s: _Seg, req: _Req, src: Optional[int]) -> None:
+        """At its exclusive hand-off the request owns `s`, which the rank that decoded the end it continues still
+        held, not landed: the old rank releases it (once its gen reads are done, I16), never pulled from there; it
+        lands from the request's rank like the rest of its chain."""
+        old = self.reqs.get(s.rid)
+        self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n,
+                    load_move=False, gen_move=True, src=s.rid, gen=[str(s.gen[0]), int(s.gen[1])])
+        self._backlog_add(s, -s.n)  # (off the old rank's backlog, and its held pages)
+        if "I43" not in self.ablate:  # not needed from that rank any more (once its gen reads are done, I16)
+            self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
+        else:
+            s.gencopy = None
+        s.owner, s.rid, s.gen, s.task, s.attempt, s.since = GEN, req.rid, req.gen, None, 0, self.clock()
+        self._backlog_add(s, s.n)
+        self._bump(s)
+        if s not in req.owned:
+            req.owned.append(s)
+        self._count("gen_moved_segments")
+        self._count("gen_moved_blocks", s.n)
+        self._count("gen_moved_bytes", s.n * self.fa_page_bytes)
+        if old is not None:
+            self._maybe_done(old)
+
+    def _gen_to_ctx(self, s: _Seg, req: _Req) -> None:
+        """Load-is-move (M4) of a gen-held segment the bind took along: the context request's verified pages are its
+        one copy now -- its old rank releases it (once its gen reads are done, I16), and it lands only through the
+        request's generation rank after the hand-off (`_to_gen`, a load-is-move segment)."""
+        old = self.reqs.get(s.rid)
+        self._backlog_add(s, -s.n)
+        if "I43" not in self.ablate:
+            self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
+        else:
+            s.gencopy = None
+        s.owner, s.rid, s.gen, s.task, s.attempt, s.since = CTX, req.rid, None, None, 0, self.clock()
+        self._bump(s)
+        if s not in req.owned:
+            req.owned.append(s)
+        self._move_bytes += s.n * self.fa_page_bytes  # (its one copy is the context rank's, as M4's host moves)
+        self._move_peak = max(self._move_peak, self._move_bytes)
+        self._count("gen_moved_segments")
+        self._count("gen_moved_blocks", s.n)
+        self._count("gen_moved_bytes", s.n * self.fa_page_bytes)
+        self._count("gen_move_m4_blocks", s.n)
+        if old is not None:
+            self._maybe_done(old)
+
+    def _pull_again(self, s: _Seg) -> None:
+        """A segment a load meant to take along stays where it is (shared since, landed, not loaded, an inclusive
+        hand-off, a lost request): back in its rank's pull queue."""
+        if self._pullable(s) and self._pull_wanted(s):
+            self._pull_queue.setdefault(f"{s.gen[0]}/{int(s.gen[1])}", deque()).append(s)
 
     # ---- handlers ----
 
@@ -3174,6 +3271,11 @@ class Directory:
                             self._count("lazy_read_blocks", s.n)  # a next turn served from a held finished chain
                             self._count("lazy_read_bytes", s.n * self.fa_page_bytes)
                         self._gen_read(g, s, greads)
+                        if not tail_bind and self._gen_moves(req, unit, s, inclusive):  # (a tail bind never moves)
+                            s.move_by = rid  # taken along by this load: never pulled from that rank now
+                            req.gen_moves.append(s)
+                            self._gen_move_t0.setdefault(rid, now)
+                            self._count("gen_move_bound_blocks", s.n)
                         gsigs.append(s.sigs)
                         gpages.append((s, s.n))
                         use = min(s.n, want - s.start)  # a tail bind's last segment: only up to its point
@@ -3192,6 +3294,7 @@ class Directory:
                 h = s.host
                 self._read(h)
                 self._count_read(h)
+                self._count("load_host_blocks", s.n)  # (beside gen_read_blocks: the share of loads served from gen)
                 s.last_use = now
                 move = not inclusive and not tail_bind and self._moves(req, unit, s)  # a tail bind never moves
                 if move:
@@ -3532,6 +3635,12 @@ class Directory:
                     self._to_ctx(s, req, g, h)
                 else:
                     self._count("moved_kept_host")  # shared or rebound since its bind: the host keeps it
+            loaded = {id(o) for o, _ in req.loads.get(g.gid, [])}
+            for s in [x for x in req.gen_moves if x.move_by == rid and x.owner == GEN and id(x) in loaded]:
+                if s.task is None and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate):
+                    self._gen_to_ctx(s, req)  # (a keeper this load took along: its old rank lets it go now)
+                else:
+                    self._count("moved_kept_gen")
 
     def _sigs_in(self, req: _Req, first: int, sigs: List[int]) -> bool:
         """Writer signatures of blocks [first, first + len) of the request; False if one differs from a signature
@@ -3695,6 +3804,10 @@ class Directory:
                   and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate)}
         # load-is-move: what the request's `moved` made its own has no host copy left -- the generation rank's now
         moved = [s for s in req.owned if self._load_moved(s, req) and self.segs.get(s.key) is s]
+        # gen moves: what its bind took along from the rank that decoded the end it continues, still private there
+        gen_moving = [s for s in req.gen_moves if s.move_by == rid and s.owner == GEN and s.task is None
+                      and s.rid != rid and s.start + s.n <= loaded and self.segs.get(s.key) is s
+                      and (s.units == {src} or "I14" in self.ablate)]
         walk = self._walk(req.chain, n) if req.mode != "copy" else []
         start = walk[-1][0].start + walk[-1][1] if walk else 0
         news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
@@ -3706,9 +3819,26 @@ class Directory:
             self._count("handoff_unsigned_prefix")
             self._count("handoff_unsigned_prefix_blocks", signed_from - start)
             news = False
-        exclusive = self._selective(req, list(moving) + moved, (n - start) * self.fa_page_bytes if news else 0,
-                                    expected, copy_mode, now)
+        exclusive = self._selective(req, list(moving) + moved + gen_moving,
+                                    (n - start) * self.fa_page_bytes if news else 0, expected, copy_mode, now)
         req.inclusive = not exclusive
+        taken = {id(s) for s in gen_moving} if exclusive else set()
+        for s in req.gen_moves:  # exclusive: its rank owns them now; else they are pulled from where they are
+            if s.move_by != rid or s.owner == CTX:  # (one its `moved` took: `moved` below)
+                continue
+            s.move_by = None
+            if id(s) in taken:
+                self._gen_move(s, req, src)
+            else:
+                self._count("gen_move_kept_blocks", s.n)
+                self._pull_again(s)
+        if req.resume is not None and self.gen_move and self.gen_writeback in PULL_MODES:
+            # what of the end it continued stays held on another rank: shared there, or not taken along
+            left = sum(x.n for x in req.resume.path if x.owner == GEN and x.rid != rid and self.segs.get(x.key) is x)
+            self._count("gen_move_left_blocks", left)
+            self._count("gen_move_left_bytes", left * self.fa_page_bytes)
+        req.gen_moves = []
+        self._gen_move_t0.pop(rid, None)
         for s in moved:  # whatever the decision: there is no host copy to keep
             if s.start + s.n <= loaded:
                 self._move_bytes -= s.n * self.fa_page_bytes
@@ -4280,7 +4410,7 @@ class Directory:
 
     def _pullable(self, s: _Seg) -> bool:
         return (self.segs.get(s.key) is s and s.owner == GEN and s.task is None and s.gencopy is not None
-                and s.gencopy.live and s.attempt < self.max_attempts and s.full())
+                and s.gencopy.live and s.attempt < self.max_attempts and s.full() and s.move_by is None)
 
     # ---- a chain's room, reserved whole at its first pull (I31) ----
 
@@ -5000,6 +5130,14 @@ class Directory:
           hand-off), beside sel_release_chains (exclusive) and sel_inclusive_chains. P fixed (`pull_gibps_fixed`):
           precopy's budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have
           done).
+        - Gen moves (pull mode; pull_lazy keepers with load-is-move; `gen_move`): counts gen_move_bound_blocks (taken
+          along by a bind), gen_moved_segments / gen_moved_blocks / gen_moved_bytes (the next turn's at its `moved`,
+          gen_move_m4_blocks of them, or at its hand-off: never pulled from the old rank), gen_move_kept_blocks (left
+          where they were, pulled from there), gen_move_left_blocks / _bytes (of the end a hand-off continued, still
+          held on another rank: shared there, or not taken along); gen_move_release_s {p50, p99, n} (from the taking
+          bind to the old rank's release note). load_host_blocks beside gen_read_blocks: the share of loads served
+          from gen. prefix_rewrite_bytes: prefix blocks an exclusive hand-off took off the host (a host move): each
+          is written to the host again when it lands.
         - stranded_sources: ends with one end below them that no live end continues -- no completion supersedes
           them (I51 keeps the completion race out); stranded_sources_by_reason {window_landing, branch_left,
           registered_below} (`stranded_by_reason`). With `evict_stranded` each is the LRU's at its own age, as a
@@ -5226,6 +5364,11 @@ class Directory:
             assert {k: n for k, n in self._held.items() if n} == held, f"held {self._held} != {held}"
             over = {k for k in self._held if self._hold_over_now(k)}
             assert self._over == over, f"ranks over their hold budget {self._over} != {over}"
+            for x in self.segs.values():  # a segment a load takes along (gen_move) is never pulled from its rank
+                if x.owner == GEN and x.move_by is not None:
+                    q = self.reqs.get(x.move_by)
+                    assert (x.task is None or x.task.kind != "pull") and q is not None and x in q.gen_moves, \
+                        f"segment {x.key.hex()}: taken along by {x.move_by}, pulled or not in its gen moves"
             assert self._held_total == sum(self._held.values()), f"held in all {self._held_total} != {self._held}"
             budgets = sum(self._hold_budget(k) for k in self.gen_peers)
             assert math.isclose(self._hold_budget_sum(), budgets, rel_tol=1e-9, abs_tol=1.0), \
@@ -5445,6 +5588,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
+    if os.environ.get("TRTLLM_KV_POOL_GEN_MOVE", "").strip() == "0" and "gen_move" not in options:
+        options["gen_move"] = False  # gen moves off (pull mode: on by default)
     fixed = os.environ.get("TRTLLM_KV_POOL_PULL_GIBPS_FIXED", "").strip()
     if fixed and "pull_gibps_fixed" not in options:
         options["pull_gibps_fixed"] = float(fixed)  # P fixed, GiB/s per gen GPU (pull modes; the gates: 4)

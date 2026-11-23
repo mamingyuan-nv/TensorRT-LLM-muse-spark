@@ -369,17 +369,19 @@ FIELDS: Dict[str, Dict[str, str]] = {
         "->dir": "the mover's result of a landing check: task, rid, version, ok, nonfinite, bad_pages, regions, "
                  "mismatch_pages, error; for a pull also pull (read | refused | failed | unsafe): read and ok -> "
                  "the host owns the blocks; read and not ok -> the source is void; refused or failed -> the grains "
-                 "are freed and the pull retried; unsafe or no answer -> the grains stay quarantined to that mover "
+                 "are freed and the pull retried (once: a second failure loses the blocks, no generation rank "
+                 "writes in pull modes); unsafe or no answer -> the grains stay quarantined to that mover "
                  "(an unsafe answer keeps them until that mover's next answer on the same task -- it sends one "
                  "more landed, pull failed, once the read really ended -- or until its link closes)",
-        "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry], ...]: ok -> the host owns "
+        "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry(, cause)], ...] (cause, task-0 "
+                 "rows only, optional: pull -- a pull of them landed --, moved -- a next turn's load took them "
+                 "along (gen_move) --, lost -- the pool gave them up): ok -> the host owns "
                  "these blocks, release their pages (sent only once no reader holds them: a gen_reads read count "
                  "delays it); not ok, retry -> refused, keep the pages and ask for a new "
                  "plan; not ok, no retry -> the pool gave these blocks up, release their pages (task 0: blocks "
                  "given up outside a landing, e.g. their end unit was voided; a give-up row naming a task is "
                  "always followed by a task-0 row for the same blocks, I20; a pull's landing releases the gen "
-                 "with task-0 rows; a pull that gave way sends no retry rows, the gen picks the segment up in "
-                 "its next plan)",
+                 "with task-0 rows)",
     },
     "gen_end": {
         "->dir": "rid, gen; the first one also generation (this unit's: its pages are immutable from now on) and "

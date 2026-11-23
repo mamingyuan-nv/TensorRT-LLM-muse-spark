@@ -532,7 +532,8 @@ def test_gen_end_before_the_hand_off_holds_everything():
 
 
 def gen_rows(p: Pool, peer: str = "gen0"):
-    return [r for d, m, _ in p.box if d == peer and m["op"] == "landed" for r in m["tasks"]]
+    """Its `landed` rows, without a task-0 row's cause (pull / moved / lost)."""
+    return [r[:5] for d, m, _ in p.box if d == peer and m["op"] == "landed" for r in m["tasks"]]
 
 
 def test_what_a_decoding_rank_holds_that_the_host_owns_too_is_a_duplicate():
@@ -779,7 +780,8 @@ def test_the_room_valve_gives_up_the_oldest_landing_unit_when_nothing_is_evictab
     assert p.d.counts.get("void_room") == 1 and p.unit(chain("a", 8), 8) is None
     assert got["status"] == "ok" and got["tasks"] and p.unit(chain("b", 8), 8) is not None
     assert {t[4] for t in got["tasks"]} == {"m1"}
-    assert notes and all(not ok and not retry for _, _, _, ok, retry in notes)  # ra's rank: release, given up
+    assert notes and all(not ok and not retry and cause == "lost" for _, _, _, ok, retry, cause in notes)  # ra's
+    #                                                                                    rank: release, given up
 
 
 def test_a_branch_point_is_not_evicted_while_an_end_hangs_from_it():

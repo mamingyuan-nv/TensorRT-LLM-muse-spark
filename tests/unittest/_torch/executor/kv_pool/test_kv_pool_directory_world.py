@@ -1446,7 +1446,7 @@ class World:
                 self._gen_maybe_finish(r)
         elif op == "landed":
             replan = False
-            for tid, first, count, ok, retry in m["tasks"]:
+            for tid, first, count, ok, retry, *_ in m["tasks"]:  # (a task-0 row's cause: pull, moved, lost)
                 if tid == 0:  # blocks outside any task of the rank: given up (an ok or retry one is stale)
                     if ok or retry:
                         self.count("gen_landed_stale")
@@ -1999,7 +1999,8 @@ TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_so
 #: both choose among several arenas, the generation machine the pulls' source (last). Evicted by weight and key (I40
 #: ablated), an arena's younger ends go while another's older ones are evictable (lru); destinations by free grains
 #: (I41 ablated), chains land on their source machine though another could take them (source).
-LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3})
+LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3},
+           options={"gen_move": False})  # (its exposure tuned without gen moves: the random worlds have them)
 #: The chase world (I51): 10 sessions of their own, each turn at once on the other rank, reading its last turn's
 #: blocks there; pre-copies slow (d2h): an end and the one it continued often complete on one landing (2-9 times a
 #: seed)
@@ -2078,7 +2079,8 @@ def _caught(invariant: str, **world) -> dict:
 #: Not in this generic ablation: I31, I37, I40, I41 and I51 have worlds of their own here; load-is-move's I32 and I33
 #: (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real
 #: context side -- this world plays no context rank's read-back or passes.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I51")
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51")  # (I43: gen moves of keepers,
+#                                         pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
 #: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
 #: writes there), so these worlds are d2h on every seed
 D2H_ONLY = ("I2", "I12", "I20", "I21", "I22")
@@ -2158,7 +2160,8 @@ def test_without_the_pools_one_lru_an_lru_world_evicts_younger_ends():
     is evictable in another candidate arena, on every seed (lru). (Under the old source rule, pull_source_rule evict,
     the world this ablation was sized for: with room, the generation machine's free room takes pulls before any
     eviction, and the ablation shows on 6 of 8 seeds only; the `lru` check itself does not depend on the rule.)"""
-    assert set(_caught("I40", **dict(LRU, options={"pull_source_rule": "evict"})).values()) == {"lru"}
+    # (LRU's own options kept: its exposure is tuned without gen moves; replacing them turned gen moves on here)
+    assert set(_caught("I40", **dict(LRU, options=dict(LRU["options"], pull_source_rule="evict"))).values()) == {"lru"}
 
 
 def test_without_source_last_an_lru_world_lands_chains_on_their_source():
