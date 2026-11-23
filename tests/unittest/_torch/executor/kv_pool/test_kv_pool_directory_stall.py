@@ -180,6 +180,55 @@ def test_a_recording_replays_through_a_fresh_directory(tmp_path):
                         "gen_end"}
 
 
+def _busy_turns(p):
+    """Turns that share prefixes, ticks between them: lookups that hit, binds that load, pre-copies and checks."""
+    base = chain("s", 12)
+    for i in range(6):
+        p.turn(f"r{i}", base[:(8 + i % 3) * kp.HASH_BYTES] + chain(f"t{i}", 4))
+        p.tick(0.1)
+    p.tick(0.1)
+
+
+def test_a_recording_of_the_held_clock_replays_the_live_decisions(tmp_path):
+    """clock_per_input (on by default): one clock reading per input, held while it runs -- the one the server
+    records with it. The replay then makes the live run's decisions: every tick's recorded digest (the tables'
+    version, tasks, segments, units) is the replay's then; no input raises; the code is this file's. With a profile:
+    one per input kind besides the whole."""
+    path = str(tmp_path / "held.rec.gz")
+    p = Pool(debug=False, record=path)
+    _busy_turns(p)
+    live = p.d.digest()
+    p.rec.close()
+    prof = tmp_path / "held.prof"
+    got = kd.replay(path, profile=str(prof), top=5, stats_s=0.15)
+    assert all((tmp_path / f"held.prof.{k}").exists() for k in ("gen_end", "handoff", "tick", "landed", "stats"))
+    assert got["_checked_ticks"] == 7 and got["_diverged"] is None and got["_mismatched_ticks"] == 0
+    assert got["_errors"] == {} and got["_code_match"] is True and got["_truncated"] is False
+    assert got["_recorder"]["dropped_full"] == 0 and got["_handoffs"] == 6 and got["stats"]["n"] >= 2
+    assert live[1:] == [len(p.d.tasks), len(p.d.segs), len(p.d.units)]
+
+
+def test_a_replay_that_lacks_an_input_says_where_it_diverged_and_goes_on(tmp_path):
+    """A recording without one of its inputs (a recorder's drop, a cut file): the replay names the first tick
+    whose digest differs, counts what raised, and still times every input."""
+    path, cut = str(tmp_path / "all.rec.gz"), str(tmp_path / "cut.rec.gz")
+    p = Pool(debug=False, record=path)
+    _busy_turns(p)
+    p.rec.close()
+    records = list(kd.read_recording(path))
+    header = {k: v for k, v in records[0][0].items() if k != "k"}
+    drop = next(i for i, (r, _) in enumerate(records) if r.get("msg", {}).get("op") == "handoff" and
+                r["msg"].get("rid") == "r2")
+    rec = kd._Recorder(cut, header)
+    for i, (r, payload) in enumerate(records[1:], 1):
+        if i != drop and r["k"] != "end":
+            rec.put(r, payload)
+    rec.close()
+    got = kd.replay(cut)
+    assert got["_diverged"] is not None and got["_diverged"]["live"] != got["_diverged"]["replay"]
+    assert got["_mismatched_ticks"] >= 1 and got["handoff"]["n"] == 5 and got["tick"]["n"] == 7
+
+
 def test_a_copied_naming_a_window_write_is_ignored_not_checked():
     """`copied` reports a context rank's FA write (fa_write) or a generation rank's pre-copy; a window's write is
     signed (`win_landed`). Grace replay 2170317: a `copied` naming a window's task had it checked, the mover's

@@ -66,9 +66,11 @@ class Pool:
     """A directory with a ctx machine m0 (ctx0, its mover) and a gen machine m1 (gen0, gen1 of instance g, its
     mover), and helpers that play each side of one request."""
 
-    def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, pullers=(), **options):
+    def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, pullers=(), record: str = "",
+                 **options):
         """`pullers`: the machines whose movers land pulls from gen HBM in their arena (their export says
-        `writeback`: the M1b write-back, gen_writeback "pull")."""
+        `writeback`: the M1b write-back, gen_writeback "pull"). `record`: a path -- every input recorded there as
+        the server records it (`directory._Recorder`, the tick's digest too; the wall clock this clock); `close`."""
         self.t = 100.0
         options.setdefault("segment_blocks", SB)
         # (the hand-driven protocol tests: pulls planned at every landing, hand-off and gen_end, a bucket of one pull
@@ -79,6 +81,12 @@ class Pool:
         options.setdefault("pull_recheck_s", 0.0)
         options.setdefault("pull_plan_max_tasks", 0)
         options.setdefault("pull_plan_hand_tasks", -1)
+        self.rec = None
+        if record:
+            self.rec = kd._Recorder(record, {"fingerprint": FP, "arenas": None, "code": kd.code_digest(),
+                                             "options": dict(options, ablate=sorted(ablate), debug=debug,
+                                                             record_events=True)})
+            options["wall"] = lambda: self.t
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
                               **options)
         self.box: List[Tuple[str, dict, bytes]] = []
@@ -93,6 +101,8 @@ class Pool:
                       "numa": 0, "fingerprint": FP, "gen_source": GEN_SOURCE})
 
     def send(self, msg: dict, payload: bytes = b"") -> List[Tuple[str, dict, bytes]]:
+        if self.rec is not None:
+            self.rec.put({"k": "msg", "t": self.t, "w": self.t, "msg": dict(msg)}, bytes(payload))
         t0 = time.perf_counter()
         out = self.d.handle(msg, payload)
         self.times.append((msg["op"], time.perf_counter() - t0))
@@ -108,6 +118,8 @@ class Pool:
 
     def tick(self, dt: float) -> List[Tuple[str, dict, bytes]]:
         self.t += dt
+        if self.rec is not None:
+            self.rec.put({"k": "tick", "t": self.t, "w": self.t, "d": self.d.digest()})
         out = self.d.tick()
         self.box += out
         return out
