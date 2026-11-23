@@ -2572,23 +2572,21 @@ class Directory:
             if all_ready and win_owned:
                 ready = fa
         point = min(fa, max_end)
-        seg = self._seg_at(walk, point) if tail and point > ready else None
+        seg = self._seg_at(walk, point) if tail and point > resume else None  # (an end at the point: that one)
         if seg is not None:
             # The rewind (mainline's WINDOW_REWIND_TAIL): an end at most `tail` blocks deeper than where this chain
             # leaves the tables holds, in its window snapshot, the window of every point of that tail -- so the
             # request resumes at that point (`unit`: the end whose window it reads), not at an end further back.
             u, deeper = self._tail_end(seg, point, tail)
             if u is not None:
+                self._touch(u, now)
                 win_owned = u.win.state == OWNED
-                if point > resume:
-                    resume, keep, resume_unit = point, len(segs), u
-                    wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
-                    self._count("rollback_lookups")
+                resume, keep, resume_unit = point, len(segs), u
+                wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
+                self._count("rollback_lookups")
                 if all_ready and win_owned:
                     ready, ready_unit = point, u
-                if u is resume_unit or u is ready_unit:
-                    self._touch(u, now)
-            elif point > resume:
+            else:
                 self._union_needed(point, resume, deeper, tail, max(0, int(msg.get("window", 0) or 0)))
         if ready == resume:
             wait_s = 0.0
