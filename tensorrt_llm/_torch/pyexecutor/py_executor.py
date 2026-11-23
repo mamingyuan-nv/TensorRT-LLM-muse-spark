@@ -530,6 +530,14 @@ def _drop_verdict_hold(request) -> None:
         holds.discard(VERDICT_HOLD)
 
 
+def _forget_pool_context_estimate(executor, request) -> None:
+    """TRTLLM_KV_POOL: a request restarting from its prompt has the scheduler retake its memoized uncached-prompt
+    estimate (KVCacheV2Scheduler.forget_pool_context_estimate: the whole prompt now; a no-op with the pool off)."""
+    forget = getattr(getattr(executor, "scheduler", None), "forget_pool_context_estimate", None)
+    if callable(forget):
+        forget(request.py_request_id)
+
+
 def _needs_held_commits_image(what: str, missing) -> str:
     return (f"{what} needs the KVCacheManagerV2 wrapper of image {HELD_COMMITS_IMAGE} (kv_cache_manager_v2.py is built "
             f"into the image and never overlaid), but this image's lacks {', '.join(missing)}; refusing to start")
@@ -5145,6 +5153,7 @@ class PyExecutor:
                 request, self.kv_cache_manager.tokens_per_block)
             request.py_num_connector_matched_tokens = 0
             connector.mark_no_offer(request)
+            _forget_pool_context_estimate(self, request)
             logger.warning(
                 f"request {request.py_request_id}: {why}: its pass outputs, KV and saves are discarded and it "
                 "recomputes")
@@ -8070,6 +8079,7 @@ class PyExecutor:
             # free_resources reset the connector's request state; keep it off
             # the connector for the retry.
             connector.mark_no_offer(request)
+            _forget_pool_context_estimate(self, request)
 
     def _update_new_active_requests_queue_latency(
             self, new_requests: List[RequestQueueItem]):
