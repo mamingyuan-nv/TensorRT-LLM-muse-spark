@@ -1314,6 +1314,9 @@ class GenPool:
         self._window_release_ok = self.release_window
         self._window_released: Dict[int, int] = {}  # layer group -> pages given back at holds
         self._post_hold: Deque[_Req] = deque()  # held, their window pages and slot not given back yet (oldest first)
+        #: the rank's KV cache manager (create_for_executor; None in tests): its update_resources counts the resizes it
+        #: skipped on a cache this pool released pages of -- 0 unless RELEASE_AFTER_TICKS was not enough
+        self.kv_cache_manager = None
         # what RELEASE_WINDOW_ENV releases: the layout's window groups (target and drafter), each one the KV cache
         # manager's life cycles call a window too -- never a full-attention group
         self._window_layers: Tuple[int, ...] = ()
@@ -2637,8 +2640,9 @@ class GenPool:
         with self._lock:
             held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
             lazy = self._lazy_stats_locked() if self.lazy else None
+        skips = getattr(self.kv_cache_manager, "_pool_released_resize_skips", 0) if self.kv_cache_manager else 0
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
-                "writeback": self.writeback, "lazy": lazy,
+                "writeback": self.writeback, "lazy": lazy, "resizes_skipped_after_release": int(skips),
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "permille_hist": sparse(self._held_hist)},
                 "quota": {"epoch": self._quota_epoch, "bytes": int(self._quota_bytes), "pages": self._step_pages,
@@ -2861,6 +2865,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window)
     directory.on_landed = pool.on_directory_message
+    pool.kv_cache_manager = kv_cache_manager  # (its resizes skipped after a release, on the stats line)
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
