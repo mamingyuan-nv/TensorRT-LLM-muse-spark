@@ -195,6 +195,10 @@ PAD_GRAINS = 8  # a context rank's landing pad: two pulls of four pages in fligh
 #: (FakeGenSource.flip): its check fails, and nothing of it may reach a KV page (the `pad` check) -- on every seed, by
 #: construction. Off elsewhere: a failed pull restarts its load and would move every other arm's trajectory.
 PAD_FLIP_STEPS = (30, 130, 230)
+#: ... and, in those arms too (World pad_h2d_fails), the first H2D copy out of a landing pad after each of these steps
+#: fails at its submit (an injected cudaMemcpyAsync failure): its checked piece's slice must come back all the same --
+#: the drain's `stuck` check counts the slices still out.
+PAD_H2D_FAIL_STEPS = (70, 150, 250)
 SYS_BLOCKS = 3
 CTX_SLOTS, GEN_SLOTS = 64, 96
 TOPOLOGIES = {
@@ -654,7 +658,12 @@ class PadCheckedCopies(StreamOrderedCopies):
         self.w = world
 
     def copy(self, dsts, srcs, sizes, stream):
-        self.w.check_pad_reads(srcs, sizes)
+        reads = self.w.check_pad_reads(srcs, sizes)
+        due = self.w.pad_h2d_fail_due
+        if reads and due and self.w.step_no >= due[0]:  # (World pad_h2d_fails: PAD_H2D_FAIL_STEPS)
+            due.pop(0)
+            self.w.count("pad_h2d_fails")
+            raise RuntimeError("cudaMemcpyAsync failed: injected (a landing pad's H2D)")
         return super().copy(dsts, srcs, sizes, stream)
 
 
@@ -689,7 +698,7 @@ class CtxRank:
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, mode="unique",
             readback=1.0, threads=False, clock=lambda: world.t, limits=self.limits, pad=pad,
             load_is_move=world.m4,
-            tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5,
+            tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5, check_take_s=0.05,
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=2.0, retry_s=STEP, retry_max_s=4 * STEP, answer_ttl_s=5.0,
                                     gen_piece_bytes=4 * GRAIN_BYTES, gen_read_timeout_s=1.0,
@@ -841,7 +850,8 @@ class World:
 
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
-                 load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False):
+                 load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False,
+                 pad_h2d_fails: bool = False):
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
@@ -852,6 +862,7 @@ class World:
         #: the mover answered, then "passed" or "refused"), and the steps whose next pull breaks a bit (the `pad` check)
         self.pad_pages: Dict[int, Tuple[int, str]] = {}
         self.pad_flip_due = list(PAD_FLIP_STEPS) if pad_flips else []
+        self.pad_h2d_fail_due = list(PAD_H2D_FAIL_STEPS) if pad_h2d_fails else []
         self.pad_violation: Optional[str] = None  # a `pad` failure seen inside a copy, raised at the step's start
         self.rewrite_plan = list(ROLLBACK_PLAN) if self.tail else []
         self.end_tails: Dict[bytes, int] = {}  # the rollback arm: each registered end's own tail, as its writer was told
@@ -1010,9 +1021,11 @@ class World:
             self.fail("scan", f"a sign of {len(header['pages'])} group {group} pages found {fields.get('nonfinite')} "
                               f"non-finite elements, the true widths {want}")
 
-    def check_pad_reads(self, srcs, sizes) -> None:
+    def check_pad_reads(self, srcs, sizes) -> bool:
         """The `pad` check: a copy out of a landing pad page only once that page's pull passed its check. Seen here,
-        inside the copier's submit (whose callers count an exception as a failed load), and raised by the next step."""
+        inside the copier's submit (whose callers count an exception as a failed load), and raised by the next step.
+        Returns whether the copy reads a landing pad page."""
+        reads = False
         for src, n in zip(srcs, sizes):
             src = int(src)
             for start, (length, state) in self.pad_pages.items():
@@ -1022,7 +1035,9 @@ class World:
                                               f"{start:#x}, whose pull is {state}: a pad's bytes reach a KV page "
                                               "before their check passed")
                     self.count("pad_h2d")
+                    reads = True
                     break
+        return reads
 
     def cpu_writes(self, address: int, n: int) -> None:
         for st in self.streams():
@@ -2263,9 +2278,25 @@ def test_with_failed_pad_pulls_the_world_keeps_every_invariant(seed, topology, i
     """The pad arms: PAD_FLIP_STEPS' pulls fail their check, two pieces in flight (as before) and
     TRTLLM_KV_POOL_PAD_INFLIGHT=4 (each loader keeps four pulls out, its pad twice as big): every check holds -- the
     `pad` check too, the failed pulls among the pieces in flight."""
-    w = World(seed, topology=topology, pad_inflight=inflight, pad_flips=True).run()
+    w = World(seed, topology=topology, pad_inflight=inflight, pad_flips=True, pad_h2d_fails=True).run()
     print(f"\n[world {topology} pad x{inflight} {seed}] {w.stats}")
-    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read", "pad_h2d", "pad_flips")), w.stats
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read", "pad_h2d", "pad_flips",
+                                        "pad_h2d_fails")), w.stats
+
+
+def test_a_pad_slice_whose_h2d_submit_failed_left_out_is_caught_on_every_seed(monkeypatch):
+    """The ablation (ctx_side.CtxPool._pad_back_after_failed_h2d: nothing -- the slice of a checked piece whose H2D
+    submit raised stays out, as before the fix): PAD_H2D_FAIL_STEPS' failed submits leak their slices, and the drain's
+    `stuck` check catches it on all eight seeds."""
+    monkeypatch.setattr(kc.CtxPool, "_pad_back_after_failed_h2d", lambda self, region: None)
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, pad_flips=True, pad_h2d_fails=True).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check == "stuck" and "landing pad slices still out" in str(v), v
+    assert not missed, f"a pad slice left out after its failed H2D submit went uncaught on seeds {missed}"
 
 
 def test_a_pad_piece_copied_whatever_its_check_said_is_caught_on_every_seed(monkeypatch):

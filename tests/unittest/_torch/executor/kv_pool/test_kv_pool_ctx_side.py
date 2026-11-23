@@ -1653,6 +1653,32 @@ def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice(monkeypatch):
         w.close()
 
 
+def test_a_checked_piece_whose_h2d_submit_fails_gives_its_pad_slice_back(monkeypatch):
+    """The H2D copies of a checked piece fail at their submit (an injected cudaMemcpyAsync failure; the copier drains
+    the stream, drops the ticket's `then` and raises): the load fails and is offered again, and that piece's slice is
+    back -- it stayed out for good before (the device world's g1 seed 0) -- for the next load to use."""
+    source = FakeGenSource()
+    w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
+    try:
+        hashes = chain(14, 35)
+        data = w.store(hashes, 12)
+        gen_held(w, monkeypatch, source, data, range(8, 12))
+        real, failed = kc.CtxPool._submit, []
+
+        def submit(self, copier, plan, *, source=None, then=None):
+            if then is not None and not failed:  # the first piece's H2D (load()'s own copies carry no `then`)
+                failed.append(1)
+                raise RuntimeError("cudaMemcpyAsync failed: injected")
+            return real(self, copier, plan, source=source, then=then)
+
+        monkeypatch.setattr(kc.CtxPool, "_submit", submit)
+        result, _placed = second_turn(w, 5, hashes, 12, urid=505, window=False)
+        assert failed and not result.ok and result.reoffer and "copy failed" in result.reason
+        assert w.pool.pad.in_use() == 0 and w.pool.counts["pad_retired"] == 0
+    finally:
+        w.close()
+
+
 def test_the_landing_pad_is_carved_reserved_and_may_span_segments():
     export = {"machine": "m9", "segment_bytes": 8 * GRAIN_BYTES, "numa": {"0": [[0, 0]] * 3}}
     carve = kc.carve_rank_areas(export, slots=1, ring_grains=2, check_grains=2, pad_grains=10)
