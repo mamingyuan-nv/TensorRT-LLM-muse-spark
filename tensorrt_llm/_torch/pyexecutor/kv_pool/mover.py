@@ -2379,7 +2379,7 @@ def numa_made(arena: pool_arena.HostArena, numa_bytes: Mapping[int, int], segmen
         created = arena.segments(n) * arena.segment_bytes if n in arena.numa_nodes else 0
         row = kept.get(n) or {}
         out[n] = dict(pool_arena.made_row(planned, created, row.get("reclaim", [])),
-                      oom_after_segments=row.get("oom_after_segments"))
+                      oom_after_segments=row.get("oom_after_segments"), extra_pass=row.get("extra_pass"))
     return out
 
 
@@ -2740,7 +2740,8 @@ def fit_to_plan(arena: pool_arena.HostArena, cfg: Mapping, machine: str, early_r
         up = topped.get(n) or {}
         made[n] = dict(pool_arena.made_row(target.get(n, 0) // seg * seg, created,
                                            list(row.get("reclaim", [])) + list(up.get("passes") or [])),
-                       oom_after_segments=row.get("oom_after_segments"),
+                       oom_after_segments=row.get("oom_after_segments"), extra_pass=row.get("extra_pass"),
+                       top_up_extra_pass=up.get("extra_pass"),
                        early_bytes=int((early_report.get("early_bytes") or {}).get(n, 0)),
                        released_by_watchdog_bytes=int(by_watchdog.get(n, 0)),
                        released_at_attach_bytes=int(released.get(n, 0)),
@@ -2752,9 +2753,12 @@ def fit_to_plan(arena: pool_arena.HostArena, cfg: Mapping, machine: str, early_r
          f"up by {sum(u['made_bytes'] for u in topped.values()) / gib:.0f} GiB "
          f"({ {n: round(u['made_bytes'] / gib) for n, u in topped.items()} }), holds {arena.nbytes() / gib:.0f} GiB")
     for n, up in topped.items():
+        extra = up.get("extra_pass")
         _log(machine, f"top-up NUMA {n}: {up['made_bytes'] / gib:.0f} of {up['asked_bytes'] / gib:.0f} GiB in "
              f"{up['s']:.1f} s (reclaim {up['reclaim_s']:.1f} s, compaction {up['compaction_s']:.1f} s; "
-             f"{pool_arena.passes_text(up['passes'])}); vmstat {up['vmstat']}")
+             f"{pool_arena.passes_text(up['passes'])}); vmstat {up['vmstat']}"
+             + (f"; extra pass: reclaim {extra['reclaim_gib']} GiB, compaction {extra['compact_gib']} GiB, "
+                f"{extra['seconds']:.1f} s, +{extra['segments_gained']} segments" if extra else ""))
     if short:
         _log(machine, f"WARNING: the early arena is short of the plan at attach on NUMA {sorted(short)}: "
              + "; ".join(f"{m['created_bytes'] / gib:.0f} of {m['planned_bytes'] / gib:.0f} GiB"

@@ -1,13 +1,13 @@
 """kv_pool on CPU: what runs before a cuMem node's creates -- cuMemCreate(HOST_NUMA) reclaims and compacts nothing
-(2138206 / 2138207 ran out with page cache there, 2139929's ctx node with 85 GiB free but 4.2 GiB of it in blocks of
-2 MiB and more): numa_reclaim's two phases, page cache reclaimed when MemFree is short and the node compacted (its
+(2138206 / 2138207 ran out with page cache there, 2139929's ctx node with 85 GiB free but 4.2 GiB of it in blocks of 2
+MiB and more): numa_reclaim's two phases, page cache reclaimed when MemFree is short and the node compacted (its
 compaction file, else huge-page faults) when its contiguous memory is short, each sized by that shortfall and saying so
-when THP cannot compact; the retry after one more pass, the arena shrunk at SHRINK_FLOOR or more of a node and refused
-below it, the memory facts (THP's settings with them) said at the plan, after each node and at every out-of-memory,
-the checkpoint drop's not-applicable note, and the mover's per-NUMA report of planned and created bytes. numa_reclaim
-runs with stand-ins for the node's meminfo, buddyinfo, mbind, the fault-in, compaction and THP (and once, tiny, for
-real); the cuMem arena over the memfd-backed driver stand-in, whose host creates run out of memory after `host_room`
-of them."""
+when THP cannot compact; the retry after one more pass (which reclaims page cache for the contiguous shortfall too), the
+arena shrunk at SHRINK_FLOOR or more of a node and refused below it, the memory facts (THP's settings with them) said at
+the plan, after each node and at every out-of-memory, the checkpoint drop's not-applicable note, and the mover's
+per-NUMA report of planned and created bytes. numa_reclaim runs with stand-ins for the node's meminfo, buddyinfo, mbind,
+the fault-in, compaction and THP (and once, tiny, for real); the cuMem arena over the memfd-backed driver stand-in,
+whose host creates run out of memory after `host_room` of them."""
 
 __extra_import_path__ = ["."]
 
@@ -153,6 +153,7 @@ def test_a_create_out_of_memory_after_the_first_pass_succeeds_after_the_second(c
         assert (m["planned_bytes"], m["created_bytes"], m["created_share"], m["shrunk"]) == (4 * SEG, 4 * SEG, 1.0,
                                                                                            False)
         assert len(m["reclaim"]) == 2 and m["reclaim"][1]["freed_creates"] == 10
+        assert m["extra_pass"] == {"reclaim_gib": 0.0, "compact_gib": 0.0, "seconds": 0.0, "segments_gained": 4}
         creates = [c for c in drv.calls if c[0] == "create"]
         assert len(creates) == 5  # the one that ran out, made again, then the other three
     finally:
@@ -166,6 +167,8 @@ def test_the_second_pass_is_for_the_rest_of_the_node():
     try:
         assert drv.reclaims == [(0, 5 * SEG), (0, 3 * SEG)] and a.nbytes() == 5 * SEG
         assert a.made[0]["oom_after_segments"] == 2
+        assert drv.reclaim_contiguous == [False, True]  # the first pass as ever, the second by the contiguous shortfall
+        assert a.made[0]["extra_pass"]["segments_gained"] == 3
     finally:
         a.close()
 
@@ -369,6 +372,50 @@ def test_a_contiguous_shortfall_runs_the_pass_with_plenty_of_memfree(monkeypatch
     c = p["compaction"]
     assert c["sysfs"] == {"skipped": "EACCES"} and c["touched_bytes"] == 20 * U and c["s"] >= 0.0
     assert ka.MADV_HUGEPAGE in madvised and p["contiguous_before"] == 4 * U and p["contiguous_after"] == 24 * U
+
+
+def test_the_pass_after_an_out_of_memory_reclaims_page_cache_for_the_contiguous_shortfall(monkeypatch):
+    """2155028's ctx NUMA 1 at its first out-of-memory, in units: 40 free, 2 of it in blocks of 2 MiB and more, 67 of
+    clean cache, 12 still to make (+ 2 margin). Gated on MemFree the pass reclaims nothing (40 covers 14) and only
+    compacts; `by_contiguous` faults MemFree + the shortfall (52), the page cache giving back the 12 the free memory's
+    blocks lack -- here they come back as whole blocks, so the compaction phase is not needed."""
+    monkeypatch.setattr(ka._libc, "madvise", lambda *a: 0)
+    for by_contiguous in (False, True):
+        f = Fragmented(free=40 * U, cache=67 * U, contig=2 * U)
+
+        def populate(view, address, length, f=f):
+            cache = f.node.cache
+            f.populate(view, address, length)
+            f.contig += cache - f.node.cache  # the page cache it took, given back in whole blocks
+
+        p = ka.numa_reclaim(1, 12 * U, margin=2 * U, chunk=4 * U, safety=U, meminfo=f.node.meminfo, buddy=f.buddy,
+                            bind=f.bind, populate=populate, compact=lambda n: {"skipped": "EACCES"},
+                            thp=lambda: dict(THP_ON), by_contiguous=by_contiguous)
+        assert p["needed_bytes"] == 12 * U
+        if not by_contiguous:
+            assert p["reclaim"] is None and p["compaction"]["touched_bytes"] == 14 * U and "by_contiguous" not in p
+            assert p["contiguous_after"] == 2 * U
+            continue
+        assert p["by_contiguous"] and p["reclaim"]["touched_bytes"] == 52 * U and "short_bytes" not in p["reclaim"]
+        assert p["compaction"] is None and p["contiguous_after"] == 14 * U and f.node.cache == 55 * U
+
+
+def test_the_extra_pass_report_is_the_second_pass_in_four_numbers():
+    gib = 1 << 30
+    first = {"reclaim": {"touched_bytes": 314 * gib}, "s": 52.0}
+    second = {"reclaim": {"touched_bytes": 52 * gib}, "compaction": {"touched_bytes": 14 * gib}, "s": 3.4}
+    assert ka.extra_pass_report([first, second], 75, 78) == {"reclaim_gib": 52.0, "compact_gib": 14.0,
+                                                             "seconds": 3.4, "segments_gained": 3}
+    assert ka.extra_pass_report([first], None, 78) is None  # no out-of-memory, no extra pass
+
+
+def test_by_contiguous_changes_nothing_where_the_contiguous_memory_is_unknown():
+    """Without buddyinfo the shortfall is MemFree's: MemFree + it is the target, as without `by_contiguous`."""
+    node = Node(free=2 * U, cache=100 * U)
+    calls, bind, populate = stand_ins(node)
+    p = ka.numa_reclaim(1, 7 * U, margin=U, chunk=3 * U, safety=U, meminfo=node.meminfo, buddy=lambda n: {},
+                        bind=bind, populate=populate, by_contiguous=True)
+    assert p["needed_bytes"] == 6 * U and p["touched_bytes"] == 8 * U and p["compaction"] is None
 
 
 def test_compaction_does_not_pretend_where_thp_cannot_compact():

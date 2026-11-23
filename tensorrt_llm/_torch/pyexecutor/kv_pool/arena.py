@@ -439,9 +439,9 @@ class CuMemDriver:
             return None
         return values[0] if len(values) == 1 else values
 
-    def reclaim(self, numa: int, nbytes: int) -> dict:
+    def reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False) -> dict:
         """Before cuMemCreate(HOST_NUMA) asks node `numa` for `nbytes`: reclaim_node (the stand-ins record it)."""
-        return reclaim_node(numa, nbytes)
+        return reclaim_node(numa, nbytes, by_contiguous=by_contiguous)
 
     def use(self, device: int) -> None:
         """Make `device`'s primary context current on the calling thread (retained once per process)."""
@@ -638,7 +638,8 @@ class CuMemArena(HostArena):
         cache reclaimed, then the node compacted, each only when needed) -- cuMemCreate(HOST_NUMA) reclaims and
         compacts nothing (2138206 / 2138207 ran out of memory there with page cache, 2139929 with 85 GiB free but
         4.2 GiB of it in blocks of 2 MiB and more). A create that still runs out of memory gets one more pass for
-        the rest of the node, sized by its contiguous shortfall, and is tried again; one that runs out after that
+        the rest of the node, sized by its contiguous shortfall -- page cache reclaimed for it too, `by_contiguous`
+        --, and is tried again; one that runs out after that
         leaves the node with the segments it has if they are at least `shrink_floor` of the node's (reported in
         `made`, said on stderr: the arena is shrunk), and refuses the arena below that. Each out-of-memory is said
         with what the node looks like then (oom_facts: free memory, its blocks of 2 MiB and more, the cgroup,
@@ -690,7 +691,7 @@ class CuMemArena(HostArena):
                                   "reclaim pass for the rest of the node", file=sys.stderr, flush=True)
                             if on_event is not None:
                                 on_event("first", numa, made, count, exc)
-                            passes.append(arena._reclaim(numa, (count - made) * segment_bytes))
+                            passes.append(arena._reclaim(numa, (count - made) * segment_bytes, by_contiguous=True))
                             continue
                         said = f"{exc} after {made} of {count} segments; reclaim passes {passes_text(passes)}"
                         short = made < math.ceil(shrink_floor * count - 1e-9)
@@ -716,7 +717,8 @@ class CuMemArena(HostArena):
                 arena._bases[numa] = [va + s * segment_bytes for s in range(made)]
                 arena._forward[numa] = [cards[s % len(cards)] for s in range(made)]
                 arena.made[numa] = dict(made_row(count * segment_bytes, made * segment_bytes, passes),
-                                        oom_after_segments=oom_after)
+                                        oom_after_segments=oom_after,
+                                        extra_pass=extra_pass_report(passes, oom_after, made))
                 if on_event is not None:
                     on_event("created", numa, made, count, None)
             arena.posix_fd = all(r["fd"] is not None for rows in arena._exports.values() for r in rows)
@@ -725,23 +727,26 @@ class CuMemArena(HostArena):
             raise
         return arena
 
-    def _reclaim(self, numa: int, nbytes: int) -> dict:
+    def _reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False) -> dict:
         reclaim = getattr(self._driver, "reclaim", None)
-        return reclaim(numa, nbytes) if reclaim is not None else {"node": int(numa), "skipped": "no reclaim here"}
+        if reclaim is None:
+            return {"node": int(numa), "skipped": "no reclaim here"}
+        return reclaim(numa, nbytes, by_contiguous=by_contiguous)
 
     def top_up(self, numa: int, count: int, *, cards: Sequence[int]) -> dict:
         """Add `count` segments to NUMA node `numa` -- the mover's early arena at attach (Plan B: what the rule's plan
         asks beyond what the early arena holds) --, made as `create` makes a node's: the node's reclaim pass first
-        (page cache, then compaction, each only when needed), one more pass for the rest at the first out-of-memory,
-        then what it has: never refused, the arena keeps what it holds (said). In an address range of their own,
-        mapped for this CPU (and the arena's GPUs), exported like the others, their forwarding cards `cards`
-        alternating on from the node's. The owner's alone, before anything was exported. Returns {numa,
-        asked_bytes, made_bytes, oom_after_segments, passes, s}."""
+        (page cache, then compaction, each only when needed), one more pass for the rest at the first out-of-memory
+        (sized by its contiguous shortfall, page cache included: `by_contiguous`), then what it has: never refused,
+        the arena keeps what it holds (said). In an address range of their own, mapped for this CPU (and the arena's
+        GPUs), exported like the others, their forwarding cards `cards` alternating on from the node's. The owner's
+        alone, before anything was exported. Returns {numa, asked_bytes, made_bytes, oom_after_segments, passes, s,
+        extra_pass (extra_pass_report)}."""
         if not self.owner:
             raise ArenaError("only the process that allocated a cuMem arena adds segments to it")
         numa, count, seg = int(numa), max(0, int(count)), self.segment_bytes
         out = {"numa": numa, "asked_bytes": count * seg, "made_bytes": 0, "oom_after_segments": None, "passes": [],
-               "s": 0.0}
+               "s": 0.0, "extra_pass": None}
         cards = [int(d) for d in cards]
         if count == 0:
             return out
@@ -769,7 +774,7 @@ class CuMemArena(HostArena):
                     raise
                 if len(passes) == 1:  # one more pass for the rest of the top-up, then this segment again
                     out["oom_after_segments"] = made
-                    passes.append(self._reclaim(numa, (count - made) * seg))
+                    passes.append(self._reclaim(numa, (count - made) * seg, by_contiguous=True))
                     continue
                 print(f"[kv-pool arena] {self.machine}: NUMA {numa}: the top-up made {made} of {count} segments "
                       f"({exc}; reclaim passes {passes_text(passes)}): the node keeps what it has",
@@ -793,7 +798,8 @@ class CuMemArena(HostArena):
                 if not table.get(numa):
                     table.pop(numa, None)
         self.posix_fd = all(r["fd"] is not None for node_rows in self._exports.values() for r in node_rows)
-        out.update(made_bytes=made * seg, passes=[dict(p) for p in passes], s=round(time.monotonic() - started, 3))
+        out.update(made_bytes=made * seg, passes=[dict(p) for p in passes], s=round(time.monotonic() - started, 3),
+                   extra_pass=extra_pass_report(passes, out["oom_after_segments"], made))
         return out
 
     def release_top(self, numa: int, count: int) -> int:
@@ -1366,7 +1372,7 @@ def compact_node(node: int) -> dict:
 
 def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, chunk: int = RECLAIM_CHUNK_BYTES,
                  safety: int = RECLAIM_SAFETY_BYTES, meminfo=node_meminfo, buddy=None, bind=numa_bind,
-                 populate=_populate, compact=compact_node, thp=thp_settings) -> dict:
+                 populate=_populate, compact=compact_node, thp=thp_settings, by_contiguous: bool = False) -> dict:
     """Make NUMA node `node` able to give cuMemCreate(HOST_NUMA) `nbytes` (+ `margin`): free memory, in blocks of
     2 MiB and more. cuMemCreate reclaims no page cache and compacts nothing (2138206 / 2138207 ran out with the page
     cache there; 2139929's ctx node ran out with 85 GiB free but 4.2 GiB of it in blocks of 2 MiB and more). The
@@ -1374,7 +1380,12 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
     unknown). Two timed phases, each only when needed:
       reclaim      MemFree itself short of the target: base pages faulted to the target (_fault_pass), which the
                    kernel takes from the page cache once the free pages are gone (so the whole target, not the
-                   shortfall: unmapped, it is the node's free memory plus the cache that had to go)
+                   shortfall: unmapped, it is the node's free memory plus the cache that had to go). With
+                   `by_contiguous` -- the pass for the rest of a node after an out-of-memory -- also when MemFree
+                   covers the target but its blocks of 2 MiB and more do not, faulted to MemFree + the contiguous
+                   shortfall, so that the page cache gives back what the free memory's blocks lack (2155028's ctx
+                   NUMA 1: 40 GiB free, 2.0 GiB of it in such blocks, 67 GiB of clean cache; the pass, gated on
+                   MemFree, reclaimed nothing, compacted 2.0 to 7.4 GiB of blocks, and the node stayed 8 GiB short)
       compaction   the node's contiguous free memory still short: the kernel's compaction file if this process may
                    write it (root's: EACCES skips it), then, if THP compacts for a madvised fault (thp_settings
                    `compacts`), the target faulted as huge pages, each fault compacting the node for one, unmapped
@@ -1398,8 +1409,11 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
     if not out["needed_bytes"]:
         return out
     pass_args = dict(chunk=chunk, safety=safety, meminfo=meminfo, bind=bind, populate=populate)
-    if info["MemFree"] < target:
-        out["reclaim"] = _fault_pass(node, target, hugepage=False, **pass_args)
+    fault = max(target, info["MemFree"] + out["needed_bytes"]) if by_contiguous else target
+    if by_contiguous:
+        out["by_contiguous"] = True
+    if info["MemFree"] < fault:
+        out["reclaim"] = _fault_pass(node, fault, hugepage=False, **pass_args)
         out["touched_bytes"] += out["reclaim"]["touched_bytes"]
     contig = (buddy(node) or {}).get("free_2m_bytes")
     if contig is not None and contig < target:
@@ -1552,13 +1566,14 @@ def oom_facts(node: int) -> str:
             f"{'unlimited' if soft is None else gib(soft)}, hard {'unlimited' if hard is None else gib(hard)}")
 
 
-def reclaim_node(node: int, nbytes: int, *, reclaim=None) -> dict:
+def reclaim_node(node: int, nbytes: int, *, reclaim=None, by_contiguous: bool = False) -> dict:
     """Before cuMemCreate(HOST_NUMA) asks node `node` for `nbytes`: numa_reclaim (reclaim, then compaction, each only
     when needed), with memory_facts of the node before and after. No page-cache drop of the checkpoint: it does nothing
     while the engines map its files (2139929: 140 files advised, MemFree unchanged) -- mover.checkpoint_drop_note says
-    so. Returns numa_reclaim's pass with `facts` {before, after}."""
+    so. `by_contiguous`: numa_reclaim's, for the pass after an out-of-memory. Returns numa_reclaim's pass with
+    `facts` {before, after}."""
     before = memory_facts([node])
-    p = (reclaim or numa_reclaim)(node, nbytes)
+    p = reclaim(node, nbytes) if reclaim is not None else numa_reclaim(node, nbytes, by_contiguous=by_contiguous)
     return dict(p, facts={"before": before, "after": memory_facts([node])})
 
 
@@ -1574,6 +1589,18 @@ def passes_text(passes: Sequence[Mapping]) -> str:
                    f"{gib(c.get('touched_bytes', 0))} GiB {c.get('s', 0):.1f} s"
                    + (f" ({c['compact_note']})" if c.get("compact_note") else ""))
     return "; ".join(out)
+
+
+def extra_pass_report(passes: Sequence[Mapping], oom_after: Optional[int], made: int) -> Optional[dict]:
+    """The pass after a node's first out-of-memory in four numbers (None without one): the GiB its reclaim and its
+    compaction phases faulted, its seconds, and the segments made after it -- whether the page cache it reclaimed
+    came back in blocks of 2 MiB and more shows as segments gained."""
+    if oom_after is None or len(passes) < 2:
+        return None
+    p, gib = passes[1], float(1 << 30)
+    return {"reclaim_gib": round((p.get("reclaim") or {}).get("touched_bytes", 0) / gib, 1),
+            "compact_gib": round((p.get("compaction") or {}).get("touched_bytes", 0) / gib, 1),
+            "seconds": round(float(p.get("s", 0.0)), 3), "segments_gained": int(made) - int(oom_after)}
 
 
 def made_row(planned_bytes: int, created_bytes: int, passes: Sequence[Mapping]) -> dict:
