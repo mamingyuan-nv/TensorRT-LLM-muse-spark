@@ -300,16 +300,18 @@ class Rig:
 
 def lending(**kw) -> Rig:
     r = Rig(**kw)
-    r.tick()
+    r.lender.start(r.manager)
     assert r.lender.state == "lending", r.lender.stats()
     return r
 
 
-def test_nothing_is_lent_before_the_source_is_registered_then_lend_source_and_an_offer_with_its_cap():
+def test_the_source_is_registered_at_start_then_lend_source_and_offers_with_the_cap():
+    """`start` (the pool's start, before serving) makes and registers the readers' source, waiting for it, then sends
+    lend_source; the first iteration's tick offers."""
     r = Rig(polls=2, rank_share=0.25, p99_min=1)
-    r.tick(2)
-    assert r.lender.state == "registering" and not r.sent
+    r.lender.start(r.manager)
     src = FakeSource.made[-1]
+    assert src.polls < 0 and r.lender.state == "lending" and [op for op, _ in r.sent] == ["lend_source"]
     assert set(src.regions) == {str(FA), str(WIN)}
     assert src.regions[str(FA)] == [[DEV[FA][0], PAGE_BYTES[FA] // 2, PAGE_BYTES[FA] // 2],
                                     [DEV[FA][1], PAGE_BYTES[FA] // 2, PAGE_BYTES[FA] // 2]]
@@ -475,11 +477,11 @@ def test_a_kv_pool_overlapping_device_memory_the_rank_lends_otherwise_lends_noth
     rank's device arena (CtxPool.device_spans) turns lending off before lend_source."""
     r = Rig()
     r.lender.exclude = lambda: [(1, 1)]  # FakeSource's span is [1, 3)
-    r.tick(2)
+    r.lender.start(r.manager)
     assert r.lender.state == "off" and "overlaps device memory" in r.lender.failed and not r.ops("lend_source")
     ok = Rig()
     ok.lender.exclude = lambda: [(3, 10)]  # beside it
-    ok.tick()
+    ok.lender.start(ok.manager)
     assert ok.lender.state == "lending" and ok.ops("lend_source")
     assert ok.lender.source["spans"] == [[1, 2, 0]]  # what D's start checks its arena against
 
@@ -487,8 +489,14 @@ def test_a_kv_pool_overlapping_device_memory_the_rank_lends_otherwise_lends_noth
 def test_a_source_that_failed_lends_nothing():
     r = Rig()
     r.lender.source_factory = lambda m, **kw: FakeSource(m, error="registration failed", **kw)
-    r.tick(2)
+    r.lender.start(r.manager)
     assert r.lender.state == "off" and not r.sent and "source failed" in r.lender.failed
+
+
+def test_a_lender_never_started_with_its_pool_lends_nothing_and_registers_nothing_while_serving():
+    r = Rig()
+    r.tick(3)
+    assert r.lender.state == "off" and "not started" in r.lender.failed and not r.sent and r.lender._source is None
 
 
 def test_the_switch_and_the_step_bytes_come_from_the_environment(monkeypatch):
@@ -509,11 +517,16 @@ def test_the_context_pool_ticks_its_lender_each_iteration_and_its_link_routes_th
 
     w = ctx_fakes.World()
     try:
+        from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc
+
         r = Rig()
         w.pool.lender = r.lender
         w.directory.on_victim = r.lender.pushed
+        w.pool.register()
+        kc.start_victim_lender(r.manager)  # what PyExecutor calls once the layout is registered, before serving
+        assert r.lender.state == "lending" and r.ops("lend_source")
         w.pool.note_iteration(r.manager, 0, 3)
-        assert r.lender.state == "lending" and r.ops("lend_source") and w.pool.counts["kv_readout_errors"] == 0
+        assert r.ops("lend_offer") and w.pool.counts["kv_readout_errors"] == 0
         assert w.pool.stats()["victim_lender"]["state"] == "lending"
         pushed = w.directory.counts["pushed"]
         w.directory.pushed({"op": "victim_free", "tags": [5]})
@@ -525,34 +538,6 @@ def test_the_context_pool_ticks_its_lender_each_iteration_and_its_link_routes_th
         assert w.pool.counts["kv_readout_errors"] == 1 and r.lender.steps == steps + 1
     finally:
         w.close()
-
-
-def test_start_ctx_pools_source_is_made_off_the_calling_thread_and_its_failure_is_the_lenders_error():
-    import threading
-
-    from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc
-
-    gate, threads = threading.Event(), []
-
-    def make():
-        threads.append(threading.current_thread().name)
-        assert gate.wait(5)
-        return SimpleNamespace(ready=lambda: True, describe=lambda t: {"name": "s"}, error=None)
-
-    src = kc._Background(make, "kvpool-lend-source-0")
-    assert not src.ready() and src.describe(0.0) is None  # still being made: the lender keeps waiting
-    gate.set()
-    for _ in range(500):
-        if src.ready():
-            break
-        threading.Event().wait(0.01)
-    assert src.ready() and src.describe(0.0) == {"name": "s"} and threads == ["kvpool-lend-source-0"]
-    failed = kc._Background(lambda: (_ for _ in ()).throw(RuntimeError("no NIC")), "x")
-    for _ in range(500):
-        if failed.ready():
-            break
-        threading.Event().wait(0.01)
-    assert failed.ready() and failed.describe(0.0) is None and "no NIC" in failed.error
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -587,6 +572,7 @@ class RealLender:
                                       host_spans=self._spans, slot_regions=self.kvcm.regions,
                                       source=lambda m, **kw: FakeSource(m, **kw), clock=lambda: p.t,
                                       log=lambda m: None, p99_min=1, offer_min_s=0.0)
+        self.lender.start(self.manager)
         self.tick()
         assert self.lender.state == "lending" and peer in p.d.victims.lenders
 

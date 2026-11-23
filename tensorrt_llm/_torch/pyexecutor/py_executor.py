@@ -1497,6 +1497,11 @@ class PyExecutor:
                 self.kv_connector_manager.warn_flat_scheduler_under_swa(window)
                 self.kv_connector_manager.worker.register_kv_cache_layout(
                     layout)
+                if os.environ.get("TRTLLM_KV_POOL_VICTIM", "").strip() == "1":
+                    # Victim pages: the context pool's lender registers its
+                    # readers' source now, before serving (kv_pool/victim_lender).
+                    from .kv_pool.ctx_side import start_victim_lender
+                    start_victim_lender(self.kv_cache_manager)
                 from .connectors.l1_peer import l1_peer_enabled
                 if l1_peer_enabled():
                     # TRTLLM_KV_L1_PEER: export this rank's KV pools to the

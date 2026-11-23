@@ -134,6 +134,7 @@ def victim_world():
     w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES), victim=True,
               victim_watermark=1.0, mode="copy")  # copy mode: the whole unit, FA and window, in m0's arena
     lend = LendingRank(w, source)
+    lend.lender.start(lend.manager)  # at the pool's start, before serving
     lend.tick()
     assert lend.lender.state == "lending" and "lend1" in w.d.victims.lenders, lend.lender.stats()
     return w, lend, source

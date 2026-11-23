@@ -24,9 +24,10 @@ machine reads the word before and after the pages and keeps the bytes only if bo
 answered (and the writer signatures match): a slot taken back reads as a miss, never as other bytes.
 
 Everything runs on the executor thread, in `tick`, and none of it may lengthen a step:
-- the source, once: the NIXL agent for readers (gen_side.NixlGenSource: UCX rc on the VF rails; this rank's KV pool
-  spans as VRAM and the generation words of both pool groups as DRAM; made and registered off the executor thread,
-  start_ctx_pool's factory). When the registration is done, `lend_source` tells the directory (victim_source: the agent, the spans, per group the slot
+- the source, once, at the pool's start (`start`, from PyExecutor right after the KV cache layout's registration:
+  nothing is made, mapped or registered while serving): the NIXL agent for readers (gen_side.NixlGenSource: UCX rc
+  on the VF rails; this rank's KV pool spans as VRAM and the generation words of both pool groups as DRAM), and
+  `lend_source` tells the directory (victim_source: the agent, the spans, per group the slot
   regions -- slot s of region r at base + stride x s --, page bytes and gens). Nothing is lent before;
 - revocations since the last tick: `victim_lost`;
 - the directory's `victim_free`: those slots go back (`release_external_pages`);
@@ -178,6 +179,25 @@ class VictimLender:
 
     # ---- the executor thread ----
 
+    def start(self, kv_cache_manager, timeout_s: float = 600.0) -> None:
+        """At the pool's start, before serving: the readers' source made and registered (the NIXL agent's creation and
+        the KV pool's registration take seconds and touch the driver: never while serving), then `lend_source`. Never
+        raises: a failure turns lending off."""
+        if self.state != "new":
+            return
+        impl = None
+        try:
+            impl = kv_cache_manager.impl
+            self._start(kv_cache_manager, impl)
+            deadline = time.monotonic() + float(timeout_s)
+            while not self._source.ready():
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"the readers' source was not registered in {float(timeout_s):g} s")
+                time.sleep(0.05)
+            self._registered()
+        except Exception as exc:  # noqa: BLE001 - lending is optional: the rank serves without it
+            self._off(f"{type(exc).__name__}: {exc}", impl)
+
     def tick(self, kv_cache_manager, level) -> None:
         """Once an iteration (CtxPool.note_iteration; `level`: the GPU cache level of the storage statistics): see the
         module doc. Never raises."""
@@ -187,12 +207,8 @@ class VictimLender:
         submitted, impl = None, None
         try:
             impl = kv_cache_manager.impl
-            if self.state == "new":
-                self._start(kv_cache_manager, impl)
-            if self.state == "registering":
-                self._registered()
-            if self.state != "lending":
-                return
+            if self.state != "lending":  # `start` never ran (or never finished): nothing is registered while serving
+                raise RuntimeError("the lender was not started with its pool (VictimLender.start): it lends nothing")
             self.steps += 1
             self._revoked(impl)
             while self.frees:
@@ -249,8 +265,6 @@ class VictimLender:
         self.state = "registering"
 
     def _registered(self) -> None:
-        if not self._source.ready():
-            return
         desc = self._source.describe(0.0)
         if desc is None:
             raise RuntimeError(f"the readers' source failed: {getattr(self._source, 'error', None)}")

@@ -3119,7 +3119,8 @@ class CtxPool:
         """The save and load copiers' CUDA events (remote.CudaEvents) by flag set: created, reused, destroyed, free,
         waits and polls. While serving `created` stops growing and `destroyed` stays 0."""
         out: Dict[str, Dict[str, int]] = {}
-        for copier in (self.save_copier, *self.load_copiers):
+        lender = (self.lender.copier, ) if self.lender is not None else ()
+        for copier in (self.save_copier, *self.load_copiers, *lender):
             stats = getattr(getattr(copier, "_events", None), "stats", None)
             if not callable(stats):
                 continue  # a stand-in's events (the CPU tests' streams)
@@ -3348,41 +3349,19 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     return pool.register()
 
 
-class _Background:
-    """A victim lender's readers' source made on a thread of its own (the NIXL agent's creation and the KV pool's
-    registration take seconds: never on the executor thread): `ready()` once it is made and registered (or failed),
-    `describe(timeout_s)` its gen_source fields (None if it failed), `error`."""
-
-    def __init__(self, make: Callable[[], Any], name: str):
-        self._source: Any = None
-        self.error: Optional[str] = None
-        self._made = threading.Event()
-        threading.Thread(target=self._run, args=(make, ), name=name, daemon=True).start()
-
-    def _run(self, make: Callable[[], Any]) -> None:
-        try:
-            self._source = make()
-        except Exception as exc:  # noqa: BLE001 - the lender turns lending off on its next tick
-            self.error = f"{type(exc).__name__}: {exc}"
-        finally:
-            self._made.set()
-
-    def ready(self) -> bool:
-        return self._made.is_set() and (self._source is None or self._source.ready())
-
-    def describe(self, timeout_s: float) -> Optional[dict]:
-        if self._source is None:
-            return None
-        desc = self._source.describe(timeout_s)
-        self.error = self.error or getattr(self._source, "error", None)
-        return desc
+def start_victim_lender(kv_cache_manager) -> None:
+    """PyExecutor, once the KV cache layout is registered (the pool has started) and before serving: the victim
+    lender's readers' source, made and registered now -- never while serving. Nothing without a lender."""
+    pool = active()
+    if pool is not None and pool.lender is not None:
+        pool.lender.start(kv_cache_manager)
 
 
 def _make_lender(directory: DirectoryLink, layout: PoolLayout, machine: str, rank: int, slot: int, slots: int,
                  device_regions: Callable[[int, int], Sequence[Tuple[int, int]]]):
     """TRTLLM_KV_POOL_VICTIM=1: this rank's victim lender (victim_lender.py) -- its own copy stream and copier on this
-    rank's GPU (never the compute stream), the readers' NIXL source made at its first tick (the KV pool exists then).
-    Its `host_spans` is the pool's, set once the pool exists."""
+    rank's GPU (never the compute stream, pooled events as every copier's), the readers' NIXL source made and
+    registered by `start_victim_lender` before serving. Its `host_spans` is the pool's, set once the pool exists."""
     import torch
 
     from .gen_side import GEN_SOURCE_DEVICES_ENV, GEN_SOURCE_GID_ENV, VF_RAILS, NixlGenSource, pool_spans
@@ -3393,14 +3372,12 @@ def _make_lender(directory: DirectoryLink, layout: PoolLayout, machine: str, ran
     page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
     fa = int(layout.fa_groups[0])
 
-    def source(kv_cache_manager, *, regions, dram):
-        spans = pool_spans(kv_cache_manager, slot)  # the KV pool's spans, read here; the agent is made elsewhere
-        return _Background(lambda: NixlGenSource(
-            name=f"kvpool-lend-{machine}-{rank}", rank=rank, world=max(slots, rank + 1), spans=spans, regions=regions,
-            page_bytes=page_bytes[fa], dram=dram, threads=False,
-            net_devices=os.environ.get(GEN_SOURCE_DEVICES_ENV, "").strip() or VF_RAILS,
-            gid_index=os.environ.get(GEN_SOURCE_GID_ENV, "").strip() or "3", on_thread=lambda: torch.cuda.set_device(slot)),
-            f"kvpool-lend-source-{rank}")
+    def source(kv_cache_manager, *, regions, dram):  # at the pool's start (VictimLender.start): registered here
+        return NixlGenSource(
+            name=f"kvpool-lend-{machine}-{rank}", rank=rank, world=max(slots, rank + 1),
+            spans=pool_spans(kv_cache_manager, slot), regions=regions, page_bytes=page_bytes[fa], dram=dram,
+            threads=False, net_devices=os.environ.get(GEN_SOURCE_DEVICES_ENV, "").strip() or VF_RAILS,
+            gid_index=os.environ.get(GEN_SOURCE_GID_ENV, "").strip() or "3")
 
     def no_pool(runs):
         raise RuntimeError("the lender's host spans before its pool exists")
