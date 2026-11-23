@@ -34,7 +34,9 @@ Everything runs on the executor thread, in `tick`, and none of it may lengthen a
   page's (slot, generation, tag); copies that failed give their slots back and answer ok false;
 - the directory's `victim_move`s, paced: at most `max_inflight` submissions in flight, and per step ONE batched
   submission on the lender's own copy stream -- never the compute stream, never waited for -- of at most
-  `step_bytes` (whole moves; one larger move goes alone). A move whose slots cannot all be borrowed from free room
+  `step_bytes` (whole moves; one larger move goes alone), and no further move once the tick took `step_ms` on the
+  executor thread (the rest wait for the next step). The KV cache manager is called once per object (borrow, slot
+  ids) and once per submission (unhold); a page costs no call, only arithmetic. A move whose slots cannot all be borrowed from free room
   answers ok false and keeps nothing; one that waited past half its timeout answers ok false unread (the directory
   gives up a move at its timeout and unpins the host copies);
 - the offer: per pool group its free pages above an admission reserve, its total, and the p99 of its own in-flight
@@ -61,7 +63,8 @@ from .victim import VICTIM_ENV
 P_VICTIM = 1
 STEP_MIB_ENV = "TRTLLM_KV_POOL_VICTIM_STEP_MIB"
 DEFAULTS = {"reserve": 0.02, "p99_window": 4000, "p99_min": 500, "p99_default": 0.655, "offer_step": 0.01,
-            "offer_min_s": 0.1, "offer_max_s": 1.0, "step_bytes": 256 << 20, "max_inflight": 2, "max_moves": 64}
+            "offer_min_s": 0.1, "offer_max_s": 1.0, "step_bytes": 256 << 20, "max_inflight": 2, "max_moves": 64,
+            "step_ms": 1.0}
 
 
 def enabled() -> bool:
@@ -75,6 +78,25 @@ def options_from_env() -> dict:
 
 def _log(msg: str) -> None:
     print(f"[kv-pool victim lender] {msg}", file=sys.stderr, flush=True)
+
+
+def _cut(spans: Sequence[Tuple[int, int]], pages: int, page: int) -> List[List[Tuple[int, int]]]:
+    """`spans` (address, bytes) covering `pages` pages of `page` bytes back to back, cut into each page's spans."""
+    out: List[List[Tuple[int, int]]] = []
+    cur: List[Tuple[int, int]] = []
+    need = page
+    for address, n in spans:
+        address, n = int(address), int(n)
+        while n > 0 and len(out) < pages:
+            take = min(n, need)
+            cur.append((address, take))
+            address, n, need = address + take, n - take, need - take
+            if need == 0:
+                out.append(cur)
+                cur, need = [], page
+    if len(out) != pages:
+        raise ValueError(f"spans of {sum(int(n) for _a, n in spans)} B are not {pages} pages of {page} B")
+    return out
 
 
 class InflightP99:
@@ -171,7 +193,7 @@ class VictimLender:
             while self.frees:
                 self._free(impl, self.frees.popleft())
             self._landed(impl)
-            submitted = self._submit(impl)
+            submitted = self._submit(impl, started)
             self._offer(kv_cache_manager, level)
         except Exception as exc:  # noqa: BLE001 - lending is optional: the executor never pays for it
             self._off(f"{type(exc).__name__}: {exc}", impl)
@@ -281,9 +303,9 @@ class VictimLender:
     def _refuse(self, msg: Mapping[str, Any], error: str) -> None:
         self.send("victim_landed", task=msg.get("task"), ok=False, objects=[], error=error)
 
-    def _submit(self, impl) -> Optional[Tuple[int, int, int, int]]:
-        """This step's one submission: whole moves up to `step_bytes` (a single larger move alone), their slots borrowed
-        HELD. None when nothing was submitted."""
+    def _submit(self, impl, started: float) -> Optional[Tuple[int, int, int, int]]:
+        """This step's one submission: whole moves up to `step_bytes` (a single larger move alone) while the tick (begun
+        at `started`, perf_counter) is within `step_ms`, their slots borrowed HELD. None when nothing was submitted."""
         if not self.moves or len(self.pending) >= int(self.opt["max_inflight"]):
             return None
         while len(self.moves) > int(self.opt["max_moves"]):  # a backlog the pace cannot take: the oldest go unread
@@ -300,7 +322,7 @@ class VictimLender:
                 continue
             objects = msg.get("objects") or ()
             need = sum(int(o["pages"]) * self.page_bytes[int(o["group"])] for o in objects)
-            if batch and nbytes + need > budget:
+            if batch and (nbytes + need > budget or (time.perf_counter() - started) * 1e3 > float(self.opt["step_ms"])):
                 break
             self.moves.popleft()
             move = self._borrow(impl, msg)
@@ -339,7 +361,7 @@ class VictimLender:
                 g, n = int(o["group"]), int(o["pages"])
                 if g not in self._words:
                     raise ValueError(f"layer group {g} is not lent")
-                pages = split_pages(o["runs"], n, self.gpp[g])
+                pages = split_pages(o["runs"], n, self.gpp[g])  # checks that the runs are n whole pages
                 got = [int(t) for t in impl.borrow_external_pages(g, n, P_VICTIM, P_VICTIM, self.stream) or ()]
                 tags += got
                 for t in got:
@@ -348,8 +370,9 @@ class VictimLender:
                     self.counts["borrow_short"] += 1
                     raise LookupError(f"{len(got)} of {n} pages of layer group {g} free")
                 slots = [int(s) for s in impl.external_page_slot_ids(got)]
-                for slot, page in zip(slots, pages):
-                    rows.append((list(self.slot_regions(g, slot)), self.host_spans(page)))
+                regions = self._regions[str(g)]  # slot s of region r at base + stride x s
+                for slot, page in zip(slots, _cut(self.host_spans(o["runs"]), len(pages), self.gpp[g] * GRAIN_BYTES)):
+                    rows.append(([(base + stride * slot, size) for base, stride, size in regions], page))
                 objects.append({"key": o["key"], "version": o["version"], "group": g, "tags": got, "slots": slots})
         except (LookupError, ValueError, KeyError) as exc:
             if tags:

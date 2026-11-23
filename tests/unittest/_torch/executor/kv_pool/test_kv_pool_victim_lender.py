@@ -98,6 +98,7 @@ class FakeKVCM:
         return out
 
     def external_page_slot_ids(self, tags):
+        self.calls.append("slot_ids")
         return [self.tags[t][1] if t in self.tags else -1 for t in tags]
 
     def unhold_external_pages(self, tags, priority, stream):
@@ -262,9 +263,15 @@ class Rig:
         self.sent = []
         self.t = 0.0
         self.log = []
+        self.span_calls = 0
+
+        def spans(runs):
+            self.span_calls += 1
+            return host_spans(runs)
+
         self.lender = vl.VictimLender(
             send=lambda op, **f: self.sent.append((op, f)), rank=0, groups=(FA, WIN), grains_per_page=GPP,
-            page_bytes=PAGE_BYTES, copier=self.copier, stream=7, host_spans=host_spans,
+            page_bytes=PAGE_BYTES, copier=self.copier, stream=7, host_spans=spans,
             slot_regions=self.kvcm.regions, source=lambda m, **kw: FakeSource(m, polls=polls, **kw),
             clock=lambda: self.t, log=self.log.append, **options)
 
@@ -394,6 +401,23 @@ def test_one_submission_a_step_of_whole_moves_up_to_step_bytes_and_at_most_max_i
     assert all(nbytes <= 5 * PAGE_BYTES[FA] for _c, nbytes in r.copier.submits) and most == 2
     assert sorted(f["task"] for f in r.ops("victim_landed")) == list(range(1, 8))
     assert all(f["ok"] for f in r.ops("victim_landed")) and len(r.copier.submits) == 4
+
+
+def test_a_step_calls_the_manager_per_object_and_per_submission_never_per_page_and_stops_at_step_ms():
+    r = lending()
+    r.kvcm.calls.clear()
+    r.move(1, [("aa", FA, 20, 0), ("bb", WIN, 3, 40)])  # 23 pages
+    r.tick()
+    assert r.kvcm.calls.count("borrow") == 2 and r.kvcm.calls.count("slot_ids") == 2 and r.span_calls == 2
+    assert len(r.copier.submits) == 1 and r.copier.submits[0][0] == 20 * 2 + 3  # FA pages: two regions each
+    r.tick()
+    assert r.kvcm.calls.count("unhold") == 1 and r.ops("victim_landed")[0]["ok"]
+    assert all(r.label(FA, s[0]) == ("aa", k) for k, s in enumerate(r.ops("victim_landed")[0]["objects"][0]["slots"]))
+    q = lending(step_ms=0.0)  # past the step's time after the first move: the next one waits for the next step
+    for task in (1, 2, 3):
+        q.move(task, [(f"k{task}", FA, 1, 2 * task)])
+    q.tick()
+    assert len(q.copier.submits) == 1 and q.copier.submits[0][0] == 2 and len(q.lender.moves) == 2
 
 
 def test_a_move_larger_than_a_step_goes_alone_and_one_that_waited_past_half_its_timeout_is_answered_unread():
