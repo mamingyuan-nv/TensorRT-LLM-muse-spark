@@ -14,9 +14,10 @@
 # limitations under the License.
 """Plan B on CPU (56_PLAN_B_EARLY_ARENA.md): the mover makes its arena before its engines load -- the rule over
 MemAvailable less its floor, the engines' measured growth until attach and a margin -- guards their load with a
-watchdog that gives segments back under the floor, and once they all attached cuts the arena back to the rule's plan
-as if it were not there, before anything is exported (CuMemArena.release_top). FakeCuMemDriver for the arena,
-host_lend_plan's real rule over made-up snapshots."""
+watchdog that gives segments back under the floor, and once they all attached fits the arena to the rule's plan as if
+it were not there, before anything is exported: a node's surplus given back (CuMemArena.release_top), a node short of
+it topped up (CuMemArena.top_up, its own cost reported). FakeCuMemDriver for the arena, host_lend_plan's real rule
+over made-up snapshots."""
 
 __extra_import_path__ = ["."]
 
@@ -84,6 +85,50 @@ def test_release_top_gives_a_nodes_highest_segments_back_and_keeps_the_rest():
         owner.close()
 
 
+def test_top_up_adds_a_nodes_segments_in_a_range_of_their_own_exported_like_the_others():
+    """Two segments more on node 0 after its reclaim pass: the old ones stay where they are, the new ones are
+    exported and mapped like them, their cards alternating on; a node given back whole comes back; an importer never
+    adds to the owner's memory."""
+    drv = FakeCuMemDriver()
+    arena = cumem({0: 2 * SEG, 1: 2 * SEG}, drv)
+    try:
+        kept = [arena.address(km.Grains("m0", 0, s, 0, 1)) for s in range(2)]
+        up = arena.top_up(0, 2, cards=[0, 1])
+        assert (up["asked_bytes"], up["made_bytes"], up["oom_after_segments"]) == (2 * SEG, 2 * SEG, None)
+        assert drv.reclaims[-1] == (0, 2 * SEG) and len(up["passes"]) == 1 and up["s"] >= 0
+        assert arena.segments(0) == 4 and [arena.address(km.Grains("m0", 0, s, 0, 1)) for s in range(2)] == kept
+        assert len(arena.export()["numa"]["0"]) == 4 and arena._forward[0] == [0, 1, 0, 1]
+        g = km.Grains("m0", 0, 3, 0, 1)
+        arena.view(g)[:4] = b"more"
+        assert bytes(arena.view(g)[:4]) == b"more" and arena.posix_fd
+        assert arena.release_top(1, 2) == 2 * SEG and 1 not in arena.numa_nodes
+        assert arena.top_up(1, 1, cards=[2, 3])["made_bytes"] == SEG and arena.segments(1) == 1
+        assert arena.nbytes() == 5 * SEG
+    finally:
+        arena.close()
+    assert drv.live() == {"handles": 0, "maps": 0, "vas": 0, "device_buffers": 0}
+    owner = cumem({0: SEG}, FakeCuMemDriver())
+    imported = ka.import_export(owner.export(), handle="fabric", device=0, driver=FakeCuMemDriver())
+    try:
+        with pytest.raises(ka.ArenaError, match="only the process"):
+            imported.top_up(0, 1, cards=[0])
+    finally:
+        imported.close()
+        owner.close()
+
+
+def test_a_top_up_short_of_memory_keeps_what_it_made_after_a_second_pass():
+    drv = FakeCuMemDriver()
+    arena = cumem({0: 2 * SEG}, drv)
+    try:
+        drv.host_room = 1  # room for one more create only
+        up = arena.top_up(0, 3, cards=[0, 1])
+        assert (up["made_bytes"], up["oom_after_segments"], len(up["passes"])) == (SEG, 1, 2)
+        assert arena.segments(0) == 3 and len(arena.export()["numa"]["0"]) == 3
+    finally:
+        arena.close()
+
+
 def test_the_early_plan_takes_the_engines_growth_and_margin_but_not_the_growth_reserve():
     """Before the engines load: MemAvailable 4 GiB less the floor (1) and the engines' growth until attach plus the
     margin (0.75) -- 2.25, 2 in whole GiB -- where the rule with its growth reserve would plan 1."""
@@ -102,10 +147,10 @@ def test_at_attach_the_early_arena_is_cut_back_to_the_rules_plan_as_if_it_were_n
     arena = cumem({0: GIB, 1: GIB}, drv)
     early_report = {"early_bytes": {0: GIB, 1: GIB}, "early_made": {n: dict(m) for n, m in arena.made.items()}}
     try:
-        report = km.release_to_plan(arena, {"numa_plan": PLAN, "segment_bytes": SEG}, "m0", early_report,
-                                    snapshot=snapshot(1.5, 0.75, 0.75), rule=km.host_lend_rule())
+        report = km.fit_to_plan(arena, {"numa_plan": PLAN, "segment_bytes": SEG}, "m0", early_report,
+                                snapshot=snapshot(1.5, 0.75, 0.75), rule=km.host_lend_rule())
         assert report["mem_available_gib"] == 3.5 and report["lend_gib"] == 1
-        assert report["released_at_attach_bytes"] == {0: 2 * SEG, 1: 2 * SEG}
+        assert report["released_at_attach_bytes"] == {0: 2 * SEG, 1: 2 * SEG} and report["topped_up_at_attach"] == {}
         assert arena.nbytes() == GIB and drv.live()["maps"] == 4 and len(arena.export()["numa"]["0"]) == 2
         for n in (0, 1):
             m = arena.made[n]
@@ -113,11 +158,59 @@ def test_at_attach_the_early_arena_is_cut_back_to_the_rules_plan_as_if_it_were_n
                                                                                              1.0, False)
             assert (m["early_bytes"], m["released_at_attach_bytes"], m["released_by_watchdog_bytes"]) == (GIB,
                                                                                                     2 * SEG, 0)
+            assert m["topped_up_at_attach_bytes"] == 0
         assert json.dumps(arena.made) and json.dumps(report, default=str)
-        # an early arena short of the plan keeps what it has: shrunk, said
-        short = km.release_to_plan(arena, {"numa_plan": dict(PLAN, growth_gib=0, floor_gib=0), "segment_bytes": SEG},
-                                   "m0", early_report, snapshot=snapshot(1.5, 0.75, 0.75), rule=km.host_lend_rule())
-        assert short["released_at_attach_bytes"] == {} and arena.made[0]["shrunk"] and arena.nbytes() == GIB
+    finally:
+        arena.close()
+
+
+def test_at_attach_a_node_short_of_the_plan_is_topped_up_and_the_top_up_reports_its_own_cost():
+    """The engines' memory moved the plan between the nodes: node 1 holds 2 segments where the attach plan asks 4.
+    Its 2 more are made then -- its reclaim pass, then the creates --, and the top-up reports its bytes, seconds,
+    reclaim and compaction seconds and the change of the kernel's counters across it; node 0's surplus goes back."""
+    drv = FakeCuMemDriver()
+    arena = cumem({0: 6 * SEG, 1: 2 * SEG}, drv)
+    early_report = {"early_bytes": {0: 6 * SEG, 1: 2 * SEG},
+                    "early_made": {n: dict(m) for n, m in arena.made.items()}}
+    ticks = iter(range(0, 1000, 7))
+    counters = lambda: {"pgmigrate_success": next(ticks), "compact_stall": 3}  # noqa: E731
+    cfg = {"numa_plan": dict(PLAN, growth_gib=0, floor_gib=0), "segment_bytes": SEG,
+           "devices_by_numa": {"0": [0, 1], "1": [2, 3]}}
+    try:  # as if the 2 GiB were not there: 2.0 + 2.0 GiB available, 1 GiB free a socket and its arena back
+        report = km.fit_to_plan(arena, cfg, "m0", early_report, snapshot=snapshot(2.0, -0.5, 0.5),
+                                rule=km.host_lend_rule(), counters=counters)
+        planned = {n: arena.made[n]["planned_bytes"] for n in (0, 1)}
+        assert planned == {0: 4 * SEG, 1: 4 * SEG}, (planned, report)
+        assert report["released_at_attach_bytes"] == {0: 2 * SEG}
+        up = report["topped_up_at_attach"][1]
+        assert (up["asked_bytes"], up["made_bytes"], up["oom_after_segments"]) == (2 * SEG, 2 * SEG, None)
+        assert up["vmstat"] == {"pgmigrate_success": 7, "compact_stall": 0} and up["s"] >= 0
+        assert up["reclaim_s"] == 0.0 and up["compaction_s"] == 0.0 and "passes" not in up
+        assert drv.reclaims[-1] == (1, 2 * SEG)
+        m = arena.made[1]
+        assert (m["created_bytes"], m["shrunk"], m["topped_up_at_attach_bytes"], m["early_bytes"]) == (4 * SEG,
+                                                                                                    False, 2 * SEG,
+                                                                                                    2 * SEG)
+        assert len(m["reclaim"]) == 2  # the early pass and the top-up's
+        assert arena.nbytes() == 8 * SEG and len(arena.export()["numa"]["1"]) == 4
+        assert json.dumps(report, default=str) and json.dumps(arena.made, default=str)
+    finally:
+        arena.close()
+
+
+def test_a_top_up_at_attach_short_of_memory_keeps_the_node_shrunk_and_says_so():
+    drv = FakeCuMemDriver()
+    arena = cumem({0: 4 * SEG, 1: 2 * SEG}, drv)
+    early_report = {"early_bytes": {0: 4 * SEG, 1: 2 * SEG}, "early_made": dict(arena.made)}
+    cfg = {"numa_plan": dict(PLAN, growth_gib=0, floor_gib=0), "segment_bytes": SEG,
+           "devices_by_numa": {"0": [0, 1], "1": [2, 3]}}
+    try:
+        drv.host_room = 1
+        report = km.fit_to_plan(arena, cfg, "m0", early_report, snapshot=snapshot(2.0, 0.0, 0.5),
+                                rule=km.host_lend_rule(), counters=lambda: {})
+        up = report["topped_up_at_attach"][1]
+        assert up["made_bytes"] == SEG and up["asked_bytes"] == 2 * SEG and up["vmstat"] == {}
+        assert arena.made[1]["shrunk"] and arena.made[1]["topped_up_at_attach_bytes"] == SEG
     finally:
         arena.close()
 

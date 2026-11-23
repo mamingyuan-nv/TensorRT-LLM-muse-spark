@@ -729,6 +729,73 @@ class CuMemArena(HostArena):
         reclaim = getattr(self._driver, "reclaim", None)
         return reclaim(numa, nbytes) if reclaim is not None else {"node": int(numa), "skipped": "no reclaim here"}
 
+    def top_up(self, numa: int, count: int, *, cards: Sequence[int]) -> dict:
+        """Add `count` segments to NUMA node `numa` -- the mover's early arena at attach (Plan B: what the rule's plan
+        asks beyond what the early arena holds) --, made as `create` makes a node's: the node's reclaim pass first
+        (page cache, then compaction, each only when needed), one more pass for the rest at the first out-of-memory,
+        then what it has: never refused, the arena keeps what it holds (said). In an address range of their own,
+        mapped for this CPU (and the arena's GPUs), exported like the others, their forwarding cards `cards`
+        alternating on from the node's. The owner's alone, before anything was exported. Returns {numa,
+        asked_bytes, made_bytes, oom_after_segments, passes, s}."""
+        if not self.owner:
+            raise ArenaError("only the process that allocated a cuMem arena adds segments to it")
+        numa, count, seg = int(numa), max(0, int(count)), self.segment_bytes
+        out = {"numa": numa, "asked_bytes": count * seg, "made_bytes": 0, "oom_after_segments": None, "passes": [],
+               "s": 0.0}
+        cards = [int(d) for d in cards]
+        if count == 0:
+            return out
+        if not cards:
+            raise ArenaError(f"NUMA {numa}: no GPU of this node to export its arena through")
+        started = time.monotonic()
+        drv = self._driver
+        types = HANDLE_FABRIC | (HANDLE_POSIX_FD if self.posix_fd or not self._handles else 0)
+        passes = [self._reclaim(numa, count * seg)]
+        if self.device_access:
+            drv.use(cards[0])
+        types = self._granularity(numa, types, cards[0])
+        va = self._call(cards[0], drv.reserve, count * seg, self.align)
+        self._vas.append((va, count * seg))
+        rows, bases = self._exports.setdefault(numa, []), self._bases.setdefault(numa, [])
+        forward = self._forward.setdefault(numa, [])
+        first, made = len(bases), 0
+        while made < count:
+            if self.device_access:
+                drv.use(cards[(first + made) % len(cards)])
+            try:
+                handle, types = self._create_segment(numa, types, cards[0])
+            except ArenaError as exc:
+                if "OUT_OF_MEMORY" not in str(exc):
+                    raise
+                if len(passes) == 1:  # one more pass for the rest of the top-up, then this segment again
+                    out["oom_after_segments"] = made
+                    passes.append(self._reclaim(numa, (count - made) * seg))
+                    continue
+                print(f"[kv-pool arena] {self.machine}: NUMA {numa}: the top-up made {made} of {count} segments "
+                      f"({exc}; reclaim passes {passes_text(passes)}): the node keeps what it has",
+                      file=sys.stderr, flush=True)
+                break
+            rows.append({"fabric": self._call(cards[0], drv.export, handle, "fabric").hex(),
+                         "fd": self._call(cards[0], drv.export, handle, "posix_fd")
+                         if types & HANDLE_POSIX_FD else None})
+            self._call(cards[0], drv.map, va + made * seg, seg, handle)
+            self._maps.append((va + made * seg, seg))
+            bases.append(va + made * seg)
+            forward.append(cards[(first + made) % len(cards)])
+            made += 1
+        if made:
+            if self.device_access:
+                drv.use(cards[0])
+            self._call(cards[0], drv.set_access, va, made * seg, self.devices if self.device_access else [],
+                       numa if self.cpu_access else None)
+        else:
+            for table in (self._bases, self._exports, self._forward):
+                if not table.get(numa):
+                    table.pop(numa, None)
+        self.posix_fd = all(r["fd"] is not None for node_rows in self._exports.values() for r in node_rows)
+        out.update(made_bytes=made * seg, passes=[dict(p) for p in passes], s=round(time.monotonic() - started, 3))
+        return out
+
     def release_top(self, numa: int, count: int) -> int:
         """Give back the top `count` segments of NUMA node `numa`, highest first: unmapped and released (counted,
         `tally`) -- their memory is the kernel's again at once --, their export rows (POSIX FDs closed), bases and

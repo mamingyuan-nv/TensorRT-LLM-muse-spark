@@ -2319,7 +2319,7 @@ def plan_early(plan: Mapping, early: Mapping, segment_bytes: int, *, snapshot=No
     """Plan B's early arena per NUMA node, from this node's memory now, before its engines load: the rule over
     MemAvailable less its floor, less the engines' growth until they attach (`early.engines_gib`, the largest the pool
     arms measured, by role) and `early.margin_gib` (EARLY_MARGIN_GIB), the rule's socket rooms and cap as ever. The
-    rule's growth reserve is not taken: it is for serving, after attach, when `release_to_plan` cuts the arena back to
+    rule's growth reserve is not taken: it is for serving, after attach, when `fit_to_plan` fits the arena to
     the rule's own plan. Returns ({numa: bytes}, the plan's report)."""
     engines = float(early["engines_gib"]) + float(early.get("margin_gib", EARLY_MARGIN_GIB))
     return plan_numa_bytes(dict(plan, growth_gib=0.0, engines_gib=engines), segment_bytes, snapshot=snapshot,
@@ -2440,14 +2440,39 @@ def early_arena(cfg: Mapping, machine: str) -> Tuple[pool_arena.HostArena, dict]
     return arena, report
 
 
-def release_to_plan(arena: pool_arena.HostArena, cfg: Mapping, machine: str, early_report: Mapping,
-                    watchdog: Optional[EarlyWatchdog] = None, *, snapshot=None, rule=None) -> dict:
+#: The kernel's counters of reclaim and compaction work (/proc/vmstat) a top-up at attach reports the change of.
+TOP_UP_VMSTAT = ("pgmigrate_success", "pgmigrate_fail", "compact_stall", "compact_isolated", "compact_success",
+                 "compact_fail", "compact_migrate_scanned", "compact_free_scanned", "allocstall_normal",
+                 "allocstall_movable", "pgscan_direct", "pgsteal_direct")
+
+
+def vmstat(keys: Sequence[str] = TOP_UP_VMSTAT) -> Dict[str, int]:
+    """Those of `keys` /proc/vmstat has (none where it cannot be read)."""
+    out: Dict[str, int] = {}
+    try:
+        with open("/proc/vmstat") as f:
+            for line in f:
+                key, _, value = line.partition(" ")
+                if key in keys:
+                    out[key] = int(value)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def fit_to_plan(arena: pool_arena.HostArena, cfg: Mapping, machine: str, early_report: Mapping,
+                watchdog: Optional[EarlyWatchdog] = None, *, snapshot=None, rule=None, counters=vmstat) -> dict:
     """Plan B at attach, every engine loaded: the rule's plan of this node as if the arena were not there -- its bytes
-    added back to MemAvailable and to their sockets' free memory -- and every node's surplus given back in whole
-    segments (CuMemArena.release_top), before anything is exported. The arena then holds the rule's plan (a node the
-    early arena fell short on keeps what it has: shrunk, said). `arena.made` gets each node's row against the plan
-    with its early bytes, what the watchdog and the attach gave back and its reclaim passes. Returns the plan's
-    report, with `early` (the early report) and `released_at_attach_bytes`."""
+    added back to MemAvailable and to their sockets' free memory --, before anything is exported. Every node's
+    surplus is given back in whole segments (CuMemArena.release_top), and every node short of its plan -- the
+    engines' memory moved the plan between the nodes, or the watchdog gave segments back while they loaded -- is
+    topped up in whole segments (CuMemArena.top_up: the node's reclaim pass, then the creates; never refused, a node
+    still short keeps what it has: shrunk, said). The arena then holds the rule's plan. A top-up's own cost is
+    reported: its bytes asked and made, seconds, reclaim and compaction seconds, and the change of the kernel's
+    reclaim / compaction counters across it (`counters`, TOP_UP_VMSTAT). `arena.made` gets each node's row against
+    the plan with its early bytes, what the watchdog and the attach gave back, what the attach added and its reclaim
+    passes. Returns the plan's report, with `early` (the early report), `released_at_attach_bytes` and
+    `topped_up_at_attach` (per node, the top-up's report)."""
     import dataclasses as _dc
 
     rule = rule or host_lend_rule()
@@ -2464,22 +2489,48 @@ def release_to_plan(arena: pool_arena.HostArena, cfg: Mapping, machine: str, ear
         surplus = (held[n] - target.get(n, 0)) // seg
         if surplus > 0:
             released[n] = arena.release_top(n, surplus)
+    cards = {int(k): [int(x) for x in v] for k, v in (cfg.get("devices_by_numa") or {}).items()}
+    topped: Dict[int, dict] = {}
+    for n in sorted(target):
+        short = (target[n] - (arena.nbytes(n) if n in arena.numa_nodes else 0)) // seg
+        if short <= 0:
+            continue
+        node_cards = cards.get(n) or list(dict.fromkeys(getattr(arena, "_forward", {}).get(n, ())))
+        if not node_cards:
+            _log(machine, f"WARNING: NUMA {n} is short of the plan by {short * seg / gib:.0f} GiB and has no GPU to "
+                 "export a top-up through: it keeps what it has")
+            continue
+        before = counters()
+        up = arena.top_up(n, short, cards=node_cards)
+        after = counters()
+        up["reclaim_s"] = round(sum(float((p.get("reclaim") or {}).get("s", 0.0)) for p in up["passes"]), 3)
+        up["compaction_s"] = round(sum(float((p.get("compaction") or {}).get("s", 0.0)) for p in up["passes"]), 3)
+        up["vmstat"] = {k: int(after[k]) - int(before[k]) for k in after if k in before}
+        topped[n] = up
     early_made = {int(k): v for k, v in (early_report.get("early_made") or {}).items()}
     by_watchdog = (watchdog.released if watchdog is not None else {})
     made = {}
     for n in sorted(set(target) | set(held)):
         row = early_made.get(n) or {}
         created = arena.segments(n) * arena.segment_bytes if n in arena.numa_nodes else 0
-        made[n] = dict(pool_arena.made_row(target.get(n, 0) // seg * seg, created, row.get("reclaim", [])),
+        up = topped.get(n) or {}
+        made[n] = dict(pool_arena.made_row(target.get(n, 0) // seg * seg, created,
+                                           list(row.get("reclaim", [])) + list(up.get("passes") or [])),
                        oom_after_segments=row.get("oom_after_segments"),
                        early_bytes=int((early_report.get("early_bytes") or {}).get(n, 0)),
                        released_by_watchdog_bytes=int(by_watchdog.get(n, 0)),
-                       released_at_attach_bytes=int(released.get(n, 0)))
+                       released_at_attach_bytes=int(released.get(n, 0)),
+                       topped_up_at_attach_bytes=int(up.get("made_bytes", 0)))
     arena.made = made
     short = {n: m for n, m in made.items() if m["shrunk"]}
     _log(machine, f"attach: {_plan_text(report)}; the early arena gave back "
-         f"{sum(released.values()) / gib:.0f} GiB ({ {n: round(b / gib) for n, b in released.items()} }), holds "
-         f"{arena.nbytes() / gib:.0f} GiB")
+         f"{sum(released.values()) / gib:.0f} GiB ({ {n: round(b / gib) for n, b in released.items()} }), was topped "
+         f"up by {sum(u['made_bytes'] for u in topped.values()) / gib:.0f} GiB "
+         f"({ {n: round(u['made_bytes'] / gib) for n, u in topped.items()} }), holds {arena.nbytes() / gib:.0f} GiB")
+    for n, up in topped.items():
+        _log(machine, f"top-up NUMA {n}: {up['made_bytes'] / gib:.0f} of {up['asked_bytes'] / gib:.0f} GiB in "
+             f"{up['s']:.1f} s (reclaim {up['reclaim_s']:.1f} s, compaction {up['compaction_s']:.1f} s; "
+             f"{pool_arena.passes_text(up['passes'])}); vmstat {up['vmstat']}")
     if short:
         _log(machine, f"WARNING: the early arena is short of the plan at attach on NUMA {sorted(short)}: "
              + "; ".join(f"{m['created_bytes'] / gib:.0f} of {m['planned_bytes'] / gib:.0f} GiB"
@@ -2487,7 +2538,9 @@ def release_to_plan(arena: pool_arena.HostArena, cfg: Mapping, machine: str, ear
     after = memory_now(cfg["numa_plan"], rule=rule) if snapshot is None else {
         "mem_available_gib": round(snap.mem_available - arena.nbytes() / gib, 1), "free_clean_file_gib": None}
     report.update(early={k: v for k, v in early_report.items() if k != "early_made"},
-                  released_at_attach_bytes=released, watchdog=watchdog.report() if watchdog is not None else None,
+                  released_at_attach_bytes=released,
+                  topped_up_at_attach={n: {k: v for k, v in up.items() if k != "passes"} for n, up in topped.items()},
+                  watchdog=watchdog.report() if watchdog is not None else None,
                   after=dict(after, took_gib=round(report["mem_available_gib"] - after["mem_available_gib"], 1)))
     return report
 
@@ -2524,8 +2577,9 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
 
     Plan B (`early`, off by default): the arena is made right after listening, before the engines load
     (`early_arena`; the gate starts them once the mover printed `early_ready`), a watchdog guards their load
-    (EarlyWatchdog), and once they all attached the arena is cut back to the rule's plan (`release_to_plan`) --
-    before anything is exported. No early arena, or one the watchdog gave back whole: made at attach as without."""
+    (EarlyWatchdog), and once they all attached the arena is fitted to the rule's plan (`fit_to_plan`: a node's
+    surplus given back, a node short of it topped up) -- before anything is exported. No early arena, or one the
+    watchdog gave back whole: made at attach as without."""
     machine = str(cfg["machine"])
     layout = layout_from_doc(cfg["layout"])
     engines = int(cfg.get("engines", 0))
@@ -2570,7 +2624,7 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
         if watchdog is not None:
             watchdog.stop()
         if arena is not None and arena.nbytes() and not (watchdog is not None and watchdog.gave_up):
-            plan_report = release_to_plan(arena, cfg, machine, early_report, watchdog)
+            plan_report = fit_to_plan(arena, cfg, machine, early_report, watchdog)
         else:
             if arena is not None:  # given back whole by its watchdog
                 arena.close()
