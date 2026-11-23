@@ -26,7 +26,8 @@ Environment (read once at executor construction):
 
 * ``TLLM_HOST_PHASE_TIMING=<window>``: iterations per summary line (0 or unset: off; this module costs nothing then).
 * ``TLLM_HOST_PHASE_SLOW_MS=<ms>``: detail threshold for the critical window (default 30).
-* ``TLLM_HOST_PHASE_SLOW_MAX=<n>``: detail lines per summary window at most (default 20).
+* ``TLLM_HOST_PHASE_SLOW_MAX=<n>``: detail lines per summary window at most (default 20); each summary line
+  says how many it logged and dropped, and the worst critical window among the dropped.
 * ``TLLM_HOST_PHASE_GPU_GAP=0``: skip the CUDA events (default on when the timer is on).
 
 No numeric or scheduling change: the loop's statements and their order are unchanged; the timer only reads clocks,
@@ -205,6 +206,10 @@ class HostPhaseTimer:
         self._records: Dict[int, IterRecord] = {}
         self._window_records: List[IterRecord] = []
         self._slow_logged = 0
+        #: Detail lines the per-window cap (slow_max) held back, and the worst critical window among them: a
+        #: readout knows from the summary line whether a window it judges could have gone unlogged.
+        self._slow_dropped = 0
+        self._slow_dropped_max = 0.0
         self._late_gaps: List[float] = []
 
     # ------------------------------------------------------------------ loop hooks
@@ -274,9 +279,13 @@ class HostPhaseTimer:
                 rec = self._records.get(it)
                 if rec is not None:
                     rec.gap = gap
-        if cur.crit is not None and cur.crit > self.slow_s and self._slow_logged < self.slow_max:
-            self._slow_logged += 1
-            self._log(self.slow_line(cur, self._prev))
+        if cur.crit is not None and cur.crit > self.slow_s:
+            if self._slow_logged < self.slow_max:
+                self._slow_logged += 1
+                self._log(self.slow_line(cur, self._prev))
+            else:
+                self._slow_dropped += 1
+                self._slow_dropped_max = max(self._slow_dropped_max, cur.crit)
         self._window_records.append(cur)
         self._prev = cur
         if len(self._window_records) >= self.window:
@@ -285,6 +294,8 @@ class HostPhaseTimer:
             self._window_records = []
             self._log(self.summary_line(done))
             self._slow_logged = 0
+            self._slow_dropped = 0
+            self._slow_dropped_max = 0.0
             keep = {r.it for r in done[-16:]}
             self._records = {k: v for k, v in self._records.items() if k in keep}
 
@@ -324,6 +335,9 @@ class HostPhaseTimer:
         if changed or steady:
             mean = lambda xs: (sum(xs) / len(xs) * 1e3) if xs else 0.0  # noqa: E731
             parts.append(f"batch-change iters {len(changed)} crit mean {mean(changed):.1f} vs steady {mean(steady):.1f}")
+        # Before the phase part (readouts take that one to the end of the line): the window's detail lines.
+        parts.append(f"detail lines {self._slow_logged} logged, {self._slow_dropped} dropped"
+                     + (f" (dropped crit max {self._slow_dropped_max * 1e3:.1f} ms)" if self._slow_dropped else ""))
         phase_parts = []
         for i, name in enumerate(PHASES):
             vals = sorted(r.phases[i] for r in recs)

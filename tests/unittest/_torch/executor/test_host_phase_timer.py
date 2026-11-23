@@ -101,6 +101,23 @@ def test_slow_lines_rate_limited_per_window():
     assert sum("slow" in s for s in lines) == 2
 
 
+def test_summary_counts_dropped_detail_lines():
+    timer, clock, lines = _timer(window=4, slow_ms=1.0)
+    timer.slow_max = 1
+    for it in range(8):
+        _iteration(timer, clock, it)
+    summaries = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert len(summaries) == 2
+    # each critical window is 11 ms (the first iteration has none): one detail line a window, the rest held back
+    assert "detail lines 1 logged, 2 dropped (dropped crit max 11.0 ms)" in summaries[0]
+    assert "detail lines 1 logged, 3 dropped (dropped crit max 11.0 ms)" in summaries[1]
+    assert summaries[0].index("detail lines") < summaries[0].index("phase mean/p90/max ms:")
+    quiet, qclock, quiet_lines = _timer(window=4)
+    for it in range(4):
+        _iteration(quiet, qclock, it)
+    assert "detail lines 0 logged, 0 dropped;" in quiet_lines[-1]
+
+
 def test_summary_every_window():
     timer, clock, lines = _timer(window=4)
     for it in range(8):
