@@ -124,13 +124,17 @@ class VictimLender:
     handle, for the external-page calls (a borrow makes it wait for the slots' previous users); `host_spans(runs)`:
     (address, bytes) of grain runs [numa, segment, offset, count] of this machine's arena; `slot_regions(group,
     slot)`: (address, bytes) of a slot's regions in the KV pool, in region order; `source(kv_cache_manager, regions=,
-    dram=)`: makes the readers' source (gen_side.NixlGenSource: `ready()`, `describe(timeout_s)`)."""
+    dram=)`: makes the readers' source (gen_side.NixlGenSource: `ready()`, `describe(timeout_s)`); `exclude()`: device
+    memory this rank lends otherwise (lever D's device arena, CtxPool.device_spans: (address, bytes) per segment) --
+    the KV pool spans the source publishes must not overlap it, else the rank lends no victim pages (the two must
+    come from disjoint HBM; D's start checks the same against the published spans)."""
 
     def __init__(self, *, send: Callable[..., Any], rank: int, groups: Sequence[int],
                  grains_per_page: Mapping[int, int], page_bytes: Mapping[int, int], copier, stream: int,
                  host_spans: Callable[[Sequence[Sequence[int]]], List[Tuple[int, int]]],
                  slot_regions: Callable[[int, int], Sequence[Tuple[int, int]]], source: Callable[..., Any],
-                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = _log, **options):
+                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = _log,
+                 exclude: Callable[[], Sequence[Tuple[int, int]]] = lambda: (), **options):
         unknown = set(options) - set(DEFAULTS)
         if unknown:
             raise ValueError(f"unknown victim lender options {sorted(unknown)}")
@@ -139,7 +143,7 @@ class VictimLender:
         self.page_bytes = {int(g): int(n) for g, n in page_bytes.items()}
         self.copier, self.stream = copier, int(stream)
         self.host_spans, self.slot_regions, self.source_factory = host_spans, slot_regions, source
-        self.clock, self.log = clock, log
+        self.clock, self.log, self.exclude = clock, log, exclude
         self.opt = dict(DEFAULTS, **options)
         self.state = "new"  # new -> registering -> lending | off
         self.failed: Optional[str] = None
@@ -251,6 +255,12 @@ class VictimLender:
             raise RuntimeError(f"the readers' source failed: {getattr(self._source, 'error', None)}")
         source = dict(desc, regions=self._regions, page_bytes={str(g): n for g, n in self.page_bytes.items()},
                       gens=self._gens)
+        spans = [(int(sp[0]), int(sp[1])) for sp in source.get("spans") or ()]
+        for a, n in self.exclude() or ():
+            hit = next(((b, m) for b, m in spans if b < int(a) + int(n) and int(a) < b + m), None)
+            if hit is not None:
+                raise RuntimeError(f"the KV pool span [{hit[0]:#x}, +{hit[1]}) overlaps device memory this rank "
+                                   f"lends otherwise [{int(a):#x}, +{int(n)}): no victim pages from it")
         self.send("lend_source", victim_source=source)
         self.state = "lending"
         self.log(f"rank {self.rank}: lending; groups {list(self.groups)}, {len(source.get('spans') or ())} KV pool "

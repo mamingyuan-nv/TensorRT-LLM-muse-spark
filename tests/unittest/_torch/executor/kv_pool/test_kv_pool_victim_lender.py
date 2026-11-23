@@ -470,6 +470,19 @@ def test_a_failure_turns_lending_off_and_gives_every_slot_back():
     assert len(r.kvcm.calls) == calls and r.lender.stats()["turned_off"] == 1
 
 
+def test_a_kv_pool_overlapping_device_memory_the_rank_lends_otherwise_lends_nothing():
+    """Lever D's device arena and victim pages come from disjoint HBM: a published KV pool span that overlaps the
+    rank's device arena (CtxPool.device_spans) turns lending off before lend_source."""
+    r = Rig()
+    r.lender.exclude = lambda: [(1, 1)]  # FakeSource's span is [1, 3)
+    r.tick(2)
+    assert r.lender.state == "off" and "overlaps device memory" in r.lender.failed and not r.ops("lend_source")
+    ok = Rig()
+    ok.lender.exclude = lambda: [(3, 10)]  # beside it
+    ok.tick()
+    assert ok.lender.state == "lending" and ok.ops("lend_source")
+
+
 def test_a_source_that_failed_lends_nothing():
     r = Rig()
     r.lender.source_factory = lambda m, **kw: FakeSource(m, error="registration failed", **kw)

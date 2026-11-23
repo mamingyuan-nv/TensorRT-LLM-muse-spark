@@ -3408,7 +3408,12 @@ def _make_lender(directory: DirectoryLink, layout: PoolLayout, machine: str, ran
     opts = victim_lender.options_from_env()
     step_pages = int(opts.get("step_bytes", victim_lender.DEFAULTS["step_bytes"])) // min(page_bytes.values())
     copier = BatchCopier(int(stream.cuda_stream), batch_pages=max(1024, step_pages + 1), max_inflight=64)
+    def device_spans():  # lever D's device arena of this rank, once it lends one (CtxPool.device_spans)
+        pool = active()
+        spans = getattr(pool, "device_spans", None) if pool is not None else None
+        return spans() if callable(spans) else ()
+
     return victim_lender.VictimLender(
         send=lambda op, **fields: directory.send(op, **fields), rank=rank, groups=(fa, int(layout.window_groups[0])),
         grains_per_page=gpp, page_bytes=page_bytes, copier=copier, stream=int(stream.cuda_stream), host_spans=no_pool,
-        slot_regions=device_regions, source=source, **opts)
+        slot_regions=device_regions, source=source, exclude=device_spans, **opts)
