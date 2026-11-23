@@ -189,6 +189,13 @@ LAZY_INVARIANTS = ("I23", "I24", "I25", "I26", "I30")
 #: restart is the "restart" fault), at random; the M4 arm also takes each twice on requests owning what they moved.
 CANCEL_PATHS = ("cancelled", "send_failed", "timeout", "error")
 M4_INVARIANTS = ("I32", "I33")
+#: The M4 arm with d2h (`_m4_probe_step`): from this drain step a client of its own -- on context ranks with no request
+#: and a signing ring free for its chain, no fault, no M4 cancel -- turns twice: a short answer whose chain lands on
+#: the host, then, once every block of it is the host's, a long one that continues it. Its bind moves the private
+#: segments of the end it continues and its hand-off gives them to the generation rank: on every seed, by
+#: construction (M4_EXERCISED).
+M4_PROBE_STEP = 60
+M4_PROBE_BLOCKS = 2 * SB
 #: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
 TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
 FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05, not_received=0.04,
@@ -508,7 +515,7 @@ class MoverSim:
 
 
 class Session:
-    __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned")
+    __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -516,6 +523,7 @@ class Session:
         self.after: Optional["Turn"] = None
         self.peek = False  # a client that looks its chain up and goes (no bind)
         self.nan_planned = False  # NAN_AFTER_PLAN_STEP's client: a NaN refused once its pre-copy is planned (I20)
+        self.m4_probe: Optional[List[bytes]] = None  # M4_PROBE_STEP's client: the chain its first turn computed
 
 
 class Turn:
@@ -719,6 +727,7 @@ class World:
         self.hold_nan: set = set()  # requests whose NaN refusal waits for their pre-copy to be planned (I20)
         self.nan_paused: Dict[str, "GenRank"] = {}  # ... whose rank pauses until the refusal's answer reached it
         self.nan_waiting: Optional[Session] = None  # NAN_AFTER_PLAN_STEP's client, until a context rank is free
+        self.m4_probe: Optional[Session] = None  # M4_PROBE_STEP's client (the M4 arm with d2h)
         self.nan_heard: set = set()  # ... whose refusal reached the directory
         #: (rid, grant) -> the host grains a bind gave a context rank to read, until its load_done (or its lost)
         self.reading: Dict[Tuple[str, int], set] = {}
@@ -1221,6 +1230,8 @@ class World:
             self.hold_nan.add(t.drid)
         elif s.burst:
             pass  # its load waits for its parent (`after`): no other fault
+        elif s.m4_probe is not None:
+            t.max_new = 2 if s.turns > 1 else 60  # a short answer first; then a long decode: its chain exclusive
         elif len(self.turns) % 3 == 0 and self.fault_plan:
             t.fault = self.fault_plan.pop()
         else:
@@ -1240,14 +1251,42 @@ class World:
         ctx.pool.lookup_ahead(rid, rid, [bytes(h) for h in t.hashes], t.n)
 
     def _nan_after_plan_start(self) -> None:
-        """NAN_AFTER_PLAN_STEP's client starts at the first step a context rank has no request and a signing ring free
-        for its whole chain: no block of it goes unsigned, so its hand-off makes its rows the generation rank's."""
+        """NAN_AFTER_PLAN_STEP's client starts at the first step a context rank is free for its whole chain
+        (`_free_ctx`): no block of it goes unsigned, so its hand-off makes its rows the generation rank's."""
+        c = self._free_ctx(NAN_AFTER_PLAN_BLOCKS)
+        if c is not None:
+            s, self.nan_waiting = self.nan_waiting, None
+            self._start(s, ctx=c)
+            self.count("nan_after_plan")
+
+    def _free_ctx(self, blocks: int) -> Optional["CtxRank"]:
+        """A context rank with no request and a signing ring free for `blocks` new blocks (none of them unsigned)."""
         for c in self.ctx:
-            if not c.turns and c.pool.ring.free_grains() >= NAN_AFTER_PLAN_BLOCKS * c.pool._gpp[c.pool.fa_group]:
-                s, self.nan_waiting = self.nan_waiting, None
-                self._start(s, ctx=c)
-                self.count("nan_after_plan")
+            if not c.turns and c.pool.ring.free_grains() >= blocks * c.pool._gpp[c.pool.fa_group]:
+                return c
+        return None
+
+    def _m4_probe_step(self) -> None:
+        """M4_PROBE_STEP's client: its first turn at that drain step (once a context rank is free), its second once the
+        first one's answer came and every block it computed is the host's (landed), again on a free context rank."""
+        s = self.m4_probe
+        if s is None and self.step_no == self.steps + M4_PROBE_STEP:
+            s = self.m4_probe = self._new_session([], self.t, extra=M4_PROBE_BLOCKS)  # a chain nobody else writes
+            s.turns, s.m4_probe = 2, []
+        if s is None or s.busy or s.turns <= 0:
+            return
+        if s.turns == 1:
+            host = {x.hashes[i * H:(i + 1) * H] for x in self.d.segs.values()
+                    if x.owner == kp.HOST and x.host is not None for i in range(x.n)}
+            if not set(s.m4_probe) <= host:
                 return
+        c = self._free_ctx(len(s.hashes) - (len(s.m4_probe) if s.turns == 1 else 0))
+        if c is None:
+            return
+        if s.turns == 2:
+            s.m4_probe = [bytes(h) for h in s.hashes]
+        self._start(s, ctx=c)
+        self.count(f"m4_probe_turn{3 - s.turns}")
 
     def _peek(self) -> None:
         """A lookup alone of the leaf end used longest ago (its age refreshed by it), then a long prompt."""
@@ -1387,7 +1426,7 @@ class World:
 
     def _verdict(self, c: CtxRank, t: Turn) -> None:
         path = None
-        if self.m4 and not t.fault and self.m4_cancels and self._moved_own(t.drid):
+        if self.m4 and not t.fault and self.m4_cancels and self._moved_own(t.drid) and t.sess.m4_probe is None:
             t.fault, path = "cancel", self.m4_cancels.pop()  # its pages are the one copy of what it moved (2.7)
         if t.fault == "cancel":
             path = path or self.rng.choice(CANCEL_PATHS)
@@ -1632,6 +1671,8 @@ class World:
             self.nan_waiting = nan
         if self.nan_waiting is not None:
             self._nan_after_plan_start()
+        if self.m4 and not self.lazy:
+            self._m4_probe_step()
         if self.step_no in REVISITS:
             old = self.rng.choice(self.sessions[:max(1, len(self.sessions) // 2)])
             back = self._new_session(list(old.hashes), self.t, extra=self.rng.randint(1, 3))
@@ -1863,6 +1904,7 @@ def test_the_load_is_move_world_keeps_every_invariant(seed, topology, writeback)
         missing = [k for k in M4_EXERCISED if not (w.stats.get(k) or c.get(k))]
         assert not missing, f"{topology} {writeback} seed {seed} did not exercise {missing}"
         assert w.d.stats()["load_move"]["bytes_peak"] > 0
+        assert w.stats.get("m4_probe_turn2") == 1, w.stats  # M4_PROBE_STEP's continuing turn ran
 
 
 def test_the_load_is_move_world_frees_moved_pages_on_every_path():
