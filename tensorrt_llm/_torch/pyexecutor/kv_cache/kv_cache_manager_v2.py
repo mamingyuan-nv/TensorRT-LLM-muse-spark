@@ -7744,29 +7744,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 if self.kv_compression_manages_history or self._has_cp_helix
                 else req.max_beam_num_tokens - 1
             )
-            try:
-                if self._kvcm_timer is None:
-                    success = kv_cache.resize(new_capacity, history_length)
-                else:
-                    success = self._kvcm_timer.call(
-                        "rewind", kv_cache, kv_cache.resize, new_capacity, history_length
-                    )
-            except Exception as exc:  # noqa: BLE001 - only a cache whose pages were released is let through
-                if "releaseBlockPages" not in str(exc):
-                    raise
-                # TRTLLM_KV_POOL: a finished request the unified pool holds gave pages back
-                # (KvCache.release_block_pages) before this batch's update: that cache may only
-                # be closed, and nothing is resized for a finished request any more. Counted,
-                # never a crash (gen_side.RELEASE_AFTER_TICKS keeps it from happening).
-                self._pool_released_resize_skips = getattr(self, "_pool_released_resize_skips", 0) + 1
-                if self._pool_released_resize_skips == 1 or self._pool_released_resize_skips % 1000 == 0:
-                    logger.warning(
-                        f"[KVCacheManagerV2] update_resources: request {req.py_request_id}'s cache "
-                        f"had pages released by the KV pool; its resize is skipped ({exc}); "
-                        f"{self._pool_released_resize_skips} so far"
-                    )
-                self._allocated_draft_lens.pop(req.py_request_id, None)
-                continue
+            if self._kvcm_timer is None:
+                success = kv_cache.resize(new_capacity, history_length)
+            else:
+                success = self._kvcm_timer.call(
+                    "rewind", kv_cache, kv_cache.resize, new_capacity, history_length
+                )
             if not success:
                 raise ValueError(
                     f"Failed to resize KV cache for request {req.py_request_id} "

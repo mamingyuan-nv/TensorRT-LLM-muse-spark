@@ -24,8 +24,9 @@ well (scheduled before its end was known): iteration i+1's update_resources resi
 the real KVCacheManagerV2.update_resources over a KvCache stand-in whose resize raises exactly that LogicError once
 any of its pages were released. Before the fix the window pages went back in `take` and the first update_resources
 raised; now every release of a held request (its window pages, its IndexMapper slot, its partial releases) waits
-RELEASE_AFTER_TICKS ticks, past those resizes. And the guard: a resize that meets a released cache anyway is a
-counted skip in update_resources, never a crash."""
+RELEASE_AFTER_TICKS ticks and until no launched, unprocessed batch holds the request (`in_flight`), past those
+resizes. And the guard, with KVCacheManagerV2 unchanged (its file stays the image's): py_executor hands update_resources
+the pool's `update_batch`, which leaves out a request some of whose pages went back -- counted, never a crash."""
 
 __extra_import_path__ = ["."]
 
@@ -158,7 +159,8 @@ class Path:
         pass
 
 
-def rig(release_window=True):
+def rig(release_window=True, busy=None):
+    """The pool under test; `busy`: the set the executor's launched, unprocessed batch holds (its `in_flight`)."""
     manager = Manager()
     groups = gs.PoolGroups(layers={FA: (0, False), WIN: (1, True)}, fa=0, win=(1, ), stats=manager.stats)
     now = [100.0]
@@ -166,7 +168,8 @@ def rig(release_window=True):
     pool = gs.GenPool(directory=Directory(), layout=small_layout(), fa_regions=regions, machine="m1", gen=("g", 0),
                       arenas=None, copier=None, path=Path(), threads=False, clock=lambda: now[0], wall=lambda: now[0],
                       source=SimpleNamespace(kind="fake", spans=[], register_s=0.0, error=None, close=lambda: None),
-                      writeback="pull_lazy", groups=groups, release_window=release_window)
+                      writeback="pull_lazy", groups=groups, release_window=release_window,
+                      in_flight=None if busy is None else (lambda: busy))
     return pool, manager, now
 
 
@@ -183,31 +186,57 @@ def batch(*reqs):
     return SimpleNamespace(generation_requests=list(reqs))
 
 
+def iteration(pool, manager, now, prev, launched, busy):
+    """The overlap loop's end of an iteration: `_process_previous_batch` hands update_resources batch `prev` through
+    the pool's guard, the batch `launched` becomes the unprocessed one, the pool ticks."""
+    manager.update_resources(pool.update_batch(prev))
+    busy.clear()
+    busy.update(int(r.py_request_id) for r in launched.generation_requests)
+    pool.release_ready()
+    now[0] += 0.05
+
+
 def test_a_held_request_gives_its_pages_back_only_after_its_cache_s_last_resize():
-    pool, manager, now = rig()
-    pool.kv_cache_manager = manager  # (as create_for_executor sets it: its skips on the stats line)
+    busy = set()
+    pool, manager, now = rig(busy=busy)
     try:
         r = finished(manager, 7)
         pool.on_received(r, manager)
         pool.pump(now[0])
-        # iteration i: R ends inside _process_previous_batch (batch i-1), whose update_resources follows
+        # iteration i: R ends inside _process_previous_batch (batch i-1), whose update_resources follows; the batch
+        # launched in i holds R too (scheduled before its end was known)
         assert pool.take(r, manager)
-        manager.update_resources(batch(r))
-        pool.release_ready()
-        now[0] += 0.05
-        # iteration i+1: the batch launched in i held R too
-        manager.update_resources(batch(r))
-        pool.release_ready()
+        iteration(pool, manager, now, batch(r), batch(r), busy)
+        iteration(pool, manager, now, batch(r), batch(), busy)  # i+1: that batch's update_resources resizes it again
         for _ in range(gs.RELEASE_AFTER_TICKS):
-            now[0] += 0.05
-            pool.release_ready()
+            iteration(pool, manager, now, batch(), batch(), busy)
         calls = manager.kv_cache_map[7].calls
         assert calls[:2] == ["resize", "resize"], calls  # both resizes before anything was given back
         assert "release:window" in calls and "release_index_slot" in calls, calls
         assert calls.index("release:window") > calls.index("resize") + 1
         assert pool.counts["window_release_pages"] == 4 and manager.slots == [7]
-        assert getattr(manager, "_pool_released_resize_skips", 0) == 0  # the order itself, not the guard
-        assert pool.stats()["resizes_skipped_after_release"] == 0  # what the smoke's readout must show
+        assert pool.stats()["resizes_skipped_after_release"] == 0  # the order itself, not the guard: what the smoke's
+        #                                                           readout must show
+    finally:
+        pool.close(timeout_s=1.0)
+
+
+def test_a_request_the_unprocessed_batch_still_holds_is_released_only_once_it_left_whatever_the_ticks():
+    busy = {8}
+    pool, manager, now = rig(busy=busy)
+    try:
+        r = finished(manager, 8)
+        pool.on_received(r, manager)
+        pool.pump(now[0])
+        assert pool.take(r, manager)
+        for _ in range(4 * gs.RELEASE_AFTER_TICKS):  # far past the lag, but a launched batch holds it
+            pool.release_ready()
+            now[0] += 0.05
+        assert "release:window" not in manager.kv_cache_map[8].calls and not manager.slots
+        assert pool.counts["release_deferred_in_flight"] >= 1
+        busy.clear()
+        pool.release_ready()
+        assert "release:window" in manager.kv_cache_map[8].calls and manager.slots == [8]
     finally:
         pool.close(timeout_s=1.0)
 
@@ -230,17 +259,49 @@ def test_the_release_waits_its_ticks_even_when_nothing_resizes_and_then_goes():
         pool.close(timeout_s=1.0)
 
 
-def test_a_resize_that_meets_a_released_cache_is_a_counted_skip_never_a_crash():
-    pool, manager, _now = rig()
-    pool.kv_cache_manager = manager
-    r = finished(manager, 9)
-    cache = manager.kv_cache_map[9]
-    cache.release_block_pages(WIN, 0, 10)
-    manager.update_resources(batch(r))  # the guard: no raise
-    assert manager._pool_released_resize_skips == 1 and cache.calls[-1] == "resize"
-    assert pool.stats()["resizes_skipped_after_release"] == 1  # on the gen stats line: the lag was not enough
-    pool.close(timeout_s=1.0)
-    other = finished(manager, 10)
-    manager.kv_cache_map[10].resize = lambda capacity, history: (_ for _ in ()).throw(LogicError("another error"))
-    with pytest.raises(LogicError, match="another error"):  # anything else still raises
-        manager.update_resources(batch(other))
+def test_a_batch_that_still_holds_a_released_request_leaves_it_out_counted_never_a_crash():
+    """The guard, without a line of KVCacheManagerV2 changed (its file stays the image's): the pool's update_batch
+    hands update_resources the batch without a request some of whose pages went back -- counted on the stats line --
+    and the same batch object when nothing of it was released."""
+    busy = set()
+    pool, manager, now = rig(busy=busy)
+    try:
+        r, other = finished(manager, 9), finished(manager, 10)
+        pool.on_received(r, manager)
+        pool.pump(now[0])
+        assert pool.take(r, manager)
+        for _ in range(gs.RELEASE_AFTER_TICKS):
+            iteration(pool, manager, now, batch(), batch(), busy)
+        assert manager.kv_cache_map[9].released  # given back: a resize of it would raise now
+        with pytest.raises(LogicError, match="releaseBlockPages"):  # (the manager itself has no guard)
+            manager.update_resources(batch(r))
+        manager.kv_cache_map[9].calls.clear()
+        late = batch(r, other)  # as if a batch still held it: the lag was not enough
+        kept = pool.update_batch(late)
+        assert kept is not late and [q.py_request_id for q in kept.generation_requests] == [10]
+        manager.update_resources(kept)  # no raise: only the other request is resized
+        assert manager.kv_cache_map[9].calls == [] and manager.kv_cache_map[10].calls == ["resize"]
+        assert pool.stats()["resizes_skipped_after_release"] == 1
+        clean = batch(other)
+        assert pool.update_batch(clean) is clean
+    finally:
+        pool.close(timeout_s=1.0)
+
+
+def test_the_executor_hands_update_resources_the_pool_s_batch():
+    """py_executor's `_process_previous_batch`: update_resources gets what the pool's update_batch returns."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    seen, mine = [], SimpleNamespace(generation_requests=[])
+    executor = SimpleNamespace(
+        _handle_canceled_requests=lambda: None, _handle_responses=lambda **kw: [],
+        enable_early_first_token_response=True,
+        previous_batch=SimpleNamespace(scheduled_requests=SimpleNamespace(generation_requests=["r"])),
+        model_engine=SimpleNamespace(), enable_kv_cache_events=False, enable_iter_perf_stats=False,
+        resource_manager=SimpleNamespace(update_resources=lambda sched, *a: seen.append(sched)),
+        _kv_pool_gen=SimpleNamespace(update_batch=lambda sched: mine))
+    py_executor.PyExecutor._process_previous_batch(executor)
+    assert seen == [mine]
+    executor._kv_pool_gen = None
+    py_executor.PyExecutor._process_previous_batch(executor)
+    assert seen[-1] is executor.previous_batch.scheduled_requests  # pool off: the batch as it is

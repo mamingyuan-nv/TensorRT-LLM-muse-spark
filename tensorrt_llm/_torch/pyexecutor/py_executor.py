@@ -6551,6 +6551,11 @@ class PyExecutor:
         attn_metadata = getattr(self.model_engine, 'attn_metadata', None)
         kv_cache_dtype_byte_size = getattr(self.model_engine,
                                            'kv_cache_dtype_byte_size', None)
+        pool_gen = getattr(self, "_kv_pool_gen", None)
+        if pool_gen is not None:
+            # TRTLLM_KV_POOL: no resize of a cache the pool gave pages back of
+            # (it waits for this batch first; one left out here is counted).
+            scheduled_requests = pool_gen.update_batch(scheduled_requests)
         self.resource_manager.update_resources(scheduled_requests,
                                                attn_metadata,
                                                kv_cache_dtype_byte_size)

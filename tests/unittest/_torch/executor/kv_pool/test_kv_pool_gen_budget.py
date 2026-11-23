@@ -21,8 +21,10 @@ arrays as KVCacheManagerV2's views are).
 Hooks: on_received (a request's prompt pages registered), take (its end: the hold, its first gen_end's pages; in
 pull_lazy also its footprint), release_ready (the step's note: the tick, the step's pieces, the partial releases of
 what landed and, RELEASE_AFTER_TICKS later, its window pages and IndexMapper slot -- release_block_pages calls),
-report_deficit and the room report (pull_lazy); and the pool thread's gen_end of each request (the GIL it holds is
-the executor's too: timed against the same budget, its message JSON-encoded as the directory client does).
+report_deficit and the room report (pull_lazy), update_batch (py_executor's guard before every update_resources: a
+batch of 40 decoding requests, the held ones' pages given back); and the pool thread's gen_end of each request (the
+GIL it holds is the executor's too: timed against the same budget, its message JSON-encoded as the directory client
+does).
 
 Not flaky by construction: every hook is checked by counters that do not depend on the machine -- the KV cache
 manager's calls a request bounded by constants, the directory's round trips a request the same at 1k and 4k blocks
@@ -189,7 +191,8 @@ def run(blocks, writeback):
     request (per step for release_ready), and the counters per request."""
     now = [100.0]
     pool, manager, directory = make_pool(writeback, lambda: now[0])
-    ms = {k: [] for k in ("on_received", "take", "release_ready", "report_deficit", "room", "gen_end")}
+    ms = {k: [] for k in ("on_received", "take", "release_ready", "report_deficit", "room", "gen_end", "update_batch")}
+    decoding = SimpleNamespace(generation_requests=[SimpleNamespace(py_request_id=1 << 20 | j) for j in range(40)])
     reqs = []
     for i in range(REQUESTS):
         rid = 1000 + i
@@ -216,6 +219,9 @@ def run(blocks, writeback):
             ms["report_deficit"].append(dt)
         _, dt = cpu(pool.release_ready)
         ms["release_ready"].append(dt)
+        kept, dt = cpu(pool.update_batch, decoding)
+        assert kept is decoding  # (none of them gave pages back)
+        ms["update_batch"].append(dt)
         if writeback == "pull_lazy":
             now[0] += gs.ROOM_GAP_S
             _, dt = cpu(pool._room_tick, now[0])

@@ -51,7 +51,9 @@ scanning, no per-chain planning loop, at most one driver batch copy call):
   - `take` (first in `_terminate_request`, as `relay.take`): a request ends. Every block the pool needs from it
     landed: its pages are freed as usual (False). Otherwise it is held (True) and `release_ready` returns it once
     every such block landed -- only `landed` ends a hold, never a timer, never an admission;
-  - `report_deficit` (`_GenInitHeadroom.refusal`), `holds_pages` (the scheduler's page holder), `stall_summary`.
+  - `report_deficit` (`_GenInitHeadroom.refusal`), `holds_pages` (the scheduler's page holder), `stall_summary`;
+    `update_batch` (`_process_previous_batch`, before every update_resources: O(1) unless pages of a held request went
+    back);
 - the pool thread ("kvpool-gen"): every directory request and message, the pre-copy schedule, the copy arrays.
 - the data path's copy thread ("kvpool-gen-copy", `D2HPush`): one `BatchCopier.submit` per step's batch (one
   driver batch call, the copy arrays handed over as numpy, `DriverBatchCopy.takes_arrays`), then waits for the
@@ -113,10 +115,11 @@ request's pages is in flight; only the not-landed blocks and the window groups s
 groups). Never before the decode ended or after the request's close: after the first call a cache may only be closed
 (never resumed, suspended or grown) -- so never before its last resize either: the overlap executor ends a request
 inside `_process_previous_batch`, before that batch's update_resources resizes it (finished requests too), and the
-batch launched meanwhile may hold it once more; every release of a held request waits RELEASE_AFTER_TICKS of the
-pool's ticks after its `take` (smoke 2140506: a window release at `take` killed every executor), and
-KVCacheManagerV2.update_resources skips, counted, a resize that meets a released cache anyway. The binding takes the
-manager's exclusive lock and releases the GIL.
+batch launched meanwhile may hold it once more; every release of a held request waits until no launched,
+unprocessed batch holds it and at least RELEASE_AFTER_TICKS of the pool's ticks after its `take` (smoke 2140506: a
+window release at `take` killed every executor), and py_executor hands update_resources the pool's `update_batch`,
+which leaves out (counted) a request some of whose pages went back -- KVCacheManagerV2 itself is not changed. The
+binding takes the manager's exclusive lock and releases the GIL.
 
 Reads from this rank's HBM (protocol 3d1bb3c9ae / ed6f85a013; P1CAL 2125845: the inter-turn gap p50 was 2.5 s and
 17.5 % of the pre-copied bytes had not landed at decode end, so next turns recomputed KV that was intact here). A
@@ -251,7 +254,10 @@ MAX_RELEASES = 8  # release_block_pages calls one step makes at most (one per la
 #: `_process_previous_batch`, BEFORE that batch's update_resources resizes its cache (KVCacheManagerV2 resizes
 #: finished generation requests too), and the batch launched meanwhile may hold it as well: one more update_resources
 #: the next iteration. release_block_pages leaves a cache that may only be closed -- a resize after it raises
-#: (smoke 2140506: every generation rank's executor died) -- and a detached slot has no row for those resizes.
+#: (smoke 2140506: every generation rank's executor died) -- and a detached slot has no row for those resizes. So a
+#: release waits until the request is in no batch the executor launched and has not processed yet (`in_flight`), and
+#: at least this many ticks; the guard behind it is `update_batch` (py_executor hands update_resources a batch without
+#: a request whose pages this pool gave back, counted): never a crash, and no change to KVCacheManagerV2.
 RELEASE_AFTER_TICKS = 3
 POOLED_WINDOWS = 10  # completed step windows whose steps the pooled p99s cover
 #: At most this many copies in one step's driver batch call (2127844: ~5k copies a step cost +0.08 % with the GIL
@@ -1211,7 +1217,8 @@ class GenPool:
                  pool_pages: int = 0, source=None, source_error: Optional[str] = None,
                  spans_now: Optional[Callable[[], List[List[int]]]] = None, step_log: Optional[StepLog] = None,
                  step_times: Optional[Callable[[], Tuple[int, Optional[float], Optional[float]]]] = None,
-                 writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False):
+                 writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False,
+                 in_flight: Optional[Callable[[], Any]] = None):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1315,9 +1322,10 @@ class GenPool:
         self._window_release_ok = self.release_window
         self._window_released: Dict[int, int] = {}  # layer group -> pages given back at holds
         self._post_hold: Deque[_Req] = deque()  # held, their window pages and slot not given back yet (oldest first)
-        #: the rank's KV cache manager (create_for_executor; None in tests): its update_resources counts the resizes it
-        #: skipped on a cache this pool released pages of -- 0 unless RELEASE_AFTER_TICKS was not enough
-        self.kv_cache_manager = None
+        #: the request ids of the batch the executor launched and has not processed yet (its update_resources still
+        #: resizes them); None: none to ask (tests), the lag alone
+        self._in_flight = in_flight
+        self._released_rids: set = set()  # held requests some of whose pages went back (`update_batch` leaves them out)
         # what RELEASE_WINDOW_ENV releases: the layout's window groups (target and drafter), each one the KV cache
         # manager's life cycles call a window too -- never a full-attention group
         self._window_layers: Tuple[int, ...] = ()
@@ -1549,14 +1557,35 @@ class GenPool:
             self._held_win_max = max(self._held_win_max, sum(self._held_extra.get(pg, 0) for pg in self.groups.win))
             self._post_hold.append(st)  # its window pages and its slot, once its cache's last resize is past
 
+    def _busy_rids(self) -> Any:
+        """The request ids the executor's launched, unprocessed batch holds (its update_resources resizes them)."""
+        if self._in_flight is None:
+            return ()
+        try:
+            return self._in_flight()
+        except Exception as exc:  # noqa: BLE001 - unknown: nothing is released this step
+            n = self._count("in_flight_errors")
+            _warn(n, f"rank {self.gen[1]}: the executor's batch in flight could not be read: {exc}")
+            return None
+
     def _post_hold_releases(self) -> None:
-        """pull_lazy, every step (executor thread): the held requests whose take is RELEASE_AFTER_TICKS ticks old --
-        their caches' last update_resources is past -- give back their window pages (RELEASE_WINDOW_ENV) and their
-        IndexMapper slot, oldest first, at most MAX_RELEASES requests a step."""
-        done = 0
+        """pull_lazy, every step (executor thread): the held requests whose take is RELEASE_AFTER_TICKS ticks old and
+        that no unprocessed batch holds -- their caches' last update_resources is past -- give back their window pages
+        (RELEASE_WINDOW_ENV) and their IndexMapper slot, oldest first, at most MAX_RELEASES requests a step."""
+        done, busy = 0, None
         while done < MAX_RELEASES:
             with self._lock:
                 if not self._post_hold or self._ticks - self._post_hold[0].ended_tick < RELEASE_AFTER_TICKS:
+                    return
+            if busy is None:
+                busy = self._busy_rids()
+                if busy is None:
+                    return
+            with self._lock:
+                if not self._post_hold:
+                    return
+                if self._post_hold[0].rid in busy:  # a batch still resizes it: next step (the queue keeps its order)
+                    self._count("release_deferred_in_flight")
                     return
                 st = self._post_hold.popleft()
                 if self._held.get(st.rid) is not st or st.state != "held":
@@ -1598,6 +1627,8 @@ class GenPool:
                 return
             extra[pg] = max(0, extra.get(pg, 0) - pages)
             self._window_released[lg] = self._window_released.get(lg, 0) + pages
+            with self._lock:
+                self._released_rids.add(st.rid)
             self._count("window_release_pages", pages)
         self._count("window_release_requests")
 
@@ -1840,6 +1871,28 @@ class GenPool:
                 self._inbox.append(("deficit", ))
                 self._cv.notify_all()
 
+    def update_batch(self, scheduled):
+        """py_executor's `_process_previous_batch`, just before update_resources (executor thread): the batch it may
+        resize, without the generation requests some of whose pages this pool gave back -- such a cache may only be
+        closed, a resize of it raises (smoke 2140506). Never the case when the release waited (`in_flight`,
+        RELEASE_AFTER_TICKS): each one is counted, resizes_skipped_after_release on the stats line, and never a crash.
+        The same batch when nothing of it was released (O(batch), and O(1) while nothing is released at all)."""
+        if not self._released_rids:
+            return scheduled
+        gen = getattr(scheduled, "generation_requests", None) or ()
+        with self._lock:
+            hit = [r for r in gen if int(getattr(r, "py_request_id", -1)) in self._released_rids]
+        if not hit:
+            return scheduled
+        import copy
+
+        n = self._count("resizes_skipped_after_release", len(hit))
+        _warn(n, f"rank {self.gen[1]}: requests {[int(r.py_request_id) for r in hit][:4]} gave pages back and are "
+              "still in a batch update_resources resizes: left out of it (the release lag was not enough)", "error")
+        out = copy.copy(scheduled)
+        out.generation_requests = [r for r in gen if all(r is not x for x in hit)]
+        return out
+
     def holds_pages(self) -> bool:
         """Whether ended requests' pages are held and will come back by themselves (their pre-copies land). A hold
         past the alarm no longer counts (it is reported; the deadlock detector may see the stall). In pull_lazy every
@@ -1890,6 +1943,7 @@ class GenPool:
             if undrained:
                 self._outbox.append(("copied", {"rid": st.urid, "drained": undrained}))
                 self._count("drained_at_forget", len(undrained))
+        self._released_rids.discard(st.rid)
         if self._held.pop(st.rid, None) is not None:
             self._held_blocks -= st.held_now
             st.held_now = 0
@@ -1960,6 +2014,7 @@ class GenPool:
         """Release the full-attention pages of held requests' blocks the pool no longer needs (see the module doc):
         at most MAX_RELEASES calls; a request with copies in flight waits for the next step."""
         calls, later = 0, []
+        busy = self._busy_rids()
         while calls < MAX_RELEASES:
             with self._lock:
                 if self._closed or not self._release_q:
@@ -1968,8 +2023,8 @@ class GenPool:
                 st.release_queued = False
                 if st.state != "held" or st.queued_release or st.release_failed or self._held.get(st.rid) is not st:
                     continue  # released, lost or going whole now
-                if st.inflight or self._ticks - st.ended_tick < RELEASE_AFTER_TICKS:
-                    later.append(st)  # a batch still reads its pages, or its cache's last resize is not past yet
+                if st.inflight or self._ticks - st.ended_tick < RELEASE_AFTER_TICKS or busy is None or st.rid in busy:
+                    later.append(st)  # a copy still reads its pages, or a resize of its cache may come yet
                     continue
                 if st.released is None:
                     st.released = np.zeros(st.blocks, dtype=bool)
@@ -2001,6 +2056,7 @@ class GenPool:
                 self._count("partial_release_calls")
                 self._count("partial_release_pages", pages)
                 with self._lock:
+                    self._released_rids.add(st.rid)
                     if not st.partial:
                         st.partial = True
                         self._count("partial_release_requests")
@@ -2642,9 +2698,9 @@ class GenPool:
         with self._lock:
             held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
             lazy = self._lazy_stats_locked() if self.lazy else None
-        skips = getattr(self.kv_cache_manager, "_pool_released_resize_skips", 0) if self.kv_cache_manager else 0
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
-                "writeback": self.writeback, "lazy": lazy, "resizes_skipped_after_release": int(skips),
+                "writeback": self.writeback, "lazy": lazy,
+                "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "permille_hist": sparse(self._held_hist)},
                 "quota": {"epoch": self._quota_epoch, "bytes": int(self._quota_bytes), "pages": self._step_pages,
@@ -2857,6 +2913,13 @@ def create_for_executor(executor) -> Optional[GenPool]:
         return (int(getattr(executor, "iter_counter", 0) or 0), getattr(executor, "_latest_host_step_time_ms", None),
                 getattr(executor, "_latest_prev_device_step_time_ms", None))
 
+    def in_flight():
+        """The batch the executor launched and has not processed yet (`previous_batch` at the iteration's end): its
+        update_resources resizes every generation request of it, finished ones too."""
+        batch = getattr(executor, "previous_batch", None)
+        sched = getattr(batch, "scheduled_requests", None) if batch is not None else None
+        return {int(r.py_request_id) for r in (getattr(sched, "generation_requests", None) or ())}
+
     pool = GenPool(directory=directory, layout=layout, fa_regions=regions, machine=machine, gen=(str(instance), rank),
                    arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
                                                      batch_pages=cap, max_inflight=2),
@@ -2865,9 +2928,9 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    source_error=source_error or (None if source is None or described is not None else
                                                  source.error or "not described"),
                    spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
-                   step_times=step_times, writeback=writeback, groups=groups, release_window=release_window)
+                   step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
+                   in_flight=in_flight)
     directory.on_landed = pool.on_directory_message
-    pool.kv_cache_manager = kv_cache_manager  # (its resizes skipped after a release, on the stats line)
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
