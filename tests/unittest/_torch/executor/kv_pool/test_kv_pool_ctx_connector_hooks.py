@@ -994,8 +994,8 @@ class FakeKvManager:
         self.pages = {0: (0, 0, 64), 1: (0, 0, 32)}
         self.levels = []
 
-    def _stats_life_cycle_metadata(self):
-        return {0: (0, None, "attention"), 1: (1, 128, "attention"), 2: (0, None, "attention")}
+    def _stats_life_cycle_metadata(self):  # life cycle (= layer group) -> pool group: FA and a third in pool group 0
+        return {FA: (0, None, "attention"), WIN: (1, 128, "attention"), 2: (0, None, "attention")}
 
     def _get_storage_statistics(self, level):
         self.levels.append(level)
