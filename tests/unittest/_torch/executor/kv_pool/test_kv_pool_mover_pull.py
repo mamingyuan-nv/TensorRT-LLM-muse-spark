@@ -356,6 +356,52 @@ def test_a_read_counts_how_long_it_waited_for_the_agents_lock_and_held_it():
     assert src.counts["lock_wait_s"] - first["lock_wait_s"] >= 0.04 and src.counts["lock_wait_max_ms"] >= 40
 
 
+def test_merged_descriptors_join_neighbours_only_inside_one_vmm_chunk_on_one_device():
+    """mover._merged: one descriptor where both sides continue the one before, on the same device, inside one chunk
+    of one registration; never across a chunk boundary, a gap on either side, a device change, or outside every
+    registration -- the same bytes to the same places."""
+    base, chunk, M = 1 << 40, 4 << 20, 1 << 20
+    regions = [(base, 16 << 20, chunk)]
+    local = [(0x1000, M, 0), (0x1000 + M, M, 0), (0x1000 + 2 * M, M, 0), (0x1000 + 3 * M, M, 0),
+             (0x1000 + 4 * M, M, 0), (0x1000 + 6 * M, M, 0), (0x1000 + 7 * M, M, 0), (0x1000 + 8 * M, M, 0)]
+    remote = [(base, M, 4), (base + M, M, 4), (base + 2 * M, M, 4), (base + 3 * M, M, 4),  # chunk 0, joined
+              (base + 4 * M, M, 4),  # chunk 1: not joined to chunk 0
+              (base + 5 * M, M, 4),  # a gap on the local side before it
+              (base + 6 * M, M, 5),  # another device
+              (1 << 30, M, 4)]  # no registration holds it
+    lo, re_ = km._merged(local, remote, regions)
+    assert re_ == [(base, 4 * M, 4), (base + 4 * M, M, 4), (base + 5 * M, M, 4), (base + 6 * M, M, 5), (1 << 30, M, 4)]
+    assert lo == [(0x1000, 4 * M, 0), (0x1000 + 4 * M, M, 0), (0x1000 + 6 * M, M, 0), (0x1000 + 7 * M, M, 0),
+                  (0x1000 + 8 * M, M, 0)]
+    assert sum(n for _a, n, _d in lo) == sum(n for _a, n, _d in local) == sum(n for _a, n, _d in re_)
+    whole = [(base, 16 << 20, 0)]  # a registration with no chunks: one chunk
+    assert km._merged(local[:2], remote[:2], whole) == ([(0x1000, 2 * M, 0)], [(base, 2 * M, 4)])
+
+
+def test_a_source_that_merges_sends_a_runs_pages_as_one_descriptor_per_chunk(monkeypatch):
+    """NixlPullSource(merge=True) -- PAD_INFLIGHT_ENV in the mover's environment (make_gen_source) --: pages that
+    follow each other in the source and in the pad go as one descriptor a VMM chunk; without it, one a page."""
+    base, chunk = 1 << 40, 4 * PAGE
+    for merge, want in ((False, 6), (True, 2)):
+        mod, box = fake_nixl()
+        src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, merge=merge)
+        src.connect({"g/0": gen_published([[base, PAGE, PAGE]], [[base, 64 * PAGE, 4]], [(base, 64 * PAGE, chunk)])})
+        src.read("g", 0, 9, list(range(1, 7)), [[(0x1000 + j * PAGE, PAGE)] for j in range(6)], 5.0)
+        xfer, = box[0].xfers
+        assert len(xfer.remote[1]) == want and sum(n for _a, n, _d in xfer.remote[1]) == 6 * PAGE
+        if merge:  # pages 1-3 in chunk 0, pages 4-6 in chunk 1
+            assert xfer.remote[1] == [(base + PAGE, 3 * PAGE, 4), (base + 4 * PAGE, 3 * PAGE, 4)]
+    arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
+    try:
+        for value, merged in (("", False), ("6", True)):
+            monkeypatch.setenv(km.PAD_INFLIGHT_ENV, value)
+            mod, _box = fake_nixl()
+            got = km.make_gen_source({"kind": "nixl"}, arena, [], fa_group=FA, name="kvpool-mover-m0", nixl=mod)
+            assert got.merge is merged
+    finally:
+        arena.close()
+
+
 @pytest.mark.parametrize("states,release_fails,error", [
     (("PROC", ) * 6 + ("DONE", ), False, TimeoutError),  # late: waited for until it completed, then failed
     (("PROC", ), False, km.PadUnsafe),  # never ends: it may still write

@@ -120,7 +120,8 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
-from . import CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, REWIND_TAIL_ENV, TIMELINE_ENV, check_pool_only
+from . import (CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, PAD_INFLIGHT_ENV, REWIND_TAIL_ENV, TIMELINE_ENV,
+               check_pool_only)
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
@@ -165,6 +166,8 @@ WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write 
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
 MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
 GEN_PIECE_MIB_ENV = "TRTLLM_KV_POOL_GEN_PIECE_MIB"  # one pull of a gen rank's HBM into the landing pad (32 MiB)
+#: PAD_INFLIGHT_ENV's largest value (a load of 4 GiB in 32 MiB pieces waited on two at a time took about 0.27 s)
+PAD_INFLIGHT_MAX = 64
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
 #: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
 GEN_READ_BPS = 24e9
@@ -219,6 +222,7 @@ class CtxTunables:
     check_region_bytes: int = 64 << 20
     gen_piece_bytes: int = 32 << 20  # one read of a gen rank's HBM: p99 <= 20 ms at 10.7 GB/s per GPU (lead 11-22)
     gen_read_timeout_s: float = 10.0
+    pad_inflight: int = 2  # landing pad pieces in flight per load (PAD_INFLIGHT_ENV)
     max_requests: int = 8192  # request states kept at most (oldest released first, counted)
     max_kept: int = 1024  # states kept for a request that runs again (`release(keep=True)`), oldest dropped first
     tombstones: int = 65536
@@ -233,7 +237,18 @@ class CtxTunables:
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
                    check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)),
-                   gen_piece_bytes=int(_env_float(GEN_PIECE_MIB_ENV, 32.0) * (1 << 20)))
+                   gen_piece_bytes=int(_env_float(GEN_PIECE_MIB_ENV, 32.0) * (1 << 20)),
+                   pad_inflight=pad_inflight())
+
+
+def pad_inflight() -> int:
+    """PAD_INFLIGHT_ENV: the landing pad's pieces in flight per load, 2 to PAD_INFLIGHT_MAX (unset: 2)."""
+    raw = os.environ.get(PAD_INFLIGHT_ENV, "").strip()
+    if not raw:
+        return 2
+    if not raw.isdigit() or not 2 <= int(raw) <= PAD_INFLIGHT_MAX:
+        raise ValueError(f"{PAD_INFLIGHT_ENV}={raw!r}: pieces in flight, 2 to {PAD_INFLIGHT_MAX}")
+    return int(raw)
 
 
 def _log(level: str, text: str) -> None:
@@ -2143,8 +2158,9 @@ class CtxPool:
     def _gen_load(self, st: _Req, items: List[Tuple[GenRead, int, List[Tuple[int, int]]]], copier):
         """A load's pages held in generation ranks' HBM: pulled by this machine's mover into slices of the landing pad,
         one `pull` task a piece of at most gen_piece_bytes (the mover reads it over the NIC, then checks it against
-        the writers' signatures, and only then answers), two in flight -- one read while the one before is checked;
-        only a checked piece is copied H2D into its pages, its slice free again once those copies ran. Returns (the
+        the writers' signatures, and only then answers), `pad_inflight` in flight (2: one read while the one before
+        is checked; PAD_INFLIGHT_ENV); only a piece whose check passed (`_pad_checked`) is copied H2D into its pages,
+        its slice free again once those copies ran -- later pieces are read and checked while it is copied. Returns (the
         H2D tickets, None) or (the tickets, (reason, reoffer)) -- nothing unchecked was copied; a bad check reached
         the directory from the mover itself (its `verified`, meta stage "pad": the source's objects are voided there,
         this request's new end stays acceptable). A slice the mover may still write is never reused: one whose answer
@@ -2222,7 +2238,7 @@ class CtxPool:
             kind = "victim_read" if victim else "gen_read"  # victim counters only once there are victim reads
             for k, n in (("pieces", 1), ("pages", len(p["piece"])), ("bytes", len(p["piece"]) * page_bytes)):
                 self.counts[f"{kind}_{k}"] = self.counts.get(f"{kind}_{k}", 0) + n
-            if not fields.get("ok"):
+            if not self._pad_checked(fields):
                 free(p)
                 bad = bool(fields.get("mismatch_pages") or fields.get("bad_pages"))
                 self.counts["gen_read_bad"] += int(bad)
@@ -2299,7 +2315,7 @@ class CtxPool:
                     failure = (f"a pull of {source}'s HBM could not be posted: {exc}", True)
                     break
                 pending.append(p)
-                if len(pending) > 1:  # one piece checked while the next one is read
+                if len(pending) >= self.tun.pad_inflight:  # the oldest checked while the later ones are read
                     failure = finish(pending.popleft())
                     if failure is not None:
                         break
@@ -2310,6 +2326,12 @@ class CtxPool:
                 p["done"].wait(wait_s)
                 free(p, abandon=True)
         return tickets, failure
+
+    @staticmethod
+    def _pad_checked(fields: Mapping[str, Any]) -> bool:
+        """Whether a read piece's check passed -- the mover's answer to its `pull`: only then is it copied H2D (the
+        CPU world's ablation patches this: a piece copied whatever its check said)."""
+        return bool(fields.get("ok"))
 
     @staticmethod
     def _wait_copies(copier, tickets) -> None:
