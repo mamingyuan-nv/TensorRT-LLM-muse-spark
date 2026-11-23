@@ -1968,7 +1968,7 @@ TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_so
 #: both choose among several arenas, the generation machine the pulls' source (last). Evicted by weight and key (I40
 #: ablated), an arena's younger ends go while another's older ones are evictable (lru); destinations by free grains
 #: (I41 ablated), chains land on their source machine though another could take them (source).
-LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3})
+LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3, "g0": 4})
 
 
 @pytest.mark.parametrize("seed", SEEDS)
