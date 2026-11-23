@@ -17,8 +17,10 @@ the directory's side; design 50_CTX_HBM_IN_POOL.md option C). Off unless TRTLLM_
 one then, and CtxPool.note_iteration ticks it once an executor iteration.
 
 The mechanism is the KV cache manager v2's external pages (C++, image b690cpp-25bc5fec23 and later). A borrowed slot is
-HELD -- never revoked -- while this rank copies a victim into it; then it is queued at the lowest priority, so any
-allocation of the rank takes it back at once (no write-out, no wait) and reports it (`take_revoked_external_pages`).
+HELD -- never revoked -- while this rank copies a victim into it; then it is queued at priority P_VICTIM (80: above
+the reuse tree's 35, so the rank's allocations take its duplicate tree pages first), and an allocation that needs it
+takes it back at once (no write-out, no wait) and reports it (`take_revoked_external_pages`). A borrow's floor is
+P_VICTIM too: it takes free slots and evictable pages below 80 (tree pages), never another victim.
 Every slot has a generation word in host memory that moves (+1) before the slot can hold anything else. A reader on any
 machine reads the word before and after the pages and keeps the bytes only if both equal the value the directory
 answered (and the writer signatures match): a slot taken back reads as a miss, never as other bytes.
@@ -37,10 +39,12 @@ Everything runs on the executor thread, in `tick`, and none of it may lengthen a
   submission on the lender's own copy stream -- never the compute stream, never waited for -- of at most
   `step_bytes` (whole moves; one larger move goes alone), and no further move once the tick took `step_ms` on the
   executor thread (the rest wait for the next step). The KV cache manager is called once per object (borrow, slot
-  ids) and once per submission (unhold); a page costs no call, only arithmetic. A move whose slots cannot all be borrowed from free room
-  answers ok false and keeps nothing; one that waited past half its timeout answers ok false unread (the directory
+  ids) and once per submission (unhold); a page costs no call, only arithmetic. A move whose slots cannot all be
+  borrowed answers ok false and keeps nothing (counted victim_offer_miss: the offer counted pages it could not take); one that waited past half its timeout answers ok false unread (the directory
   gives up a move at its timeout and unpins the host copies);
-- the offer: per pool group its free pages above an admission reserve, its total, and the p99 of its own in-flight
+- the offer: per pool group what a borrow at the floor may take -- free slots plus evictable pages less this rank's
+  own queued victims (a page at >= 80 other than those would be counted too: its borrow comes back empty) -- above an
+  admission reserve, its total, and the p99 of its own in-flight
   pages (unavailable less what the lender holds) over the last `p99_window` iterations -- until `p99_min` samples the
   larger of their max and `p99_default` of the total; the directory never lends a group past total - p99. Sent as
   `lend_offer` when a group moved by `offer_step` of its total, at most every `offer_min_s`, at least every
@@ -60,8 +64,10 @@ from .protocol import GRAIN_BYTES, split_pages
 from .remote import plan_copies
 from .victim import VICTIM_ENV
 
-#: the external pages' priority: below every reuse-tree page (35); a borrow takes free room only (its floor)
-P_VICTIM = 1
+#: the external pages' priority, and a borrow's floor (the coordinator, 60_FINAL_CAPACITY_ARCH.md): above the
+#: reuse-tree pages (35) -- when the rank needs pages its duplicate tree pages go before a unique victim -- and a
+#: borrow takes free slots and the evictable pages below 80 (tree pages), never another victim
+P_VICTIM = 80
 STEP_MIB_ENV = "TRTLLM_KV_POOL_VICTIM_STEP_MIB"
 DEFAULTS = {"reserve": 0.02, "p99_window": 4000, "p99_min": 500, "p99_default": 0.655, "offer_step": 0.01,
             "offer_min_s": 0.1, "offer_max_s": 1.0, "step_bytes": 256 << 20, "max_inflight": 2, "max_moves": 64,
@@ -392,8 +398,8 @@ class VictimLender:
                 tags += got
                 for t in got:
                     self.held[t] = g
-                if len(got) < n:
-                    self.counts["borrow_short"] += 1
+                if len(got) < n:  # the offer counted pages the borrow could not take: a wasted move, never wrong bytes
+                    self.counts["victim_offer_miss"] += 1
                     raise LookupError(f"{len(got)} of {n} pages of layer group {g} free")
                 slots = [int(s) for s in impl.external_page_slot_ids(got)]
                 regions = self._regions[str(g)]  # slot s of region r at base + stride x s
@@ -412,6 +418,7 @@ class VictimLender:
     def _offer(self, kv_cache_manager, level) -> None:
         stats = kv_cache_manager._get_storage_statistics(level)
         held = collections.Counter(self.held.values())
+        queued = collections.Counter(self.lent.values())
         pages, total, p99 = {}, {}, {}
         for g in self.groups:
             st = stats[self._pg[g]]
@@ -419,7 +426,11 @@ class VictimLender:
             t = free + evictable + unavailable
             self.p99[g].add(max(0, unavailable - held[g]))  # the rank's own in-flight pages
             total[g], p99[g] = t, self.p99[g].p99(t)
-            pages[g] = max(0, free - int(float(self.opt["reserve"]) * t))
+            # what a borrow at floor P_VICTIM may take: free slots and the evictable pages below it -- the evictable
+            # pages less this rank's own queued victims (at P_VICTIM; any other page at >= P_VICTIM would be counted
+            # too: its borrow comes back empty, victim_offer_miss)
+            below = max(0, evictable - queued[g])
+            pages[g] = max(0, free + below - int(float(self.opt["reserve"]) * t))
         now = self.clock()
         if now - self._offer_at < float(self.opt["offer_min_s"]):
             return

@@ -85,12 +85,13 @@ class FakeKVCM:
 
     def borrow_external_pages(self, g, n, priority, floor, stream):
         self._guard("borrow")
-        assert priority == floor == vl.P_VICTIM and stream == 7
+        assert priority == floor == vl.P_VICTIM == 80 and stream == 7
         free = [i for i, st in enumerate(self.state[g]) if st == "free"]
-        if self.refuse or len(free) < n:
+        tree = [i for i, st in enumerate(self.state[g]) if st == "tree"]  # evictable below the floor (35 < 80)
+        if self.refuse or len(free) + len(tree) < n:
             return []
         out = []
-        for i in free[:n]:
+        for i in (free + tree)[:n]:  # free slots first, then the tree pages it evicts
             self.seq += 1
             self.state[g][i] = "held"
             self.tags[self.seq] = (g, i)
@@ -171,7 +172,7 @@ class FakeKVCM:
         out = [None] * len(PG)
         for g, pg in PG.items():
             st = self.state[g]
-            out[pg] = SimpleNamespace(free=st.count("free"), evictable=st.count("queued"),
+            out[pg] = SimpleNamespace(free=st.count("free"), evictable=st.count("queued") + st.count("tree"),
                                       unavailable=st.count("rank") + st.count("held"), slot_sizes=[self.page_bytes[g]])
         return out
 
@@ -366,7 +367,26 @@ def test_a_borrow_short_of_free_pages_keeps_nothing_and_answers_ok_false():
     refused, = r.ops("victim_landed")
     assert not refused["ok"] and refused["objects"] == [] and "0 of 2 pages" in refused["error"]
     assert not r.kvcm.tags and not r.lender.held and not r.copier.submits
-    assert r.lender.stats()["borrow_short"] == 1
+    assert r.lender.stats()["victim_offer_miss"] == 1
+
+
+def test_the_offer_counts_tree_pages_below_the_floor_and_a_borrow_evicts_them_never_another_victim():
+    """P_VICTIM 80 (the coordinator): a borrow at floor 80 takes free slots, then reuse-tree pages (35); the offer is
+    free + evictable less this rank's own queued victims; a victim is never evicted for another."""
+    r = lending(p99_min=1)
+    r.kvcm.state[FA] = ["rank"] * 40 + ["tree"] * 16 + ["free"] * 8  # 8 free, 16 duplicate tree pages
+    r.tick()
+    assert r.ops("lend_offer")[-1]["pages"][str(FA)] == 8 + 16 - 1  # less the 2 % reserve
+    r.move(1, [("aa", FA, 20, 0)])
+    r.tick(2)
+    assert r.ops("victim_landed")[-1]["ok"] and r.kvcm.state[FA].count("tree") == 4  # 12 tree pages evicted
+    r.lender._offer_at = float("-inf")
+    r.tick()
+    assert r.ops("lend_offer")[-1]["pages"][str(FA)] == 4 - 1  # 20 victims queued are evictable, not offered
+    r.move(2, [("bb", FA, 8, 40)])
+    r.tick()
+    refused = r.ops("victim_landed")[-1]
+    assert not refused["ok"] and r.lender.stats()["victim_offer_miss"] == 1 and len(r.kvcm.queue) == 20
 
 
 def test_revocations_are_reported_lost_frees_give_slots_back_and_both_move_the_generation_words():
