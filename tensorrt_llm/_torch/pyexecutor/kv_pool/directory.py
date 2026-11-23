@@ -6356,15 +6356,18 @@ class Directory:
         return True
 
     def stats_step(self, budget_s: float, ready: Optional[Callable[[], bool]] = None) -> Optional[str]:
-        """The line's parts for at most `budget_s` (one at least), fewer when `ready()` says an input waits: the
-        line once whole, else None."""
+        """The line's parts for at most `budget_s` (one at least; no next one whose time, as long as the longest so
+        far, would cross it), fewer when `ready()` says an input waits: the line once whole, else None."""
         if self._line is None:
             return None
-        deadline = time.perf_counter() + budget_s
+        t = time.perf_counter()
+        deadline, part = t + budget_s, 0.0
         try:
             while True:
                 next(self._line)
-                if time.perf_counter() >= deadline or (ready is not None and ready()):
+                now = time.perf_counter()
+                part, t = max(part, now - t), now
+                if now + part > deadline or (ready is not None and ready()):
                     return None
         except StopIteration as done:
             self._line = None
