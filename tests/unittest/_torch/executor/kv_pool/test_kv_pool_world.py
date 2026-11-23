@@ -2363,8 +2363,10 @@ class World:
         # the read (`_unsafe_ended`); a world that failed first never would, and the mover's follow-up waiter
         # (Mover._after_unsafe: a daemon thread waiting up to an hour on it) would go on holding the task's replies --
         # and through them this world, its devices, arenas and pools -- past its test.
-        for ended in [e for e, _dsts in self.unsafe_reads] + [item[1] for item in self.unsafe_ends]:
-            ended.set()
+        for ended in [e for e, _dsts in self.unsafe_reads] + [e for item in self.unsafe_ends
+                                                              for e in (item[1] if isinstance(item[1], list)
+                                                                        else [item[1]])]:
+            ended.set()  # (a land pull's item holds its reads' events: a multi-part pull's, several)
         closers = [lambda g=g: g.pool.close(timeout_s=1.0) for g in self.gen] + [c.pool.close for c in self.ctx]
         closers += [mv.close for mv in self.movers.values()] + [c.arenas.close for c in self.ctx]
         closers += [a.close for a in self.arenas.values()]
