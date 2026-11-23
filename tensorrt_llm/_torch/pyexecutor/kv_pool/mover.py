@@ -157,6 +157,7 @@ TASK_KINDS = ("sign", "land", "readback", "pull")
 RESULT_OPS = ("sig", "win_landed", "landed", "verified")
 CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
+PULL_MISMATCH_LOGS = 32  # pulls with pages not their signatures said in full on stderr, then every power of two
 #: A pull's latency on the stats line (pulls / pulls.land `latency_ms`), from its arrival to its answer -- queued for
 #: a pull thread, read, checked: a cumulative histogram on these edges (ms; the last bucket is everything above the
 #: last edge), so a readout takes any window's p50 / p99 from two lines' counts, beside the run's own p50 / p99 / max.
@@ -900,6 +901,11 @@ class Mover:
             self._node_stats[numa] = {"threads": max(1, int(n)), "cpus": pin, "bytes": 0, "busy_s": 0.0, "jobs": 0}
         self._kind_stats = {k: {"tasks": 0, "pages": 0, "refused": 0, "nonfinite_pages": 0, "mismatch_pages": 0}
                             for k in TASK_KINDS}
+        #: pulls whose bytes were not their signatures (mismatch_evidence), by what the mover can tell: tasks, pages,
+        #: those of land pulls, pages whose bytes are another page's of the task (a shifted mapping), and of a
+        #: second read of the mismatching pages, the pages it read right (transient) or wrong again (persistent)
+        self._mismatch = {"tasks": 0, "pages": 0, "land_pages": 0, "shifted_pages": 0, "reread_ok_pages": 0,
+                          "reread_bad_pages": 0, "reread_failed": 0}
         #: work not started yet, per kind: {key: (when queued, bytes)} -- jobs on the node pools, pulls waiting for a
         #: reader -- for the queue depth in stats()
         self._queued: Dict[str, Dict[int, Tuple[float, int]]] = {k: {} for k in TASK_KINDS}
@@ -1186,6 +1192,8 @@ class Mover:
                 mismatch = [i for i, (got, want) in enumerate(zip(sigs, task.want)) if got != want]
                 fields.update(mismatch=mismatch[:LIST_CAP], mismatch_pages=len(mismatch),
                               first=[[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:4]])
+                if mismatch and task.kind == "pull":
+                    fields.update(self.mismatch_evidence(task, sigs, mismatch))
                 ok = ok and not mismatch
             fields["ok"] = ok
         elapsed = time.perf_counter() - task.started
@@ -1208,6 +1216,55 @@ class Mover:
             except Exception as exc:  # noqa: BLE001 - one broken receiver must not keep the answer from the others
                 print(f"[kv-pool mover] reply of task {h.get('task')} failed: {exc!r}", file=sys.stderr, flush=True)
 
+    def mismatch_evidence(self, task: _Task, sigs: Sequence[int], mismatch: Sequence[int]) -> dict:
+        """A pull's pages that are not their signatures, what the mover can tell of them (counted, `pull_mismatch` on
+        the stats line; said on stderr, the first PULL_MISMATCH_LOGS tasks and then every power of two): the shift
+        -- the most common offset to another page of the task whose signature a mismatching page carries (a page
+        read from the wrong place) -- and, for a generation rank's pages, a second read of the mismatching ones into
+        the same places, checked again: right now (`reread_ok`: the first read brought wrong bytes, the source holds
+        the right ones) or wrong again (`reread_bad`: the source's bytes are not what was signed). The task's answer
+        stays a mismatch either way. Returns the answer's fields: mismatch_shift, mismatch_shifted, reread."""
+        want_at = {w: i for i, w in enumerate(task.want)}
+        offsets = [want_at[sigs[i]] - i for i in mismatch if sigs[i] in want_at]
+        shift = max(set(offsets), key=offsets.count) if offsets else None
+        reread = None
+        if task.source and task.source[0] != "victim" and self.gen_source is not None:
+            instance, rank, generation, pages = task.source
+            try:
+                self.gen_source.read(instance, rank, generation, [pages[i] for i in mismatch],
+                                     [task.pieces[i] for i in mismatch],
+                                     float(task.header.get("timeout_s") or PULL_TIMEOUT_S))
+                scratch = getattr(self._tls, "scratch", None) or _Scratch()
+                again = [page_pass(task.pieces[i], task.plan, scratch, self._hasher)[0] for i in mismatch]
+                good = sum(1 for i, sig in zip(mismatch, again) if sig == task.want[i])
+                reread = {"ok": good, "bad": len(mismatch) - good}
+            except Exception as exc:  # noqa: BLE001 - evidence only: the answer is a mismatch whatever this says
+                reread = {"error": f"{type(exc).__name__}: {exc}"}
+        land = bool(task.header.get("land"))
+        with self._lock:
+            m = self._mismatch
+            m["tasks"] += 1
+            m["pages"] += len(mismatch)
+            m["land_pages"] += len(mismatch) if land else 0
+            m["shifted_pages"] += len(offsets)
+            if reread is not None and "error" not in reread:
+                m["reread_ok_pages"] += reread["ok"]
+                m["reread_bad_pages"] += reread["bad"]
+            elif reread is not None:
+                m["reread_failed"] += 1
+            told = m["tasks"]
+        if told <= PULL_MISMATCH_LOGS or not told & (told - 1):
+            h = task.header
+            gen = bool(task.source) and task.source[0] != "victim"
+            src = task.source[:3] if task.source else None
+            at = [task.source[3][i] for i in mismatch[:8]] if gen else None
+            first = [[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:2]]
+            _log(self.machine, f"pull task {h.get('task')} of {h.get('rid')} ({'land' if land else 'pad'}) from "
+                 f"{src}: {len(mismatch)} of {len(task.want)} pages not their signatures (pages {list(mismatch[:8])}, "
+                 f"source pages {at}; {len(offsets)} carry another page's of the task, shift {shift}); re-read "
+                 f"{reread}; read {task.read_s:.3f} s; first {first}")
+        return {"mismatch_shift": shift, "mismatch_shifted": len(offsets), "reread": reread}
+
     def stats(self) -> dict:
         with self._lock:
             nodes = {n: dict(s, gbps_per_core=round(s["bytes"] / s["busy_s"] / 1e9, 3) if s["busy_s"] else 0.0)
@@ -1218,6 +1275,7 @@ class Mover:
                      for k, q in self._queued.items()}
             out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
                    "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
+                   "pull_mismatch": dict(self._mismatch),
                    "pulls": dict(self._pull_stats, latency_ms=self._latency[False].stats(),
                                  land=dict(self._land_stats, latency_ms=self._latency[True].stats())),
                    "pass": self.pass_info["impl"]}

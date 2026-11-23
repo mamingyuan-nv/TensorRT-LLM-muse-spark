@@ -174,6 +174,41 @@ def test_a_pull_read_but_not_matching_voids_the_source():
     assert p.d.counts["void_tail_pull_bad"] == 1 and p.d.orphan_bytes() == 0
 
 
+def test_a_mismatching_pull_is_counted_by_cause_with_its_evidence_on_the_stats_line():
+    """2159715: why a pull's bytes were not their signatures, as the directory sees it at the answer -- its segment
+    and the rank's copy it read unchanged since, nothing of it moved: "unexplained" (counted pull_bad_unexplained, its
+    pages), the evidence kept on the stats line (pull_bad.recent: task, rid, the segment, the copy it read, the
+    mover's shift)."""
+    p = pool()
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    m, _ = pulls(p)[0]
+    landed(p, m, mismatch=1)
+    assert p.d.counts["pull_bad_unexplained"] == 1 and p.d.counts["pull_bad_unexplained_pages"] == 1
+    bad = p.d.stats()["pull_bad"]
+    assert bad["by_cause"] == {"unexplained": 1, "unexplained_pages": 1} and len(bad["recent"]) == 1
+    r = bad["recent"][0]
+    assert (r["cause"], r["rid"], r["task"], r["mismatch_pages"]) == ("unexplained", "r1", m["task"], 1)
+    assert r["copy"]["gen"] == [m["source"]["instance"], m["source"]["rank"]]
+    assert r["copy"]["generation"] == 3 and r["copy"]["live"] and r["seg"]["start"] == 0 and r["moved"] is None
+    assert r["rank_moved"] is None
+
+
+def test_a_mismatching_pull_after_a_move_off_its_source_rank_is_counted_after_move():
+    """A segment moved off the rank the pull reads from within PULL_BAD_RECENT_S (here another segment's gen move,
+    noted as `_gen_move` notes it): "after_move", the move's age and kind in the evidence."""
+    p = pool()
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    m, _ = pulls(p)[0]
+    other = next(s for s in p.d.segs.values() if s.key != p.seg(c, 0).key) if len(p.d.segs) > 1 else p.seg(c, 0)
+    p.d._note_moved(other, "gen_move", (m["source"]["instance"], m["source"]["rank"]))
+    landed(p, m, mismatch=2)
+    assert p.d.counts["pull_bad_after_move"] == 1 and p.d.counts["pull_bad_after_move_pages"] == 2
+    r = p.d.stats()["pull_bad"]["recent"][-1]
+    assert r["cause"] == "after_move" and r["rank_moved"]["how"] == "gen_move" and r["rank_moved"]["ago_s"] >= 0
+
+
 def test_a_pull_that_fails_again_loses_its_chain_and_the_rank_never_writes_it():
     """Pulled again once: a second failure (max_attempts 2) loses the segment -- its end is void, the next turn
     recomputes it (pull_lost_after_retry) -- and the rank is told to let it go. No plan ever hands it a pre-copy."""
