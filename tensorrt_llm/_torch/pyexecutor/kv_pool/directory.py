@@ -264,6 +264,7 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
 """
 
 import atexit
+import bisect
 import gc
 import hashlib
 import heapq
@@ -364,6 +365,7 @@ ROOM_FIELDS = ("total_pages", "free_pages", "need_pages", "held_finished_pages",
 HB = HASH_BYTES
 CODE = {G_FREE: 0, G_WRITING: 1, G_OWNED: 2, G_READ: 3, G_RELEASED: 4, G_QUARANTINED: 5}
 RESERVED = 6  # grains an export keeps out of the free lists (rings, check areas)
+EVICT_AGE_EDGES = (30.0, 120.0, 240.0, 300.0, 600.0)  # the stats line's evict_age_hist_s buckets (s)
 _ZERO_SIG = bytes(SIG_BYTES)
 
 DEFAULTS = {
@@ -492,6 +494,11 @@ DEFAULTS = {
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
+    "void_index": True,  # the room valve (`_void_for_room`) looks among the units still landing (`_landing`), not all
+    #                      (2b-pull's Grace replay: 520k calls, each a pass over every unit); False: over all, as before
+    "stats_pass_s": 20.0,  # ... a pass starts at most this often (the line, every stats_every_s, shows the last
+    #                         whole one: walks_age_s); 0: one after the other, as before (stage 2b-pull: the walks
+    #                         were 70 % of the tick's time at the M1x3 shape, a pass every ~0.3 s)
     "stats_slice_ms": 2.0,  # the stats line's table walks (unique_bytes, dup_*_bytes, the ranks' oldest segment not
     #                         landed) run this long a tick, a pass over a few seconds, the line showing the last whole
     #                         pass (walks_age_s); 0, debug, or the last line: all at once, as before
@@ -502,6 +509,8 @@ DEFAULTS = {
     #                           nodes: 400 ms on x86), every 30 s, stalled every rank's lookups and binds. 0 (the
     #                           default): the last line's only (and debug's) -- its fields absent until then
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
+    "clock_per_input": True,  # one clock reading per message, tick and departure, held while it runs (`_Clock`): a
+    #                           replay of a recording makes the live decisions; False: read at every use, as before
     "stats_every_s": 60.0,
 }
 DEFAULTS.update(VICTIM_OPTIONS)  # victim pages (victim.py), off by default
@@ -702,6 +711,19 @@ class GrainArena:
         return sorted(self._len.items())
 
 
+class _Clock:
+    """The directory's clock (and its wall clock): `real` read once per input -- `at`, held by handle / tick /
+    peer_gone (clock_per_input) -- so every decision of one message or tick sees one time, the time its recording
+    carries: a replay (`replay`) then makes the live run's decisions exactly (the token buckets', the deadlines')."""
+    __slots__ = ("real", "at")
+
+    def __init__(self, real: Callable[[], float]):
+        self.real, self.at = real, None
+
+    def __call__(self) -> float:
+        return self.real() if self.at is None else self.at
+
+
 class GenEgress:
     """The NIC egress of each generation GPU, shared by everything that reads its HBM: gen_reads granted at bind
     (change-2 and next-turn reads) and (M1b) the movers' write-back pulls (`take` is their hook). One token bucket per
@@ -809,6 +831,7 @@ class _Book(dict):
 #: the request's cached rest (`book`, the directory's cache, when the planner's caches are on).
 _REST_FIELDS = frozenset(("owner", "rid", "gen", "task", "attempt", "gencopy"))
 _REQ_REST_FIELDS = frozenset(("dead", "gen_pages"))
+_INT_TYPES = frozenset((int, bool))  # what JSON gives that isinstance(x, int) takes (`_fa_pages`)
 
 
 class _Host:
@@ -836,10 +859,20 @@ class _Seg:
         if name in _REST_FIELDS:
             book = getattr(self, "book", None)
             if book is not None:
-                book.pop(getattr(self, "rid", None), None)
                 if name == "rid":
+                    book.pop(getattr(self, "rid", None), None)
                     book.pop(value, None)
-        object.__setattr__(self, name, value)
+                elif self._counts() or (value == GEN if name == "owner" else
+                                        value is None if name == "task" else False) and self._counts(name, value):
+                    book.pop(getattr(self, "rid", None), None)  # (one that counts neither before nor after: its
+        object.__setattr__(self, name, value)  # chain's rest is as it was -- a landing's fields, a pull's own)
+
+    def _counts(self, name: str = "", value=None) -> bool:
+        """Whether this segment may count in its chain's rest (`_chain_rest`: a gen-owned one without a task) -- with
+        `name` set to `value`."""
+        owner = value if name == "owner" else getattr(self, "owner", None)
+        task = value if name == "task" else getattr(self, "task", None)
+        return owner == GEN and task is None
 
     def full(self) -> bool:
         return self.known == (1 << self.n) - 1
@@ -924,12 +957,14 @@ class Directory:
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
-        self.clock = clock
-        self.wall = wall  # the ranks' clock (time.time): the quiet schedule's t0 is in it
+        self.clock = _Clock(clock)
+        self.wall = _Clock(wall)  # the ranks' clock (time.time): the quiet schedule's t0 is in it
         # the planner's caches (pull_plan_cache): what each chain may still pull (`_chain_rest`), forgotten when one
         # of its rows or its request changes (`book`), all of it when a peer, a mover or an arena does
         self._rest: Optional[Dict[str, Tuple[int, int]]] = {} if self.pull_plan_cache else None
         self._rest_key = None
+        self._landing: Dict[int, _Unit] = {}  # every unit with a part still landing (and some that landed since: the
+        #                                       room valve's pass drops them -- `_void_for_room`)
         self._pullers_c: Tuple = (None, {})  # (the tables' versions, `_pullers`)
         self._arenas_c: Tuple = (None, {})  # (the arenas' version, machine -> its arenas by key)
         self._inflight_m: Dict[str, int] = {}  # machine -> pull bytes in flight into it (pull_plan_cache)
@@ -974,13 +1009,14 @@ class Directory:
         self._gone: Dict[bytes, Tuple[str, int]] = {}  # a lost row's key -> (miss reason, blocks), oldest first
         self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
+        self._evict_hist = [0] * (len(EVICT_AGE_EDGES) + 1)  # ... every one since the start, by EVICT_AGE_EDGES
         self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
         self._evict_end_by: Dict[Tuple[str, int], deque] = {}  # ... their ages by the client's clock (`_touch` client)
         self._inflow: Dict[Tuple[str, int], int] = {}  # arena -> bytes allocated there so far (every object)
         self._pull_in: Dict[str, int] = {}  # machine -> pull bytes ordered into it so far
         self._inflow_at: Tuple[float, Dict, Dict] = (self.clock(), {}, {})  # the stats line's last (t, inflow, pull)
         self._read_bytes: Dict[str, int] = {}  # "machine" / "machine/card" -> bytes granted to readers so far
-        self.egress = GenEgress(self.gen_egress_bps, self.gen_egress_burst, clock)  # per gen GPU, all readers
+        self.egress = GenEgress(self.gen_egress_bps, self.gen_egress_burst, self.clock)  # per gen GPU, all readers
         self._pull_queue: Dict[str, deque] = {}  # gen "instance/rank" -> its segments waiting for a pull (M1b)
         self._pull_reads: Dict[int, List[_GenCopy]] = {}  # a pull task -> the gen copies it reads
         self._resv: Dict[str, _Host] = {}  # rid -> the room reserved for the rest of its chain's pulls (I31)
@@ -1064,8 +1100,34 @@ class Directory:
         self._v += 1
         obj.version = self._v
 
-    def handle(self, msg: dict, payload: bytes = b"") -> List[Tuple[str, dict, bytes]]:
-        """One message in, the messages it causes out: [(destination peer, msg, payload)]."""
+    def _hold_clock(self, at: Optional[Sequence[float]]) -> bool:
+        """clock_per_input: the clocks read once (or `at`: the server's reading, the one its recording carries) and
+        held until the input's end; False if they were held already, or are not `_Clock`s (a test's own)."""
+        c, w = self.clock, self.wall
+        if not self.clock_per_input or type(c) is not _Clock or c.at is not None:
+            return False
+        c.at = c.real() if at is None else float(at[0])
+        if type(w) is _Clock:
+            w.at = w.real() if at is None or len(at) < 2 or at[1] is None else float(at[1])
+        return True
+
+    def _let_go_clock(self) -> None:
+        self.clock.at = None
+        if type(self.wall) is _Clock:
+            self.wall.at = None
+
+    def handle(self, msg: dict, payload: bytes = b"",
+               at: Optional[Sequence[float]] = None) -> List[Tuple[str, dict, bytes]]:
+        """One message in, the messages it causes out: [(destination peer, msg, payload)]. `at`: (monotonic, wall)
+        when it came (the server's, recorded with it), else read here."""
+        held = self._hold_clock(at)
+        try:
+            return self._handle(msg, payload)
+        finally:
+            if held:
+                self._let_go_clock()
+
+    def _handle(self, msg: dict, payload: bytes) -> List[Tuple[str, dict, bytes]]:
         op = msg.get("op")
         t0 = time.perf_counter()
         fn = self._handlers.get(op)
@@ -1343,7 +1405,17 @@ class Directory:
         land: give up the oldest such leaf unit nobody reads (another request's first) that has grains in `arenas`.
         Its landed parts go back to the free list, its generation rank is told to release the rest."""
         best = None
-        for u in self.units.values():
+        self._count("void_room_scans")
+        if self.void_index:
+            pool = []
+            for uid, u in list(self._landing.items()):
+                if self.units.get(uid) is not u or not u.live or not u.pending:
+                    del self._landing[uid]  # landed, or gone: a unit's next landing part puts it back
+                else:
+                    pool.append(u)
+        else:
+            pool = self.units.values()
+        for u in pool:
             if not u.live or u.kids or not u.pending or (u.win.host is not None and u.win.host.readers):
                 continue
             own = self._own(u)
@@ -1806,6 +1878,8 @@ class Directory:
         if self.stats_slice_ms <= 0 or self.debug:
             return
         if self._pass is None:
+            if self._sliced is not None and self.clock() - self._sliced["t1"] < self.stats_pass_s:
+                return
             self._pass = self._stats_pass()
         deadline = time.perf_counter() + self.stats_slice_ms / 1e3
         try:
@@ -2273,6 +2347,7 @@ class Directory:
                     self._drop_seg(x, "evicted")
         age = self.clock() - u.last_use
         self._evict_ages.append(age)
+        self._evict_hist[bisect.bisect_right(EVICT_AGE_EDGES, age)] += 1
         if arena is not None:  # every arena the eviction frees grains in (its window's, its own rows'): the age of
             end_age = self.clock() - getattr(u, "client", u.last_use)  # (... and by the client's clock)
             for key in {h.arena.key for h in [u.win.host] + [s.host for s in own] if h is not None} | {arena.key}:
@@ -2503,6 +2578,7 @@ class Directory:
                 u = self.units.get(uid)
                 if u is not None:
                     u.pending += 1
+                    self._landing[uid] = u
 
     def _complete(self, u: _Unit) -> None:
         """Every part of `u` is owned by the host: the end it continued may go now (I13). Evictable from now on: back
@@ -2640,6 +2716,7 @@ class Directory:
             u.path.insert(u.path.index(s) + 1, t)
             if t.state != OWNED:
                 u.pending += 1
+                self._landing[uid] = u
         if s.host is not None:
             h1, h2 = self._split_host(s.host, k)
             s.host, t.host = h1, h2
@@ -4371,6 +4448,8 @@ class Directory:
         for s in path:
             s.units.add(u.uid)
         u.pending = sum(1 for s in path if s.state != OWNED) + (0 if u.win.state == OWNED else 1)
+        if u.pending:
+            self._landing[u.uid] = u
         req.win.unit = u
         req.unit = u
         self.units[u.uid] = u
@@ -4519,6 +4598,9 @@ class Directory:
             tids.append(msg["task"])
         for tid in tids:
             t = self.tasks.get(int(tid))
+            if t is not None and t.kind not in ("pre", "fa"):
+                self._count("copied_wrong_task")  # (a window's write is signed, `win_landed`; a pull's is a mover's)
+                continue
             if t is None:
                 rt = self.retired.get(int(tid))
                 if rt is not None:  # the late end of a timed-out copy: nothing more of it can land
@@ -4623,9 +4705,11 @@ class Directory:
         if not isinstance(pages, dict):
             return None
         row = pages.get(str(self.fa_group), pages.get(self.fa_group, []))
-        if not isinstance(row, list) or not all(isinstance(x, int) and x >= -1 for x in row):
+        if not isinstance(row, list):
             return None
-        return row
+        if set(map(type, row)) <= _INT_TYPES:  # (each page's type at C speed: ~1000 pages a gen_end, a genexpr's
+            return row if min(row, default=0) >= -1 else None  # 0.28 of gen_end's 1.1 s in the M1x3 replay)
+        return row if all(isinstance(x, int) and x >= -1 for x in row) else None
 
     def _attach_gen(self, req: _Req) -> None:
         """Once the request's first gen_end named where its blocks are in the rank's HBM (and the hand-off made them
@@ -5496,11 +5580,19 @@ class Directory:
 
     # ---- time ----
 
-    def tick(self, now: Optional[float] = None) -> List[Tuple[str, dict, bytes]]:
+    def tick(self, now: Optional[float] = None,
+             at: Optional[Sequence[float]] = None) -> List[Tuple[str, dict, bytes]]:
         """Timeouts: copies and checks that did not report, signatures that did not come, requests that never
         handed off, old tombstones and retired tasks; the instances' budgets (`tax_every_s`) and selective
-        exclusivity's thresholds (`theta_every_s`)."""
-        now = self.clock() if now is None else now
+        exclusivity's thresholds (`theta_every_s`). `at`: as handle's."""
+        held = self._hold_clock(at)
+        try:
+            return self._tick(self.clock() if now is None else now)
+        finally:
+            if held:
+                self._let_go_clock()
+
+    def _tick(self, now: float) -> List[Tuple[str, dict, bytes]]:
         t0 = time.perf_counter()
         for t in [t for t in self.tasks.values() if t.deadline <= now]:
             if t.tid not in self.tasks:
@@ -5569,9 +5661,22 @@ class Directory:
         out, self._out = self._out, []
         return out
 
-    def peer_gone(self, peer: str) -> List[Tuple[str, dict, bytes]]:
+    def peer_gone(self, peer: str, at: Optional[Sequence[float]] = None) -> List[Tuple[str, dict, bytes]]:
         """A connection closed: its quarantined grains are free (nothing of it can still land); a rank's requests are
-        lost; a mover's checks are planned again."""
+        lost; a mover's checks are planned again. `at`: as handle's."""
+        held = self._hold_clock(at)
+        try:
+            return self._peer_gone(peer)
+        finally:
+            if held:
+                self._let_go_clock()
+
+    def digest(self) -> List[int]:
+        """A few numbers of the tables that any different decision changes soon (the version counter, the task,
+        segment and unit counts): the server records them with each tick, a replay compares (`replay`)."""
+        return [self._v, len(self.tasks), len(self.segs), len(self.units)]
+
+    def _peer_gone(self, peer: str) -> List[Tuple[str, dict, bytes]]:
         info = self.peers.pop(peer, None)
         self._unquarantine(peer)
         if info is not None:
@@ -5959,7 +6064,8 @@ class Directory:
                              "small_s": self.demote_small_s},
                 "evict_age_s": {"p50": round(ages[len(ages) // 2], 3), "p10": round(ages[len(ages) // 10], 3)}
                 if ages else None, "evicted_young": counts.get("evicted_young", 0),
-                "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
+                "evicted_young_hist_s": self._young_hist(ages), "evict_age_hist_s": self.evict_age_hist(),
+                "read_bps": self.read_rates(),
                 "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
                 "gen_egress": self.egress.stats(),
                 "domains": dict(sorted(self.domains.items())),
@@ -5987,6 +6093,15 @@ class Directory:
         for op, (v, most) in sorted(self._lat.items()):
             k = len(v) - int(0.99 * (len(v) - 1))  # (the p99 is the k-th largest: no sort of all 4096)
             out[op] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
+        return out
+
+    def evict_age_hist(self) -> Dict[str, int]:
+        """Every LRU eviction since the start by its age (s since the unit's last real use): 0-30, 30-120, 120-240,
+        240-300, 300-600, 600+ -- the share at 300 s or more, the client's cap, is the M1x3 readout's."""
+        lo, out = 0.0, {}
+        for hi, n in zip(EVICT_AGE_EDGES + (None,), self._evict_hist):
+            out[f"{lo:g}-{hi:g}" if hi is not None else f"{lo:g}+"] = n
+            lo = hi
         return out
 
     def _young_hist(self, ages: List[float]) -> Dict[str, int]:
@@ -6043,6 +6158,7 @@ class Directory:
                     assert self.segs.get(s.key) is s and uid in s.units, f"unit {uid}: a path segment is gone"
                 want = sum(1 for s in u.path if s.state != OWNED) + (0 if u.win.state == OWNED else 1)
                 assert u.pending == want, f"unit {uid}: pending {u.pending}, counted {want}"
+                assert not want or self._landing.get(uid) is u, f"unit {uid}: landing, not in _landing"
             w = u.win
             assert w.state in (LANDING, OWNED), f"unit {uid}: window {w.state}"
             if w.host is not None:
@@ -6173,8 +6289,15 @@ class _Recorder:
         self._f.close()
 
     def close(self) -> None:
+        self.q.put(({"k": "end", "counts": dict(self.counts)}, b""))  # (its drops: a replay knows it diverges)
         self.q.put(None)
         self._t.join(30)
+
+
+def code_digest() -> str:
+    """This file's sha1 (12 hex): a recording says the code it ran, a replay whether it runs the same."""
+    with open(os.path.abspath(__file__), "rb") as f:
+        return hashlib.sha1(f.read()).hexdigest()[:12]
 
 
 def read_recording(path: str):
@@ -6190,42 +6313,112 @@ def read_recording(path: str):
             yield rec, (f.read(n) if n else b"")
 
 
-def replay(path: str, profile: Optional[str] = None, top: int = 40) -> dict:
+def replay(path: str, profile: Optional[str] = None, top: int = 40, stats_s: Optional[float] = None,
+           ops: Sequence[str] = ("gen_end", "handoff", "tick", "landed", "copied", "stats")) -> dict:
     """Drive a recording through a fresh directory, its clocks the recorded ones: per input kind, how many and the
-    time in `handle` / `tick` (us: mean, p99, max) on this CPU; with `profile` (a path) cProfile's statistics there
-    and the `top` functions by own time printed."""
+    time in `handle` / `tick` / the stats line (us: mean, p99, max) on this CPU; the stats line every `stats_s` of
+    the recording's time (default the header's stats_every_s) as the server ran it.
+
+    Whether it makes the live run's decisions: `_diverged`, the first tick whose recorded digest (`digest`: the
+    tables' version and task / segment / unit counts) differs from this directory's then, None if none did (a
+    recording of the held clock, clock_per_input; one from before it, without digests: `_checked_ticks` 0); `_errors`,
+    the inputs whose handling raised here, by kind (the first few in `_error_first`) -- the replay goes on past
+    them; `_recorder`, the live recorder's counts (its drops: a replay that lacks them diverges), `_code_match`, the
+    recording's code against this file's, `_truncated`, a file cut short (a copy while it was written).
+
+    With `profile` (a path): cProfile's statistics there (all inputs), the `top` functions by own time printed, and
+    for each kind of `ops`: its own statistics (profile + "." + kind) and its top 15 printed."""
     import cProfile
     import pstats
     clock = [0.0, 0.0]
     d = None
+    header: dict = {}
     times: Dict[str, List[float]] = {}
-    pr = cProfile.Profile() if profile else None
-    for rec, payload in read_recording(path):
+    prs: Dict[str, "cProfile.Profile"] = {}
+    errors: Dict[str, int] = {}
+    first_errors: List[dict] = []
+    diverged, checked, mismatched, end, truncated, n = None, 0, 0, None, False, 0
+    next_stats = None
+    records = read_recording(path)
+    while True:
+        try:
+            rec, payload = next(records)
+        except StopIteration:
+            break
+        except (EOFError, OSError, ValueError) as exc:  # a copy of a file still being written: its last record cut
+            truncated = f"{type(exc).__name__}: {exc}"
+            break
+        n += 1
         kind = rec.get("k")
         if kind == "header":
+            header = rec
             d = Directory(rec.get("fingerprint"), clock=lambda: clock[0], wall=lambda: clock[1],
                           arenas=rec.get("arenas"), **dict(rec.get("options") or {}))
+            if stats_s is None:
+                stats_s = d.stats_every_s
+            continue
+        if kind == "end":
+            end = rec.get("counts")
             continue
         clock[0], clock[1] = float(rec["t"]), float(rec.get("w", rec["t"]))
-        if pr is not None:
-            pr.enable()
-        t0 = time.perf_counter()
+        if next_stats is None:
+            next_stats = clock[0] + stats_s
         if kind == "msg":
             msg = rec["msg"]
-            d.handle(msg, payload)
             key = str(msg.get("op"))
         elif kind == "tick":
-            d.tick()
             key = "tick"
+            if rec.get("d") is not None:
+                checked += 1
+                mine = d.digest()
+                if list(rec["d"]) != mine:
+                    mismatched += 1
+                    if diverged is None:
+                        diverged = {"record": n, "t": clock[0], "live": rec["d"], "replay": mine,
+                                    "handoffs": d.counts.get("in_handoff", 0)}
         elif kind == "gone":
-            d.peer_gone(rec["peer"])
             key = "peer_gone"
         else:
             continue
+        pr = None
+        if profile:
+            pr = prs.get(key)
+            if pr is None:
+                pr = prs[key] = cProfile.Profile()
+            pr.enable()
+        t0 = time.perf_counter()
+        try:
+            if kind == "msg":
+                d.handle(msg, payload)
+            elif kind == "tick":
+                d.tick()
+            else:
+                d.peer_gone(rec["peer"])
+        except Exception as exc:  # here, not live: the replay diverged (or a bug the live run did not reach)
+            what = f"{key}: {type(exc).__name__}"
+            errors[what] = errors.get(what, 0) + 1
+            if len(first_errors) < 5:
+                first_errors.append({"record": n, "t": clock[0], "input": what, "error": str(exc)[:200]})
+            d._out = []
+            d._let_go_clock()
         dt = time.perf_counter() - t0
         if pr is not None:
             pr.disable()
         times.setdefault(key, []).append(dt)
+        if clock[0] >= next_stats:  # the stats line, as the server ran it between inputs
+            next_stats = clock[0] + stats_s
+            pr = None
+            if profile:
+                pr = prs.get("stats")
+                if pr is None:
+                    pr = prs["stats"] = cProfile.Profile()
+                pr.enable()
+            t0 = time.perf_counter()
+            d.stats_line()
+            dt = time.perf_counter() - t0
+            if pr is not None:
+                pr.disable()
+            times.setdefault("stats", []).append(dt)
     out = {}
     for key, v in sorted(times.items()):
         v.sort()
@@ -6234,10 +6427,22 @@ def replay(path: str, profile: Optional[str] = None, top: int = 40) -> dict:
                     "total_s": round(sum(v), 3)}
     if d is not None:
         out["_handoffs"] = d.counts.get("in_handoff", 0)
-        out["_ms_per_handoff"] = round(sum(sum(v) for v in times.values()) * 1e3 / max(1, out["_handoffs"]), 3)
-    if pr is not None:
-        pr.dump_stats(profile)
-        pstats.Stats(pr).sort_stats("tottime").print_stats(top)
+        out["_ms_per_handoff"] = round(sum(sum(v) for k, v in times.items() if k != "stats") * 1e3 /
+                                       max(1, out["_handoffs"]), 3)
+    out["_diverged"], out["_checked_ticks"], out["_mismatched_ticks"] = diverged, checked, mismatched
+    out["_errors"], out["_error_first"] = errors, first_errors
+    out["_recorder"], out["_truncated"] = end, truncated
+    out["_code_match"] = None if "code" not in header else header["code"] == code_digest()
+    if prs:
+        total = pstats.Stats(*prs.values())
+        total.dump_stats(profile)
+        total.sort_stats("tottime").print_stats(top)
+        for key in ops:
+            if key in prs:
+                print(f"---- {key}: {out[key]['n']} inputs, {out[key]['total_s']} s")
+                st = pstats.Stats(prs[key])
+                st.dump_stats(f"{profile}.{key}")
+                st.sort_stats("tottime").print_stats(15)
     return out
 
 
@@ -6260,7 +6465,10 @@ class DirectoryServer:
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
         self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
-        self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+        self._logger = None if log else _LineWriter(sys.stderr)  # (a line is its writer thread's to write)
+        if self._logger is not None:
+            atexit.register(self._logger.flush, 5.0)  # (a death's last lines too)
+        self.log = log or self._logger.put
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, int(port)))
@@ -6301,9 +6509,10 @@ class DirectoryServer:
             now = time.monotonic()
             if now >= next_tick:
                 next_tick = now + self.tick_s
-                if self.record is not None:
-                    self.record.put({"k": "tick", "t": time.monotonic(), "w": time.time()})
-                self._route(self.directory.tick())
+                at = (time.monotonic(), time.time())
+                if self.record is not None:  # (with the tables' digest before it: a replay's check)
+                    self.record.put({"k": "tick", "t": at[0], "w": at[1], "d": self.directory.digest()})
+                self._route(self._at(at, self.directory.tick))
             if now >= next_stats:
                 next_stats = now + self.stats_s
                 t0 = time.perf_counter()
@@ -6355,14 +6564,26 @@ class DirectoryServer:
             del c.inbuf[:end]
             self.counts["frames_in"] += 1
             msg["peer"] = c.peer
+            at = (time.monotonic(), time.time())  # (the time it is handled at, and recorded with)
             if self.record is not None:
-                self.record.put({"k": "msg", "t": time.monotonic(), "w": time.time(), "msg": msg}, payload)
+                self.record.put({"k": "msg", "t": at[0], "w": at[1], "msg": msg}, payload)
             try:
-                out = self.directory.handle(msg, payload)
+                out = self._at(at, self.directory.handle, msg, payload)
             except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
                 self.log(f"[kv-pool directory] {c.peer} {msg.get('op')}: {type(exc).__name__}: {exc}")
                 raise
             self._route(out)
+
+    def _at(self, at: Tuple[float, float], fn, *args):
+        """`fn(*args)` -- the directory's handle, tick or peer_gone (or a test's wrapper of one) -- with its clocks
+        held at `at`, the reading recorded with the input (clock_per_input)."""
+        hold = getattr(self.directory, "_hold_clock", None)
+        held = hold is not None and hold(at)
+        try:
+            return fn(*args)
+        finally:
+            if held:
+                self.directory._let_go_clock()
 
     def _route(self, out: Iterable[Tuple[str, dict, bytes]]) -> None:
         for dest, msg, payload in out:
@@ -6404,9 +6625,10 @@ class DirectoryServer:
             pass
         c.sock.close()
         self.counts["closed"] += 1
+        at = (time.monotonic(), time.time())
         if self.record is not None:
-            self.record.put({"k": "gone", "t": time.monotonic(), "w": time.time(), "peer": c.peer})
-        self._route(self.directory.peer_gone(c.peer))
+            self.record.put({"k": "gone", "t": at[0], "w": at[1], "peer": c.peer})
+        self._route(self._at(at, self.directory.peer_gone, c.peer))
 
     def close(self) -> None:
         for c in list(self._conns.values()):
@@ -6417,6 +6639,54 @@ class DirectoryServer:
             pass
         self._sock.close()
         self._sel.close()
+
+    def flush_log(self) -> None:
+        """Every line queued so far written (the job's end: the last stats line, the recorder's)."""
+        if self._logger is not None:
+            self._logger.flush()
+
+
+class _LineWriter:
+    """The server's log lines -- the stats line above all: ~100 KB of JSON every stats_every_s --, written to `f`
+    from a thread of its own. Stage 2b-pull: each stats line held the serving thread 127-143 ms live (print and flush
+    to directory.log on a network filesystem), 4.3 ms in the Grace replay that builds the line and writes nothing
+    (2171747). The serving thread only queues; a full queue (`queue_len` lines) waits for room (counted), the lines
+    in order."""
+
+    def __init__(self, f, queue_len: int = 1024):
+        import queue
+        import threading
+        self.f, self.written, self.waited = f, 0, 0
+        self.q: "queue.Queue" = queue.Queue(maxsize=queue_len)
+        self._t = threading.Thread(target=self._run, name="kv-pool-dir-log", daemon=True)
+        self._t.start()
+
+    def put(self, line: str) -> None:
+        try:
+            self.q.put_nowait(line)
+        except Exception:  # queue.Full: wait for room (the writer is that far behind)
+            self.waited += 1
+            self.q.put(line)
+
+    def _write(self, line: str) -> None:
+        try:
+            print(line, file=self.f, flush=True)
+            self.written += 1
+        except (OSError, ValueError):
+            pass
+
+    def _run(self) -> None:
+        while True:
+            line = self.q.get()
+            if line is not None:
+                self._write(line)
+            self.q.task_done()
+
+    def flush(self, timeout_s: float = 30.0) -> None:
+        """Wait (at most `timeout_s`) until every line queued so far is written."""
+        deadline = time.monotonic() + timeout_s
+        while self.q.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -6486,7 +6756,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with open(args.arenas) as f:
             arenas = json.load(f)
     directory = Directory(args.fingerprint, arenas=arenas, **options)
-    record = _Recorder(args.record, {"fingerprint": args.fingerprint, "arenas": arenas, "options": options},
+    record = _Recorder(args.record, {"fingerprint": args.fingerprint, "arenas": arenas, "options": options,
+                                     "code": code_digest()},
                        int(args.record_gib * (1 << 30))) if args.record else None
     server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record)
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
@@ -6508,6 +6779,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if record is not None:
             record.close()
             server.log(f"[kv-pool directory] recorded {record.counts} to {args.record}")
+        server.flush_log()
     return 0
 
 

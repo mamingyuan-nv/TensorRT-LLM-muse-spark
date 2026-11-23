@@ -23,7 +23,7 @@ __extra_import_path__ = ["."]
 import gc
 
 import pytest
-from directory_fakes import Pool, chain, export, kd, kp
+from directory_fakes import FA, Pool, chain, export, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -178,6 +178,229 @@ def test_a_recording_replays_through_a_fresh_directory(tmp_path):
     assert got["handoff"]["n"] == 1 and got["tick"]["n"] == 1 and got["_handoffs"] == 1
     assert set(got) >= {"hello", "lookup", "bind", "sig", "win_landed", "handoff", "precopy_plan", "copied", "landed",
                         "gen_end"}
+
+
+def _busy_turns(p):
+    """Turns that share prefixes, ticks between them: lookups that hit, binds that load, pre-copies and checks."""
+    base = chain("s", 12)
+    for i in range(6):
+        p.turn(f"r{i}", base[:(8 + i % 3) * kp.HASH_BYTES] + chain(f"t{i}", 4))
+        p.tick(0.1)
+    p.tick(0.1)
+
+
+def test_a_recording_of_the_held_clock_replays_the_live_decisions(tmp_path):
+    """clock_per_input (on by default): one clock reading per input, held while it runs -- the one the server
+    records with it. The replay then makes the live run's decisions: every tick's recorded digest (the tables'
+    version, tasks, segments, units) is the replay's then; no input raises; the code is this file's. With a profile:
+    one per input kind besides the whole."""
+    path = str(tmp_path / "held.rec.gz")
+    p = Pool(debug=False, record=path)
+    _busy_turns(p)
+    live = p.d.digest()
+    p.rec.close()
+    prof = tmp_path / "held.prof"
+    got = kd.replay(path, profile=str(prof), top=5, stats_s=0.15)
+    assert all((tmp_path / f"held.prof.{k}").exists() for k in ("gen_end", "handoff", "tick", "landed", "stats"))
+    assert got["_checked_ticks"] == 7 and got["_diverged"] is None and got["_mismatched_ticks"] == 0
+    assert got["_errors"] == {} and got["_code_match"] is True and got["_truncated"] is False
+    assert got["_recorder"]["dropped_full"] == 0 and got["_handoffs"] == 6 and got["stats"]["n"] >= 2
+    assert live[1:] == [len(p.d.tasks), len(p.d.segs), len(p.d.units)]
+
+
+def test_a_replay_that_lacks_an_input_says_where_it_diverged_and_goes_on(tmp_path):
+    """A recording without one of its inputs (a recorder's drop, a cut file): the replay names the first tick
+    whose digest differs, counts what raised, and still times every input."""
+    path, cut = str(tmp_path / "all.rec.gz"), str(tmp_path / "cut.rec.gz")
+    p = Pool(debug=False, record=path)
+    _busy_turns(p)
+    p.rec.close()
+    records = list(kd.read_recording(path))
+    header = {k: v for k, v in records[0][0].items() if k != "k"}
+    drop = next(i for i, (r, _) in enumerate(records) if r.get("msg", {}).get("op") == "handoff" and
+                r["msg"].get("rid") == "r2")
+    rec = kd._Recorder(cut, header)
+    for i, (r, payload) in enumerate(records[1:], 1):
+        if i != drop and r["k"] != "end":
+            rec.put(r, payload)
+    rec.close()
+    got = kd.replay(cut)
+    assert got["_diverged"] is not None and got["_diverged"]["live"] != got["_diverged"]["replay"]
+    assert got["_mismatched_ticks"] >= 1 and got["handoff"]["n"] == 5 and got["tick"]["n"] == 7
+
+
+def test_a_copied_naming_a_window_write_is_ignored_not_checked():
+    """`copied` reports a context rank's FA write (fa_write) or a generation rank's pre-copy; a window's write is
+    signed (`win_landed`). Grace replay 2170317: a `copied` naming a window's task had it checked, the mover's
+    `landed` applied it, and `_apply` raised AttributeError on the directory's one thread. Now such a `copied` is
+    ignored and counted, copied_wrong_task; the window and the pre-copies land as ever."""
+    p = Pool(debug=True)
+    c = chain("w", 8)
+    p.lookup("r1", c)
+    answer, _ = p.bind("r1", 0, 2)
+    tid = answer["write"]["task"]
+    p.box.clear()
+    p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "tasks": [tid]})
+    assert p.d.counts["copied_wrong_task"] == 1 and p.d.tasks[tid].state == "planned"
+    assert not [m for _, m, _ in p.box if m.get("op") == "copied"]  # nothing went to a mover to check
+    p.send({"op": "landed", "peer": "mv:m0", "task": tid, "rid": "r1", "group": FA})  # a stray answer: not applied
+    assert p.d.counts["landed_unexpected"] == 1 and p.d.tasks[tid].state == "planned"
+    p.sign("r1", c, 0, 8)
+    p.win("r1", answer["write"])
+    assert tid not in p.d.tasks and p.d.counts.get("landed_tasks", 0) == 0
+    p.handoff("r1", c, 0)
+    plan = p.plan("r1", 0)
+    t0 = plan["tasks"][0][0]
+    p.copied("r1", [t0], 0)
+    assert p.d.tasks[t0].state == "checking"
+    p.land(t0)
+    assert t0 not in p.d.tasks and p.d.counts["landed_tasks"] == 1
+
+
+def test_the_stats_walks_start_a_pass_at_most_every_stats_pass_s():
+    """Stage 2b's M1x3 bench: the walks restarted a pass as soon as one ended -- 2 ms of every tick, 70 % of the
+    tick's time, for a line every 60 s. A pass starts at most every stats_pass_s (0: back to back, as before)."""
+    p = Pool(debug=False, stats_pass_s=5.0)
+    for i in range(3):
+        p.turn(f"r{i}", chain(f"c{i}", 12))
+    p.tick(0.1)
+    first = p.d._sliced
+    assert first is not None and p.d._pass is None
+    for _ in range(40):  # 4 s: no pass
+        p.tick(0.1)
+        assert p.d._sliced is first and p.d._pass is None
+    for _ in range(15):
+        p.tick(0.1)
+    assert p.d._sliced is not first and p.d._sliced["t0"] - first["t1"] >= 5.0
+    q = Pool(debug=False, stats_pass_s=0.0)
+    q.tick(0.1)
+    one = q.d._sliced
+    q.tick(0.1)
+    assert q.d._sliced is not one  # (back to back)
+
+
+def test_a_landing_keeps_its_chains_cached_rest_a_new_pull_task_forgets_it():
+    """The rest a chain may still pull (`_chain_rest`, the planner's cache) counts its gen-owned segments without a
+    task: a change of a segment that counts neither before nor after -- a landing's owner, task, gen, attempt --
+    leaves it as it was, and the cache keeps it (I31's _resv_trim at every plan recomputed every landed chain);
+    one that counts before or after forgets it."""
+    p = Pool(debug=False)
+    p.turn("r1", chain("a", 8))
+    s = next(iter(p.d.segs.values()))
+    book = p.d._rest
+    book["r1"] = (5, 0)
+    s.rid = "r1"
+    assert "r1" not in book  # (a rid: both chains forget)
+    book["r1"] = (5, 0)
+    s.owner, s.task = kd.HOST, None
+    s.gen, s.attempt = None, 0
+    assert book["r1"] == (5, 0)  # counts neither before nor after
+    s.task = object()
+    s.owner = kd.GEN
+    assert book["r1"] == (5, 0)  # gen-owned with a task: does not count either
+    s.task = None
+    assert "r1" not in book  # counts now
+    book["r1"] = (5, 0)
+    s.attempt = 1
+    assert "r1" not in book  # counts before (and after)
+    book["r1"] = (5, 0)
+    s.owner = kd.HOST
+    assert "r1" not in book
+
+
+def _split_pages_one_grain_at_a_time(runs, pages, gpp):
+    """split_pages as it was (each page cut grain run by grain run): its fast path's reference."""
+    out, page, need = [], [], gpp
+    for numa, seg, off, count in runs:
+        while count > 0:
+            take = min(count, need)
+            page.append([int(numa), int(seg), int(off), int(take)])
+            off, count, need = off + take, count - take, need - take
+            if need == 0:
+                out.append(page)
+                page, need = [], gpp
+    assert not page and len(out) == pages
+    return out
+
+
+def test_split_pages_whole_pages_at_once_are_the_pages_cut_grain_by_grain():
+    """split_pages' fast path (a pull task's pages: 17 us of its 27 at the M1x3 shape) cuts the same pages."""
+    import random
+    rng = random.Random(7)
+    for _ in range(2000):
+        gpp = rng.choice((1, 2, 3, 4, 7))
+        pages = rng.randint(1, 70)
+        left, runs = pages * gpp, []
+        while left:
+            n = min(left, rng.choice((1, gpp, 2 * gpp + 1, rng.randint(1, 3 * gpp + 2), 64 * gpp)))
+            runs.append([rng.randint(0, 1), rng.randint(0, 31), rng.randint(0, 4096), n])
+            left -= n
+        assert kp.split_pages(runs, pages, gpp) == _split_pages_one_grain_at_a_time(runs, pages, gpp)
+    with pytest.raises(ValueError):
+        kp.split_pages([[0, 0, 0, 5]], 2, 2)
+
+
+def test_the_servers_log_lines_are_written_off_its_thread_in_order():
+    """Stage 2b-pull: each stats line held the serving thread 127-143 ms live (print and flush to directory.log on a
+    network filesystem), 4.3 ms in the Grace replay that writes nothing. The server's lines go to a writer thread:
+    queueing one waits for no write; flush_log waits for them all, in order; a full queue waits for room."""
+    import time
+
+    class Slow:
+        def __init__(self):
+            self.lines = []
+
+        def write(self, text):
+            time.sleep(0.05)
+            self.lines.append(text)
+
+        def flush(self):
+            pass
+
+    f = Slow()
+    w = kd._LineWriter(f, queue_len=2)
+    t0 = time.perf_counter()
+    w.put("a")
+    w.put("b")
+    assert time.perf_counter() - t0 < 0.04  # (queued: nothing written on this thread)
+    for line in "cdef":
+        w.put(line)  # (the queue full at times: a wait for room)
+    w.flush()
+    assert "".join(x for x in f.lines if x != "\n") == "abcdef" and w.written == 6 and w.waited >= 1
+
+
+def test_the_stats_line_counts_evictions_by_age_since_the_start():
+    """evict_age_hist_s: every LRU eviction since the start by its age, 0-30 / 30-120 / 120-240 / 240-300 /
+    300-600 / 600+ s (the M1x3 readout's share at 300 s or more, the client's cap)."""
+    p = Pool(debug=False)
+    for age in (0.0, 29.9, 30.0, 299.0, 300.0, 1e4):
+        p.d._evict_hist[kd.bisect.bisect_right(kd.EVICT_AGE_EDGES, age)] += 1
+    assert p.d.stats()["evict_age_hist_s"] == {"0-30": 2, "30-120": 1, "120-240": 0, "240-300": 1, "300-600": 1,
+                                                "600+": 1}
+
+
+def test_gen_ends_pages_are_checked_at_c_speed_and_judged_as_one_page_at_a_time():
+    """gen_end's full-attention page list (~1000 pages): each page's type checked at C speed, then its least page;
+    the same verdict as a check of each page in turn (an int or a bool, at least -1), on JSON's every kind of value."""
+    import random
+
+    def one_at_a_time(row):
+        return row if isinstance(row, list) and all(isinstance(x, int) and x >= -1 for x in row) else None
+
+    d = Pool(debug=False).d
+    rng = random.Random(3)
+    kinds = (lambda: rng.randint(-1, 5000), lambda: -1, lambda: -2, lambda: True, lambda: False, lambda: 1.0,
+             lambda: "7", lambda: None, lambda: [1], lambda: {"a": 1})
+    for _ in range(3000):
+        n = rng.choice((0, 1, 3, 50, 1000))
+        odd = rng.random() < 0.5
+        row = [kinds[0]() for _ in range(n)]
+        if odd and row:
+            row[rng.randrange(n)] = rng.choice(kinds)()
+        for pages in ({str(FA): row}, {FA: row}, {str(FA): tuple(row)}, {}):
+            want = one_at_a_time(pages.get(str(FA), pages.get(FA, [])))
+            assert d._fa_pages(pages) == want
+    assert d._fa_pages([1, 2]) is None and d._fa_pages({str(FA): "x"}) is None
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():

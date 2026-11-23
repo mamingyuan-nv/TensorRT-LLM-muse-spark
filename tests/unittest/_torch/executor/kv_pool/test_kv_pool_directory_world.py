@@ -2247,8 +2247,9 @@ def test_a_world_with_the_hold_valve_keeps_every_invariant(seed):
     assert set(w.d.stats()["hold"]) == {f"{GEN_INSTANCE}/{r}" for r in range(len(GEN_PEERS))}, w.d.stats()["hold"]
 
 
-def _plans(**world) -> list:
-    """Every message the directory sent in a world run, in order (its plans, answers and notices)."""
+def _plans(counts: "dict | None" = None, **world) -> list:
+    """Every message the directory sent in a world run, in order (its plans, answers and notices); `counts`: a dict
+    the directory's counters go into."""
     w = World(**world)
     out = []
     handle, tick, gone = w.d.handle, w.d.tick, w.d.peer_gone
@@ -2261,6 +2262,8 @@ def _plans(**world) -> list:
     w.d.tick = lambda now=None: keep(tick(now))
     w.d.peer_gone = lambda peer: keep(gone(peer))
     w.run()
+    if counts is not None:
+        counts.update(w.d.counts)
     return out
 
 
@@ -2283,6 +2286,49 @@ def test_the_planners_caches_plan_exactly_as_full_replanning(kind):
         first = next((i for i, (a, b) in enumerate(zip(full, cached)) if a != b), min(len(full), len(cached)))
         assert full == cached, f"{kind} seed {seed}: {len(full)} / {len(cached)} messages, the first differing {first}"
         print(f"\n[plans] {kind} seed {seed}: {len(full)} messages identical, {n} pull orders")
+
+
+@pytest.mark.parametrize("kind", sorted(PLAN_WORLDS))
+def test_the_room_valve_on_its_landing_index_decides_as_over_every_unit(kind):
+    """void_index (the room valve looks among the units still landing, `_landing`) against void_index False (over
+    every unit, as before): the very same messages on all 8 seeds (and the debug invariants hold: every unit with a
+    part landing is in the index). The valve is rare here; test_kv_pool_directory_placement's valve arm is busy."""
+    world, scans = PLAN_WORLDS[kind], 0
+    for seed in SEEDS:
+        every = dict(world, options=dict(world.get("options", {}), void_index=False))
+        counts = {}
+        full, index = _plans(seed=seed, **every), _plans(counts, seed=seed, **world)
+        first = next((i for i, (a, b) in enumerate(zip(full, index)) if a != b), min(len(full), len(index)))
+        assert full == index, f"{kind} seed {seed}: {len(full)} / {len(index)} messages, the first differing {first}"
+        scans += counts.get("void_room_scans", 0)
+        print(f"\n[void index] {kind} seed {seed}: {len(full)} messages identical, {counts.get('void_room_scans', 0)} "
+              f"valve looks, {counts.get('voided_room', counts.get('void_room', 0))} given up")
+    assert scans > 0 or kind == "lazy"  # (pull_lazy never gives a held chain up: no valve; the placement arm's is busy)
+
+
+def test_a_landing_index_that_misses_a_landing_unit_changes_seen(monkeypatch):
+    """The gate has teeth: an index that never takes a unit split while landing (`_split`'s) decides otherwise on
+    some seed of some world -- the debug invariant names the unit, or the messages differ."""
+    split = kd.Directory._split
+
+    def forgetful(self, s, k):
+        t = split(self, s, k)
+        for uid in t.units:
+            u = self.units.get(uid)
+            if u is not None and u.pending and t.state != kd.OWNED:
+                self._landing.pop(uid, None)
+        return t
+
+    monkeypatch.setattr(kd.Directory, "_split", forgetful)
+    caught = 0
+    for world in PLAN_WORLDS.values():
+        for seed in SEEDS:
+            try:
+                every = dict(world, options=dict(world.get("options", {}), void_index=False))
+                caught += _plans(seed=seed, **every) != _plans(seed=seed, **world)
+            except AssertionError:
+                caught += 1
+    assert caught
 
 
 def test_a_chain_rest_cache_that_misses_its_rows_changes_seen(monkeypatch):
