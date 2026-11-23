@@ -974,7 +974,8 @@ class D2HPush:
     `on_thread` runs first on the copy thread: it makes the engine's CUDA device current there (a new thread's is
     device 0: on any other rank its first event would make a context on another rank's GPU, 2143404); failing, the
     thread issues nothing. `sync()` waits for every copy on the stream: after a failed issue, nothing of it still
-    writes only once it returned (without it -- stand-in engines -- the copier's own drain is trusted)."""
+    writes only once it returned (without it -- stand-in engines -- only once the copier's own drain showed the
+    stream drained: BatchCopier counts the drains it could not show as unconfirmed_drains)."""
 
     kind = "d2h"
 
@@ -1078,6 +1079,7 @@ class D2HPush:
             pool._pieces_failed(pieces, RuntimeError(f"the copy thread has no CUDA device: {self.thread_error}"),
                                 drained=True, fatal=True)
             return None
+        unconfirmed = self._unconfirmed()
         try:
             k = self.template.copies_per_page
             if len(pieces) == 1:
@@ -1096,16 +1098,20 @@ class D2HPush:
             ticket = self._submit(self.copier, (d, s, z, ends),
                                   then=lambda ticket: once.claim() and pool._pieces_ran(pieces))
         except Exception as exc:  # noqa: BLE001 - whether the copier could drain the stream: `_drained_after`
-            pool._pieces_failed(pieces, exc, drained=self._drained_after(exc))
+            pool._pieces_failed(pieces, exc, drained=self._drained_after(exc, unconfirmed))
             return None
         return ticket, pieces, once
 
-    def _drained_after(self, exc: BaseException) -> bool:
-        """After a failed issue: True once nothing of the batch can still write. BatchCopier drained the stream
-        before raising when it could record an event of its own; `sync` confirms it whatever happened (a copy thread
-        whose events fail leaves no event to drain by). False: the stream could not be drained."""
+    def _unconfirmed(self) -> int:
+        return int(getattr(self.copier, "stats", {}).get("unconfirmed_drains", 0))
+
+    def _drained_after(self, exc: BaseException, unconfirmed: Optional[int] = None) -> bool:
+        """After a failed issue (`unconfirmed`: the copier's unconfirmed_drains before it) or wait (None): True once
+        nothing of the batch can still write. `sync` decides when there is one (a copy thread whose events fail
+        leaves no event to drain by); without it, only a failed issue whose drain the copier showed done -- its
+        unconfirmed_drains did not move -- is drained. False: the stream was not shown drained."""
         if self._sync is None:
-            return True
+            return unconfirmed is not None and self._unconfirmed() == unconfirmed
         try:
             self._sync()
             return True

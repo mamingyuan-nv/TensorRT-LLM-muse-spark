@@ -287,6 +287,49 @@ def test_a_failed_batch_whose_stream_cannot_be_drained_is_never_reported_drained
     assert w.d.quarantine.get("gen0")  # ... after its lost too
 
 
+class DrainlessRecord:
+    """A copy stream as its copier's events, whose `record` raises from the `fail_from`-th call on: a failed issue's
+    drain cannot make its event, and the stream (StreamOrderedCopies) has no synchronize -- nothing shows it drained."""
+
+    def __init__(self, stream, fail_from: int):
+        self.stream, self.fail_from, self.calls = stream, int(fail_from), 0
+
+    def record(self, stream):
+        self.calls += 1
+        if self.calls >= self.fail_from:
+            raise RuntimeError("cudaEventCreateWithFlags failed: 2")
+        return self.stream.record(stream)
+
+    def wait(self, mark):
+        return self.stream.wait(mark)
+
+    def query(self, mark):
+        return self.stream.query(mark)
+
+    def release(self, mark):
+        return self.stream.release(mark)
+
+
+def test_without_a_stream_sync_a_drain_the_copier_could_not_show_is_never_reported_drained(world):
+    """No copy_sync (a stand-in engine): a failed issue is drained only if the copier showed the stream drained --
+    here its drain's event cannot be made and the stream has no synchronize, so BatchCopier counts the drain
+    unconfirmed and the rank reports the batch failed, never drained; the grains stay quarantined (I11)."""
+    injected = lambda: RuntimeError("cudaMemcpyAsync failed: injected")  # noqa: E731
+    w = world(pages_per_step=4, lead_s=0.0, engine_for=lambda stream: FailingEngine(stream, fail={1},
+                                                                                    make_error=injected),
+              events_for=lambda stream: DrainlessRecord(stream, fail_from=1))
+    req = w.request(31, blocks=8, max_new=2)
+    w.receive(req)
+    w.until(lambda: w.pool.counts.get("issue_failed"), steps=10)
+    c = w.pool.counts
+    assert w.copiers[0].stats["unconfirmed_drains"] == 1
+    assert c["issue_failed"] == c["issue_failed_undrained"] == 1 and c["copy_path_broken"] == 1
+    copied = w.clients[0].ops("copied")
+    assert any(m.get("failed") for m in copied) and not any(m.get("drained") for m in copied)
+    assert w.d.quarantine.get("gen0")
+    assert w.terminate(req)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # failures that are not fatal
 

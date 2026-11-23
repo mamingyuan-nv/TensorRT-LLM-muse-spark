@@ -233,7 +233,8 @@ FORCED_STEPS = {"land_flip": (60, 140, 220), "gen_copy_fail": (80, 160, 240)}
 #: by construction (`_undrained_step`); in the drain, so no live trajectory moves for it.
 GEN_UNDRAINED_STEP = 10
 #: The world's own ablations, beside the directory's invariants: `gen_unconfirmed_drain` -- the generation ranks'
-#: pools have no copy_sync and report a failed batch drained without its stream drained (as before 6df373caee).
+#: pools' copy_sync claims the drain without running the stream, so a failed batch is reported drained with its piece
+#: still queued (as every failed batch was before 6df373caee).
 WORLD_ABLATIONS = ("gen_unconfirmed_drain", )
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
@@ -712,7 +713,8 @@ class GenRank:
                                                        retry_max_s=4 * STEP),
                                threads=False, clock=lambda: world.t, wall=lambda: world.t, strict=False,
                                pool_pages=GEN_SLOTS, source=Readable(), **(lazy if world.lazy else {}),
-                               copy_sync=None if "gen_unconfirmed_drain" in world.ablate else self.drain_stream)
+                               copy_sync=self.claim_drain if "gen_unconfirmed_drain" in world.ablate
+                               else self.drain_stream)
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
         self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
@@ -722,6 +724,9 @@ class GenRank:
     def drain_stream(self) -> None:
         """The pool's copy_sync: every copy queued on this rank's stream runs (cuStreamSynchronize)."""
         self.stream.wait(len(self.stream.issued))
+
+    def claim_drain(self) -> None:
+        """`gen_unconfirmed_drain`'s copy_sync: says drained, runs nothing."""
 
 
 class FlakyRecord:
@@ -2278,9 +2283,10 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
 
 
 def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_seed():
-    """The failure path before 6df373caee (`gen_unconfirmed_drain`: no copy_sync): GEN_UNDRAINED_STEP's failed batch,
-    whose drain could make no event, is reported drained while its piece is still queued on the rank's stream -- the
-    drain check catches it on all eight seeds (with copy_sync the world is clean: the g1 / dep16 tests)."""
+    """The failure path before 6df373caee (`gen_unconfirmed_drain`: the drain claimed, the stream not run):
+    GEN_UNDRAINED_STEP's failed batch, whose drain could make no event, is reported drained while its piece is still
+    queued on the rank's stream -- the drain check catches it on all eight seeds (with a real copy_sync the world is
+    clean: the g1 / dep16 tests)."""
     missed = []
     for seed in SEEDS:
         try:
