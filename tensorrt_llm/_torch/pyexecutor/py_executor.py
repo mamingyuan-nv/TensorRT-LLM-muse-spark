@@ -445,6 +445,21 @@ class ScheduledBatchStats:
     num_paused_requests: Optional[int] = None
 
 
+def _join_pending_page_reads(executor, requests) -> None:
+    """The unified KV pool's landed-after-H2D mode: before `executor`'s thread frees or slides pages of `requests`,
+    the KV cache manager's stream waits for their page reads still running on a pool loader stream (a load's
+    read-back, MooncakeStoreConnectorWorker.join_pending_page_reads), so a released page's ready event comes after
+    them. Nothing without such reads (the worker's O(1) check); a module function, so the executor stand-ins of the
+    tests that bind PyExecutor methods need nothing for it."""
+    worker = getattr(getattr(executor, "kv_connector_manager", None), "worker", None)
+    join = getattr(worker, "join_pending_page_reads", None)
+    if join is None or not requests:
+        return
+    stream = (getattr(getattr(executor, "kv_cache_manager", None), "_stream", None)
+              or getattr(executor, "execution_stream", None))
+    join([request.py_request_id for request in requests], stream)
+
+
 @dataclasses.dataclass
 class BatchState:
     scheduled_requests: ScheduledRequests
@@ -4312,6 +4327,7 @@ class PyExecutor:
 
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Commit one context frontier to target and draft caches."""
+        _join_pending_page_reads(self, scheduled_batch.context_requests)
         self.kv_cache_manager.update_context_resources(scheduled_batch)
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
@@ -4704,6 +4720,58 @@ class PyExecutor:
         pool.note_iteration(self.kv_cache_manager, GPU_LEVEL,
                             len(self.active_requests) + in_transfer)
 
+    def _kv_pool_restart_bad_verdicts(self) -> None:
+        """The unified KV pool's landed-after-H2D mode (CtxPool.landed_after_h2d, the coordinator's guard 5): at the
+        top of every iteration, before scheduling, each request whose load's read-back verdict came back bad since the
+        last one (`take_bad_verdicts`) recomputes from its prompt with no pool offer (`_restart_failed_landings`). One
+        in the batch still in flight is held first (`py_restart_pending`: the scheduler skips it) and restarts at the
+        first iteration after that batch was processed. Nothing without the mode; O(1) when no verdict is bad."""
+        pending = getattr(self, "_kv_pool_restart_pending", None)
+        if pending is None:
+            from .kv_pool import POOL_ENV
+            if os.environ.get(POOL_ENV, "off").strip() in ("", "off"):
+                self._kv_pool_restart_pending = False
+                return
+            pending = self._kv_pool_restart_pending = {}
+        if pending is False:
+            return
+        from .kv_pool.ctx_side import active
+        pool = active()
+        take = getattr(pool, "take_bad_verdicts", None) if pool is not None else None
+        if take is None or not getattr(pool, "landed_after_h2d", False):
+            return
+        bad = take()
+        if bad:
+            wanted = set(bad)
+            for request in self.active_requests:
+                if request.py_request_id in wanted and not isinstance(getattr(request, "py_restart_pending", None),
+                                                                      str):
+                    request.py_restart_pending = "its pool load's read-back verdict was bad"
+                    pending[request.py_request_id] = request
+        if not pending:
+            return
+        previous = getattr(self, "previous_batch", None)
+        in_flight = ({r.py_request_id for r in previous.scheduled_requests.all_requests()}
+                     if previous is not None else set())
+        ready = [r for rid, r in pending.items() if rid not in in_flight]
+        for request in ready:
+            self._restart_for_bad_verdict(request)
+
+    def restart_for_bad_verdict(self, request: LlmRequest, reason: str) -> None:
+        """The pool's send gate (kv_pool/ctx_side.SendGate, its `restart`): a request it held for its verdict, now
+        bad, recomputes instead of failing (landed-after-H2D, guard 5). Executor thread."""
+        if not isinstance(getattr(request, "py_restart_pending", None), str):
+            request.py_restart_pending = reason
+        self._restart_for_bad_verdict(request)
+
+    def _restart_for_bad_verdict(self, request: LlmRequest) -> None:
+        pending = getattr(self, "_kv_pool_restart_pending", None)
+        if isinstance(pending, dict):
+            pending.pop(request.py_request_id, None)
+        why = request.py_restart_pending
+        request.py_restart_pending = None
+        self._restart_failed_landings([request], why)
+
     def _kv_pool_after_launch(self) -> None:
         """The unified KV pool's gap after a launch (TRTLLM_KV_POOL on a context rank; nothing otherwise): past this
         iteration's launch -- after the deferred closes, never inside a step -- the context pool's increment-2 tree
@@ -4899,20 +4967,27 @@ class PyExecutor:
             requests += previous_batch.scheduled_requests.context_requests
         self.kv_connector_manager.drop_landings(requests)
 
-    def _restart_failed_landings(self, failed: List[LlmRequest]) -> None:
+    def _restart_failed_landings(
+            self,
+            failed: List[LlmRequest],
+            why: str = "its in-pass load failed (watchdog or loader)") -> None:
+        """Requests whose computed KV cannot be used -- an in-pass load that failed, a pool load whose read-back
+        verdict came back bad (`_kv_pool_restart_bad_verdicts`) -- recompute from their prompt: their pages go back,
+        their pass outputs, KV and saves are discarded, and no connector load serves them again (`mark_no_offer`)."""
         from .llm_request import rewind_context_after_cache_drop
         connector = self.kv_connector_manager
         for request in failed:
             self._free_request_resources(request)
-            # Nothing was generated (the sampler skipped it): back to the prompt, at its first chunk.
+            # Nothing was handed off (the sampler skipped it, or the pool's send gate held it): back to the prompt,
+            # at its first chunk.
             request.reset_for_recompute(request.prompt_len)
             rewind_context_after_cache_drop(
                 request, self.kv_cache_manager.tokens_per_block)
             request.py_num_connector_matched_tokens = 0
             connector.mark_no_offer(request)
             logger.warning(
-                f"in-pass load of request {request.py_request_id} failed (watchdog or loader): its pass's output, "
-                "KV and saves are discarded and it recomputes")
+                f"request {request.py_request_id}: {why}: its pass outputs, KV and saves are discarded and it "
+                "recomputes")
 
     def _kv_connector_l1_presave(self) -> None:
         """Mooncake store L1-exclusive pre-save (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE,
@@ -5414,6 +5489,7 @@ class PyExecutor:
                 self.disagg.handle_errors_synced()
                 self._kv_connector_l1_presave()
                 self._dispatch_parked_prefix_loads()
+                self._kv_pool_restart_bad_verdicts()
 
                 scheduled_batch, iter_stats = self._prepare_and_schedule_batch()
 
@@ -6332,6 +6408,7 @@ class PyExecutor:
                 self.disagg.handle_errors_synced()
                 self._kv_connector_l1_presave()
                 self._dispatch_parked_prefix_loads()
+                self._kv_pool_restart_bad_verdicts()
 
                 # Need to wait for the copy of previous iteration before
                 # modifying any host memory copied to GPU. Scheduler V2
@@ -10253,6 +10330,7 @@ class PyExecutor:
 
     def _free_request_resources(self, request: LlmRequest) -> None:
         """Release execution resources without removing response routing."""
+        _join_pending_page_reads(self, [request])
         if getattr(request, "py_kv_pool_extras_freed", False):
             # TRTLLM_KV_POOL: released by the generation pool -- its hold freed everything else already.
             self.resource_manager.resource_managers[ResourceManagerType.KV_CACHE_MANAGER].free_resources(request)

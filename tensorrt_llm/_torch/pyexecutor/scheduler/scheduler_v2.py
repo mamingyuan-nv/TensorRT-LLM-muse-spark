@@ -1404,6 +1404,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 break
             rid = req.py_request_id
             reasons[rid] = "other"
+            if isinstance(getattr(req, "py_restart_pending", None), str):
+                # The unified pool's read-back verdict of its load came back bad: it recomputes from its prompt once
+                # its batch in flight is processed (PyExecutor._kv_pool_restart_bad_verdicts); nothing more of it runs.
+                # (The reason is a string; a request stand-in's automatic attribute is not one.)
+                reasons[rid] = "restart"
+                continue
             if self._in_pass_cap and self._landing_held(req):
                 # In-pass load: its last pass computed over a load whose outcome is not settled yet; it runs again
                 # once that pass is settled (or at once if the load already landed).
@@ -3109,8 +3115,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"{self.LOCKSTEP_BELOW} x step max with work waiting: "
             + ", ".join(
                 f"{why} {stats[why]}"
-                # In-pass loads: a request held for its pass's unsettled landing (`_landing_held`).
+                # In-pass loads: a request held for its pass's unsettled landing (`_landing_held`); the pool's bad
+                # read-back verdicts: a request waiting for its restart.
                 for why in self.LOCKSTEP_REASONS + (("landing",) if self._in_pass_cap else ())
+                + (("restart",) if stats.get("restart") else ())
             )
             + f"; mean own/max cost {stats['own_over_max'] / max(1, passes):.3f}"
         )

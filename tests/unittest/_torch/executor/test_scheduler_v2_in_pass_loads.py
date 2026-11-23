@@ -102,3 +102,17 @@ def test_a_request_is_held_until_its_landing_is_settled_and_a_held_request_is_no
     t.conn.settled[1] = True  # landed (or settled)
     out = t.s.schedule_request([a, b], set())
     assert 1 in chunks(out)
+
+
+def test_a_request_held_for_its_restart_is_skipped_and_the_others_still_run(penv):  # noqa: F811
+    """py_restart_pending (the unified pool's bad read-back verdict, held while its batch is in flight): the scheduler
+    computes nothing more of it; the rank's other requests run as before; once the executor restarted it (the reason
+    cleared) it is scheduled again."""
+    t = in_pass(penv, enable=False)
+    a, b = req(t, 1, 9000), req(t, 2, 4000)
+    a.py_restart_pending = "its pool load's read-back verdict was bad"
+    out = t.s.schedule_request([a, b], set())
+    assert chunks(out) == {2: 4000}
+    a.py_restart_pending = None
+    out = t.s.schedule_request([a, b], set())
+    assert 1 in chunks(out)

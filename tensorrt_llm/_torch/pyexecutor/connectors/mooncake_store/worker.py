@@ -1048,6 +1048,16 @@ class _LandingFirstQueue(Queue):
         return self.queue.popleft()
 
 
+class _PoolLanded:
+    """What `_drain_pool_loads` reports for a load the pool says landed (CtxPool.load's `landed`, landed-after-H2D)."""
+
+    ok = True
+    reoffer = False
+
+
+_POOL_LANDED = _PoolLanded()
+
+
 class _PageWaits:
     """What one asynchronous load waits for under LOAD_WAIT_PAGES_ENV: the ready events of the pages it writes.
 
@@ -1603,6 +1613,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: thread drops the save if that load failed (`_landing_doomed`).
         self._landing_tickets: Dict[int, object] = {}
         self._landing_by_request: Dict[int, object] = {}
+        #: The unified pool's landed-after-H2D mode (CtxPool.landed_after_h2d): per request, the completion events of
+        #: page reads still running on a loader stream (the load's read-back, `after_readback`), which the executor
+        #: joins into its stream before it frees or slides any of the request's pages (`join_pending_page_reads`).
+        self._pending_page_reads: Dict[int, List[object]] = {}
         #: Saves dropped because their request's in-pass load failed: [items, pages, requests] (under `_save_lock`).
         self._landing_dropped = [0, 0, 0]
         #: MEM_DIAG_ENV: the allocator diagnostics of the load path, or None.
@@ -2112,9 +2126,28 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 refused[0] = not owned
                 return owned
 
-            def issued(gate=gate, ticket=ticket, stream=stream):
+            # Landed-after-H2D (CtxPool.landed_after_h2d): the pool queues the load's read-back right behind its copies
+            # and says so (`after_readback`), every load, before it waits for anything. An in-pass load's issue event
+            # is recorded after the copies at once but published only then, so its forward never runs ahead of the
+            # registration the executor's join needs (the read-back reads pages the pass may free).
+            late = getattr(self.kv_pool, "landed_after_h2d", False)
+            unpublished = [None]
+
+            def issued(gate=gate, ticket=ticket, stream=stream, late=late, unpublished=unpublished):
                 # Every copy is queued: the event the in-pass forward waits for goes after them on this stream.
-                gate.issued_after(ticket, stream)
+                if late:
+                    unpublished[0] = gate.event()
+                    unpublished[0].record(stream)
+                else:
+                    gate.issued_after(ticket, stream)
+
+            def after_readback(rid, stream=stream, gate=gate, ticket=ticket, unpublished=unpublished):
+                # `rid`: the load's read-back is queued on this stream (None: there is none, or the load failed first).
+                if rid is not None:
+                    self._note_pending_page_read(rid, stream)
+                if unpublished[0] is not None:
+                    event, unpublished[0] = unpublished[0], None
+                    gate.issued(ticket, event)
 
             def wait_ready(ready=ready, stream=stream):
                 # The pages were just allocated: their previous owner's last forward may still be queued on the
@@ -2125,17 +2158,57 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 elif ready is not None:
                     stream.wait_event(ready)
 
+            ended = [False]
+
+            def end(result, reservation_id=reservation_id, transfers=transfers, gate=gate, ticket=ticket,
+                    refused=refused, unpublished=unpublished, ended=ended, after_readback=after_readback):
+                # The load is over for the executor -- once: from `landed` (landed-after-H2D: its H2D ran, its
+                # read-back may still run; a bad verdict comes through the pool's take_bad_verdicts) or when the
+                # pool's load returns.
+                if ended[0]:
+                    return
+                ended[0] = True
+                if unpublished[0] is not None:  # the pool never said: publish now rather than strand the pass
+                    after_readback(None)
+                self._release([transfers], "load")
+                self._pool_load_ended(reservation_id, result, gate, ticket, refused[0])
+
             pages = [(page.layer_group_id, page.block_hash, page.page_index) for page in transfers.pages]
+            extra = {"after_readback": after_readback, "landed": lambda end=end: end(_POOL_LANDED)} if late else {}
             result = self.kv_pool.load(transfers.request_id, pages, copier, wait_ready=wait_ready, stamps=stamps,
                                        queued_at=queued_at, claim=claim if gate is not None else None,
-                                       issued=issued if gate is not None else None)
+                                       issued=issued if gate is not None else None, **extra)
             if result.ok and getattr(self, "_reference_arm", False):
                 try:
                     self._reference_compare(transfers, index)
                 except Exception as exc:  # noqa: BLE001 - a comparison that could not run says nothing of the load
                     logger.error(f"mooncake-store rank {self._rank}: a reference comparison failed: {exc!r}")
-            self._release([transfers], "load")
-            self._pool_load_ended(reservation_id, result, gate, ticket, refused[0])
+            end(result)
+
+    def _note_pending_page_read(self, request_id: int, stream) -> None:
+        """A loader thread queued reads of `request_id`'s pages on `stream` and does not wait for them before the
+        executor may free those pages (the pool's read-back under landed-after-H2D): their completion event, for
+        `join_pending_page_reads`."""
+        event = torch.cuda.Event()
+        event.record(stream)
+        with self._load_lock:
+            self._pending_page_reads.setdefault(request_id, []).append(event)
+
+    def join_pending_page_reads(self, request_ids: Sequence[int], stream) -> int:
+        """Executor thread, right before it may free or slide pages of `request_ids` (the pass's context update, a
+        release): `stream` -- the one the KV cache manager records page releases on -- waits for each of their page
+        reads still running elsewhere, so a released page's ready event comes after them; finished ones are dropped
+        without a wait. Returns how many it joined; O(1) when none is pending."""
+        if not self._pending_page_reads:
+            return 0
+        joined = 0
+        with self._load_lock:
+            for request_id in request_ids:
+                for event in self._pending_page_reads.pop(request_id, ()):
+                    if not event.query():
+                        stream.wait_event(event)
+                        joined += 1
+        return joined
 
     def _pool_load_ended(self, reservation_id: int, result, gate, ticket, refused: bool) -> None:
         """A pool load has ended -- its copies ran, or none was queued: settle its landing ticket (an in-pass load) and

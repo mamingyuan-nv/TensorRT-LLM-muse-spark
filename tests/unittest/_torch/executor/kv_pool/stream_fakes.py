@@ -132,8 +132,12 @@ class Device:
 
 class FakePool:
     """The pool's side of a load on the stream model, in CtxPool.load's order. `slow`: requests whose loader starts
-    late (seconds before its claim); `bad`: requests whose read-back fails after their copies ran (the load fails
-    after its issue); `copy_s`: each page's copy time on the loader's stream."""
+    late (seconds before its claim); `bad`: requests whose load fails after its issue, before it lands (a copy
+    error, a generation read's check); `copy_s`: each page's copy time on the loader's stream. With
+    `landed_after_h2d` (the worker then passes `after_readback` and `landed`) the load keeps the order the M1 ctx
+    agent's item (c) does: copies, `issued`, the read-back of each page right behind them on the same stream
+    (`readback_s` each, queued over `readback_queue_s`; what it read in `readback_seen`), `after_readback`, the
+    host's wait for the copies alone, `landed`, then the wait for the read-back."""
 
     timeline = False
 
@@ -146,6 +150,9 @@ class FakePool:
         self.slow = {}
         self.bad = set()
         self.landed_after_h2d = False
+        self.readback_s = 0.0
+        self.readback_queue_s = 0.0
+        self.readback_seen = {}
         self.ended = 0  # loads the pool has returned
         self._ended_lock = threading.Lock()
 
@@ -159,10 +166,13 @@ class FakePool:
             with self._ended_lock:
                 self.ended += 1
 
-    def _load(self, rid, pages, copier, *, wait_ready=None, stamps=None, queued_at=None, claim=None, issued=None):
+    def _load(self, rid, pages, copier, *, wait_ready=None, stamps=None, queued_at=None, claim=None, issued=None,
+              after_readback=None, landed=None):
         stream = self.loader_streams[copier]
         time.sleep(self.slow.get(rid, 0.0))
         if claim is not None and not claim():
+            if after_readback is not None:
+                after_readback(None)
             return SimpleNamespace(ok=False, reoffer=True, pages=0)
         if wait_ready is not None:
             wait_ready()
@@ -174,10 +184,29 @@ class FakePool:
 
         for _group, _hash, page in pages:
             stream.enqueue(lambda page=page: copy(page))
+        copied = stream.record()
         if issued is not None:
             issued()
+        if after_readback is not None:
+            seen = self.readback_seen.setdefault(rid, {})
+            readback_s = self.readback_s
+
+            def read_back(page):
+                time.sleep(readback_s)
+                seen[page] = device.read([page])[page]
+
+            for _group, _hash, page in pages:
+                stream.enqueue(lambda page=page: read_back(page))
+            time.sleep(self.readback_queue_s)
+            after_readback(rid)
+        if rid in self.bad:
+            stream.drain()
+            return SimpleNamespace(ok=False, reoffer=False, pages=len(pages))
+        if landed is not None:
+            copied.wait(timeout=30)
+            landed()
         stream.drain()
-        return SimpleNamespace(ok=rid not in self.bad, reoffer=False, pages=len(pages))
+        return SimpleNamespace(ok=True, reoffer=False, pages=len(pages))
 
 
 def _start_ctx_pool(pool):

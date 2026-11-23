@@ -131,7 +131,7 @@ class Passes:
 
 
 def run_world(tmp_path, monkeypatch, seed):
-    with pool_rank(tmp_path, monkeypatch, copy_s=0.004) as r:
+    with pool_rank(tmp_path, monkeypatch, copy_s=0.004, num_pages=40) as r:
         r.pool.landed_after_h2d = True
         world = Passes(r, random.Random(seed))
         reported = world.run()
@@ -148,9 +148,9 @@ def test_in_pass_pool_loads_keep_the_landing_contract(tmp_path, monkeypatch, see
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_ablation_the_issue_event_recorded_off_the_loaders_stream_is_caught(tmp_path, monkeypatch, seed):
-    original = lg.LandingGate.issued_after
-    monkeypatch.setattr(lg.LandingGate, "issued_after",
-                        lambda self, ticket, stream: original(self, ticket, FakeStream()))
+    """The forward reads an in-flight load's pages before their H2D landed."""
+    original = lg.GateEvent.record
+    monkeypatch.setattr(lg.GateEvent, "record", lambda self, stream: original(self, FakeStream()))
     world, _reported, _late = run_world(tmp_path, monkeypatch, seed)
     assert world.misread != []
 
