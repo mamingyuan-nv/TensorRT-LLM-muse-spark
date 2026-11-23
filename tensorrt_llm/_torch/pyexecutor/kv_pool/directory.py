@@ -3926,10 +3926,12 @@ class Directory:
 
     def _on_arena_revoke(self, msg: dict, payload: bytes) -> None:
         """Lever D: the owner of a device arena gives it back (its clean shutdown, its own writes into it stopped):
-        nothing new goes there; the writes into it fail -- the owner's grains free at once, another writer's
-        quarantined until it drains --; its rows go, their units void (a row a load still reads at its load_done).
-        Once nothing references its grains its owner hears `revoked` (`_revoke_done`) and may unmap it. I37 ablated:
-        `revoked` at once, the arena as it was."""
+        nothing new goes there; the writes into it go -- one whose copies ran (copied, waiting for its signatures)
+        is given up, its grains free at once: nothing of it lands late and its writer will never drain it; one
+        still copying fails, the owner's grains free at once, another writer's quarantined until its late copied;
+        one whose read-back runs stays quarantined until the answer --; its rows go, their units void (a row a load
+        still reads at its load_done). Once nothing references its grains its owner hears `revoked`
+        (`_revoke_done`) and may unmap it. I37 ablated: `revoked` at once, the arena as it was."""
         peer, aid = msg.get("peer"), str(msg.get("arena_id", ""))
         a = next((x for x in self.arenas.values() if x.arena_id == aid and x.owner is not None), None)
         if a is None or a.owner != peer:
@@ -3949,7 +3951,10 @@ class Directory:
                    for h in [h for _, h in t.parts] + t.dropped}
         for t in writes:
             if self.tasks.get(t.tid) is t:  # (not failed meanwhile with a unit another one's void took)
-                self._fail(t, "arena_revoked", t.writer)
+                if t.state in ("copied", "sigwait"):  # copies ran, its writer says nothing more of it: given up and
+                    self._refuse(t, "arena_revoked", give_up=True)  # free now (as sig_timeout), never quarantined
+                else:
+                    self._fail(t, "arena_revoked", t.writer)
         # its own writes stopped before it gave the arena back -- nothing lands in their grains any more; one whose
         # read-back still runs stays quarantined until the answer (stale_landed)
         self._unquarantine(peer, [h for h in self.quarantine.get(peer, []) if h.arena is a and id(h) not in checked])
