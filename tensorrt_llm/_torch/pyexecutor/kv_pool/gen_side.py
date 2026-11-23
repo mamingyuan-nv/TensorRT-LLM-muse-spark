@@ -2839,6 +2839,14 @@ class GenPool:
                         self._count(f"released_blocks_{RELEASE_CAUSES.get(str(row[5]), 'other')}", max(0, hi - lo))
                     continue
                 t = st.tasks.get(tid)
+                if t is not None and t.state == "dead" and st.break_kept_at is not None and not retry:
+                    # A task the copy path's break ended, on a request kept for these rows: its landing (ok) or its
+                    # giving up frees its blocks all the same -- the directory sends either only once no gen read
+                    # holds them (I16). Taken as stale, the request would wait for the hold alarm.
+                    lo, hi = max(lo, t.first), min(hi, t.first + t.count)
+                    st.blocks_state[lo:hi] = DONE
+                    self._count("break_kept_row_blocks", max(0, hi - lo))
+                    continue
                 if t is None or t.state == "dead":
                     self._count("landed_stale")
                     continue

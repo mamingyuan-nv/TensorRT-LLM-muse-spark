@@ -83,6 +83,25 @@ def test_a_named_held_request_keeps_its_pages_until_the_read_is_done_after_a_bre
     assert 1 in w.freed_rids and "break_kept_timeout" not in w.pool.counts
 
 
+def test_a_landed_request_s_release_naming_the_task_the_break_ended_frees_it(world):
+    """Its pre-copy landed while the read held its pages (the ok row waits for load_done, I16), then the copy path
+    broke: that row names a task the break ended. It frees the request all the same -- taken as stale, the request
+    waited for the hold alarm (the d2h worlds' `stuck`)."""
+    w = world()
+    bind = held_and_read(w)
+    w.movers[GEN_MACHINE].hold = False
+    w.movers[GEN_MACHINE].release()  # its landing checks pass; the release of its pages waits for the read
+    w.step(3)
+    assert w.d.counts.get("release_held", 0) > 0 and 1 in w.kvms[0].kv_cache_map
+    break_copy_path(w.pool)
+    w.step(5)
+    assert 1 in w.kvms[0].kv_cache_map and 1 not in w.freed_rids and w.pool.counts["break_kept_named"] == 1
+    w.router.post({"op": "load_done", "peer": "ctx0", "rid": "11", "grant": bind["grant"]})
+    w.until(lambda: 1 not in w.kvms[0].kv_cache_map, steps=40)  # (the hold alarm is far later)
+    c = w.pool.counts
+    assert 1 in w.freed_rids and c.get("break_kept_row_blocks") == 4 and "break_kept_timeout" not in c, c
+
+
 def test_freed_at_once_the_pages_go_while_the_read_still_reads_them(world):
     """gen_break_frees_named (the behaviour before): the request is freed at the next step, its load_done not sent."""
     w = world(pool_ablate=("gen_break_frees_named", ))
