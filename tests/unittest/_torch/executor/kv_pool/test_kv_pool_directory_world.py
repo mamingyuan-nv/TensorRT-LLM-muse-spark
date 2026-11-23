@@ -88,7 +88,8 @@ Checked at the moment it happens:
             sign -- one it loaded, or whose save it dropped -- unless it moved there with its signatures (I22)
   pull      a pull order carries its blocks' writer signatures; no block is planned a pre-copy while a live pull of
             it writes (never both)
-  leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17)
+  leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17) -- but a
+            stranded one (one end below it, evict_stranded), which no live end that has not landed continues
   stranded  no window without its end's rows, no end without its window, no row no end reaches (I18)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
   lazy_eager pull_lazy: a chain is pulled -- or pre-copied by a rank with a gen source -- only once selected, and
@@ -793,8 +794,12 @@ class World:
             if mine > e["last_use"] + 1e-9:  # its age is its last touch: registration, landing, lookup, bind, ...
                 self.fail("lru", f"evicted the end at {e['end']} as last used at {e['last_use']:.2f}; it was used at "
                                  f"{mine:.2f}")
-            for x in self.d.units.values():  # I17: nothing registered descends from it on its chain
-                if x.live and x.end > e["end"]:
+            for x in self.d.units.values():  # a stranded end (evict_stranded): no live end continues it
+                if e["stranded"] and x.live and x.source is not None and x.source.uid == e["uid"]:
+                    self.fail("leaf", f"evicted the end at {e['end']} as stranded, which the end at {x.end} "
+                                      "continues (not landed yet)")
+            for x in () if e["stranded"] else self.d.units.values():  # I17: nothing registered descends from it on
+                if x.live and x.end > e["end"]:  # its chain
                     seg = next((s for s in x.path if s.start < e["end"] <= s.start + s.n), None)
                     i = e["end"] - 1 - seg.start if seg is not None else -1
                     if seg is not None and seg.hashes[i * H:(i + 1) * H] == e["key"]:

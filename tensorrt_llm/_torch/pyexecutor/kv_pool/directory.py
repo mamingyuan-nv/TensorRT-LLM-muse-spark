@@ -396,6 +396,9 @@ DEFAULTS = {
     #                      machine (NIC loopback), 2 in its NVLink domain (`domains`; unknown: never), 1 elsewhere
     #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line).
     #                      Off: the source rank's machine last (`_plan_pulls`)
+    "evict_stranded": True,  # a stranded end (one end below it, not the end a live one continues: stranded_sources)
+    #                       is the LRU's at its own age, as a leaf -- its window goes, its rows stay with the end
+    #                       below (TRTLLM_KV_POOL_EVICT_STRANDED=0: only leaves, as before)
     "hold_valve": True,  # pull mode: a generation rank holding more than its hold budget -- pages of ended decodes
     #                      not landed -- gets its next hand-offs inclusive (nothing moves), and while the ranks
     #                      together hold past the sum of their budgets every bind is (the context rank writes the
@@ -703,7 +706,9 @@ class _Win:
 
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
-                 "live", "order")  # order: its place in the pool's LRU -- last_use, demote_small_s less if small
+                 "live", "order", "succ", "forked")  # order: its place in the pool's LRU -- last_use,
+#          demote_small_s less if small; succ: live ends that continue it, not completed; forked: two ends
+#          below it once
 
 
 class _Req:
@@ -1839,18 +1844,20 @@ class Directory:
             self._entries, self._entries_cap = n, 2 * n + 64
 
     def _small(self, u: _Unit) -> bool:
-        """Small-end demotion (mainline's evictor): a leaf end shallower than demote_small_tokens."""
+        """Small-end demotion (mainline's evictor): a leaf end shallower than demote_small_tokens -- or a stranded
+        one (`evict_stranded`: the LRU's as a leaf, its order as a leaf's)."""
         return (self.demote_small_tokens > 0 and self.demote_small_s > 0 and self.tokens_per_block > 0 and
-                not u.kids and u.end * self.tokens_per_block < self.demote_small_tokens)
+                (not u.kids or self._evict_stranded(u)) and u.end * self.tokens_per_block < self.demote_small_tokens)
 
     def _own(self, u: _Unit) -> List[_Seg]:
         return [s for s in u.path if len(s.units) == 1 and u.uid in s.units]
 
     def _evictable(self, u: _Unit) -> bool:
-        """A whole leaf unit (I17: nothing registered descends from it on its chain) nobody reads and nothing lands
+        """A whole leaf unit (I17: nothing registered descends from it on its chain) -- or a stranded one
+        (`evict_stranded`: its rows stay with the end below, its window goes) -- nobody reads and nothing lands
         into. With victim pages, a part a lender holds is no obstacle unless a grant reads it: evicting the unit gives
         those pages back."""
-        if not u.live or (u.kids and "I17" not in self.ablate) or u.pending:
+        if not u.live or (u.kids and "I17" not in self.ablate and not self._evict_stranded(u)) or u.pending:
             return False
         if u.win.host is None:
             if self.victims is None or self.victims.held(u.win.key) is None or self.victims.reading(u.win.key):
@@ -1882,7 +1889,7 @@ class Directory:
             if u is None or u.seq != item[2]:
                 self._entries -= 1
                 continue
-            if (u.kids and "I17" not in self.ablate) or u.pending:
+            if (u.kids and "I17" not in self.ablate and not self._evict_stranded(u)) or u.pending:
                 self._entries -= 1  # not a leaf, or still landing: its next touch, landing or last kid's going
                 continue  # pushes it again (else every scan would pop it and push it back)
             if (u.win.host is not None and u.win.host.arena is arena) or any(
@@ -1934,7 +1941,7 @@ class Directory:
             alts = [x.key for x in self.units.values()
                     if x is not u and self._evictable(x) and (not arenas or any(self._touches(x, a) for a in arenas))]
             self._event("evict", key=u.key, end=u.end, how=how, machine=machine, last_use=u.last_use, uid=u.uid,
-                        alts=alts, removed=[s.key for s in own], rows=own,
+                        alts=alts, removed=[s.key for s in own], rows=own, stranded=self._stranded(u),
                         arena=list(arena.key) if arena is not None else None, among=len(arenas))
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
@@ -1984,6 +1991,8 @@ class Directory:
             return
         u.live = False
         self.units.pop(u.uid, None)
+        if u.source is not None:  # it never completed: one end fewer continues its source (the pointer stays: the
+            u.source.succ -= 1  # walk up the line of an end that continued this one passes through it, I51)
         if self.by_end.get(u.key) is u:
             del self.by_end[u.key]
         self._remember(self._gone_end, u.key, self._bucket(cause))
@@ -2006,7 +2015,12 @@ class Directory:
                 k.parent = parent
                 if parent is not None:
                     parent.kids.add(kid)
+                    parent.forked |= len(parent.kids) > 1
         u.kids = set()
+        if parent is not None:
+            self._strand_check(parent)
+        if u.source is not None:
+            self._strand_check(u.source)
         if cause != "evicted":
             self._event("void", key=u.key, end=u.end, cause=cause, rid=u.rid, uid=u.uid, by=self._by)
             self._count(f"void_{cause}")
@@ -2175,6 +2189,7 @@ class Directory:
         self._push(u)
         src, u.source = u.source, None
         if src is not None:
+            src.succ -= 1
             if self.record_events:  # the line the world checks I51 by: the ends it continued up to one that completed,
                 line, x = [], src  # each with whether ends off the line hang from it now (a branch point)
                 while x is not None:
@@ -2183,6 +2198,7 @@ class Directory:
                 on = {u.uid} | {x.uid for x in line}
                 self._event("complete", uid=u.uid, end=u.end, line=[(x.uid, bool(x.kids - on)) for x in line])
             self._supersede(src, u)
+            self._strand_check(src)  # (a branch point it stays: maybe stranded now)
 
     def _supersede(self, src: _Unit, by: _Unit) -> None:
         """`by` landed whole: the end it continued goes (I13). While that end never completed itself (`source` still
@@ -2202,14 +2218,39 @@ class Directory:
                 return
             src = up
 
+    @staticmethod
+    def _stranded(u: _Unit) -> bool:
+        """`u` is live with one end below it and no live end that continues it and has not completed (`succ`)."""
+        return u.live and len(u.kids) == 1 and u.succ == 0
+
+    def _evict_stranded(self, u: _Unit) -> bool:
+        return self.evict_stranded and self._stranded(u)
+
+    def _strand_check(self, u: Optional[_Unit]) -> None:
+        """`u` may have become stranded (its last continuing end completed or went, or a branch left it): the LRU's
+        at its own age from now on (`evict_stranded`) -- back into its arenas' heaps (`_heap_top` dropped it while it
+        was not a leaf)."""
+        if u is not None and self._evict_stranded(u) and not u.pending:
+            self._push(u)
+
+    def stranded_by_reason(self) -> Dict[str, int]:
+        """The stranded ends (`_stranded`) by how they came to be: registered_below -- registered after the deeper
+        end below it (a late hand-off of an older turn); branch_left -- a branch point once, its other ends went;
+        window_landing -- the end below registered under it without continuing it (a next turn that did not resume
+        at it: its window was still landing at that bind, it recomputed)."""
+        out = {"window_landing": 0, "branch_left": 0, "registered_below": 0}
+        for u in self.units.values():
+            if self._stranded(u):
+                kid = next(iter(u.kids))
+                why = "registered_below" if u.uid > kid else "branch_left" if u.forked else "window_landing"
+                out[why] += 1
+        return out
+
     def stranded_sources(self) -> int:
-        """Ends live, not a leaf, not a branch point (one end below them) and not the end a live one continues
-        (`source`): what no completion supersedes and no eviction takes while the end below stays. I51 keeps the
-        completion race out of it; what it still counts: a branch point whose other ends went, an end registered
-        after a deeper one of its chain, and the end a next turn registered below without resuming at it (it
-        recomputed that end's blocks: its window was still landing at the bind)."""
-        srcs = {id(u.source) for u in self.units.values() if u.source is not None}
-        return sum(1 for u in self.units.values() if len(u.kids) == 1 and id(u) not in srcs)
+        """Ends live with one end below them (not a leaf, not a branch point) that no live end continues and has not
+        completed (`_stranded`): what no completion supersedes. I51 keeps the completion race out of it; what it
+        still counts, by reason: `stranded_by_reason`. With `evict_stranded` the LRU takes each at its own age."""
+        return sum(1 for u in self.units.values() if self._stranded(u))
 
     # ---- segments ----
 
@@ -3772,13 +3813,14 @@ class Directory:
         u = _Unit()
         u.uid, u.key, u.end, u.path, u.win = next(self._ids), key, req.n, path, req.win
         self._gone_end.pop(key, None)
-        u.kids, u.rid, u.live, u.parent, u.source = set(), req.rid, True, None, None
+        u.kids, u.rid, u.live, u.parent, u.source, u.succ, u.forked = set(), req.rid, True, None, None, 0, False
         for s in path[:-1]:
             p = self.by_end.get(s.hashes[-HB:])
             if p is not None and p.live and p.end == s.start + s.n:
                 u.parent = p
         if u.parent is not None:
             u.parent.kids.add(u.uid)
+            u.parent.forked |= len(u.parent.kids) > 1
         for uid in path[-1].units:  # ends registered before it on its chain hang from it now (leaf-first eviction)
             x = self.units.get(uid)
             if x is not None and x.live and x.end > u.end and (x.parent is None or x.parent.end < u.end):
@@ -3786,6 +3828,7 @@ class Directory:
                     x.parent.kids.discard(x.uid)
                 x.parent = u
                 u.kids.add(x.uid)
+                u.forked |= len(u.kids) > 1
         for s in path:
             s.units.add(u.uid)
         u.pending = sum(1 for s in path if s.state != OWNED) + (0 if u.win.state == OWNED else 1)
@@ -3803,6 +3846,7 @@ class Directory:
             self._supersede(src, u)  # I13 ablated: the old end goes before the new one landed
         elif src is not None:
             u.source = src
+            src.succ += 1
         if u.pending == 0:
             self._complete(u)
 
@@ -4956,8 +5000,10 @@ class Directory:
           hand-off), beside sel_release_chains (exclusive) and sel_inclusive_chains. P fixed (`pull_gibps_fixed`):
           precopy's budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have
           done).
-        - stranded_sources: ends no completion supersedes and no eviction takes while the one end below them stays
-          (`stranded_sources`; I51 keeps it about 0).
+        - stranded_sources: ends with one end below them that no live end continues -- no completion supersedes
+          them (I51 keeps the completion race out); stranded_sources_by_reason {window_landing, branch_left,
+          registered_below} (`stranded_by_reason`). With `evict_stranded` each is the LRU's at its own age, as a
+          leaf: its window goes, its rows stay with the end below.
         - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, in
           `tick` ("tick") and, in the server, in making and writing the stats line ("stats": the line before this
           one's and earlier), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
@@ -5014,7 +5060,8 @@ class Directory:
         every = max(1, int(self.stats_audit_every))
         if full or self.debug or self._stats_n % every == 0 or self._audit[0] is None:
             self._audit = (now, {"orphan_bytes": self.orphan_bytes(), **self.reachability(),
-                                 "stranded_sources": self.stranded_sources()})
+                                 "stranded_sources": self.stranded_sources(),
+                                 "stranded_sources_by_reason": self.stranded_by_reason()})
         self._stats_n += 1
         audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3))
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
@@ -5394,6 +5441,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rule = os.environ.get("TRTLLM_KV_POOL_PULL_SOURCE_RULE", "").strip()
     if rule and "pull_source_rule" not in options:
         options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm), read once
+    if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
+        options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
     fixed = os.environ.get("TRTLLM_KV_POOL_PULL_GIBPS_FIXED", "").strip()

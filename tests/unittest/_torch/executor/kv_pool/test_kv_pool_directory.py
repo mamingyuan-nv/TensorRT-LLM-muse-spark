@@ -799,15 +799,18 @@ def test_a_branch_point_is_not_evicted_while_an_end_hangs_from_it():
     assert all(p.unit(c, 8).parent is parent for c in kids.values())
 
 
-def test_an_end_registered_after_one_below_it_adopts_it_leaf_first():
+@pytest.mark.parametrize("stranded", [False, True])
+def test_an_end_registered_after_one_below_it_adopts_it_leaf_first(stranded):
     """I17: the end at 12 registers first, the end at 8 of its chain later (a shorter request): the end at 12 hangs
-    from it now, so the end at 8 is no victim while the end at 12 lives."""
-    p = Pool()
+    from it now, so the end at 8 is no victim while the end at 12 lives -- unless stranded ends are the LRU's
+    (evict_stranded: nothing continues it; its eviction leaves the end at 12 its rows)."""
+    p = Pool(evict_stranded=stranded)
     long = chain("l", 12)
     p.turn("r12", long)
     p.turn("r8", long[:8 * H])
     end8, end12 = p.unit(long, 8), p.unit(long, 12)
-    assert end8 is not None and end12.parent is end8 and end12.uid in end8.kids and not p.d._evictable(end8)
+    assert end8 is not None and end12.parent is end8 and end12.uid in end8.kids
+    assert p.d._evictable(end8) == stranded and p.d.stranded_by_reason()["registered_below"] == 1
 
 
 @pytest.mark.parametrize("ablate", [(), ("I17", ), ("I18", )])

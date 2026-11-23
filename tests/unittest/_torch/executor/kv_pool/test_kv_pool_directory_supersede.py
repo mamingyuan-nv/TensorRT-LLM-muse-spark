@@ -103,3 +103,62 @@ def test_a_branch_point_stays_and_ends_the_walk():
     a = p.unit(c1, 8)
     assert p.unit(cf, 16) is not None and p.unit(c3, 24) is not None
     assert a is not None and len(a.kids) == 2 and p.unit(c2, 16) is None and p.d.stranded_sources() == 0
+
+
+# ---- stranded ends: no completion supersedes them; the LRU takes them at their own age (evict_stranded) ----
+
+
+def window_landing(p: Pool):
+    """r2 continues r1's chain without resuming at its end A (bound at 0: it recomputed, as a next turn whose bind
+    found A's window still landing): its end K registers below A, continuing nothing."""
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    c2 = chain("s", 16, c1)
+    p.turn("r2", c2, hit=0)
+    return p.unit(c1, 8), p.unit(c2, 16)
+
+
+def branch_left(p: Pool):
+    """F and B both continue A and land: A, a branch point, stays; then F goes -- A has B alone below it."""
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    cf, c2 = chain("f", 16, c1), chain("s", 16, c1)
+    on_gen(p, "f1", cf, 8, gen=0)
+    on_gen(p, "r2", c2, 8, gen=1)
+    p.land_all("f1", gen=0)
+    p.land_all("r2", gen=1)
+    a = p.unit(c1, 8)
+    assert a is not None and len(a.kids) == 2 and not p.d._stranded(a)
+    p.d._void(p.unit(cf, 16), "evicted")
+    return a, p.unit(c2, 16)
+
+
+def registered_below(p: Pool):
+    """r2's end K at 16 lands first; then r1, an older turn over the first 8 of its blocks, hands off: its end A
+    registers above K, K hanging from it."""
+    c2 = chain("s", 16)
+    p.turn("r2", c2)
+    c1 = c2[:8 * 16]
+    p.turn("r1", c1, hit=0)
+    return p.unit(c1, 8), p.unit(c2, 16)
+
+
+@pytest.mark.parametrize("kind", [window_landing, branch_left, registered_below], ids=lambda f: f.__name__)
+def test_a_stranded_end_is_the_lrus_at_its_own_age_and_counted_by_reason(kind):
+    """Each kind of stranded end -- one end below it, no live end continuing it -- is counted under its reason on the
+    stats line and is the LRU's like a leaf: the oldest in its window's arena, it goes there (its window; its rows
+    stay with the end below, whole). evict_stranded off: never while the end below stays."""
+    for on in (True, False):
+        p = Pool(evict_stranded=on)
+        a, k = kind(p)
+        assert a is not None and k is not None and a.kids == {k.uid} and p.d.stranded_sources() == 1
+        assert p.d.stats()["stranded_sources_by_reason"] == {**dict.fromkeys(
+            ("window_landing", "branch_left", "registered_below"), 0), kind.__name__: 1}
+        p.t += 1.0
+        p.d._touch(k, p.t)  # (the end below used since: a is the older)
+        arena = a.win.host.arena
+        assert p.d._evictable(a) == on and (p.d._heap_top(arena) is a) == on
+        if on:
+            assert p.d._evict_one(arena)
+            assert p.d.units.get(a.uid) is None and k.live and all(p.d.segs.get(x.key) is x for x in k.path)
+            assert p.d.stranded_sources() == 0
