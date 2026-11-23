@@ -468,3 +468,70 @@ def test_cap_counts_and_the_event_pool():
     stats = bench.gate.stats
     assert (stats["landed"], stats["failed_unclaimed"], stats["issued"], stats["lost_claims"]) == (1, 1, 1, 1)
     bench.finish()
+
+
+# ---- fetch-at-bind step 1: a parked load's ticket in no pass, attached later (FETCH_AT_BIND_ENV) ----
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+class _Event:
+    def __init__(self):
+        self.recorded_on = None
+
+    def record(self, stream):
+        self.recorded_on = stream
+
+
+def test_a_ticket_in_no_pass_is_never_timed_out_and_its_watchdog_starts_at_the_attach():
+    clock = _Clock()
+    gate = LG.LandingGate(event_factory=_Event, watchdog_s=2.0, hard_s=60.0, clock=clock)
+    ticket = gate.open_load(7)
+    clock.t += 30.0  # parked for long, its loader not there yet: nothing waits for it, nobody fails it
+    assert gate.scan() == [] and gate.outcome(ticket) is None and ticket.pass_no is None
+    number = gate.begin_pass()
+    assert gate.attach(number, 7) is ticket and ticket.pass_no == number and ticket.issued_at == clock.t
+    gate.close_pass(number)
+    assert gate.scan() == []  # just taken: its watchdog counts from now
+    clock.t += 2.5
+    assert gate.scan() == [7] and gate.outcome(ticket) is False  # now a pass waits for it
+    assert "in no pass" not in gate.snapshot()
+
+
+def test_an_attached_ticket_already_issued_or_landed_gives_its_recorded_event_at_once():
+    gate = LG.LandingGate(event_factory=_Event, watchdog_s=2.0)
+    for reservation, land in ((1, False), (2, True)):
+        ticket = gate.open_load(reservation)
+        assert gate.claim(ticket)
+        gate.issued_after(ticket, "loader-stream")
+        if land:
+            gate.landed(ticket)
+    number = gate.begin_pass()
+    assert gate.attach(number, 1) is not None and gate.attach(number, 2) is not None
+    gate.close_pass(number)
+    events, unclaimed = gate.wait_issued(number)
+    assert unclaimed == [] and [e.raw.recorded_on for e in events] == ["loader-stream", "loader-stream"]
+
+
+def test_attach_refuses_a_failed_load_a_ticket_in_a_pass_already_and_a_full_or_closed_pass():
+    gate = LG.LandingGate(event_factory=_Event, cap_per_pass=1)
+    failed = gate.open_load(1)
+    gate.loader_failed(failed)
+    gate.open_load(2)
+    gate.open_load(3)
+    number = gate.begin_pass()
+    assert gate.attach(number, 1) is None  # failed: its request goes the failed load's way
+    assert gate.attach(number, 2) is not None and gate.attach(number, 2) is None  # once
+    assert gate.attach(number, 3) is None  # the pass is full
+    gate.close_pass(number)
+    other = gate.begin_pass()
+    gate.close_pass(other)
+    assert gate.attach(other, 3) is None  # closed
+    assert gate.attach(gate.begin_pass(), 99) is None  # no such load
+    assert "in no pass" in gate.snapshot()  # reservation 3

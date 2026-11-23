@@ -201,3 +201,72 @@ def test_pool_saves_carry_the_pass_landings_only_when_there_are_some(tmp_path, m
         ticket = object()
         r.worker._snapshot_and_queue([object()], FakeStream(), None, landing={7: ticket})
         assert calls == [(1, {}), (1, {"landing": {7: ticket}})]
+
+
+def fetch_at_bind_world(tmp_path, monkeypatch, seed, attach=True):
+    """Fetch-at-bind step 1 (TRTLLM_KV_CONNECTOR_FETCH_AT_BIND): each round two loads go out parked -- the worker opens
+    a ticket in no pass for each -- and the next pass computes over the first while it is still in flight (its ticket
+    attached, the forward waiting for it) while the second lands on its own. Returns (misreads, reported, late writes,
+    tickets opened)."""
+    monkeypatch.setenv(lg.FETCH_AT_BIND_ENV, "1")
+    with pool_rank(tmp_path, monkeypatch, copy_s=0.004, num_pages=40) as r:
+        r.pool.landed_after_h2d = True
+        rng = random.Random(seed)
+        gate = lg.LandingGate(event_factory=FakeCudaEvent, cap_per_pass=2, watchdog_s=WATCHDOG_S, hard_s=10.0)
+        r.worker.set_landing_gate(gate)
+        rids, reservations = itertools.count(1), itertools.count(100)
+        misread, opened, expected = [], 0, {}
+        free = list(range(r.num_pages))
+        for _ in range(PASSES):
+            loads = []
+            for _k in range(2):
+                rid, reservation = next(rids), next(reservations)
+                pages = [free.pop(rng.randrange(len(free))) for _ in range(rng.randint(2, 4))]
+                loads.append((rid, reservation, pages))
+                queue_load(r, rid, pages, reservation)  # parked: no ticket of its own
+            tickets = r.worker.take_opened_landings()
+            opened += len(tickets)
+            (rid, reservation, pages), (_other, other_reservation, other_pages) = loads
+            number = gate.begin_pass()
+            if attach:
+                assert gate.attach(number, reservation) is tickets[reservation]
+            gate.close_pass(number)
+            events, _unclaimed = gate.wait_issued(number)
+            for event in events:
+                r.executor.wait_event(event.raw)
+            device = r.device
+
+            def forward(rid=rid, pages=pages):
+                seen = device.read(pages)
+                if any(tag != ("loaded", rid) for tag in seen.values()):
+                    misread.append((rid, seen))
+
+            r.executor.enqueue(forward)
+            r.executor.drain()
+            for res in (reservation, other_reservation):
+                tk = tickets[res]
+                assert gate.wait_outcome(tk, 5.0) is True
+                expected[res] = True
+                gate.forget(res)
+            free.extend(pages + other_pages)
+        reported = {}
+        deadline = time.monotonic() + 5.0
+        while len(reported) < len(expected) and time.monotonic() < deadline:
+            for res in r.worker.get_finished_prefix_loads():
+                reported.setdefault(res, []).append(True)
+            for res in r.worker.get_failed_prefix_loads():
+                reported.setdefault(res, []).append(False)
+            time.sleep(0.01)
+        return misread, reported, {res: [True] for res in expected}, list(r.device.late_writes), opened
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_fetch_at_bind_a_parked_load_computed_over_in_flight_keeps_the_contract(tmp_path, monkeypatch, seed):
+    misread, reported, expected, late, opened = fetch_at_bind_world(tmp_path, monkeypatch, seed)
+    assert misread == [] and late == [] and reported == expected and opened == 2 * PASSES
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_ablation_computing_over_a_parked_load_without_attaching_its_ticket_is_caught(tmp_path, monkeypatch, seed):
+    misread, _reported, _expected, _late, _opened = fetch_at_bind_world(tmp_path, monkeypatch, seed, attach=False)
+    assert misread != []

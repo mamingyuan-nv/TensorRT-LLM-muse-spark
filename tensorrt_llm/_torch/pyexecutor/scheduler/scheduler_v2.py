@@ -2596,6 +2596,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._in_pass_cap = 0
         #: IN_PASS_WHEN_BUSY_ENV (`enable_in_pass_loads`): a rank with other context work keeps first chunks too.
         self._in_pass_when_busy = False
+        #: FETCH_AT_BIND_ENV (`enable_in_pass_loads`): parked loads in flight may be computed over (step 1).
+        self._fetch_at_bind = False
         if os.environ.get(self._BIND_PREFETCH_ENV, "0") != "1":
             return
         connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
@@ -2638,9 +2640,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         (its whole forward then waits for those loads' issue: meant for the unified pool's loads, which issue within
         milliseconds)."""
         self._in_pass_cap = max(0, int(cap)) if self._bind_prefetch else 0
-        from ..connectors.landing_gate import IN_PASS_WHEN_BUSY_ENV
+        from ..connectors.landing_gate import FETCH_AT_BIND_ENV, IN_PASS_WHEN_BUSY_ENV
 
         self._in_pass_when_busy = os.environ.get(IN_PASS_WHEN_BUSY_ENV, "0").strip() == "1"
+        self._fetch_at_bind = bool(self._in_pass_cap) and os.environ.get(FETCH_AT_BIND_ENV, "0").strip() == "1"
 
     def _landing_held(self, req: LlmRequest) -> bool:
         """Whether `req` computed over an in-pass load whose outcome is not settled well enough to schedule it again."""
@@ -2714,6 +2717,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             stats["released"] += 1
         self._prefetch_seen &= live
         self._prefetch_census_seen &= live
+        resumed = self._resume_parked_in_flight(active_requests) if self._fetch_at_bind else 0
         if candidates:
             self._prefetch_seen.update(r.py_request_id for r in candidates)
             in_pass_left = 0
@@ -2731,13 +2735,42 @@ class KVCacheV2Scheduler(RequestScheduler):
                     and not self._landing_held(r)
                     for r in active_requests
                 )
-                in_pass_left = 0 if busy and not self._in_pass_when_busy else self._in_pass_cap
+                in_pass_left = 0 if busy and not self._in_pass_when_busy else max(0, self._in_pass_cap - resumed)
                 if busy:
                     stats["in_pass_busy"] += 1
             self._prefetch_candidates(
                 active_requests, inflight_request_ids, candidates, waiting_older, now, in_pass_left, hits
             )
         self._record_bind_prefetch(now)
+
+    def _resume_parked_in_flight(self, active_requests: RequestList) -> int:
+        """Fetch-at-bind step 1 (landing_gate.FETCH_AT_BIND_ENV): parked requests whose loads are still in flight
+        compute in this pass over them -- the connector attaches each one's ticket at the batch start and its forward
+        waits for the load's issue, its stream for the copies -- instead of waiting for them to land, when the rank
+        has no other context work this pass (IN_PASS_WHEN_BUSY_ENV: also when it has), oldest first, within the
+        pass's in-pass cap. They hold their allocations already. Returns how many it resumed."""
+        connector = self.kv_cache_manager.kv_connector_manager
+        parked_of = getattr(connector, "parked_in_flight", None)
+        if parked_of is None:
+            return 0
+        parked = [r for r in active_requests if parked_of(r)]
+        if not parked:
+            return 0
+        ctx_state = self._context_init_state_value
+        busy = any(
+            r.state_value == ctx_state and getattr(r, "is_dummy", False) is not True and not self._landing_held(r)
+            for r in active_requests
+        )
+        stats = self._prefetch_stats
+        if busy and not self._in_pass_when_busy:
+            stats["parked_in_flight_busy"] += 1
+            return 0
+        resumed = 0
+        for r in parked[: self._in_pass_cap]:
+            if connector.resume_parked_in_flight(r):
+                resumed += 1
+        stats["parked_in_flight_resumed"] += resumed
+        return resumed
 
     def _prefetch_candidates(
         self,
@@ -2868,6 +2901,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"; in-pass {stats['in_pass']} (rank busy {stats['in_pass_busy']}, held for an unsettled landing "
                 f"{stats['held_landing']})"
                 if self._in_pass_cap
+                else ""
+            )
+            + (
+                f"; parked loads computed over in flight {stats['parked_in_flight_resumed']} (rank busy "
+                f"{stats['parked_in_flight_busy']})"
+                if self._fetch_at_bind
                 else ""
             )
             + "; mean lead bind -> land "

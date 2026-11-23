@@ -1613,6 +1613,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: thread drops the save if that load failed (`_landing_doomed`).
         self._landing_tickets: Dict[int, object] = {}
         self._landing_by_request: Dict[int, object] = {}
+        #: Fetch-at-bind step 1 (landing_gate.FETCH_AT_BIND_ENV, `set_landing_gate`): the tickets this worker opened,
+        #: in no pass, for the loads it queued parked since the connector manager last took them
+        #: (`take_opened_landings`).
+        self._fetch_at_bind = False
+        self._opened_landings: Dict[int, object] = {}
         #: The unified pool's landed-after-H2D mode (CtxPool.landed_after_h2d): per request, the completion events of
         #: page reads still running on a loader stream (the load's read-back, `after_readback`), which the executor
         #: joins into its stream before it frees or slides any of the request's pages (`join_pending_page_reads`).
@@ -2989,6 +2994,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._finished_prefix_loads.extend(finished)
         self._abandon_landings(tickets, "its pass's metadata did not carry its load")
 
+    def take_opened_landings(self) -> Dict[int, object]:
+        """Fetch-at-bind step 1 (executor thread): {reservation: ticket} of the parked loads this worker queued with a
+        ticket in no pass since the last call."""
+        opened, self._opened_landings = self._opened_landings, {}
+        return opened
+
     def set_landing_tickets(self, tickets: Dict[int, object]) -> None:
         """In-pass loads (executor thread, right before `start_load_kv`): the landing-gate tickets of this pass's loads
         that its forward computes over, by reservation id (the connector manager's `issue_landing_tickets`)."""
@@ -3088,6 +3099,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         (`PrefixLoadTransfers.landing`), and the thread that times their loads out: a load the watchdog releases is
         reported failed here, once, so the runtime restarts its request."""
         self._landing_gate = gate
+        from ..landing_gate import FETCH_AT_BIND_ENV
+
+        self._fetch_at_bind = gate is not None and os.environ.get(FETCH_AT_BIND_ENV, "0").strip() == "1"
         if gate is None or self._landing_watchdog is not None:
             return
         if self._kv_pool_mode is None:  # the pool's loads run no scan kernel on this card (spec I9)
@@ -3231,6 +3245,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             with self._load_lock:
                 self._finished_prefix_loads.append(prefix_load.reservation_id)
             return
+        if getattr(prefix_load, "landing", None) is None and self._fetch_at_bind and self._landing_gate is not None:
+            # Fetch-at-bind step 1: it goes out parked with a ticket in no pass, so that a later pass may compute over
+            # it in flight (the connector manager attaches the ticket then); its saves, should one, follow the ticket.
+            ticket = self._landing_gate.open_load(prefix_load.reservation_id)
+            prefix_load.landing = ticket
+            self._opened_landings[prefix_load.reservation_id] = ticket
+            self._landing_by_request[prefix_load.transfers.request_id] = ticket
         ready = None
         if torch.cuda.is_available():
             if self._load_wait_pages:

@@ -135,3 +135,56 @@ def test_with_the_busy_switch_a_rank_with_other_work_keeps_its_bound_request_too
     a, c = req(t, 1, 20000, offer=16000), req(t, 2, 4000)
     t.s.schedule_request([a, c], set())
     assert t.admits == [(1, False)] and a.state_value == LOADING
+
+
+def fetch_at_bind(penv, monkeypatch, **kw):  # noqa: F811
+    """`in_pass` with TRTLLM_KV_CONNECTOR_FETCH_AT_BIND=1 and a connector that resumes parked loads in flight."""
+    from tensorrt_llm._torch.pyexecutor.connectors.landing_gate import FETCH_AT_BIND_ENV
+
+    monkeypatch.setenv(FETCH_AT_BIND_ENV, "1")
+    t = in_pass(penv, **kw)
+    t.in_flight = set()  # parked requests whose loads are still in flight
+    t.resumed = []
+    t.conn.parked_in_flight = lambda r: r.py_request_id in t.in_flight and r.state_value == LOADING
+
+    def resume(r):
+        t.resumed.append(r.py_request_id)
+        t.in_flight.discard(r.py_request_id)
+        r.state_value = sv2.LlmRequestState.CONTEXT_INIT.value
+        return True
+
+    t.conn.resume_parked_in_flight = resume
+    return t
+
+
+def park(t, r):
+    """`r` went out parked with its load in flight (as bind-time prefetch parks it)."""
+    t.conn.parked.add(r.py_request_id)
+    r.state_value = LOADING
+    t.in_flight.add(r.py_request_id)
+
+
+def test_fetch_at_bind_resumes_a_parked_load_in_flight_on_an_idle_rank_oldest_first_within_the_cap(
+        penv, monkeypatch):  # noqa: F811
+    t = fetch_at_bind(penv, monkeypatch, cap=1)
+    a, b = req(t, 1, 20000, offer=16000), req(t, 2, 20000, offer=16000)
+    for r in (a, b):
+        park(t, r)
+    with patch.object(sv2, "logger"):
+        t.s.schedule_request([a, b], set())
+    assert t.resumed == [1]  # the cap: one; the other stays parked
+    assert t.s._prefetch_stats["parked_in_flight_resumed"] == 1
+
+
+def test_fetch_at_bind_leaves_parked_loads_alone_on_a_busy_rank_and_off(penv, monkeypatch):  # noqa: F811
+    t = fetch_at_bind(penv, monkeypatch)
+    a = req(t, 1, 20000, offer=16000)
+    park(t, a)
+    c = req(t, 2, 4000)  # computes from scratch: the rank has work
+    t.s.schedule_request([a, c], set())
+    assert t.resumed == [] and t.s._prefetch_stats["parked_in_flight_busy"] == 1
+    from tensorrt_llm._torch.pyexecutor.connectors.landing_gate import FETCH_AT_BIND_ENV
+
+    monkeypatch.delenv(FETCH_AT_BIND_ENV)
+    t = in_pass(penv)
+    assert t.s._fetch_at_bind is False

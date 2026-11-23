@@ -892,6 +892,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: once their forward is issued, request id -> (request, ticket, pass), until `settle_landings`.
         self._landing_gate = None
         self._in_pass_request_ids: Set[int] = set()
+        #: Fetch-at-bind step 1 (landing_gate.FETCH_AT_BIND_ENV, with the gate): request id -> (reservation, ticket)
+        #: of each load that went out parked with a ticket in no pass, until it lands, fails or a pass takes it; and
+        #: the parked requests the scheduler resumed to compute over their load in flight this pass (request id ->
+        #: reservation), until the batch start attaches their tickets or parks them again.
+        self._fetch_at_bind = False
+        self._parked_landings: Dict[int, Tuple[int, object]] = {}
+        self._resumed_in_flight: Dict[int, int] = {}
         #: The kept requests of the batch just reported that will get a ticket (`_select_in_pass`).
         self._in_pass_selected: List[int] = []
         self._landing_requests: Dict[int, Tuple[LlmRequest, object, int]] = {}
@@ -1516,6 +1523,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._landing_stats["kept_parked"] += 1
         self._in_pass_request_ids.clear()
         self._in_pass_selected = []
+        self._resumed_in_flight.clear()  # parked again: their tickets stay in no pass
 
     def count_scheduled_requests_pending_load(self, scheduled_requests: ScheduledRequests) -> int:
         """How many context requests `take_scheduled_requests_pending_load` will take out of this batch, known before
@@ -1831,6 +1839,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         and the executor drops its allocation and lets it recompute (no connector
         offer for that request again).
         """
+        if self._fetch_at_bind:
+            self._collect_opened_landings()
         for decision in reservation_ids:
             reservation_id = abs(decision)
             failed = decision < 0
@@ -1840,6 +1850,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             if load.request_id in self._landing_requests:
                 # In-pass load: its request is in a batch; `settle_landings` retires it once its pass completed.
                 continue
+            if self._parked_landings:
+                self._forget_parked_landing(load.request_id)
             if reservation_id not in self._local_finished_prefix_load_ids:
                 raise RuntimeError(f"Prefix load {reservation_id} has not finished locally")
             request = self._prefix_load_requests[load.request_id]
@@ -1889,7 +1901,56 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def set_landing_gate(self, gate) -> None:
         """Turn in-pass prefix loads on (the executor, once it checked they apply; rank-local, attention DP only)."""
+        from .landing_gate import FETCH_AT_BIND_ENV
+
         self._landing_gate = gate
+        self._fetch_at_bind = gate is not None and os.environ.get(FETCH_AT_BIND_ENV, "0").strip() == "1"
+
+    def _collect_opened_landings(self) -> None:
+        """Fetch-at-bind step 1: the tickets the worker opened for the loads it queued parked (in no pass), by
+        request; one whose load is already gone is forgotten."""
+        take = getattr(self.worker, "take_opened_landings", None)
+        if take is None:
+            return
+        for reservation_id, ticket in take().items():
+            load = self._prefix_loads.get(reservation_id)
+            if load is not None:
+                self._parked_landings[load.request_id] = (reservation_id, ticket)
+            else:
+                self._landing_gate.forget(reservation_id)
+
+    def _forget_parked_landing(self, request_id: int) -> None:
+        """Fetch-at-bind step 1: the parked load of `request_id` was taken up the ordinary way (it landed or failed
+        before any pass took its ticket): its ticket goes."""
+        entry = self._parked_landings.pop(request_id, None)
+        if entry is None:
+            return
+        self._landing_gate.forget(entry[0])
+        self.worker.forget_landing(request_id)
+
+    def parked_in_flight(self, request: LlmRequest) -> bool:
+        """Fetch-at-bind step 1: whether `request` waits outside the batch for a load that went out with a ticket and
+        has not settled (neither landed nor failed): a pass may compute over it (`resume_parked_in_flight`)."""
+        if not self._fetch_at_bind:
+            return False
+        self._collect_opened_landings()
+        entry = self._parked_landings.get(request.request_id)
+        return (entry is not None and request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+                and self._landing_gate.outcome(entry[1]) is None)
+
+    def resume_parked_in_flight(self, request: LlmRequest) -> bool:
+        """Fetch-at-bind step 1 (the scheduler, before it builds the pass): `request`, parked for its load in flight,
+        becomes a schedulable context request again and computes in this pass over its load, like a first chunk kept
+        in its bind pass: the batch start attaches its ticket to the pass (`issue_landing_tickets`), or parks it again
+        when the batch does not take it, the pass is full or its load failed meanwhile."""
+        if not self.parked_in_flight(request):
+            return False
+        request.state = LlmRequestState.CONTEXT_INIT
+        self._prefix_load_requests[request.request_id] = request
+        self._in_pass_request_ids.add(request.request_id)
+        self._resumed_in_flight[request.request_id] = self._parked_landings[request.request_id][0]
+        self._landing_stats["resumed_in_flight"] += 1
+        return True
 
     @property
     def in_pass_loads_enabled(self) -> bool:
@@ -1939,6 +2000,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         gate = self._landing_gate
         selected, self._in_pass_selected = set(self._in_pass_selected), []
         if gate is None or not selected:
+            self._resumed_in_flight.clear()
             return
         kept = [
             req
@@ -1955,6 +2017,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         tickets = {}
         try:
             for req in kept:
+                resumed = self._resumed_in_flight.pop(req.request_id, None)
+                if resumed is not None:
+                    # Fetch-at-bind step 1: its load went out parked; its ticket joins this pass (None: the pass is
+                    # full or the load failed meanwhile -- the take below parks it again, its failure goes the failed
+                    # load's way). The worker has the ticket already.
+                    ticket = gate.attach(number, resumed)
+                    if ticket is None:
+                        continue
+                    self._parked_landings.pop(req.request_id, None)
+                    req.py_landing_ticket = ticket
+                    self._landing_requests[req.request_id] = (req, ticket, number)
+                    self._in_pass_request_ids.discard(req.request_id)
+                    self._landing_stats["attached"] += 1
+                    continue
                 reservation_id = next(
                     (
                         rid
@@ -1977,6 +2053,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # its loads gets an outcome -- landed, failed, or failed unclaimed by the watchdog (a ticket whose load
             # never went out) -- whatever becomes of its forward.
             gate.close_pass(number)
+            self._resumed_in_flight.clear()  # those not attached are parked again by the take
         self._landing_issuing = number
         self._landing_stats["passes"] += 1
         self._landing_stats["loads"] += len(tickets)

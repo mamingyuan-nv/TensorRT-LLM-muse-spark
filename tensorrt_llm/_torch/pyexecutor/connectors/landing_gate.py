@@ -70,6 +70,11 @@ IN_PASS_MAX_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_MAX"
 #: issue within milliseconds of the pass's start (its host-side work is the bind answer and the copy plan; a Mooncake
 #: get takes 77-122 ms, which a busy pass's forward would wait for at its first layer).
 IN_PASS_WHEN_BUSY_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_WHEN_BUSY"
+#: Set to 1 (default off; needs IN_PASS_LOADS_ENV) for fetch-at-bind step 1 (CTX_RUNTIME.md 9.6): every load that
+#: goes out parked gets a ticket at its batch start, in no pass (`open_load`); a later pass may compute its request
+#: over it while it is still in flight (`attach`) instead of waiting for it to land -- the watchdog and the hard limit
+#: count from the attach.
+FETCH_AT_BIND_ENV = "TRTLLM_KV_CONNECTOR_FETCH_AT_BIND"
 #: A load whose claim nobody took this many seconds after its pass opened is failed (default 2.0).
 IN_PASS_WATCHDOG_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_WATCHDOG_S"
 #: A load claimed but not issued this many seconds after its pass opened is a hang: dump, then abort (default 60).
@@ -103,10 +108,10 @@ class LoadTicket:
     __slots__ = ("pass_no", "reservation_id", "issued_at", "owner", "state", "why", "lost", "event", "_claim",
                  "_issued", "_settled")
 
-    def __init__(self, pass_no: int, reservation_id: int, issued_at: float):
-        self.pass_no = pass_no
+    def __init__(self, pass_no: Optional[int], reservation_id: int, issued_at: Optional[float]):
+        self.pass_no = pass_no  # None: opened for a parked load and in no pass yet (`LandingGate.open_load`)
         self.reservation_id = reservation_id
-        self.issued_at = issued_at  # when its pass opened it (the watchdog and the hard limit count from here)
+        self.issued_at = issued_at  # when a pass took it (the watchdog and the hard limit count from here)
         self.owner = NONE
         self.state = PENDING
         self.why = ""
@@ -163,7 +168,7 @@ class LandingGate:
         self._live: Dict[int, LoadTicket] = {}
         #: Executor thread only (a ticket is counted when forgotten).
         self.stats = {"passes": 0, "loads": 0, "issued": 0, "landed": 0, "failed_unclaimed": 0,
-                      "failed_loader": 0, "failed_after_issue": 0, "lost_claims": 0}
+                      "failed_loader": 0, "failed_after_issue": 0, "lost_claims": 0, "opened": 0, "attached": 0}
 
     # ---- the executor thread ----
 
@@ -184,6 +189,31 @@ class LandingGate:
         tickets.append(ticket)
         self._live[reservation_id] = ticket
         self.stats["loads"] += 1
+        return ticket
+
+    def open_load(self, reservation_id: int) -> LoadTicket:
+        """Fetch-at-bind (FETCH_AT_BIND_ENV): a ticket for a load that goes out parked, in no pass. Its loader claims,
+        issues and lands it as any other; nothing waits for it and no watchdog times it out until a pass takes it
+        (`attach`). Executor thread."""
+        ticket = LoadTicket(None, reservation_id, None)
+        self._live[reservation_id] = ticket
+        self.stats["opened"] += 1
+        return ticket
+
+    def attach(self, number: int, reservation_id: int) -> Optional[LoadTicket]:
+        """Fetch-at-bind: pass `number` computes over the parked load `reservation_id` -- its ticket joins the pass
+        (pending, issued or landed alike: the forward waits for its recorded event), and its watchdog and hard limit
+        count from now. None when the pass is closed or full, the ticket is in a pass already, or its load failed (the
+        request then goes the failed load's way). Executor thread."""
+        ticket = self._live.get(reservation_id)
+        tickets = self._passes.get(number)  # (a pass closed with no load is gone)
+        if (ticket is None or tickets is None or ticket.pass_no is not None or ticket.state == FAILED
+                or number in self._closed or len(tickets) >= self._cap):
+            return None
+        ticket.pass_no = number
+        ticket.issued_at = self._clock()
+        tickets.append(ticket)
+        self.stats["attached"] += 1
         return ticket
 
     def close_pass(self, number: int) -> None:
@@ -343,6 +373,8 @@ class LandingGate:
         released: List[int] = []
         now = self._clock()
         for ticket in list(self._live.values()):
+            if ticket.pass_no is None:  # a parked load in no pass: nothing waits for it
+                continue
             if (not ticket._issued.is_set() and ticket.owner == NONE and now - ticket.issued_at >= self._watchdog_s
                     and ticket.try_claim(WATCHDOG)):
                 ticket.fail("unclaimed")
@@ -355,11 +387,12 @@ class LandingGate:
         """The live loads (host state, no lock, no CUDA call)."""
         now = self._clock()
         lines = [f"landing gate: next pass {self._next_pass}, {dict(self.stats)}"]
-        for ticket in sorted(list(self._live.values()), key=lambda t: (t.pass_no, t.reservation_id)):
+        for ticket in sorted(list(self._live.values()), key=lambda t: (t.pass_no or 0, t.reservation_id)):
+            taken = "in no pass" if ticket.issued_at is None else f"taken {now - ticket.issued_at:.1f} s ago"
             lines.append(
                 f"  pass {ticket.pass_no} reservation {ticket.reservation_id}: {_STATES[ticket.state]}"
-                f"{' (' + ticket.why + ')' if ticket.why else ''}, owner {_OWNERS[ticket.owner]}, opened "
-                f"{now - ticket.issued_at:.1f} s ago, completion event "
+                f"{' (' + ticket.why + ')' if ticket.why else ''}, owner {_OWNERS[ticket.owner]}, {taken}, "
+                f"completion event "
                 f"{'recorded' if ticket.event is not None and ticket.event.recorded else 'none'}"
             )
         return "\n".join(lines)
