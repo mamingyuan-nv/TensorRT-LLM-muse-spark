@@ -787,7 +787,8 @@ class _Win:
 
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
-                 "live", "order")  # order: its place in the pool's LRU -- last_use, demote_small_s less if small
+                 "live", "order", "client")  # order: its place in the pool's LRU -- last_use, demote_small_s less if
+#                                 small; client: its last use by a client -- a lookup, bind, load_done or decode end
 
 
 class _Req:
@@ -907,6 +908,7 @@ class Directory:
         self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
         self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
+        self._evict_end_by: Dict[Tuple[str, int], deque] = {}  # ... their ages by the client's clock (`_touch` client)
         self._inflow: Dict[Tuple[str, int], int] = {}  # arena -> bytes allocated there so far (every object)
         self._pull_in: Dict[str, int] = {}  # machine -> pull bytes ordered into it so far
         self._inflow_at: Tuple[float, Dict, Dict] = (self.clock(), {}, {})  # the stats line's last (t, inflow, pull)
@@ -1916,12 +1918,16 @@ class Directory:
 
     # ---- units, ages, eviction ----
 
-    def _touch(self, u: _Unit, now: float, force: bool = False, reused: bool = False) -> None:
+    def _touch(self, u: _Unit, now: float, force: bool = False, reused: bool = False, client: bool = False) -> None:
         """A real use of `u` (I6) -- its age is its last touch: registration (the hand-off), a part landing, a
         lookup, a bind and its load_done, its decode's end (P1CAL: 39 % of LRU victims had landed < 30 s before).
-        `reused` (a bind resumes it): counted if it was demoted (demoted_reused)."""
+        `reused` (a bind resumes it): counted if it was demoted (demoted_reused). `client` (a lookup, bind, load_done
+        or its decode's end, not a landing): its age by the client's clock (the stats' evict_end_*: the M1x3 target,
+        every arena's p10 >= 305 s by the decode-end clock), registration's too."""
         if reused and getattr(u, "order", None) is not None and u.order < u.last_use:
             self._count("demoted_reused")
+        if client or force:
+            u.client = now
         if "I6" in self.ablate and not force:
             return
         u.last_use = now
@@ -2065,8 +2071,10 @@ class Directory:
         age = self.clock() - u.last_use
         self._evict_ages.append(age)
         if arena is not None:  # every arena the eviction frees grains in (its window's, its own rows'): the age of
+            end_age = self.clock() - getattr(u, "client", u.last_use)  # (... and by the client's clock)
             for key in {h.arena.key for h in [u.win.host] + [s.host for s in own] if h is not None} | {arena.key}:
                 self._evict_age_by.setdefault(key, deque(maxlen=4096)).append(age)  # what leaves that arena
+                self._evict_end_by.setdefault(key, deque(maxlen=4096)).append(end_age)
         if age < self.min_age_s and not demoted:
             self._count("evicted_young")
         self._void(u, "evicted")
@@ -3037,7 +3045,7 @@ class Directory:
             u = self.by_end.get(s.hashes[-HB:])
             if u is None or not u.live or u.end != fa:
                 continue
-            self._touch(u, now)
+            self._touch(u, now, client=True)  # (a lookup)
             if fa > max_end or u.win.state == LEAVING:
                 continue
             win_owned = u.win.state == OWNED
@@ -3055,7 +3063,7 @@ class Directory:
             # the request resumes at that point (`unit`: the end whose window it reads), not at an end further back.
             u, deeper = self._tail_end(seg, point, tail)
             if u is not None:
-                self._touch(u, now)
+                self._touch(u, now, client=True)
                 win_owned = u.win.state == OWNED
                 resume, keep, resume_unit, resume_tail = point, len(segs), u, u.win.tail
                 wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
@@ -3192,7 +3200,7 @@ class Directory:
         hit = 0
         if unit is not None:
             req.resume = unit
-            self._touch(unit, now, reused=True)
+            self._touch(unit, now, reused=True, client=True)
             hit = want
             for s, k in walk:
                 if s.start >= want:
@@ -3215,7 +3223,7 @@ class Directory:
                         if wait_s > 0:  # its GPU's egress is spent: wait (or, landed by then, read the host)
                             self._count("gen_egress_waits")
                             self._count("gen_egress_wait_us", int(wait_s * 1e6))
-                            wait = [s.start, round(wait_s, 6)]
+                            wait, why = [s.start, round(wait_s, 6)], "gen_egress"
                             break
                         if self._in_quiet(str(s.gencopy.gen[0])):  # reads go on in quiet: part of the baseline
                             self._count("gen_reads_in_quiet_bytes", s.n * self.fa_page_bytes)
@@ -3233,9 +3241,9 @@ class Directory:
                         continue
                     if gen == "unsigned":  # its writer's sig is not in yet (the mover's own connection): wait
                         self._count("gen_read_wait_sig")
-                        wait = [s.start, self.sig_eta_s]
+                        wait, why = [s.start, self.sig_eta_s], "gen_unsigned"
                     elif s.state == LANDING and "I5" not in self.ablate:
-                        wait = [s.start, round(self._eta(s), 3)]
+                        wait, why = [s.start, round(self._eta(s), 3)], f"landing_{s.owner}"
                     else:
                         hit = s.start  # gone since the lookup: shorter (the load-failure path)
                     break
@@ -3272,7 +3280,7 @@ class Directory:
                     vwin = self.victims.win_read(want, w, g)
                     vpages.append((w, w.pages))
                 elif "I5" not in self.ablate:
-                    wait = [want, self.win_eta_s]
+                    wait, why = [want, self.win_eta_s], "window"
                 else:
                     hit = 0
         else:
@@ -3307,6 +3315,7 @@ class Directory:
         self._count("bind_copies", len(g.reads))
         if wait is not None:
             self._count("bind_wait")
+            self._count(f"bind_wait_{why}")  # (bind_wait_by on the stats line: what it waited for, by owner)
         vwin_sigs = [unit.win.sigs] if vwin is not None else []
         extra = {"victim_reads": vreads, "victim_win": vwin} if self.victims is not None else {}
         self._reply(msg, status, b"".join(sigs + gsigs + vsigs + vwin_sigs), rid=rid, grant=g.gid, version=self._v,
@@ -3477,7 +3486,7 @@ class Directory:
             self.victims.unread(g)
         req = self.reqs.get(g.rid)
         if req is not None and req.resume is not None and req.resume.live:
-            self._touch(req.resume, self.clock())  # read: not old
+            self._touch(req.resume, self.clock(), client=True)  # read: not old
         if g.handed or g.dead or "I14" in self.ablate:
             self._unpin(g)
         self._close_grant(g)
@@ -4114,7 +4123,7 @@ class Directory:
             for s, k in self._walk(req.chain, req.n):
                 u = self.by_end.get(s.hashes[-HB:])
                 if k == s.n and u is not None and u.live and u.end == s.start + s.n:
-                    self._touch(u, now)
+                    self._touch(u, now, client=True)
         if "I4" in self.ablate:
             hold = []
         self._reply(msg, OK, rid=rid, hold=hold)
@@ -5076,7 +5085,9 @@ class Directory:
           between repeat its last values, audit_age_s old (0 on a line that computed them).
         - arenas {"<machine>/<numa>" or a device arena's id: {free, total, reserved (grains), fill (used share of what
           is not reserved), evict_p10_s / evict_p50_s (the ages of the last 4096 units evicted for room with grains
-          there -- their window or own rows: the pool's one LRU keeps them close across arenas), inflow_Bps (bytes
+          there -- their window or own rows: the pool's one LRU keeps them close across arenas), evict_end_p10_s /
+          evict_end_p50_s (the same by the client's clock: since the unit's last lookup, bind, load_done or decode
+          end -- landings left out; the M1x3 target is every arena's p10 >= 305 s), inflow_Bps (bytes
           allocated there per second since the last line: every object), inflow_bytes (since the start)}};
           pull_inflow_Bps {machine: pull bytes ordered into
           it per second since then}; machines {machine: {fill (its host arenas'), inflow_bytes, pull_bytes (pulls
@@ -5142,6 +5153,9 @@ class Directory:
             evicted = sorted(self._evict_age_by.get(a.key) or ())
             f["evict_p10_s"] = round(evicted[len(evicted) // 10], 3) if evicted else None
             f["evict_p50_s"] = round(evicted[len(evicted) // 2], 3) if evicted else None
+            ends = sorted(self._evict_end_by.get(a.key) or ())  # (by the client's clock: since its last lookup, bind,
+            f["evict_end_p10_s"] = round(ends[len(ends) // 10], 3) if ends else None  # load_done or decode end)
+            f["evict_end_p50_s"] = round(ends[len(ends) // 2], 3) if ends else None
         pull_in = {m: round((n - pull0.get(m, 0)) / dt) for m, n in sorted(self._pull_in.items())}
         for m, mf in machines.items():
             pulled, loop = self._pull_in.get(m, 0), self._pull_loop.get(m, 0)
@@ -5174,6 +5188,12 @@ class Directory:
                 "handoff_unsigned_prefix": {"requests": counts.get("handoff_unsigned_prefix", 0),
                                             "blocks": counts.get("handoff_unsigned_prefix_blocks", 0)},
                 "handoff_refused": counts.get("handoff_refused", 0),
+                "bind_wait_by": {k[len("bind_wait_"):]: v for k, v in sorted(counts.items())
+                                 if k.startswith("bind_wait_") and k != "bind_wait_s"},
+                "demotion": {"evicted_demoted": counts.get("evicted_demoted", 0),
+                             "demoted_reused": counts.get("demoted_reused", 0),
+                             "small_tokens": self.demote_small_tokens if self.tokens_per_block else 0,
+                             "small_s": self.demote_small_s},
                 "evict_age_s": {"p50": round(ages[len(ages) // 2], 3), "p10": round(ages[len(ages) // 10], 3)}
                 if ages else None, "evicted_young": counts.get("evicted_young", 0),
                 "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
