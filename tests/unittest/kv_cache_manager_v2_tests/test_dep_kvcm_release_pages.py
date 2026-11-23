@@ -12,14 +12,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""KVCacheManagerV2 (C++) KvCache.release_block_pages: an active cache's full-attention pages of a block range go back
-to the pool while the cache stays open (a finished request's pages freed piece by piece as their bytes leave the GPU);
-the rest of the cache, other requests and the close are unaffected; window groups and inactive caches are refused;
-prompt pages stay put while a decoding cache grows. Also the DFlash allocation check a short dummy allocation trips.
+"""KVCacheManagerV2 (C++) KvCache.release_block_pages: an active cache's pages of a block range of one attention layer
+group go back to the pool while the cache stays open. Full-attention pages: a finished request's pages freed piece by
+piece as their bytes leave the GPU; the rest of the cache, other requests and the close are unaffected; inactive caches
+are refused; prompt pages stay put while a decoding cache grows. Window pages: a finished request held for its
+full-attention pages gives its window pages back at once (after stop_committing); another request gets them, no
+full-attention byte changes, the window pool's free count rises by the count returned, and the cache may then only be
+closed; every window group goes this way, a drafter's too. Also the DFlash allocation check a short dummy allocation
+trips.
 
 GPU only (KVCM v2 allocates its pools with CUDA VMM). Run in the image built from the same commit.
 """
 
+import numpy as np
 import pytest
 import torch
 
@@ -112,7 +117,7 @@ def test_released_pages_go_to_others_and_the_holder_still_closes_cleanly():
         manager.shutdown()
 
 
-def test_release_block_pages_refuses_window_groups_and_inactive_caches():
+def test_release_block_pages_refuses_a_committing_window_group_and_inactive_caches():
     manager = _manager()
     stream = CudaStream(torch.cuda.Stream().cuda_stream)
     swa = int(manager.get_layer_group_id(1))
@@ -120,7 +125,7 @@ def test_release_block_pages_refuses_window_groups_and_inactive_caches():
     try:
         cache = _cache(manager, list(range(9, 41)), stream)
         with pytest.raises(Exception):
-            cache.release_block_pages(swa, 0, 2)
+            cache.release_block_pages(swa, 0, 2)  # still committing: a commit could publish blocks without windows
         cache.suspend()
         with pytest.raises(Exception):
             cache.release_block_pages(fa, 0, 2)
@@ -175,5 +180,211 @@ def test_prompt_pages_stay_put_while_the_cache_grows_for_decode():
         for other in others:
             other.close()
         cache.close()
+    finally:
+        manager.shutdown()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# window layer groups: a held request gives its window pages back while its full-attention pages stay
+
+FA_PAGE, WIN_PAGE = 4096, 8192
+
+
+def _window_manager(quota: int = 16 << 20, win_share: float = 0.1, sink_tokens=None, draft_window=None):
+    """Full attention (layer 0, 4 KiB pages) and a window of 8 tokens (layer 1, 8 KiB pages), the window pool a
+    `win_share` of the quota so it runs out long before the full-attention pool. `draft_window`: a drafter's layers
+    in the same manager too (TRTLLM_DISAGG_SHARED_DRAFT_KV=1), full attention (layer 2) and that window (layer 3).
+    Returns the manager and {layer group: window or None}."""
+    layers = [AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=FA_PAGE)]),
+              AttentionLayerConfig(layer_id=1, buffers=[BufferConfig(role="key", size=WIN_PAGE)], sliding_window_size=8,
+                                   num_sink_tokens=sink_tokens)]
+    if draft_window is not None:
+        layers += [AttentionLayerConfig(layer_id=2, buffers=[BufferConfig(role="key", size=FA_PAGE)]),
+                   AttentionLayerConfig(layer_id=3, buffers=[BufferConfig(role="key", size=WIN_PAGE)],
+                                        sliding_window_size=draft_window)]
+
+    def make(ratio=None):
+        return KVCacheManager(KVCacheManagerConfig(tokens_per_block=TPB, cache_tiers=[GpuCacheTierConfig(quota=quota)],
+                                                   layers=layers, enable_stats=True, initial_pool_ratio=ratio))
+
+    probe = make()
+    try:
+        windows = {int(probe.get_layer_group_id(cfg.layer_id)): cfg.sliding_window_size for cfg in layers}
+    finally:
+        probe.shutdown()
+    n_win = sum(1 for w in windows.values() if w is not None)
+    ratio = [win_share / n_win if windows[g] is not None else (1 - win_share) / (len(windows) - n_win)
+             for g in range(len(windows))]
+    return make(ratio), windows
+
+
+def _pool_stats(manager: KVCacheManager, group: int):
+    pg = manager.get_life_cycle_pool_group_indices(GPU_LEVEL)[group]
+    return manager.get_storage_statistics(GPU_LEVEL)[pg]
+
+
+def _indices(cache, group: int):
+    return [int(i) for i in cache.get_base_page_indices(group)]
+
+
+def _page_address(manager: KVCacheManager, layer: int, index: int) -> int:
+    assert manager.get_page_index_scale(layer, "key") == 1
+    return int(manager.get_mem_pool_base_address(layer, "key")) + index * manager.get_page_stride(layer, "key")
+
+
+def _pattern(i: int) -> int:
+    return (i * 7) % 251 + 1
+
+
+def test_window_release_frees_the_window_while_full_attention_stays_held():
+    """A held request has every window slot; releasing its window group gives all of them back at once (the window
+    pool's free count rises by the count returned, nothing else moves); an admission refused before succeeds after
+    and its window pages are exactly the released slots; the held request's full-attention pages keep their slots
+    and every byte while the other request writes its own pages."""
+    from cuda.bindings import driver as cu
+
+    manager, windows = _window_manager()
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    fa = next(g for g, w in windows.items() if w is None)
+    win = next(g for g, w in windows.items() if w is not None)
+    try:
+        assert manager.get_life_cycle_pool_group_indices(GPU_LEVEL)[fa] != \
+            manager.get_life_cycle_pool_group_indices(GPU_LEVEL)[win]
+        n = _pool_stats(manager, win).total
+        assert _pool_stats(manager, fa).total > n + 16, (_pool_stats(manager, fa).total, n)
+        held = manager.create_kv_cache(None, list(range(n * TPB)))
+        assert held.resume(stream)
+        held.stop_committing()
+        assert held.resize(n * TPB)  # history 0: every block holds a full-attention and a window page
+        fa_idx, win_idx = _indices(held, fa), _indices(held, win)
+        assert len(win_idx) == n and BAD_PAGE_INDEX not in win_idx and _pool_stats(manager, win).free == 0
+        for i, idx in enumerate(fa_idx):  # the held request's bytes
+            assert cu.cuMemsetD8(_page_address(manager, 0, idx), _pattern(i), FA_PAGE)[0] == cu.CUresult.CUDA_SUCCESS
+        torch.cuda.synchronize()
+
+        other = manager.create_kv_cache(None, list(range(100000, 100000 + 8 * TPB)))
+        admitted = other.resume(stream) and other.resize(8 * TPB)
+        assert not admitted  # no window slot left: the admission is refused
+        if other.is_active:
+            other.suspend()
+
+        fa_free, win_free = _pool_stats(manager, fa).free, _pool_stats(manager, win).free
+        released = held.release_block_pages(win, 0, n)
+        assert released == n
+        assert _pool_stats(manager, win).free == win_free + released  # at once, before any stream work
+        assert _pool_stats(manager, fa).free == fa_free  # no full-attention page went
+        assert _indices(held, win) == [BAD_PAGE_INDEX] * n and _indices(held, fa) == fa_idx
+        assert held.release_block_pages(win, 0, n) == 0  # nothing left to release
+
+        assert other.resume(stream) and other.resize(8 * TPB)  # the same admission now succeeds
+        other_fa, other_win = _indices(other, fa), _indices(other, win)
+        assert set(other_win) <= set(win_idx) and len(set(other_win)) == 8  # the released window slots
+        assert not set(other_fa) & set(fa_idx)
+        for idx in other_fa:
+            cu.cuMemsetD8(_page_address(manager, 0, idx), 0xEE, FA_PAGE)
+        for idx in other_win:
+            cu.cuMemsetD8(_page_address(manager, 1, idx), 0xEE, WIN_PAGE)
+        torch.cuda.synchronize()
+        buf = np.empty(FA_PAGE, np.uint8)
+        changed = 0
+        for i, idx in enumerate(fa_idx):
+            assert cu.cuMemcpyDtoH(buf.ctypes.data, _page_address(manager, 0, idx), FA_PAGE)[0] == \
+                cu.CUresult.CUDA_SUCCESS
+            changed += int(not (buf == _pattern(i)).all())
+        assert changed == 0, f"{changed} of the held request's {len(fa_idx)} full-attention pages changed"
+        assert _indices(held, fa) == fa_idx
+        print(f"window release: {n} window pages back at once; {len(fa_idx)} full-attention pages held, every byte "
+              f"unchanged; the refused admission got {len(other_win)} of the released window slots")
+        other.close()
+        held.close()
+        for g in windows:
+            assert _pool_stats(manager, g).free == _pool_stats(manager, g).total  # nothing freed twice, nothing left
+    finally:
+        manager.shutdown()
+
+
+def test_window_release_needs_stop_committing_and_then_only_close():
+    manager, windows = _window_manager()
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    fa = next(g for g, w in windows.items() if w is None)
+    win = next(g for g, w in windows.items() if w is not None)
+    try:
+        cache = _cache(manager, list(range(200, 232)), stream)  # 8 blocks, still committing
+        with pytest.raises(Exception):
+            cache.release_block_pages(win, 0, 8)
+        cache.stop_committing()
+        assert cache.release_block_pages(win, 0, 8) == 8
+        with pytest.raises(Exception):
+            cache.resize(36)  # no growing a cache whose window is gone
+        with pytest.raises(Exception):
+            cache.commit([1, 2, 3, 4])
+        assert cache.release_block_pages(fa, 0, 2) == 2  # its full-attention pages still go piece by piece
+        cache.suspend()
+        with pytest.raises(Exception):
+            cache.resume(stream)
+        cache.close()
+        for g in windows:
+            assert _pool_stats(manager, g).free == _pool_stats(manager, g).total
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("sink_tokens", [None, 4])
+def test_window_release_after_decode_takes_the_window_and_sink_blocks(sink_tokens):
+    """The generation-side state: history at the end of decode, the blocks behind the window never allocated (or
+    freed); the release takes the window blocks and the sink blocks, nothing of full attention; suspend and close
+    still walk the cache cleanly."""
+    manager, windows = _window_manager(sink_tokens=sink_tokens)
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    fa = next(g for g, w in windows.items() if w is None)
+    win = next(g for g, w in windows.items() if w is not None)
+    try:
+        cache = manager.create_kv_cache(None, list(range(300, 364)))
+        assert cache.resume(stream)
+        cache.stop_committing()
+        assert cache.resize(65, 64)  # 17 blocks; window blocks [14, 17), sink block 0 with 4 sink tokens
+        before = _indices(cache, win)
+        held_win = [i for i in before if i != BAD_PAGE_INDEX]
+        assert len(held_win) == 3 + (1 if sink_tokens else 0), before
+        fa_idx = _indices(cache, fa)
+        free = _pool_stats(manager, win).free
+        assert cache.release_block_pages(win, 0, len(before)) == len(held_win)
+        assert _pool_stats(manager, win).free == free + len(held_win)
+        assert _indices(cache, fa) == fa_idx and BAD_PAGE_INDEX not in fa_idx
+        cache.suspend()
+        cache.close()
+        for g in windows:
+            assert _pool_stats(manager, g).free == _pool_stats(manager, g).total
+    finally:
+        manager.shutdown()
+
+
+def test_every_window_group_target_and_draft():
+    """With the drafter's layers in the target's manager (TRTLLM_DISAGG_SHARED_DRAFT_KV=1) a request's window pages
+    live in more than one layer group; a held request must release every window group, and each release takes only
+    its own group's pages. Prints the layer groups."""
+    manager, windows = _window_manager(draft_window=16)
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    try:
+        groups = manager.layer_grouping
+        window_groups = sorted(g for g, w in windows.items() if w is not None)
+        fa_groups = sorted(g for g, w in windows.items() if w is None)
+        print("layer groups (group: layers, window):", {g: (list(groups[g]), windows[g]) for g in sorted(windows)},
+              "-> window groups to release:", window_groups)
+        assert len(window_groups) == 2 and len(fa_groups) == 1  # the drafter's full attention shares the target's
+        cache = manager.create_kv_cache(None, list(range(400, 464)))
+        assert cache.resume(stream)
+        cache.stop_committing()
+        assert cache.resize(65, 64)
+        fa_idx = {g: _indices(cache, g) for g in fa_groups}
+        for g in window_groups:
+            others = {h: _indices(cache, h) for h in windows if h != g}
+            held = [i for i in _indices(cache, g) if i != BAD_PAGE_INDEX]
+            assert held and cache.release_block_pages(g, 0, len(_indices(cache, g))) == len(held)
+            assert all(_indices(cache, h) == others[h] for h in others)  # only its own group's pages
+        assert all(_indices(cache, g) == fa_idx[g] for g in fa_groups)
+        cache.close()
+        for g in windows:
+            assert _pool_stats(manager, g).free == _pool_stats(manager, g).total
     finally:
         manager.shutdown()

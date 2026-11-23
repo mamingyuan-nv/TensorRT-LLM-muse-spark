@@ -178,15 +178,15 @@ std::vector<KvCache::ActivePage> KvCache::_activePages() const
         BlockOrdinal staleEnd = staleRange.end;
         auto scratchRange = _getScratchRange(lc);
 
-        // Sink blocks: [0, staleBeg). Full prompt blocks intentionally keep
-        // only beam 0 after generation beam expansion.
+        // Sink blocks: [0, staleBeg) — skip pages releaseBlockPages() released. Full prompt blocks intentionally
+        // keep only beam 0 after generation beam expansion.
         for (BlockOrdinal ord{0}; ord < staleBeg; ++ord)
         {
             auto const& block = mBlocks[ord];
             for (BeamIndex bi{0}; bi < block.pages.size(); ++bi)
             {
                 bool const isNull = blockPageIsNull(block.pages[bi][lcId]);
-                TLLM_CHECK_DEBUG(!isNull);
+                TLLM_CHECK_DEBUG(!isNull || mReleasedPages > 0);
                 if (!isNull)
                     result.push_back({ord, bi, lcId});
             }
@@ -384,6 +384,8 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<bool> isDecod
 {
     KVCM2_API_GUARD();
     TLLM_CHECK(mStatus == Status::SUSPENDED);
+    if (mWindowReleased)
+        throw LogicError("resume: this cache's window pages were released (releaseBlockPages); it may only be closed");
 
     // Set stream first (mirrors Python: self.cuda_stream = cuda_stream).
     if (stream.has_value())
@@ -1268,6 +1270,8 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
     TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
+    if (mWindowReleased)
+        throw LogicError("resize: this cache's window pages were released (releaseBlockPages); it may only be closed");
     TLLM_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
 
     int newCap = capacity.value_or(mCapacity);
@@ -1605,8 +1609,16 @@ int KvCache::releaseBlockPages(LayerGroupId layerGroupId, int begin, int end)
     TLLM_CHECK_WITH_INFO(mStatus == Status::ACTIVE, "releaseBlockPages: the cache must be active");
     TLLM_CHECK_WITH_INFO(layerGroupId < mManager->storage().numLifeCycles(), "releaseBlockPages: no such layer group");
     auto const* attn = std::get_if<AttnLifeCycle>(&mManager->lifeCycles().getLifeCycle(layerGroupId));
-    TLLM_CHECK_WITH_INFO(attn != nullptr && !attn->windowSize.has_value(),
-        "releaseBlockPages: full-attention layer groups only");
+    TLLM_CHECK_WITH_INFO(attn != nullptr, "releaseBlockPages: attention layer groups only");
+    bool const window = attn->windowSize.has_value();
+    if (window)
+    {
+        // A commit after this would publish blocks without their window pages, and scratch slots are not per block.
+        TLLM_CHECK_WITH_INFO(mCommitState == CommitState::USER_STOP,
+            "releaseBlockPages: a window layer group needs stop_committing() first");
+        TLLM_CHECK_WITH_INFO(
+            mScratchSlots[layerGroupId].empty(), "releaseBlockPages: the window layer group has scratch slots in use");
+    }
     BlockOrdinal const lo{std::max(begin, 0)};
     BlockOrdinal const hi = std::min(BlockOrdinal{std::max(end, 0)}, mBlocks.size());
     int released = 0;
@@ -1625,6 +1637,7 @@ int KvCache::releaseBlockPages(LayerGroupId layerGroupId, int begin, int end)
         }
     }
     mReleasedPages += released;
+    mWindowReleased = mWindowReleased || window;
     return released;
 }
 

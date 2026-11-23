@@ -580,8 +580,10 @@ class _KVCache:
     ) -> Iterator[int]: ...
     def resize(self, capacity: int | None, history_length: int | None = None) -> bool: ...
     def release_block_pages(self, layer_group_id: LayerGroupId, begin: int, end: int) -> int:
-        """Release this active cache's pages of blocks [begin, end) of one full-attention layer group after their
-        bytes were copied off the GPU (base page indices become BAD); then only close it."""
+        """Release this active cache's pages of blocks [begin, end) of one attention layer group: a full-attention
+        group's after their bytes were copied off the GPU, a window group's (after stop_committing(), no scratch slots
+        in use) once nothing reads the window again. Base page indices become BAD; then only close it (after a window
+        group's release, resize and resume raise)."""
     @property
     def capacity(self) -> int: ...
     @capacity.setter
