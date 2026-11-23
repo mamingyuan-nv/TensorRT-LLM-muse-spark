@@ -225,7 +225,7 @@ CANCEL_PATHS = ("cancelled", "send_failed", "timeout", "error")
 M4_INVARIANTS = ("I32", "I33")
 #: ... and the directory's gen moves' (a keeper a next turn's load takes along is let go by its old rank): pull_lazy
 #: with M4 -- the stage-2 arm --, where keepers wait on their ranks for the next turn
-KEEPER_INVARIANTS = ("I43", )
+KEEPER_INVARIANTS = ("I43", )  # (ablated in the dep16 topology: g1's seed 2 takes no keeper along since 4cc57a6ed2)
 #: The M4 arm with d2h (`_m4_probe_step`): from this drain step a client of its own -- on context ranks with no request
 #: and a signing ring free for its chain, no fault, no M4 cancel -- turns twice: a short answer whose chain lands on
 #: the host, then, once every block of it is the host's, a long one that continues it. Its bind moves the private
@@ -2466,7 +2466,8 @@ def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
         try:
             World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) +
                                          KEEPER_INVARIANTS else {}),
-                  **({"load_is_move": True} if inv in M4_INVARIANTS + KEEPER_INVARIANTS else {})).run()
+                  **({"load_is_move": True} if inv in M4_INVARIANTS + KEEPER_INVARIANTS else {}),
+                  **({"topology": "dep16"} if inv in KEEPER_INVARIANTS else {})).run()
             missed.append(seed)
         except Violation:
             pass
