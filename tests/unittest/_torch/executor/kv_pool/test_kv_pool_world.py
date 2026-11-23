@@ -2386,6 +2386,39 @@ def test_the_load_is_move_world_keeps_every_invariant(seed, topology, writeback)
         assert w.stats.get("m4_probe_turn2") == 2 and w.stats.get("m4_probe_cancelled") == 1, w.stats  # M4_PROBE_STEP's
 
 
+def test_a_mismatch_evidence_read_into_the_tasks_own_pages_is_caught_on_every_seed(monkeypatch):
+    """The ablation (0116ef057a's same-place re-read back: Mover.mismatch_evidence reads a mismatching pull's pages
+    again into the task's own pages, a NIC read the unsafe-read protocol does not track -- an error with a request of
+    it in flight, or one that cannot be stopped, still writes them later): the task's answer gives those grains back
+    -- `freed` while the read is in flight, `late_landing` once its late bytes land -- caught on all eight seeds (the
+    first pull_lazy arm of the seed that draws it; 11-23 on main: dep16, then M4 on dep16, then g1)."""
+    real = km.Mover.mismatch_evidence
+
+    def reread_in_place(self, task, sigs, mismatch):
+        if task.source and task.source[0] != "victim" and self.gen_source is not None:
+            instance, rank, generation, pages = task.source
+            try:  # (evidence only, as it was: whatever it raised, the answer went out a mismatch)
+                self.gen_source.read(instance, rank, generation, [pages[i] for i in mismatch],
+                                     [task.pieces[i] for i in mismatch],
+                                     float(task.header.get("timeout_s") or km.PULL_TIMEOUT_S))
+            except Exception:  # noqa: BLE001
+                pass
+        return real(self, task, sigs, mismatch)
+
+    monkeypatch.setattr(km.Mover, "mismatch_evidence", reread_in_place)
+    missed = []
+    for seed in SEEDS:
+        for topology, m4 in (("dep16", False), ("dep16", True), ("g1", False), ("g1", True)):
+            try:
+                World(seed, topology=topology, gen_writeback="pull_lazy", load_is_move=m4).run()
+            except Violation as v:
+                assert v.check in ("freed", "late_landing"), v
+                break
+        else:
+            missed.append(seed)
+    assert not missed, f"a mismatch's re-read into the task's own pages went uncaught on seeds {missed}"
+
+
 def test_the_load_is_move_world_frees_moved_pages_on_every_path():
     """Over the eight G1 seeds: each page-freeing path of spec 2.7 (a cancel fault's four, the M4 arm taking each
     twice a seed on requests owning what they moved) freed a request whose pages were the one copy of what it moved,
