@@ -404,6 +404,31 @@ def test_a_segment_cut_while_its_unit_moves_leaves_no_pin_and_a_stale_landing():
     assert p.d.counts.get("victim_landed_stale") == 1
 
 
+def test_a_victim_row_dropped_under_an_open_read_keeps_its_pages_until_the_read_is_done():
+    """(review repro F) u1's lent window is superseded (r2 continues u1, its end lands whole, I13) while rb's bind
+    reads it: the row leaves the tables but its pages stay lent until rb's load_done -- every answered slot stays
+    usable for rb -- and only then go back (victim_free), counted in the lender's room until then."""
+    p = pool()
+    lend = Lender(p, fa=64, win=32)
+    c1 = chain("a", 8)
+    copy_turn(p, "r1", c1)
+    p.tick(0.1)
+    lend.serve()
+    assert p.unit(c1, 8).win.host is None
+    p.lookup("rb", chain("x", 10, c1))  # its own continuation: r2's is not rb's
+    b, _ = p.bind("rb", 8, mode="copy")
+    assert b["grant"] and b["victim_win"] is not None
+    win_slots = [tuple(x) for x in b["victim_win"][3]]
+    copy_turn(p, "r2", chain("a", 12, c1), hit=8)
+    lend.serve()
+    assert p.d.counts.get("victim_drop_deferred") and p.d.victims.draining
+    assert all(kv.read_usable(g0, g0, lend.gen.get((WIN, sl), 0), True) for sl, g0 in win_slots)
+    p.load_done("rb", b["grant"])
+    lend.serve()
+    assert not p.d.victims.draining
+    assert all(lend.gen.get((WIN, sl), 0) == g0 + 1 for sl, g0 in win_slots)  # given back now
+
+
 def test_a_victim_move_leaves_a_chains_reservation_alone():
     """(review repro D) A victim moves out of the arena that holds a pulled chain's reservation: the reservation is
     the same, the chain lands whole into it, nothing reserved or orphaned after."""

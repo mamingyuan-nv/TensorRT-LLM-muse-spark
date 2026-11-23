@@ -88,13 +88,15 @@ class VictimRow:
     """A row (segment or window) the lender `peer` holds in lent pages: per page (slot, generation, tag). Its units
     are the directory's: a segment's every unit that uses it (a successor unit shares its predecessor's segments), a
     window's its own unit (`VictimBook.units_of`). `readers`: the open grants that read it (a bind answered its
-    slots, its load_done not in yet): while there are any, neither an eviction nor a replacement voids it."""
-    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens", "readers")
+    slots, its load_done not in yet): while there are any, neither an eviction nor a replacement voids it, and a row
+    that leaves the tables otherwise (`dropped`) keeps its pages lent until the last of them is done."""
+    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens", "readers", "dropped")
 
     def __init__(self, key: bytes, kind: str, peer: str, group: int, slots: List[Tuple[int, int, int]]):
         self.key, self.kind, self.peer, self.group, self.slots = key, kind, peer, group, slots
         self.first_gens = None  # for the I28 ablation: the generations of the slots' first landing
         self.readers = 0
+        self.dropped = False
 
 
 class _Move:
@@ -110,7 +112,8 @@ class VictimBook:
         self.d = d
         self.lenders: Dict[str, dict] = {}       # peer -> {instance, rank, machine, numa, source, offer, asked, moves}
         self.rows: Dict[bytes, VictimRow] = {}   # segment / window key -> row
-        self.by_tag: Dict[Tuple[str, int], bytes] = {}  # (lender peer, tag) -> key
+        self.by_tag: Dict[Tuple[str, int], VictimRow] = {}  # (lender peer, tag) -> the row holding it
+        self.draining: List[VictimRow] = []  # rows out of the tables whose readers are not done: pages still lent
         self.moves: Dict[int, _Move] = {}
         self.moving_units: Dict[int, int] = {}   # unit uid -> task
         self.seen_gens: Dict[Tuple[str, int, int], int] = {}  # (peer, group, slot) -> first generation (I28 ablation)
@@ -254,12 +257,14 @@ class VictimBook:
         return row is not None and row.readers > 0
 
     def unread(self, g) -> None:
-        """Grant `g`'s reads of victim rows are over (its load_done, or its connection went)."""
-        keys, g.victim_rows = list(getattr(g, "victim_rows", None) or ()), []
-        for key in keys:
-            row = self.rows.get(key)
-            if row is not None and row.readers > 0:
-                row.readers -= 1
+        """Grant `g`'s reads of victim rows are over (its load_done, or its connection went); a dropped row's last
+        reader gives its pages back."""
+        rows, g.victim_rows = list(getattr(g, "victim_rows", None) or ()), []
+        for row in rows:
+            row.readers = max(0, row.readers - 1)
+            if row.dropped and row.readers == 0 and row in self.draining:
+                self.draining.remove(row)
+                self._release(row)
 
     def _order(self, peer: str, lender: dict, u, parts, now: float) -> None:
         d = self.d
@@ -350,7 +355,7 @@ class VictimBook:
                 lender["lent"][group] = lender["lent"].get(group, 0) + len(slots)
                 lender["keys"].add(key)
             for _, _, tag in slots:
-                self.by_tag[(peer, tag)] = key
+                self.by_tag[(peer, tag)] = vr
             h = row.host
             row.host = None
             if kind == "seg":
@@ -372,10 +377,14 @@ class VictimBook:
     def on_lost(self, peer: str, msg: dict) -> None:
         d = self.d
         uids = set()
+        lender = self.lenders.get(peer)
         for t in msg.get("tags") or []:
-            key = self.by_tag.pop((peer, int(t)), None)
-            row = self.rows.get(key) if key is not None else None
-            if row is not None and row.peer == peer:
+            row = self.by_tag.pop((peer, int(t)), None)
+            if row is None or row.peer != peer:
+                continue
+            if lender is not None:  # taken back: no longer lent, whatever becomes of its row
+                lender["lent"][row.group] = lender["lent"].get(row.group, 0) - 1
+            if not row.dropped and self.rows.get(row.key) is row:
                 uids |= self.units_of(row)
         for uid in uids:
             u = d.units.get(uid)
@@ -389,19 +398,33 @@ class VictimBook:
         return self.rows.get(key)
 
     def drop(self, key: bytes) -> None:
-        """`key`'s row leaves the directory's tables (`_drop_seg` / `_drop_win`): its pages go back to the lender."""
+        """`key`'s row leaves the directory's tables (`_drop_seg` / `_drop_win`: superseded, voided, lost with its
+        request...): its pages go back to the lender -- once no open grant reads them (as a host copy's grains wait for
+        their readers, `_let_go`); until then they stay lent, counted in the lender's room and cap."""
         row = self.rows.pop(key, None)
         if row is None:
             return
         lender = self.lenders.get(row.peer)
         if lender is not None:
-            lender["lent"][row.group] = lender["lent"].get(row.group, 0) - len(row.slots)
             lender["keys"].discard(key)
+        if row.readers > 0:
+            row.dropped = True
+            self.draining.append(row)
+            self.d._count("victim_drop_deferred")
+            return
+        self._release(row)
+
+    def _release(self, row: VictimRow) -> None:
+        """A row out of the tables and unread: the pages it still holds go back (victim_free); the lender's lent count
+        drops by them (a tag it took back meanwhile was dropped from the count when reported lost)."""
         tags = []
         for _, _, tag in row.slots:
-            if self.by_tag.get((row.peer, tag)) == key:
+            if self.by_tag.get((row.peer, tag)) is row:
                 del self.by_tag[(row.peer, tag)]
                 tags.append(tag)
+        lender = self.lenders.get(row.peer)
+        if lender is not None:
+            lender["lent"][row.group] = lender["lent"].get(row.group, 0) - len(tags)
         self._free(row.peer, tags)
 
     def split(self, s, t, k: int) -> None:
@@ -421,7 +444,10 @@ class VictimBook:
         if lender is not None:
             lender["keys"].add(t.key)
         for _, _, tag in tail.slots:
-            self.by_tag[(row.peer, tag)] = t.key
+            self.by_tag[(row.peer, tag)] = tail
+        for g in self.d.grants.values():  # a grant reading the row reads both halves
+            if any(r is row for r in g.victim_rows):
+                g.victim_rows.append(tail)
 
     def split_host(self, h1, h2) -> None:
         """`Directory._split` cut a host copy a move pins into `h1` and `h2` (h2 got the pin with the reader count):
@@ -449,6 +475,7 @@ class VictimBook:
                 d._void(u, "victim_lost")
         for k in [k for k, r in self.rows.items() if r.peer == peer]:
             self.rows.pop(k, None)
+        self.draining = [r for r in self.draining if r.peer != peer]  # its pages went with it
         for k in [k for k in self.by_tag if k[0] == peer]:
             del self.by_tag[k]
         d._announce("victim_sources", {f"{lender['instance']}/{lender['rank']}": None}, "", ("mover", ))
@@ -473,7 +500,7 @@ class VictimBook:
         segments of one lender go in one victim_reads row."""
         row = self.rows[s.key]
         row.readers += 1
-        g.victim_rows.append(s.key)
+        g.victim_rows.append(row)
         x = self.lenders[row.peer]
         last = rows[-1] if rows else None
         if last is not None and last[2:4] == [x["instance"], x["rank"]] and last[0] + last[1] == s.start:
@@ -486,7 +513,7 @@ class VictimBook:
     def win_read(self, end: int, w, g) -> list:
         row = self.rows[w.key]
         row.readers += 1
-        g.victim_rows.append(w.key)
+        g.victim_rows.append(row)
         x = self.lenders[row.peer]
         self.d._count("victim_read_windows")
         return [end, x["instance"], x["rank"], self._slots(row)]
@@ -505,14 +532,18 @@ class VictimBook:
     def check(self) -> List[str]:
         """Violations of the book's own invariants (the directory's check_invariants raises on any)."""
         d, bad = self.d, []
-        readers: Dict[bytes, int] = {}
+        readers: Dict[int, int] = {}
         for g in d.grants.values():
-            for key in getattr(g, "victim_rows", None) or ():
-                readers[key] = readers.get(key, 0) + 1
+            for r in getattr(g, "victim_rows", None) or ():
+                readers[id(r)] = readers.get(id(r), 0) + 1
+        for row in list(self.rows.values()) + self.draining:
+            if row.readers != readers.get(id(row), 0):
+                bad.append(f"victim row {row.key.hex()[:12]}: {row.readers} readers, {readers.get(id(row), 0)} open "
+                           "grants read it")
+        for row in self.draining:
+            if not row.dropped or row.readers <= 0 or self.rows.get(row.key) is row:
+                bad.append(f"victim row {row.key.hex()[:12]} draining without a reader, or still in the tables")
         for key, row in self.rows.items():
-            if row.readers != readers.get(key, 0):
-                bad.append(f"victim row {key.hex()[:12]}: {row.readers} readers, {readers.get(key, 0)} open grants "
-                           "read it")
             if row.kind == "seg":
                 obj = d.segs.get(key)
                 if obj is None or obj.owner != VICTIM or obj.host is not None:
@@ -541,8 +572,9 @@ class VictimBook:
                 row = self.rows.get(key)
                 if row is None or row.peer != p:
                     bad.append(f"lender {p} lists victim row {key.hex()[:12]} it does not hold")
-                else:
-                    lent[row.group] = lent.get(row.group, 0) + len(row.slots)
+            for row in [r for r in self.rows.values() if r.peer == p] + [r for r in self.draining if r.peer == p]:
+                held = sum(1 for _, _, tag in row.slots if self.by_tag.get((p, tag)) is row)
+                lent[row.group] = lent.get(row.group, 0) + held
             if {g: n for g, n in lent.items() if n} != {g: n for g, n in x["lent"].items() if n}:
                 bad.append(f"lender {p} lent count {x['lent']} != its rows' {lent}")
         for m in self.moves.values():

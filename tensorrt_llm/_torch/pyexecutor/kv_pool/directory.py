@@ -2183,10 +2183,7 @@ class Directory:
             if tc.live and self._pull_wanted(t):
                 self._pull_queue.setdefault("/".join(map(str, tc.gen)), deque()).append(t)
         if s.owner == VICTIM and self.victims is not None:
-            self.victims.split(s, t, k)  # the tail's lent pages go with the tail
-            for g in self.grants.values():
-                if s.key in g.victim_rows:
-                    g.victim_rows.append(t.key)  # its reader reads both halves
+            self.victims.split(s, t, k)  # the tail's lent pages (and its readers) go with the tail
         for uid in s.units:
             u = self.units[uid]
             u.path.insert(u.path.index(s) + 1, t)
