@@ -509,6 +509,9 @@ DEFAULTS = {
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
     "void_index": True,  # the room valve (`_void_for_room`) looks among the units still landing (`_landing`), not all
     #                      (2b-pull's Grace replay: 520k calls, each a pass over every unit); False: over all, as before
+    "stats_sliced": False,  # the server's stats line in parts of at most stats_slice_ms between inputs (yielding to a
+    #                         waiting one), not at once (2175988: 27.5 ms on average, 99 ms p99, on the serving
+    #                         thread); env TRTLLM_KV_POOL_STATS_SLICED=1. The last line is whole, as before.
     "stats_pass_s": 20.0,  # ... a pass starts at most this often (the line, every stats_every_s, shows the last
     #                         whole one: walks_age_s); 0: one after the other, as before (stage 2b-pull: the walks
     #                         were 70 % of the tick's time at the M1x3 shape, a pass every ~0.3 s)
@@ -978,6 +981,8 @@ class Directory:
         # of its rows or its request changes (`book`), all of it when a peer, a mover or an arena does
         self._rest: Optional[Dict[str, Tuple[int, int]]] = {} if self.pull_plan_cache else None
         self._rest_key = None
+        self._line, self._line_t0 = None, 0.0  # a stats line on its way (stats_sliced: `stats_begin`, `stats_step`)
+        self._frozen: Optional[int] = None  # the last line's count of frozen objects (`_frozen_count`)
         self._landing: Dict[int, _Unit] = {}  # every unit with a part still landing (and some that landed since: the
         #                                       room valve's pass drops them -- `_void_for_room`)
         self._pullers_c: Tuple = (None, {})  # (the tables' versions, `_pullers`)
@@ -2177,8 +2182,15 @@ class Directory:
     def dup_old_end_win_bytes(self) -> Dict[str, int]:
         """The host windows of ends a registered successor continues while that successor still lands (each goes once
         it landed whole, I13): bytes and ends."""
-        olds = {v.source.uid for v in self.units.values()
-                if v.live and v.pending and v.source is not None and v.source.live}
+        return self._drain(self._dup_old_end_win_walk())
+
+    def _dup_old_end_win_walk(self):
+        olds = set()
+        for i, v in enumerate(list(self.units.values())):
+            if i % self._slice_rows == self._slice_rows - 1:
+                yield
+            if v.live and v.pending and v.source is not None and v.source.live:
+                olds.add(v.source.uid)
         held = [self.units[uid] for uid in olds if uid in self.units and self.units[uid].win.host is not None]
         return {"bytes": sum(u.win.pages for u in held) * self.win_grains * GRAIN_BYTES, "ends": len(held)}
 
@@ -6095,7 +6107,13 @@ class Directory:
                               "kept_host": c.get("moved_kept_host", 0)}}
 
     def stats(self, full: bool = False) -> dict:
-        """The stats line (every `stats_every_s`, and at the end). Besides the tables' sizes and the counters:
+        """The stats line's dict, all at once (`_stats_gen`)."""
+        return self._drain(self._stats_gen(full))
+
+    def _stats_gen(self, full: bool = False):
+        """The stats line (every `stats_every_s`, and at the end), a generator that yields between its parts (an
+        arena, a walk's slice of rows, a message type: `stats_sliced`), its dict the result. Besides the tables'
+        sizes and the counters:
         - The full-table audit (orphan_bytes, unreachable_bytes, stranded_windows, stranded_fa_heads,
           stranded_sources): computed on
           every `stats_audit_every`-th line, with `full` (the last line) and on every line with `debug`; the lines
@@ -6150,7 +6168,8 @@ class Directory:
           one's and earlier), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
           by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere);
           retired (the retired-task table: flat once clean tasks go after retired_clean_s) and gc_frozen
-          (gc.get_freeze_count(): what the server froze out of the collector's passes), beside the table sizes.
+          (gc.get_freeze_count(): what the server froze out of the collector's passes -- a walk of them all: counted
+          on the last line and with debug, repeated between), beside the table sizes.
         - What the pool holds twice (each a "duplicate": bytes held in two places at once, one of them the pool's):
           - dup_gen_inclusive_bytes / dup_gen_exclusive_bytes {gen rank}: host-owned blocks a decoding rank holds too
             (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains;
@@ -6199,6 +6218,7 @@ class Directory:
             ends = sorted(self._evict_end_by.get(a.key) or ())  # (by the client's clock: since its last lookup, bind,
             f["evict_end_p10_s"] = round(ends[len(ends) // 10], 3) if ends else None  # load_done or decode end)
             f["evict_end_p50_s"] = round(ends[len(ends) // 2], 3) if ends else None
+            yield
         pull_in = {m: round((n - pull0.get(m, 0)) / dt) for m, n in sorted(self._pull_in.items())}
         for m, mf in machines.items():
             pulled, loop = self._pull_in.get(m, 0), self._pull_loop.get(m, 0)
@@ -6207,9 +6227,9 @@ class Directory:
         pulled = sum(self._pull_in.values())
         walks = None if (full or self.debug or self.stats_slice_ms <= 0) else self._sliced
         if walks is None:  # (all at once: no pass is whole yet, or the last line, debug, or slicing off)
-            walks = {"unique_bytes": self.unique_bytes(), "dup_gen": self.dup_gen_bytes(),
-                     "dup_gen_gen": self.dup_gen_gen_bytes(), "dup_ctx": self.dup_ctx_inflight_bytes(),
-                     "oldest": self._drain(self._oldest_walk()), "t0": now, "t1": now}
+            walks = {"unique_bytes": (yield from self._unique_walk()), "dup_gen": (yield from self._dup_gen_walk()),
+                     "dup_gen_gen": (yield from self._dup_gen_gen_walk()), "dup_ctx": (yield from self._dup_ctx_walk()),
+                     "oldest": (yield from self._oldest_walk()), "t0": now, "t1": now}
         dup = walks["dup_gen"]
         every = int(self.stats_audit_every)
         if full or self.debug or (every > 0 and (self._stats_n % every == 0 or self._audit[0] is None)):
@@ -6218,21 +6238,28 @@ class Directory:
                                  "stranded_sources_by_reason": self.stranded_by_reason()})
         self._stats_n += 1
         audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3)) if self._audit[0] is not None else {}
+        yield
+        old_win = yield from self._dup_old_end_win_walk()
+        yield
+        hold = self.hold_stats()
+        yield
+        msg_us = yield from self._msg_stats_walk()
+        yield
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
-                "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
+                "retired": len(self.retired), "gc_frozen": self._frozen_count(full),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "quarantined_now": self._quarantined_now(),
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
                 "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
                 "dup_gen_exclusive_by_reason": dup["exclusive_by_reason"],
-                "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
+                "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_old_end_win_bytes": old_win,
                 "dup_ctx_inflight_bytes": walks["dup_ctx"], "pull_inflow_Bps": pull_in,
                 "machines": dict(sorted(machines.items())),
                 "pull_loopback_share": round(sum(self._pull_loop.values()) / pulled, 4) if pulled else None,
-                **self.hold_stats(),
+                **hold,
                 **audit,
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
@@ -6271,17 +6298,21 @@ class Directory:
                 "cpu_s": round(sum(c[1] for c in self.cpu.values()), 3),  # (in handle, tick and the stats lines)
                 "cpu_ms_per_handoff": round(sum(c[1] for c in self.cpu.values()) * 1e3 /
                                             max(1, counts.get("in_handoff", 0)), 3),
-                "msg_us": self.msg_stats(), "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
+                "msg_us": msg_us, "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
                                                        max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
 
     def msg_stats(self) -> Dict[str, Dict[str, float]]:
         """Per message type (and "tick"), the time in `handle` (`tick`), us: p99 of its last 4096 and the most since
         the start (the stall bounds: p99 <= 2 ms, max <= 50 ms)."""
+        return self._drain(self._msg_stats_walk())
+
+    def _msg_stats_walk(self):
         out = {}
         for op, (v, most) in sorted(self._lat.items()):
             k = len(v) - int(0.99 * (len(v) - 1))  # (the p99 is the k-th largest: no sort of all 4096)
             out[op] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
+            yield
         return out
 
     def evict_age_hist(self) -> Dict[str, int]:
@@ -6303,8 +6334,53 @@ class Directory:
             lo = hi
         return out
 
+    def _frozen_count(self, full: bool) -> Optional[int]:
+        """gc.get_freeze_count() -- a walk of every frozen object (51 ms of a 61 ms stats line at the synthetic M1x3
+        shape on x86; 2175988's line: 27.5 ms on average, 99 ms p99, on Grace) -- on the last line and with debug
+        only; the lines between repeat the last count (None before one)."""
+        if full or self.debug:
+            self._frozen = gc.get_freeze_count()
+        return self._frozen
+
     def stats_line(self, full: bool = False) -> str:
         return "[kv-pool directory] " + json.dumps(self.stats(full), separators=(",", ":"), default=str)
+
+    def stats_begin(self) -> bool:
+        """stats_sliced: a stats line starts -- the server's, every stats_every_s; its parts come with `stats_step`
+        (the arenas, the walks' slices, the message types, then its JSON a top-level key at a time). False: one is
+        still on its way (counted, stats_line_overlap)."""
+        if self._line is not None:
+            self._count("stats_line_overlap")
+            return False
+        self._line, self._line_t0 = self._line_gen(), self.clock()
+        return True
+
+    def stats_step(self, budget_s: float, ready: Optional[Callable[[], bool]] = None) -> Optional[str]:
+        """The line's parts for at most `budget_s` (one at least; no next one whose time, as long as the longest so
+        far, would cross it), fewer when `ready()` says an input waits: the line once whole, else None."""
+        if self._line is None:
+            return None
+        t = time.perf_counter()
+        deadline, part = t + budget_s, 0.0
+        try:
+            while True:
+                next(self._line)
+                now = time.perf_counter()
+                part, t = max(part, now - t), now
+                if now + part > deadline or (ready is not None and ready()):
+                    return None
+        except StopIteration as done:
+            self._line = None
+            return done.value
+
+    def _line_gen(self):
+        st = yield from self._stats_gen(False)
+        st["stats_age_s"] = round(self.clock() - self._line_t0, 3)  # (its parts' time on the way)
+        parts = []
+        for k, v in st.items():  # (json.dumps of the whole dict, a top-level key at a time)
+            parts.append(json.dumps(k) + ":" + json.dumps(v, separators=(",", ":"), default=str))
+            yield
+        return "[kv-pool directory] {" + ",".join(parts) + "}"
 
     def check_invariants(self) -> None:
         """Debug mode: the tables agree with each other (structure only; policies are what the tests check)."""
@@ -6594,7 +6670,23 @@ def replay(path: str, profile: Optional[str] = None, top: int = 40, stats_s: Opt
         if pr is not None:
             pr.disable()
         times.setdefault(key, []).append(dt)
-        if clock[0] >= next_stats:  # the stats line, as the server ran it between inputs
+        if d.stats_sliced and d._line is not None:  # (its next parts, between inputs, as the server: each timed)
+            pr = None
+            if profile:
+                pr = prs.get("stats")
+                if pr is None:
+                    pr = prs["stats"] = cProfile.Profile()
+                pr.enable()
+            t0 = time.perf_counter()
+            d.stats_step(d.stats_slice_ms / 1e3)
+            dt = time.perf_counter() - t0
+            if pr is not None:
+                pr.disable()
+            times.setdefault("stats", []).append(dt)
+        if clock[0] >= next_stats and d.stats_sliced:
+            next_stats = clock[0] + stats_s
+            d.stats_begin()
+        elif clock[0] >= next_stats:  # the stats line, as the server ran it between inputs
             next_stats = clock[0] + stats_s
             pr = None
             if profile:
@@ -6654,6 +6746,7 @@ class DirectoryServer:
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
         self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
+        self._line_at = 0.0  # when the stats line on its way began (stats_sliced)
         self._logger = None if log else _LineWriter(sys.stderr)  # (a line is its writer thread's to write)
         if self._logger is not None:
             atexit.register(self._logger.flush, 5.0)  # (a death's last lines too)
@@ -6686,7 +6779,8 @@ class DirectoryServer:
         next_stats = time.monotonic() + self.stats_s
         next_freeze = time.monotonic() + self.freeze_s
         while not self._stop:
-            for key, mask in self._sel.select(timeout=max(0.0, min(next_tick - time.monotonic(), self.tick_s))):
+            events = self._sel.select(timeout=max(0.0, min(next_tick - time.monotonic(), self.tick_s)))
+            for key, mask in events:
                 if key.data is None:
                     self._accept()
                     continue
@@ -6705,12 +6799,34 @@ class DirectoryServer:
             if now >= next_stats:
                 next_stats = now + self.stats_s
                 t0 = time.perf_counter()
-                self.log(self.directory.stats_line())
+                if getattr(self.directory, "stats_sliced", False):
+                    if self.directory.stats_begin():
+                        self._line_at = now
+                else:
+                    self.log(self.directory.stats_line())
                 self.directory._took("stats", time.perf_counter() - t0)  # (on this one thread, as long as a message)
+            if getattr(self.directory, "_line", None) is not None:
+                self._stats_parts(idle=not events, now=now)
             if now >= next_freeze:  # what survived since: out of every pass (the tables hold no cycles -- nothing
                 next_freeze = now + self.freeze_s  # frozen is garbage the reference counts would not free)
                 gc.freeze()
         self.close()
+
+    def _stats_parts(self, idle: bool, now: float) -> None:
+        """stats_sliced: the stats line's next parts -- for stats_slice_ms at most, and none while inputs keep
+        coming, until the line is a quarter of stats_s late (then a part a loop even so); a part stops at an input
+        that waits (`_waiting`). Each call timed as the stats line (msg_us stats: a part's time, not a line's)."""
+        if not idle and now - self._line_at < self.stats_s / 4:
+            return
+        t0 = time.perf_counter()
+        line = self.directory.stats_step(self.directory.stats_slice_ms / 1e3, self._waiting)
+        self.directory._took("stats", time.perf_counter() - t0)
+        if line is not None:
+            self.log(line)
+
+    def _waiting(self) -> bool:
+        """An input waits: a frame, a connection, a departure (or output to write)."""
+        return bool(self._sel.select(0))
 
     def _accept(self) -> None:
         try:
@@ -6921,6 +7037,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         #                                     NIC loopback pull), read once
     if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
+    if os.environ.get("TRTLLM_KV_POOL_STATS_SLICED", "").strip() == "1" and "stats_sliced" not in options:
+        options["stats_sliced"] = True  # the stats line in parts between inputs (off: at once, as before)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
