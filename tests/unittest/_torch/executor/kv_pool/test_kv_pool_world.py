@@ -72,6 +72,11 @@ Checked at the moment it happens:
   drain     a generation rank says a task drained (`copied` drained, `lost` drained) only once nothing it queued for
             it can still write its grains -- else the directory frees grains a late D2H copy lands in (I11; smoke
             2143404). Every seed has one failure that leaves a piece queued (GEN_UNDRAINED_STEP).
+  pull_bad  a land pull's pages are not their signatures only where the world broke them on their way (NicSource's
+            flip): every other mismatch is a generation page that held other bytes than its row's signatures
+            when it was read (I2, I16; 2175988's eight tasks)
+  gen_bytes (every few steps) every segment a generation request owns is, in the pages its rank still holds for
+            it, the truth: the bytes its signatures name (2175988: a rank's own recompute under another writer's)
 At the end (a drain without new turns): no request is stuck on either side, no generation rank holds pages,
 nothing is quarantined, every landing pad slice is back -- one retired for an unsafe read too, once that read ended
 (`stuck`) --, no grain is orphaned, nothing the host holds is unreachable or stranded (Directory.orphan_bytes,
@@ -116,6 +121,18 @@ Checked besides:
   m4_owner, m4_bytes (every few steps) every segment a context request owns is in pages its rank still holds, and
             they hold its truth
 
+The local-tree arm (World(local_tree=True), 2175988; d2h, and M4 with d2h): every context rank keeps a reuse tree of
+the prompts it handed off -- the bytes its pages held -- and a turn serves its longest prefix from it: below a pool
+resume point above it, it binds [0, end) and loads [first, end) as the scheduler does (CtxPool.bind's `first`); at or
+above it, it loads nothing. A block a rank computes that the pool already owns (below its lookup's fa_blocks: never
+saved, its save dedupe) is that rank's own bitwise variant (Truth.variant) -- valid KV no signature names, as a
+recompute on another rank, batch or chunking is in production. So a rank's tree can hold a variant under a later
+turn's resume point: the directory may move (M4) or hand over only blocks the load wrote (`used`), never what the
+tree served -- else the one copy of those blocks is bytes no signature names (m4_bytes, gen_bytes, pull_bad). From
+LOCAL_PROBE_STEP its client replays the incident on every seed: turns on ranks c, c2, c (its lookup ignored: its tree
+and a recompute over the pool's blocks; cancelled, it registers nothing: reason=none in 2175988), c3, c2, c -- whose
+tree holds the variant under the pool's resume point (local_probe_variants_bound; LOCAL_PROBE_RANKS).
+
 The rollback arm (World(tail=ROLLBACK_TAIL), both topologies, and with M4): every end's window snapshot holds its
 window and the rewind tail below it, the context ranks' lookups carry the tail (CtxPool.set_rewind_tail), and
 sessions rewrite the last blocks of their prompts (ROLLBACK_REWRITE, ROLLBACK_PLAN: the tail's edge and one past it
@@ -155,6 +172,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
@@ -278,6 +296,8 @@ M4_INVARIANTS = ("I32", "I33")
 #: ... and the directory's gen moves' (a keeper a next turn's load takes along is let go by its old rank): pull_lazy
 #: with M4 -- the stage-2 arm --, where keepers wait on their ranks for the next turn
 KEEPER_INVARIANTS = ("I43", )  # (ablated in the dep16 topology: g1's seed 2 takes no keeper along since 4cc57a6ed2)
+#: ... and a move only of what a request's load wrote (I60): the local-tree arm's, where ranks serve from their trees
+LOCAL_INVARIANTS = ("I60", )
 #: The M4 arm with d2h (`_m4_probe_step`): from this drain step a client of its own -- on context ranks with no request
 #: and a signing ring free for its chain, no fault, no M4 cancel -- turns twice: a short answer whose chain lands on
 #: the host, then, once every block of it is the host's, a long one that continues it. Its bind moves the private
@@ -288,6 +308,27 @@ KEEPER_INVARIANTS = ("I43", )  # (ablated in the dep16 topology: g1's seed 2 tak
 M4_PROBE_STEP = 60
 M4_PROBE_BLOCKS = 2 * SB
 M4_PROBE_CANCEL_WAIT_S = 0.5
+#: The local-tree arm (World(local_tree=True)): a context rank's reuse tree holds at most this many FA pages (the
+#: oldest go first). LOCAL_PROBE_STEP's client (`_local_probe_step`) starts at that drain step with a chain of
+#: LOCAL_PROBE_BLOCKS that nobody else writes, each answered turn adding LOCAL_PROBE_GROW - 1 blocks; its turns, each
+#: on its rank with no request once every block the turns before it registered is the host's, are short answers on
+#: ranks LOCAL_PROBE_RANKS (indices into the context ranks): c computes the chain, c2 continues it, c ignores its
+#: lookup -- its tree, and a recompute of c2's blocks: its variant -- and is cancelled after its prefill (it
+#: registers nothing: 2175988's 8019226899650032, reason=none), c3 and c2 continue the chain (each end superseding the
+#: one it continued: every segment private to the last end), and c resumes there with its tree holding the variant
+#: below the bind's `first` (2175988's 8019540528144859; a long decode).
+LOCAL_TREE_PAGES = 4 * CTX_SLOTS
+LOCAL_PROBE_STEP = 5
+LOCAL_PROBE_BLOCKS = 2 * SB
+LOCAL_PROBE_GROW = 2 * SB
+LOCAL_PROBE_RANKS = (0, -1, 0, 1, -1, 0)
+LOCAL_PROBE_TURNS = len(LOCAL_PROBE_RANKS)
+LOCAL_PROBE_RECOMPUTE = 2  # (the index of c's turn that ignores its lookup)
+#: (while it turns no random land flip or generation copy failure is drawn, `_probe_quiet`, and its hand-offs go to the
+#: last generation rank, which the break probe never breaks nor GEN_UNDRAINED_STEP's client fails a batch on; a chain
+#: that lost a block anyway -- an eviction -- is given up and the client starts again on a new one,
+#: local_probe_restarts; no turn of it starts in the drain's last LOCAL_PROBE_MARGIN steps)
+LOCAL_PROBE_MARGIN = 100
 #: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
 TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
 FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05, not_received=0.04,
@@ -401,6 +442,13 @@ class Truth:
     @staticmethod
     def with_nan(data: bytes) -> bytes:
         return data[:17] + b"\x7f" + data[18:]  # one e4m3 NaN in the first region
+
+    @staticmethod
+    def variant(data: bytes, rank: int) -> bytes:
+        """Context rank `rank`'s own recompute of a block: valid, finite KV, bitwise another than the truth (a finite
+        e4m3 byte, < 0x7F, stays finite with its sign bit flipped) -- what no writer's signature names."""
+        k = 33 + 2 * int(rank)
+        return data[:k] + bytes([data[k] ^ 0x80]) + data[k + 1:]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -628,6 +676,7 @@ class MoverSim:
                 self.w.count("land_flips")
             if header["kind"] == "pull" and header.get("land"):  # trusted: the directory's (MoverServer)
                 self.w.gen_source.land = True
+                flips = getattr(self.w.gen_source, "flips_drawn", 0)
                 try:
                     task = self.mover.submit(header, payload, replies=[self._land_reply], trusted=True)
                     if not task.done.wait(30):
@@ -635,6 +684,13 @@ class MoverSim:
                 finally:
                     self.w.gen_source.land = False
                 op, fields, out = task.answer
+                if int(fields.get("mismatch_pages") or 0) and getattr(self.w.gen_source, "flips_drawn", 0) == flips \
+                        and self.w.pad_violation is None:  # a mismatch no fault of the world's made
+                    self.w.pad_violation = ("pull_bad", f"t={self.w.t:.2f}: land pull {header.get('task')} of "
+                                            f"{header.get('rid')} from {header['source'].get('instance')}/"
+                                            f"{header['source'].get('rank')}: {fields.get('mismatch_pages')} of "
+                                            f"{len(header['pages'])} pages not their signatures, no read broken on "
+                                            "its way: generation pages that held other bytes when read")
                 if fields.get("pull") == "unsafe":
                     self.w.unsafe_rids.add(str(header.get("rid")))
                     with self.lock:  # (item 7: the parts whose follow-up the directory must hear)
@@ -730,7 +786,7 @@ class MoverSim:
 
 class Session:
     __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe",
-                 "m4_cancel", "lazy_burst", "undrained", "short_left", "break_probe", "given_up")
+                 "m4_cancel", "lazy_burst", "undrained", "short_left", "break_probe", "given_up", "local_probe")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -745,6 +801,7 @@ class Session:
         self.undrained = False  # GEN_UNDRAINED_STEP's client: its rank's batch after its plan fails, undrainable
         self.break_probe = False  # BREAK_PROBE_STEP's client: its chain read from its rank as its copy path breaks
         self.given_up = False  # ... and the one handed to that rank once it broke (given up at its receipt)
+        self.local_probe = False  # LOCAL_PROBE_STEP's client (the local-tree arm)
 
 
 class Turn:
@@ -776,6 +833,10 @@ class Turn:
         self.unit_end = 0
         self.unit_tail: Optional[int] = None
         self.own_tail: Optional[int] = None
+        #: the local-tree arm: the blocks [0, first) its rank's reuse tree served (its bind loads [first, end)), and
+        #: whether its lookup's answer is ignored (LOCAL_PROBE_STEP's third turn: its tree and a recompute)
+        self.first = 0
+        self.local_only = False
 
 
 class PadCheckedCopies(StreamOrderedCopies):
@@ -848,6 +909,8 @@ class CtxRank:
         self.freeing: List[Tuple[List[int], List[int]]] = []
         self.freed: List[str] = []  # the requests whose pages `freeing` gives back (the M4 check, before their reuse)
         self.turns: List[Turn] = []
+        #: the local-tree arm: its reuse tree -- block hash -> the FA bytes its pages held at a hand-off, oldest first
+        self.tree: "OrderedDict[bytes, bytes]" = OrderedDict()
 
     def streams(self) -> List[StreamOrderedCopies]:
         return [self.load_stream, self.save_stream]
@@ -870,6 +933,7 @@ class NicSource(FakeGenSource):
         self.land = False
         self.land_faults = {"fail": 0, "unsafe": 0, "flip": 0, "err_in_flight": 1}  # the first land pull's: an error
         self.pad_unsafe = 0  # the pad-fault arm: the next pad reads cannot be stopped (MoverSim._run)
+        self.flips_drawn = 0  # land reads broken one bit on their way so far (the `pull_bad` check's)
 
     def read(self, instance, rank, generation, pages, dsts, timeout_s):
         fault = next((f for f, n in self.land_faults.items() if n), None) if self.land else None
@@ -896,6 +960,7 @@ class NicSource(FakeGenSource):
             raise RuntimeError("an injected NIXL error (a request of the read still in flight)")
         if fault == "flip":
             self.flip += 1
+            self.flips_drawn += 1
         return super().read(instance, rank, generation, pages, dsts, timeout_s)
 
 
@@ -995,9 +1060,10 @@ class World:
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
                  load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False,
                  pad_h2d_fails: bool = False, pad_faults: bool = False, pull_parts: bool = False,
-                 gen_lost_ack: Optional[bool] = None):
+                 gen_lost_ack: Optional[bool] = None, local_tree: bool = False):
         """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
-        several segments of one chain, the real Mover answering a verdict a part."""
+        several segments of one chain, the real Mover answering a verdict a part. `local_tree`: the local-tree arm
+        (the module doc)."""
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
@@ -1006,6 +1072,9 @@ class World:
         #: counters were tuned without it, so it is off there unless asked (the pull_lazy lost-ack arm)
         self.gen_lost_ack = (not self.lazy) if gen_lost_ack is None else bool(gen_lost_ack)
         self.m4 = bool(load_is_move)  # M4: a continuing request's verified pages are its moved segments' one copy
+        self.local_tree = bool(local_tree)  # every context rank's reuse tree; a recompute of an owned block a variant
+        self.local_probe: Optional[Session] = None  # LOCAL_PROBE_STEP's client
+        self.local_had = 0  # ... the blocks of its chain the host held when its last turn started
         self.tail = int(tail)  # the rollback arm: the rewind tail of every end's window snapshot (blocks)
         self.pad_inflight = int(pad_inflight)  # a load's landing pad pieces in flight (TRTLLM_KV_POOL_PAD_INFLIGHT)
         #: every landing pad page a pull wrote: its first byte's address -> (bytes, its pull's state: "pending" until
@@ -1059,7 +1128,10 @@ class World:
         self.lazy_ended: Dict[str, float] = {}  # pull_lazy: rid -> when the directory took its first gen_end
         self.lazy_under: Dict[str, tuple] = {}  # pull_lazy: gen "g/<rank>" -> (its room in hand, selections since)
         self.use: Dict[bytes, float] = {}
-        self.pinned: Dict[str, set] = {}
+        #: rid -> the segments a bind of it marked to move at its hand-off (key -> (start, blocks, grant)), until its
+        #: hand-off or lost -- or, for one its grant's load did not write (outside the load_done's `used`), that
+        #: load_done (I60: its mark and pin let go there)
+        self.pinned: Dict[str, Dict[bytes, Tuple[int, int, int]]] = {}
         self.lost_seen: set = set()
         self.hold_nan: set = set()  # requests whose NaN refusal waits for their pre-copy to be planned (I20)
         self.nan_paused: Dict[str, "GenRank"] = {}  # ... whose rank pauses until the refusal's answer reached it
@@ -1389,6 +1461,13 @@ class World:
                 del self.reading[key]
             for key in [k for k in self.gen_reading if k[0] == rid]:
                 del self.gen_reading[key]
+        if op == "load_done" and isinstance(msg.get("used"), list) and rid in self.pinned:
+            grant = int(msg.get("grant") or 0)
+            used = [(int(f), int(f) + int(n)) for f, n in msg["used"]]
+            pins = self.pinned[rid]
+            for key in [k for k, (s, n, g) in pins.items()
+                        if g == grant and not any(lo <= s and s + n <= hi for lo, hi in used)]:
+                del pins[key]  # (I60: what its load did not write never moves: let go at its load_done)
         if op == "load_done":
             self.reading.pop((rid, int(msg.get("grant") or 0)), None)
             self.gen_reading.pop((rid, int(msg.get("grant") or 0)), None)
@@ -1489,10 +1568,10 @@ class World:
                     self.reading[(str(m["rid"]), int(m["grant"]))] = {
                         (row[2], int(numa), sg * gps + o + i) for row in m["reads"] for numa, sg, o, n in row[5]
                         for i in range(n)}
-                keys = {b"".join(r.hashes)[x[0] * H:(x[0] + 1) * H] for x in m.get("reads") or () if x[4]} \
-                    if r is not None else set()
+                keys = {b"".join(r.hashes)[x[0] * H:(x[0] + 1) * H]: (int(x[0]), int(x[1]), int(m.get("grant") or 0))
+                        for x in m.get("reads") or () if x[4]} if r is not None else {}
                 if keys:
-                    self.pinned.setdefault(str(m["rid"]), set()).update(keys)
+                    self.pinned.setdefault(str(m["rid"]), {}).update(keys)
                 if m.get("gen_reads") and self.rng.random() < 0.5:  # read where it is; its load_done late (I16)
                     self.slow[("load_done", str(m["rid"]))] = self.rng.randint(4, 10)
                 if m.get("gen_reads") and m.get("grant"):
@@ -1535,7 +1614,7 @@ class World:
                 self.fail("lru", f"evicted an end last used at {mine:.2f} while one last used at {min(others):.2f} "
                                  f"was evictable ({e['how']})")
             for rid, keys in self.pinned.items():
-                if keys & set(e["removed"]):
+                if keys.keys() & set(e["removed"]):
                     self.fail("pin", f"evicted a segment {rid} moves at its hand-off, before the hand-off")
             self.count("evictions")
         elif kind == "supersede":
@@ -1791,6 +1870,10 @@ class World:
             pass  # its load waits for its parent (`after`): no other fault
         elif s.m4_probe is not None:
             t.max_new = 2 if s.turns > 1 else 60  # a short answer first; then a long decode: its chain exclusive
+        elif s.local_probe:
+            t.max_new = 2 if s.turns > 1 else 30  # short answers; the last one decodes long (what it moved, held)
+            if LOCAL_PROBE_TURNS - s.turns == LOCAL_PROBE_RECOMPUTE:
+                t.local_only, t.fault = True, "cancel"  # its tree and a recompute; cancelled at its verdict
         elif s.lazy_burst:
             t.max_new = LAZY_BURST_DECODE
         elif s.undrained:
@@ -1902,6 +1985,86 @@ class World:
         self.break_hold.clear()
         self.break_rank = None
         self.count("break_probe_misses")
+
+    def _tree_prefix(self, c: "CtxRank", t: Turn) -> int:
+        """The local-tree arm: how many blocks of the turn's chain, from its first, its rank's reuse tree holds (at
+        most all but its last block: a prefill computes at least one)."""
+        n = 0
+        while n < t.n - 1 and bytes(t.hashes[n]) in c.tree:
+            n += 1
+        return n
+
+    def _serve_from_tree(self, c: "CtxRank", t: Turn, local: int, end: int) -> None:
+        """Blocks [0, local) of the turn from its rank's reuse tree into its pages (its window pages are the truth);
+        what of them is that rank's own variant and lies below the pool's resume point is bound and never loaded
+        (2175988's precondition: local_variants_bound)."""
+        variants = 0
+        for b in range(local):
+            h = bytes(t.hashes[b])
+            data = c.tree[h]
+            c.tree.move_to_end(h)
+            c.device.write(FA, t.fa_slots[b], data)
+            c.device.write(WIN, t.win_slots[b], self.truth.page(WIN, h))
+            variants += data != self.truth.page(FA, h)
+        self.count("local_reuse_turns")
+        self.count("local_reuse_blocks", local)
+        if variants and end > local:
+            self.count("local_variants_bound", variants)
+            if t.sess.local_probe:
+                self.count("local_probe_variants_bound", variants)
+
+    def _into_tree(self, c: "CtxRank", t: Turn) -> None:
+        """The local-tree arm: a handed-off prompt's FA pages -- what they hold -- into its rank's reuse tree (a NaN
+        block, and all after it, stays out)."""
+        for b in range(t.n):
+            if b in t.nan:
+                break
+            h = bytes(t.hashes[b])
+            c.tree[h] = c.device.read(FA, t.fa_slots[b])
+            c.tree.move_to_end(h)
+        while len(c.tree) > LOCAL_TREE_PAGES:
+            c.tree.popitem(last=False)
+
+    def _local_probe_step(self) -> None:
+        """LOCAL_PROBE_STEP's client (LOCAL_PROBE_RANKS): each turn on its rank with no request, once every block the
+        answered turns before it registered is the host's."""
+        if self.step_no == self.steps + LOCAL_PROBE_STEP:
+            self._local_probe_new()
+        s = self.local_probe
+        if s is None or s.busy or s.turns <= 0:
+            return
+        done = LOCAL_PROBE_TURNS - s.turns
+        known = len(s.hashes) - (LOCAL_PROBE_GROW - 1) if done else 0  # what the answered turns registered
+        if known:
+            host = {x.hashes[i * H:(i + 1) * H] for x in self.d.segs.values()
+                    if x.owner == kp.HOST and x.host is not None for i in range(x.n)}
+            if not {bytes(h) for h in s.hashes[:known]} <= host:
+                had = {bytes(h) for h in s.hashes[:self.local_had]}  # the host's when the last turn started
+                if not had <= {x.hashes[i * H:(i + 1) * H] for x in self.d.segs.values() for i in range(x.n)}:
+                    s.turns = 0  # a block of it is gone (an eviction): again, on a new chain
+                    self.count("local_probe_restarts")
+                    self._local_probe_new()
+                return
+        if self.step_no > self.steps + self.drain - LOCAL_PROBE_MARGIN:
+            return  # too late for a turn to end before the drain does (it would be `stuck`)
+        c = self.ctx[LOCAL_PROBE_RANKS[done]]
+        if c.turns or c.pool.ring.free_grains() < (len(s.hashes) - known) * c.pool._gpp[c.pool.fa_group]:
+            return  # (its new blocks, every one signed)
+        self.local_had = known
+        self._start(s, ctx=c)
+        self.count(f"local_probe_turn{done + 1}")
+
+    def _local_probe_new(self) -> None:
+        s = self._new_session([], self.t, extra=LOCAL_PROBE_BLOCKS)  # a chain nobody else writes
+        s.turns, s.local_probe, s.short_left = LOCAL_PROBE_TURNS, True, 0
+        self.local_probe, self.local_had = s, 0
+        for mv in self.movers.values():
+            mv.flip = 0  # (a land flip drawn before it, still to come, would break its chain's landing)
+
+    def _probe_quiet(self) -> bool:
+        """The local-tree arm: no random land flip or generation copy failure while LOCAL_PROBE_STEP's client turns
+        (its chain stays the host's turn after turn; the live steps keep every fault)."""
+        return self.local_probe is not None and self.local_probe.turns > 0
 
     def _m4_probe_step(self) -> None:
         """M4_PROBE_STEP's clients (the second one `m4_cancel`): each one's first turn at that drain step (once a
@@ -2021,22 +2184,32 @@ class World:
         # its own end's tail: at most what it computes past its resume point (the connector's, ctx_side.end_tail) --
         # a turn that runs again notes its own again (the connector's new request state)
         t.own_tail = kc.end_tail(self.tail, t.n, end) if self.tail else None
-        if end:
+        local = self._tree_prefix(c, t) if self.local_tree and t.unit is None else 0
+        if t.local_only:
+            end, t.unit = 0, None  # its lookup's answer ignored: its tree and a recompute (fa_known stays the pool's)
+        if local >= end and self.tail:  # it computes from its tree's prefix: its own tail is at most that far
+            t.own_tail = kc.end_tail(self.tail, t.n, local)
+        if local:
+            self._serve_from_tree(c, t, local, end)
+        if end > local:
             c.pool.note_unit(t.rid, t.n, self.snap(t.n, t.own_tail), bind=False, max_new=t.max_new, tail=t.own_tail)
-            c.pool.bind(t.rid, 0, end, {WIN: snapshot_blocks(end)}, snapshot=self.snap(t.unit_end, t.unit_tail),
-                        unit=t.unit, unit_end=t.unit_end if t.unit is not None else None)
+            t.first = local  # the scheduler's bind: [first, end) loaded, below `first` its tree's
+            c.pool.bind(t.rid, local, end, {WIN: [b for b in snapshot_blocks(end) if b >= local]},
+                        snapshot=self.snap(t.unit_end, t.unit_tail), unit=t.unit,
+                        unit_end=t.unit_end if t.unit is not None else None)
             t.state = "binding"
             if t.unit is not None:
                 self.count("rollback_binds")
         else:
+            t.end = 0  # nothing loaded: its tree's prefix (if any), then its own prefill
             c.pool.note_unit(t.rid, t.n, self.snap(t.n, t.own_tail), max_new=t.max_new, tail=t.own_tail)
-            t.state, t.cur = "prefill", 0
+            t.state, t.cur = "prefill", local
 
     def _load(self, c: CtxRank, t: Turn) -> None:
         if t.fault == "restart" and not getattr(t, "restarted", False):
             c.load_stream.fail_on_call = c.load_stream.calls + 1
-        win = snapshot_blocks(t.end)
-        pages = [(FA, t.hashes[b], t.fa_slots[b]) for b in range(t.end)] + \
+        win = [b for b in snapshot_blocks(t.end) if b >= t.first]
+        pages = [(FA, t.hashes[b], t.fa_slots[b]) for b in range(t.first, t.end)] + \
             [(WIN, t.hashes[b], t.win_slots[b]) for b in win]
         result = c.pool.load(t.rid, pages, c.load_copier)
         c.load_stream.fail_on_call = None
@@ -2047,10 +2220,11 @@ class World:
             c.freeing.append((t.fa_slots, t.win_slots))
             c.freed.append(t.drid)
             t.fa_slots, t.win_slots = [], []
-            t.state = "gate"
+            t.state, t.first = "gate", 0
             return
         truth = self.truth.page
-        wrong = [f"FA {b}" for b in range(t.end) if c.device.read(FA, t.fa_slots[b]) != truth(FA, t.hashes[b])]
+        wrong = [f"FA {b}" for b in range(t.first, t.end)
+                 if c.device.read(FA, t.fa_slots[b]) != truth(FA, t.hashes[b])]
         wrong += [f"window {b}" for b in win if c.device.read(WIN, t.win_slots[b]) != truth(WIN, t.hashes[b])]
         t.wrong_load = ", ".join(wrong)
         t.state, t.cur = "prefill", t.end
@@ -2066,6 +2240,9 @@ class World:
         pages = []
         for b in range(lo, hi):
             fa = self.truth.page(FA, t.hashes[b])
+            if self.local_tree and b < t.fa_known:  # the pool owns it, its save dedupe leaves it out: never signed
+                fa = Truth.variant(fa, c.rank)
+                self.count("local_variant_blocks")
             if b in t.nan:
                 fa = Truth.with_nan(fa)
             c.device.write(FA, t.fa_slots[b], fa)
@@ -2080,7 +2257,8 @@ class World:
 
     def _verdict(self, c: CtxRank, t: Turn) -> None:
         path = None
-        if self.m4 and not t.fault and self.m4_cancels and self._moved_own(t.drid) and t.sess.m4_probe is None:
+        if self.m4 and not t.fault and self.m4_cancels and self._moved_own(t.drid) and t.sess.m4_probe is None \
+                and not t.sess.local_probe:
             t.fault, path = "cancel", self.m4_cancels.pop()  # its pages are the one copy of what it moved (2.7)
         if t.sess.m4_cancel and t.sess.turns == 1 and not t.fault:
             if not self._moved_own(t.drid):
@@ -2092,7 +2270,9 @@ class World:
                 t.fault, path = "cancel", "cancelled"
                 self.count("m4_probe_cancelled")
         if t.fault == "cancel":
-            path = path or self.rng.choice(CANCEL_PATHS)
+            path = path or ("cancelled" if t.local_only else self.rng.choice(CANCEL_PATHS))
+            if self.local_tree and t.cur >= t.n:  # its prefill ran: its blocks stay in its rank's tree
+                self._into_tree(c, t)
             if path in ("send_failed", "timeout"):
                 c.pool.note_end(t.rid, path)
             if self.m4 and self._moved_own(t.drid):
@@ -2136,6 +2316,8 @@ class World:
                 t.sess.short_left -= 1
                 n = self.rng.randint(2, self.tail)
                 self.count("short_turns")
+            elif t.sess.local_probe:
+                n = LOCAL_PROBE_GROW
             else:
                 n = self.rng.randint(1, self.tail + 5) if self.tail else self.rng.randint(1, 4)
             t.sess.hashes = keep + self._chain(f"s{self.seed}-{t.sess.sid}-{t.rid}".encode(), n, keep[-1:])[1:]
@@ -2145,7 +2327,7 @@ class World:
         """The rollback arm: how many blocks at the end of the turn's prompt its session's next turn rewrites (0: it
         continues the whole prompt) -- ROLLBACK_PLAN's depths first, while the turn's own end is registered, then at
         random; the system prompt and the session's first block stay."""
-        if not self.tail or self.rng.random() >= ROLLBACK_REWRITE or t.sess.break_probe:
+        if not self.tail or self.rng.random() >= ROLLBACK_REWRITE or t.sess.break_probe or t.sess.local_probe:
             return 0  # (the break probe's next turn reads its first turn's chain whole)
         u = self.d.by_end.get(bytes(t.hashes[-1]))
         if self.rewrite_plan and u is not None and u.live and u.end == t.n:
@@ -2160,6 +2342,11 @@ class World:
 
     def _hand_off(self, c: CtxRank, t: Turn) -> None:
         g = self.gen[0] if t.sess.lazy_burst else self.rng.choice(self.gen)
+        if self.local_tree and len(self.gen) > 1:  # LOCAL_PROBE_STEP's client on a rank the break probe never breaks
+            if t.sess.local_probe:
+                g = self.gen[-1]
+            elif (t.sess.break_probe or t.sess.undrained) and g is self.gen[-1]:
+                g = self.gen[0]  # (... nor the undrained client's failed batch)
         if t.sess.given_up and self.break_target is not None:
             g = self.break_target
         need = t.n + 2
@@ -2185,6 +2372,8 @@ class World:
             t.max_new = t.decode_left = 2
             self.slow[("handoff", t.drid)] = self.rng.randint(3, 8)
         c.pool.handoff(t.rid, [("g", g.rank, t.rid)], max_new=t.max_new)
+        if self.local_tree:
+            self._into_tree(c, t)
         c.turns.remove(t)
         c.freeing.append((t.fa_slots, t.win_slots))
         c.freed.append(t.drid)
@@ -2227,8 +2416,9 @@ class World:
                     self._gen_free(g, rid)
                 elif t.drid in self.break_hold and self.break_rank is None:
                     self.break_rank = g  # the probe's first turn is held there, readable: its next turn reads it
-        if self.rng.random() < FAULTS["gen_copy_fail"] / 4 or (
-                self.step_no in FORCED_STEPS["gen_copy_fail"] and g is self.gen[self.step_no % len(self.gen)]):
+        if (self.rng.random() < FAULTS["gen_copy_fail"] / 4 or (
+                self.step_no in FORCED_STEPS["gen_copy_fail"] and g is self.gen[self.step_no % len(self.gen)])) \
+                and not self._probe_quiet():
             g.stream.fail_on_call = g.stream.calls + 1
         armed = g.undrained_armed
         calls = g.stream.calls
@@ -2278,6 +2468,24 @@ class World:
                 self.fail("sigwait", f"{x.rid}'s blocks [{x.start}, {x.start + x.n}) wait for their writer's "
                                      f"signatures {self.t - req.ended_at:.2f} s after its decode ended")
 
+    def _check_gen_bytes(self, s) -> None:
+        """gen_bytes: a segment a generation request owns is, in the pages its rank still holds for it, the truth --
+        the bytes its signatures name -- but for a block the world broke (corrupt, nan)."""
+        r = self.turns.get(int(s.rid)) if str(s.rid).isdigit() else None
+        g = r.gen if r is not None else None
+        cache = g.kvm.kv_cache_map.get(r.rid) if g is not None else None
+        if cache is None or cache.closed:
+            return
+        for b in range(s.start, min(s.start + s.n, len(cache.pages[FA]), r.n)):
+            slot = cache.pages[FA][b]
+            h = bytes(r.hashes[b])
+            if slot < 0 or b in r.nan or h in self.corrupted or bytes(s.hashes[(b - s.start) * H:
+                                                                           (b - s.start + 1) * H]) != h:
+                continue
+            if g.device.read(FA, slot) != self.truth.page(FA, h):
+                self.fail("gen_bytes", f"block {b} of {s.rid}, owned by generation rank {g.rank}'s pages, is not its "
+                                       "truth: bytes no signature of its row names")
+
     def check(self) -> None:
         d = self.d
         held = {}
@@ -2313,6 +2521,8 @@ class World:
                         self.fail("bytes", f"block {s.start + i} owned by the host is not its truth")
             elif s.owner == kp.GEN and str(s.rid) in self.lost_seen:
                 self.fail("dangling", f"segment at {s.start} is owned by {s.rid}, whose loss the directory processed")
+            elif s.owner == kp.GEN:
+                self._check_gen_bytes(s)
             elif s.owner == kp.CTX and s.task is None and self.m4:  # M4: the context pages are its one copy
                 r = self.turns.get(int(s.rid)) if str(s.rid).isdigit() else None
                 if r is None or r not in r.ctx.turns:
@@ -2391,6 +2601,8 @@ class World:
             self._break_probe_step()
         if self.m4 and not self.lazy:
             self._m4_probe_step()
+        if self.local_tree:
+            self._local_probe_step()
         if self.lazy and self.step_no == self.steps + LAZY_BURST_STEP:
             self._lazy_burst()
         if self.step_no in REVISITS:
@@ -2408,7 +2620,7 @@ class World:
         self._pad_due()  # (the pad-fault arm's late and unsafe pad pulls; nothing otherwise)
         for mv in self.movers.values():
             mv.run_due()
-        if self.rng.random() < FAULTS["land_flip"] / 4:
+        if self.rng.random() < FAULTS["land_flip"] / 4 and not self._probe_quiet():
             self.rng.choice(list(self.movers.values())).flip += 1
         if self.step_no in FORCED_STEPS["land_flip"]:  # a generation machine's: it checks pre-copies all the time
             self.rng.choice([mv for m, mv in self.movers.items() if m in self.gen_machines]).flip += 1
@@ -2564,7 +2776,7 @@ SEEDS = range(8)
 #: that exercises them, never a relaxed check.
 CAUGHT_EVERY_SEED = ("I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15",
                      "I16", "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS + M4_INVARIANTS + \
-    KEEPER_INVARIANTS  # (their arms)
+    KEEPER_INVARIANTS + LOCAL_INVARIANTS  # (their arms)
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
@@ -2892,6 +3104,47 @@ def test_a_mismatch_evidence_read_into_the_tasks_own_pages_is_caught_on_every_se
     assert not missed, f"a mismatch's re-read into the task's own pages went uncaught on seeds {missed}"
 
 
+#: The local-tree arm's, on every seed: turns served from their ranks' trees, variants computed and bound under a
+#: pool resume point, and LOCAL_PROBE_STEP's five turns, its last one's tree holding variants under its bind.
+LOCAL_EXERCISED = ("local_reuse_turns", "local_variant_blocks", "local_variants_bound", "local_probe_turn6",
+                   "local_probe_variants_bound", "loads", "handoffs", "gen_done")
+#: (pull_lazy is not one: its held chains stay on their ranks and are voided by its NIC faults now and then, so the
+#: probe's chain is seldom the host's turn after turn; 2175988's eager pull is the eager-pull arm's, e7fdeef251)
+LOCAL_ARMS = {"d2h": {}, "m4": {"load_is_move": True}}
+#: What catches a tree's variant made the one copy: the context pages M4 moved (m4_bytes), the generation pages a
+#: hand-off gave it to (gen_bytes), a land pull of them (pull_bad), a next turn's read-back of them (load).
+LOCAL_CAUGHT_BY = ("m4_bytes", "gen_bytes", "pull_bad", "load")
+
+
+@pytest.mark.parametrize("arm", sorted(LOCAL_ARMS))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_local_tree_world_keeps_every_invariant(seed, arm):
+    """2175988's serving path: context ranks serve prefixes from their own reuse trees, binding [first, end) below a
+    deeper pool resume point, and recompute blocks the pool owns as bitwise variants; the directory moves and hands
+    over only what a load wrote (`used`), so every check holds -- gen_bytes, m4_bytes, pull_bad among them -- with the
+    incident's precondition met on every seed (LOCAL_EXERCISED)."""
+    w = World(seed, local_tree=True, **LOCAL_ARMS[arm]).run()
+    print(f"\n[world g1 local-tree {arm} {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
+    missing = [k for k in LOCAL_EXERCISED if not w.stats.get(k)]
+    assert not missing, f"local-tree {arm} seed {seed} did not exercise {missing}"
+
+
+@pytest.mark.parametrize("arm", sorted(LOCAL_ARMS))
+def test_a_context_rank_that_names_its_whole_bind_used_is_caught_on_every_seed(monkeypatch, arm):
+    """The ablation: `used` names the whole bind, [0, end) -- what the directory assumed before it had `used` (2175988:
+    `moved` and the hand-off moved every segment of the grant). A rank's tree variant below `first` becomes the one
+    copy under another writer's signatures, caught on all eight seeds."""
+    monkeypatch.setattr(kc, "block_runs", lambda blocks: ((0, max(blocks, default=-1) + 1), ))
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, local_tree=True, **LOCAL_ARMS[arm]).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check in LOCAL_CAUGHT_BY, v
+    assert not missed, f"local-tree {arm}: a whole bind named used went uncaught on seeds {missed}"
+
+
 def test_the_load_is_move_world_frees_moved_pages_on_every_path():
     """Over the eight G1 seeds: each page-freeing path of spec 2.7 (a cancel fault's four, the M4 arm taking each
     twice a seed on requests owning what they moved) freed a request whose pages were the one copy of what it moved,
@@ -3061,9 +3314,7 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                   "I54": "no device arena here: the unit test and the device arm's cancel-during-read-back cases "
                          "catch it",
                   "I56": "this world has no check of its own for a context rank's write that found no room: the "
-                         "directory world's ctxroom catches it on every seed",
-                  "I60": "this world's context ranks load every block they are granted: the directory world's "
-                         "local-reuse world catches it on every seed (sigcopy)"}
+                         "directory world's ctxroom catches it on every seed"}
 
 
 def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_seed():
@@ -3118,14 +3369,15 @@ def test_a_rank_freeing_a_given_up_request_before_the_directory_answered_its_los
                                  for i in kd.INVARIANTS])
 def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
     """Each invariant ablated in the directory (directory.INVARIANTS): the world catches it on all eight seeds --
-    pull_lazy's (LAZY_INVARIANTS) in the pull_lazy arm."""
+    pull_lazy's (LAZY_INVARIANTS) in the pull_lazy arm, I60 (LOCAL_INVARIANTS) in the local-tree arm."""
     missed = []
     for seed in SEEDS:
         try:
             World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) +
                                          KEEPER_INVARIANTS else {}),
                   **({"load_is_move": True} if inv in M4_INVARIANTS + KEEPER_INVARIANTS else {}),
-                  **({"topology": "dep16"} if inv in KEEPER_INVARIANTS else {})).run()
+                  **({"topology": "dep16"} if inv in KEEPER_INVARIANTS else {}),
+                  **({"local_tree": True} if inv in LOCAL_INVARIANTS else {})).run()
             missed.append(seed)
         except Violation:
             pass
