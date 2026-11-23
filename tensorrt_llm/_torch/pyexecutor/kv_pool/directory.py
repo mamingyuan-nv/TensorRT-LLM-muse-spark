@@ -428,9 +428,12 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
-    "pull_plan_max_tasks": 16,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing,
-    #                             hand-off or gen_end then makes at once (the M1x3 microbench: a tick's plan that
-    #                             issued 25 tasks took 2 ms, its p99); 0: no cap
+    "pull_plan_max_tasks": 8,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing
+    #                            or room then makes at once (the M1x3 microbench, x86: a plan that issued 25 tasks
+    #                            took 2 ms; Grace runs the planner 2.6x slower: 8 keep a plan near 1.6 ms there);
+    #                            0: no cap
+    "pull_plan_on_hand": False,  # ... and from a hand-off or a gen_end too (False: those queue the chain's pulls for
+    #                              the next landing, room or tick -- at most a tick later, tick_s)
     "pull_burst_s": 0.25,  # a gen GPU's pull bucket holds max(a pull task, P x this) -- plus what its instance's quiet
     #                        part held back, at most P x quiet_s, so the pulls average P over the quiet schedule (0:
     #                        one pull task, as before: stage 1 lost the budget of every gap over 7.8 ms between plans)
@@ -4269,7 +4272,7 @@ class Directory:
             if msg.get("short_tail"):
                 self._short_tail_lost(req, n)
         self._attach_gen(req)  # its gen_end came first
-        self._plan_soon(now)
+        self._plan_hand(now)
         if req.ended:
             self._unhold(req)
         self._count_misses(req, loaded)
@@ -4578,7 +4581,7 @@ class Directory:
             else:
                 req.gen_pages = (msg.get("generation"), pages)
                 self._attach_gen(req)
-                self._plan_soon(now)
+                self._plan_hand(now)
         if not req.handed:
             hold = [[0, req.n]]  # the hand-off is on its way: hold everything until it is registered
         else:
@@ -4795,6 +4798,13 @@ class Directory:
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
                 issued += 1
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
+
+    def _plan_hand(self, now: float) -> None:
+        """A hand-off or a gen_end queued a chain's pulls: planned from it only with pull_plan_on_hand, else at the
+        next landing, room or tick (stage 2a on Grace: gen_end's p99 4.4 ms, handoff's 2.9 -- the plan inside them
+        issuing a new chain's first tasks)."""
+        if self.pull_plan_on_hand:
+            self._plan_soon(now)
 
     def _plan_soon(self, now: float) -> None:
         """A landing, a hand-off, a gen_end or a room may let pulls go: planned now if the last plan is at least
