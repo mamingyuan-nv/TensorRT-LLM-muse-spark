@@ -144,6 +144,49 @@ def test_a_pulled_page_that_differs_from_its_writer_is_a_mismatch_of_the_pull():
         arena.close()
 
 
+def test_a_mismatching_pull_says_whether_a_second_read_of_its_pages_is_right(capsys):
+    """2159715: a pull's pages not their signatures -- the mover reads the mismatching ones again into the same
+    places and checks them again. One bit broken on its way (FakeGenSource.flip): right the second time (reread ok,
+    the source holds what was signed); the rank's bytes not what was signed: wrong again (reread bad). The answer
+    stays a mismatch either way; counted (pull_mismatch) and said on stderr with the task, rid, source and pages."""
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    try:
+        _data, sigs = held(source, (2, 4))
+        source.flip = 1
+        _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
+        assert not fields["ok"] and fields["mismatch"] == [0] and fields["reread"] == {"ok": 1, "bad": 0}
+        assert fields["mismatch_shift"] is None and fields["mismatch_shifted"] == 0
+        assert source.reads[-1] == ("g", 0, 3, [2])  # the second read: the mismatching page alone
+        source.hbm[("g", 0)].write(FA, 4, page_data(FA, 99))  # the rank's page 4 is not what was signed
+        _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
+        assert fields["mismatch"] == [1] and fields["reread"] == {"ok": 0, "bad": 1}
+        m = mover.stats()["pull_mismatch"]
+        assert (m["tasks"], m["pages"], m["land_pages"], m["reread_ok_pages"], m["reread_bad_pages"]) == (2, 2, 0, 1, 1)
+        err = capsys.readouterr().err
+        assert "pages not their signatures" in err and "of r1 (pad) from ('g', 0, 3)" in err
+        assert "source pages [4]" in err
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_pull_whose_pages_carry_each_others_signatures_is_a_shifted_mismatch():
+    """Pages read from the wrong places -- here the signatures of pages 2 and 4 in each other's order --: each
+    mismatching page carries another page's signature of the task, the shift says by how much."""
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    try:
+        _data, sigs = held(source, (2, 4))
+        swapped = sigs[8:16] + sigs[:8]
+        _, fields, _ = mover.run(pull(export, [2, 4]), swapped, timeout=10)
+        assert fields["mismatch"] == [0, 1] and fields["mismatch_shifted"] == 2 and fields["mismatch_shift"] in (1, -1)
+        assert fields["reread"] == {"ok": 0, "bad": 2} and mover.stats()["pull_mismatch"]["shifted_pages"] == 2
+    finally:
+        mover.close()
+        arena.close()
+
+
 def test_a_read_that_fails_or_may_still_write_is_answered_without_a_check():
     source = FakeGenSource()
     arena, export, mover = rig(source)

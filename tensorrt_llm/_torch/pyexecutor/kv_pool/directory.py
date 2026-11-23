@@ -274,7 +274,7 @@ import socket
 import sys
 import time
 from collections import deque
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -299,6 +299,12 @@ from .victim import VictimBook  # noqa: E402
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
+#: Pull mismatches' evidence (Directory._pull_bad_cause): the last PULL_BAD_KEEP failed reads on the stats line; a
+#: segment that moved off a rank within PULL_BAD_RECENT_S before it is "after_move"; the moves of the last
+#: PULL_BAD_MOVES segments kept for that.
+PULL_BAD_KEEP = 16
+PULL_BAD_RECENT_S = 60.0
+PULL_BAD_MOVES = 65536
 INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 54))  # (I27-I29:
 #             pool-infra's C; I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I43: gen
 #             moves; I51: supersede; I52: long prefills; I54: a check's quarantine)
@@ -975,6 +981,12 @@ class Directory:
         self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
         self._revoking: Dict[Tuple[str, int], str] = {}  # lever D: device arenas given back -> their owner
         self._pull_landed_by: Dict[str, List[int]] = {}  # destination machine -> [verified pull landings, bytes]
+        #: pull mismatches: the last few failed reads' evidence (`pull_bad` on the stats line), when each segment last
+        #: moved off its rank (a gen move or a load-is-move), by key, the last PULL_BAD_MOVES of them, and when a
+        #: segment last moved off each generation rank, by (instance, rank)
+        self._pull_bad: Deque[dict] = deque(maxlen=PULL_BAD_KEEP)
+        self._moved_at: Dict[tuple, Tuple[float, str]] = {}
+        self._rank_moved_at: Dict[Tuple[str, int], Tuple[float, str]] = {}
         self._pull_loop: Dict[str, int] = {}  # destination machine -> pull bytes ordered from its own gen ranks
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
@@ -2982,6 +2994,7 @@ class Directory:
         old = self.reqs.get(s.rid)
         self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n,
                     load_move=False, gen_move=True, src=s.rid, gen=[str(s.gen[0]), int(s.gen[1])])
+        moved_from = s.gen  # (the rank it moves off)
         self._backlog_add(s, -s.n)  # (off the old rank's backlog, and its held pages)
         if "I43" not in self.ablate:  # not needed from that rank any more (once its gen reads are done, I16)
             self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
@@ -2995,14 +3008,68 @@ class Directory:
         self._count("gen_moved_segments")
         self._count("gen_moved_blocks", s.n)
         self._count("gen_moved_bytes", s.n * self.fa_page_bytes)
+        self._note_moved(s, "gen_move", moved_from)
         if old is not None:
             self._maybe_done(old)
+
+    def _note_moved(self, s: _Seg, how: str, rank: Optional[Tuple[str, int]]) -> None:
+        """When `s` last moved off its rank `rank` (its gen before the move), and how -- and when a segment last
+        moved off that rank: the evidence a later pull mismatch reports."""
+        now = self.clock()
+        self._moved_at.pop(s.key, None)
+        self._moved_at[s.key] = (now, how)
+        if len(self._moved_at) > PULL_BAD_MOVES:
+            self._moved_at.pop(next(iter(self._moved_at)))
+        if rank is not None:
+            self._rank_moved_at[(str(rank[0]), int(rank[1]))] = (now, how)
+
+    def _pull_bad_cause(self, t: _Task, msg: dict, cps: List[_GenCopy]) -> str:
+        """A pull read bytes that are not their signatures: counted by cause -- "changed" (its segment changed since
+        the pull was made: a move, a supersede, a void), "released" (the rank's copy it read is no longer live),
+        "moved" (the segment's copy is another one now), "after_move" (current, but within PULL_BAD_RECENT_S the
+        segment moved off a rank, or a segment moved off the rank it was read from: a gen move or a load-is-move),
+        else "unexplained" -- pull_bad_<cause>, pull_bad_<cause>_pages; its evidence kept (`pull_bad` on the stats
+        line, the last PULL_BAD_KEEP), both move ages whatever the cause."""
+        now = self.clock()
+        o = next((x for x, _ in t.parts if x is not None), None)
+        cp = cps[0] if cps else None
+        moved = self._moved_at.get(o.key) if o is not None else None
+        rank_moved = self._rank_moved_at.get((str(cp.gen[0]), int(cp.gen[1]))) if cp is not None else None
+        recent = [m for m in (moved, rank_moved) if m is not None and now - m[0] <= PULL_BAD_RECENT_S]
+        if o is None or not self._current(t, o):
+            cause = "changed"
+        elif cp is not None and not cp.live:
+            cause = "released"
+        elif cp is not None and o.gencopy is not cp:
+            cause = "moved"
+        elif recent:
+            cause = "after_move"
+        else:
+            cause = "unexplained"
+        pages = int(msg.get("mismatch_pages") or 0)
+        self._count(f"pull_bad_{cause}")
+        self._count(f"pull_bad_{cause}_pages", pages)
+        self._pull_bad.append({
+            "t": round(time.time(), 3), "cause": cause, "task": t.tid, "rid": t.rid, "mover": t.checker,
+            "into": t.arena.machine, "pages": t.count, "mismatch_pages": pages,
+            "shift": msg.get("mismatch_shift"), "first": msg.get("first"),
+            "seg": None if o is None else {"start": o.start, "n": o.n, "rid": o.rid, "owner": o.owner,
+                                           "version": o.version, "stamp": t.stamp, "attempt": o.attempt,
+                                           "gen": None if o.gen is None else [str(o.gen[0]), int(o.gen[1])]},
+            "copy": None if cp is None else {"gen": [str(cp.gen[0]), int(cp.gen[1])], "generation": cp.generation,
+                                             "first": cp.first, "pages": len(cp.pages), "live": cp.live,
+                                             "readers": cp.readers},
+            "moved": None if moved is None else {"ago_s": round(now - moved[0], 3), "how": moved[1]},
+            "rank_moved": None if rank_moved is None else {"ago_s": round(now - rank_moved[0], 3),
+                                                           "how": rank_moved[1]}})
+        return cause
 
     def _gen_to_ctx(self, s: _Seg, req: _Req) -> None:
         """Load-is-move (M4) of a gen-held segment the bind took along: the context request's verified pages are its
         one copy now -- its old rank releases it (once its gen reads are done, I16), and it lands only through the
         request's generation rank after the hand-off (`_to_gen`, a load-is-move segment)."""
         old = self.reqs.get(s.rid)
+        moved_from = s.gen  # (the rank it moves off)
         self._backlog_add(s, -s.n)
         if "I43" not in self.ablate:
             self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
@@ -3018,6 +3085,7 @@ class Directory:
         self._count("gen_moved_blocks", s.n)
         self._count("gen_moved_bytes", s.n * self.fa_page_bytes)
         self._count("gen_move_m4_blocks", s.n)
+        self._note_moved(s, "load_is_move", moved_from)
         if old is not None:
             self._maybe_done(old)
 
@@ -4834,6 +4902,8 @@ class Directory:
             if self.gen_writeback == "pull_lazy" and gen is not None:
                 self._lazy_landed(t.rid, f"{gen[0]}/{gen[1]}")
             return
+        if how == "read":  # its bytes are not their signatures: why, before anything of it changes
+            self._pull_bad_cause(t, msg, cps)
         current = [o for o, _ in t.parts if self._current(t, o)]
         self._retire(t)
         for o, h in t.parts + [(None, x) for x in t.dropped]:
@@ -5578,6 +5648,8 @@ class Directory:
                 "pull_near": {t: counts.get(f"pull_near_{t}", 0) for t in ("own", "domain", "elsewhere")}
                 if self.pull_near else None,
                 "pull_landed_by": {m: {"tasks": n, "bytes": b} for m, (n, b) in sorted(self._pull_landed_by.items())},
+                "pull_bad": {"by_cause": {k[len("pull_bad_"):]: v for k, v in sorted(counts.items())
+                                          if k.startswith("pull_bad_")}, "recent": list(self._pull_bad)},
                 "pull_reserved_pages": sum(h.pages for h in self._resv.values()),
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
                 **(self.load_move_stats() if self.load_is_move else {}),
