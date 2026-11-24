@@ -166,6 +166,31 @@ def test_a_later_turn_loads_the_bytes_an_earlier_turn_wrote_from_both_machines_a
     assert hist["spec"] == kc.HIST_SPEC and all(sum(hist[k]["n"]) == 1 for k in ("load_copy", "load_readback",
                                                                                  "load_check"))
     assert st.pool_blocks == {"host_remote": 10}  # the 10 FA blocks, from the other machine's host arena
+    limits = stats["source_limits"]  # T13: the reader's pacing, on the stats line
+    assert limits is not None and limits["limited_bytes"] > 0 and "m1" in limits["by_machine"]
+    assert limits["by_machine"]["m1"]["bytes"] == limits["limited_bytes"] and set(limits["gen"]) >= {"waits", "wait_s"}
+
+
+def test_the_reader_limits_snapshot_reports_waits_per_source_machine_and_the_gen_reads():
+    """T13 (next sha item 8, a measurement only): the snapshot a ctx rank's stats line carries -- totals, per source
+    machine its bytes / waits / seconds waited (the longest waiters first, its own budget shown), and the generation
+    machines' reads summed. Reserving is unchanged."""
+    clock = FakeClock()
+    limits = kc.ReaderLimits("m0", share=0.5, burst_s=0.0, clock=clock)
+    limits.note_exports({"m1": {"machine_role": "gen"}, "m2": {"machine_role": "ctx"}})
+    waits = [limits.reserve(("m1", 0), 12 * 10**6) for _ in range(3)] + [limits.reserve(("m2", 0), 10**6)]
+    assert waits[0] == 0.0 and waits[1] > 0 and waits[2] > waits[1] and waits[3] == 0.0
+    limits.reserve(("m0", 0), 5)  # this machine: never limited, counted local
+    snap = limits.snapshot()
+    m1 = snap["by_machine"]["m1"]
+    assert (m1["bytes"], m1["waits"]) == (36 * 10**6, 2) and m1["wait_s"] == round(waits[1] + waits[2], 3)
+    assert m1["bps"] == kc.GEN_READ_BPS * 0.5 and "bps" not in snap["by_machine"]["m2"]
+    assert snap["by_machine"]["m2"] == {"bytes": 10**6, "waits": 0, "wait_s": 0.0}
+    assert list(snap["by_machine"]) == ["m1", "m2"]  # the longest waiter first
+    assert (snap["waits"], snap["limited_bytes"], snap["local_bytes"], snap["machines"]) == (2, 37 * 10**6, 5, 2)
+    assert snap["gen"] == {"machines": 1, "bytes": 36 * 10**6, "waits": 2, "wait_s": m1["wait_s"],
+                           "bps": kc.GEN_READ_BPS * 0.5}
+    assert list(limits.snapshot(top=1)["by_machine"]) == ["m1"]
 
 
 def test_a_load_from_an_arena_this_rank_can_never_map_recomputes_and_never_restarts_into_it(world):

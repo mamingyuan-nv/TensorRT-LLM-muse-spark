@@ -586,6 +586,8 @@ class SourceLimits:
         self._cards: Dict[Tuple[str, int], TokenBucket] = {}
         self._machines: Dict[str, TokenBucket] = {}
         self.stats = {"limited_bytes": 0, "local_bytes": 0, "waits": 0, "wait_s": 0.0}
+        #: per source machine: [bytes booked, waits, seconds waited] -- a measurement (`snapshot`), never a decision
+        self._by_machine: Dict[str, List[float]] = {}
 
     def set_machine_bps(self, machine: str, bps: float) -> None:
         """Copies to / from `machine`'s host memory at most `bps` (times this process's share) instead of the
@@ -615,10 +617,27 @@ class SourceLimits:
         wait = max(c.reserve(nbytes, now), m.reserve(nbytes, now))
         with self._lock:
             self.stats["limited_bytes"] += int(nbytes)
+            row = self._by_machine.get(machine)
+            if row is None:
+                row = self._by_machine[machine] = [0, 0, 0.0]
+            row[0] += int(nbytes)
             if wait > 0:
                 self.stats["waits"] += 1
                 self.stats["wait_s"] += wait
+                row[1] += 1
+                row[2] += wait
         return wait
+
+    def snapshot(self, top: int = 8) -> dict:
+        """The limits' measurement for a stats line: the totals, and per source machine (the `top` that waited the
+        longest) its bytes, waits and seconds waited, with its own budget when it has one (`set_machine_bps`)."""
+        with self._lock:
+            rows = sorted(self._by_machine.items(), key=lambda kv: (-kv[1][2], kv[0]))[:max(0, int(top))]
+            return {"limited_bytes": int(self.stats["limited_bytes"]), "local_bytes": int(self.stats["local_bytes"]),
+                    "waits": int(self.stats["waits"]), "wait_s": round(self.stats["wait_s"], 3),
+                    "machines": len(self._by_machine),
+                    "by_machine": {m: {"bytes": int(r[0]), "waits": int(r[1]), "wait_s": round(r[2], 3),
+                                       **({"bps": self._rates[m]} if m in self._rates else {})} for m, r in rows}}
 
 
 # ---------------------------------------------------------------------------------------------------------------

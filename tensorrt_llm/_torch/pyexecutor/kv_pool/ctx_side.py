@@ -937,6 +937,16 @@ class ReaderLimits(SourceLimits):
                 self.gen_machines.add(machine)
                 self.set_machine_bps(machine, self.gen_bps)
 
+    def snapshot(self, top: int = 8) -> dict:
+        """SourceLimits.snapshot, plus what the generation machines' reads booked and waited, summed (gen_bps each)."""
+        snap = super().snapshot(top)
+        with self._lock:
+            rows = [r for m, r in self._by_machine.items() if m in self.gen_machines]
+        snap["gen"] = {"machines": len(self.gen_machines), "bytes": int(sum(r[0] for r in rows)),
+                       "waits": int(sum(r[1] for r in rows)), "wait_s": round(sum(r[2] for r in rows), 3),
+                       "bps": self.gen_bps * self._share}
+        return snap
+
 
 class GrainAllocator:
     """Grains of this machine's arena a rank writes on its own: its signing ring. `take(count)` prefers one
@@ -4624,6 +4634,7 @@ class CtxPool:
                 "load_hist_ms": {"spec": HIST_SPEC, **{name: self.ms[k].histogram()
                                                        for k, name in HIST_LATENCIES.items()}},
                 "gen_read_pad_s": round(self.wait_s["gen_read"], 3), "gen_read_bad": self.counts["gen_read_bad"],
+                "source_limits": self.limits.snapshot() if self.limits is not None else None,
                 "gen_read_loads": self.counts["gen_read_loads"], "pad_retired": self.counts["pad_retired"],
                 "pad_recovered": self.counts["pad_recovered"],
                 "reference_compared": self.counts["reference_compared"], "reference_bad": self.counts["reference_bad"],
