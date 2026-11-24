@@ -966,3 +966,68 @@ def test_the_mover_by_path_serves_pulls_through_its_own_nixl_agent(tmp_path, mon
         proc.send_signal(signal.SIGINT)
         rc = proc.wait(timeout=60)
     assert rc == 0, (tmp_path / "mover.out").read_text()[-3000:]
+
+
+def test_the_nic_is_given_no_registration_above_2_gib_and_a_read_is_cut_at_its_ends(monkeypatch, capsys):
+    """Mooncake's MC_MAX_MR_SIZE rule (a direct MR past 2^32 bytes wraps on these nodes): the arena's segments (4 GiB
+    in the runs, SEGMENT_BYTES 16 GiB by default) are registered in pieces of at most NIC_REG_MAX_BYTES, said at the
+    start; a destination across the end of one piece is cut there, the source's bytes cut alike; a registration above
+    the limit is refused before the NIC sees it."""
+    assert km.NIC_REG_MAX_BYTES == 2 << 30
+    assert km.nic_pieces([(0, 5 << 30)]) == [(0, 2 << 30), (2 << 30, 2 << 30), (4 << 30, 1 << 30)]
+    mod, box = fake_nixl()
+    seg = 4 << 30
+    src = km.NixlPullSource("kvpool-mover-m0", [(1 << 40, seg)], fa_group=FA, nixl=mod)
+    assert box[0].registered == [("DRAM", [(1 << 40, 2 << 30, 0, ""), ((1 << 40) + (2 << 30), 2 << 30, 0, "")])]
+    assert "NIC registrations: 2 DRAM descriptors, the largest 2048 MiB, 4.0 GiB in all (each at most 2 GiB)" in (
+        capsys.readouterr().err)
+    base0 = 1 << 41
+    src.connect({"g/0": gen_published([[base0, PAGE, PAGE]], [[base0, 1 << 30, 4]])})
+    edge = (1 << 40) + (2 << 30) - (16 << 10)  # 16 KiB before the pieces' boundary
+    src.read("g", 0, 9, [2], [[(edge, PAGE)]], 5.0)
+    xfer, = box[0].xfers
+    assert xfer.local[1] == [(edge, 16 << 10, 0), (edge + (16 << 10), PAGE - (16 << 10), 0)]
+    assert xfer.remote[1] == [(base0 + 2 * PAGE, 16 << 10, 4), (base0 + 2 * PAGE + (16 << 10), PAGE - (16 << 10), 4)]
+    with pytest.raises(km.MoverError, match="above 2147483648 B"):
+        src._register([(1 << 42, (2 << 30) + 1)])
+
+
+def test_fast_descriptors_hand_a_read_across_a_registration_end_to_the_cutting_path(monkeypatch):
+    mod, box = fake_nixl()
+    src = km.NixlPullSource("kvpool-mover-m0", [(1 << 40, 4 << 30)], fa_group=FA, nixl=mod, fast_descs=True)
+    base0 = 1 << 41
+    src.connect({"g/0": gen_published([[base0, PAGE, PAGE]], [[base0, 1 << 30, 4]])})
+    edge = (1 << 40) + (2 << 30) - (16 << 10)
+    src.read("g", 0, 9, [2], [[(edge, PAGE)]], 5.0)
+    xfer, = box[0].xfers
+    rows = [tuple(int(x) for x in r) for r in xfer.local[1]]
+    assert rows == [(edge, 16 << 10, 0), (edge + (16 << 10), PAGE - (16 << 10), 0)]
+    assert src.counts.get("descs_fast", 0) == 0  # (the numpy way did not take it)
+
+
+def test_a_real_agent_reads_across_its_registration_ends_byte_for_byte(monkeypatch):
+    """The same cut through a real NIXL agent pair (DRAM loopback over UCX), the limit made small so that the pad
+    is several registrations and a page straddles two of them: every byte where it belongs."""
+    mod = _real_nixl()
+    ucx_unset(monkeypatch)
+    monkeypatch.setenv("UCX_TLS", os.environ.get("KVPOOL_TEST_UCX_TLS", "tcp,sm,self"))
+    monkeypatch.setattr(km, "NIC_REG_MAX_BYTES", 96 << 10)  # pieces of 96 KiB: the second page crosses one
+    pool = np.random.default_rng(3).integers(0, 0x7F, 8 * PAGE, dtype=np.uint8)
+    pad = np.zeros(4 * PAGE, dtype=np.uint8)
+    b0, bp = int(pool.ctypes.data), int(pad.ctypes.data)
+    holder = mod.nixl_agent(f"kvpool-gen-cut-{os.getpid()}", mod.nixl_agent_config(backends=["UCX"]))
+    holder.register_memory([(b0, pool.nbytes, 0, "")], "DRAM")
+    published = {"kind": "nixl", "name": holder.name, "desc": agent_desc(holder.get_agent_metadata(), []).hex(),
+                 "spans": [[b0, pool.nbytes, 0]], "regions": {str(FA): [[b0, PAGE, PAGE]]}, "page_bytes": PAGE}
+    src = km.NixlPullSource(f"kvpool-mover-cut-{os.getpid()}", [(bp, pad.nbytes)], fa_group=FA, nixl=mod,
+                            remote_mem="DRAM")
+    try:
+        assert len(src.registered) == -(-pad.nbytes // (96 << 10)) > 2
+        src.connect({"g/0": published})
+        a, b = PAGE, 3 * PAGE - (16 << 10)  # [64K, 128K) crosses 96K, [176K, 240K) crosses 192K
+        src.read("g", 0, 1, [5, 1], [[(bp + a, PAGE)], [(bp + b, PAGE)]], 10.0)
+        assert pad[a:a + PAGE].tobytes() == pool[5 * PAGE:6 * PAGE].tobytes()
+        assert pad[b:b + PAGE].tobytes() == pool[PAGE:2 * PAGE].tobytes()
+        assert src.counts["read_errors"] == 0
+    finally:
+        src.close()

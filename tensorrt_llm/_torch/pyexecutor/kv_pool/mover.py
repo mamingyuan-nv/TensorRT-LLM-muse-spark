@@ -514,6 +514,43 @@ def parse_agent_desc(desc: bytes) -> Tuple[bytes, List[Tuple[int, int, int]]]:
     return blob, regions
 
 
+#: The largest memory region this mover gives the NIC in one registration (Mooncake's MC_MAX_MR_SIZE rule, 2014982 /
+#: 2030614 / 11-19's C8t: a direct MR past 2^32 bytes wraps there on these nodes). UCX registers host memory of 4 GiB
+#: and more as 2 GiB MRs under one KSM key (UCX_IB_REG_MT_THRESH / _CHUNK) but VRAM by dmabuf whole; this mover
+#: registers nothing larger than this either way: the arena's segments are cut into pieces of at most it, and a
+#: registration above it refuses the mover's start.
+NIC_REG_MAX_BYTES = 2 << 30
+
+
+def nic_pieces(spans: Sequence[Tuple[int, int]], limit: Optional[int] = None) -> List[Tuple[int, int]]:
+    """`spans` ((address, bytes)) cut into registrations of at most `limit` bytes (NIC_REG_MAX_BYTES), in order."""
+    limit = NIC_REG_MAX_BYTES if limit is None else limit
+    out: List[Tuple[int, int]] = []
+    for address, nbytes in spans:
+        address, nbytes = int(address), int(nbytes)
+        while nbytes > 0:
+            n = min(nbytes, int(limit))
+            out.append((address, n))
+            address, nbytes = address + n, nbytes - n
+    return out
+
+
+def _local_cuts(address: int, nbytes: int, regs: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """[address, address + nbytes) of this agent's side cut where one of its registrations (`regs`) ends: a NIXL
+    descriptor lies inside one registration (the arena's segments are registered in NIC_REG_MAX_BYTES pieces)."""
+    out = []
+    while nbytes > 0:
+        end = address + nbytes
+        for base, n in regs:
+            if base <= address < base + n:
+                end = min(end, base + n)
+                break
+        out.append((address, end - address))
+        nbytes -= end - address
+        address = end
+    return out
+
+
 def _chunks(address: int, nbytes: int, regions: Sequence[Tuple[int, int, int]]) -> List[Tuple[int, int]]:
     """[address, address + nbytes) cut at the VMM chunk boundaries of the registration holding it: the generation
     rank registered every chunk on its own, so a request may not cross one."""
@@ -572,8 +609,9 @@ def _fast_descs(regions: Sequence[Tuple[int, int, int]], pages: Sequence[int], d
     """NixlPullSource._page_descs by numpy: (local, remote) int64 arrays of shape (n, 3) -- (address, bytes, device)
     rows, the same rows in the same order as the Python loop (and `_merged` with `merge`) -- or None when this read is
     not one it takes as it is (a page in several spans or one shorter than its regions, a region piece across a VMM
-    chunk of the registration `_chunks` would cut it at, an address no span of the peer holds): the caller goes the
-    Python way, which cuts, or raises, as it always did."""
+    chunk of the registration `_chunks` would cut it at or across the end of one of this agent's registrations
+    `local_regs`, an address no span of the peer holds): the caller goes the Python way, which cuts, or raises, as it
+    always did."""
     k, nreg = len(pages), len(regions)
     if not k or not nreg or any(len(d) != 1 for d in dsts):
         return None
@@ -597,6 +635,11 @@ def _fast_descs(regions: Sequence[Tuple[int, int, int]], pages: Sequence[int], d
         if hit.any() and ((ra[hit] - cb) // cc != (ra[hit] + n[hit] - 1 - cb) // cc).any():
             return None
         todo &= ~hit
+    inside = np.zeros(la.size, dtype=bool)  # every local piece inside one of this agent's registrations, else not taken
+    for lb, ln in local_regs:
+        inside |= (la >= lb) & (la + n <= lb + ln)
+    if local_regs and not inside.all():
+        return None
     dev = np.full(ra.size, -1, dtype=np.int64)  # peer.device_of: the first span holding the address
     for sb, sn, sd in spans:
         hit = (dev < 0) & (ra >= sb) & (ra < sb + sn)
@@ -687,9 +730,12 @@ class NixlPullSource(GenSource):
         self._lock = threading.Lock()
         self.agent = mod.nixl_agent(self.name, mod.nixl_agent_config(enable_prog_thread=True, backends=["UCX"],
                                                                      num_threads=int(threads)))
-        self.registered = [(int(a), int(n)) for a, n in pads]  # this agent's DRAM registrations, in order
-        if pads:
-            self.agent.register_memory([(int(a), int(n), 0, "") for a, n in pads], "DRAM")
+        # this agent's DRAM registrations, in order: never one above NIC_REG_MAX_BYTES (nic_pieces)
+        self.extra_registered: List[Tuple[int, int]] = []
+        self.registered = nic_pieces([(int(a), int(n)) for a, n in pads])
+        if self.registered:
+            self._register(self.registered)
+        print(f"[kv-pool mover] {self.name}: {self.registration_text()}", file=sys.stderr, flush=True)
         self._scratch: Optional[np.ndarray] = None  # made and registered at the first scratch read
         self._scratch_base = 0
         self._scratch_lock = threading.Lock()
@@ -702,6 +748,25 @@ class NixlPullSource(GenSource):
         self.counts = {"connected": 0, "connect_errors": 0, "reads": 0, "read_errors": 0, "timeouts": 0, "unsafe": 0,
                        "endpoint_resets": 0, "scratch_retired": 0, "lock_wait_s": 0.0, "lock_wait_max_ms": 0.0,
                        "lock_held_s": 0.0}
+
+    def _register(self, rows: Sequence[Tuple[int, int]], *, extra: bool = False) -> None:
+        """DRAM `rows` ((address, bytes)) registered with this agent; one above NIC_REG_MAX_BYTES refused (MoverError)
+        before the NIC sees it. `extra`: a buffer of the source's own (scratch, words), counted apart."""
+        big = [n for _, n in rows if int(n) > NIC_REG_MAX_BYTES]
+        if big:
+            raise MoverError(f"{self.name}: a NIC registration of {max(big)} B, above {NIC_REG_MAX_BYTES} B (a direct "
+                             "MR past 2^32 bytes wraps on these nodes): refused")
+        self.agent.register_memory([(int(a), int(n), 0, "") for a, n in rows], "DRAM")
+        if extra:
+            self.extra_registered.extend((int(a), int(n)) for a, n in rows)
+
+    def registration_text(self) -> str:
+        """The NIC registration list in a few words: descriptors, the largest, the total (and the limit)."""
+        rows = self.registered + self.extra_registered
+        largest = max((n for _, n in rows), default=0)
+        return (f"NIC registrations: {len(rows)} DRAM descriptors, the largest {largest / (1 << 20):.0f} MiB, "
+                f"{sum(n for _, n in rows) / (1 << 30):.1f} GiB in all (each at most "
+                f"{NIC_REG_MAX_BYTES / (1 << 30):g} GiB)")
 
     def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
         for key, src in sources.items():
@@ -756,7 +821,7 @@ class NixlPullSource(GenSource):
                 buf = np.zeros(SCRATCH_BYTES + 4096, dtype=np.uint8)
                 base = -int(buf.ctypes.data) % 4096
                 with self._lock:
-                    self.agent.register_memory([(int(buf.ctypes.data) + base, SCRATCH_BYTES, 0, "")], "DRAM")
+                    self._register([(int(buf.ctypes.data) + base, SCRATCH_BYTES)], extra=True)
                 self._scratch, self._scratch_base = buf, int(buf.ctypes.data) + base
             fit = [int(p) for p in pages][:max(0, SCRATCH_BYTES // int(page_bytes))]
             addresses = [self._scratch_base + i * int(page_bytes) for i in range(len(fit))]
@@ -808,7 +873,7 @@ class NixlPullSource(GenSource):
             if self._words is None:
                 words = np.zeros(VICTIM_WORD_BLOCKS * 2 * VICTIM_MAX_SLOTS, dtype=np.uint64)
                 with self._lock:
-                    self.agent.register_memory([(int(words.ctypes.data), int(words.nbytes), 0, "")], "DRAM")
+                    self._register([(int(words.ctypes.data), int(words.nbytes))], extra=True)
                 self._words = words
             if not self._word_cv.wait_for(lambda: self._word_blocks, timeout=float(timeout_s)):
                 raise TimeoutError("no free generation-word block for a victim read")
@@ -856,9 +921,10 @@ class NixlPullSource(GenSource):
         for page, spans in zip(pages, dsts):
             pieces = [(base + stride * int(page), size) for base, stride, size in regions]
             for da, sa, n in _pair([(int(a), int(m)) for a, m in spans], pieces):
-                for address, m in _chunks(sa, n, peer.chunks):
-                    local.append((da + address - sa, m, 0))
-                    remote.append((address, m, peer.device_of(address)))
+                for la, lm in _local_cuts(da, n, self.registered):  # inside one of this agent's registrations
+                    for address, m in _chunks(sa + la - da, lm, peer.chunks):
+                        local.append((la + address - (sa + la - da), m, 0))
+                        remote.append((address, m, peer.device_of(address)))
         cut = len(remote)
         if merge:
             local, remote = _merged(local, remote, peer.chunks, self.registered)
