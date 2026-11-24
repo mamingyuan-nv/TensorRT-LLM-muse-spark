@@ -70,6 +70,14 @@ class FakeKeepalive(ka.GpuKeepalive):
         self._grid = 304
         self._recalibrate_when_hot = False
         self._sink = self._a = self._b = self._c = Mock()  # the buffers _release must drop
+        # the idle keepalive's state (441ae64d44): tick / drain / close take the lock it shares with the idle thread
+        self._lock = threading.RLock()
+        self._idle_thread = None
+        self._idle_stop = threading.Event()
+        self._idle_role = ""
+        self._idle_chunks = self._idle_episodes = self._idle_launches = 0
+        self._last_work = 0.0
+        self._idle_s = 0.0
         self.chunks = []
         self.raise_on_launch = None
 
