@@ -2336,6 +2336,19 @@ class GenPool:
                 out[pg] = int(math.ceil(v - free))
         return out
 
+    def _held_split_locked(self) -> Tuple[int, int]:
+        """The held prompt pages (`_held_blocks`) split: (those of requests whose holds go on -- blocks the pool still
+        needs from this rank, awaiting their pulls or pre-copies --, those of requests whose holds ended and that wait
+        for their close: the close budget deferred them, or this step has not released them yet)."""
+        closing = sum(st.held_now for st in self._ready if st.state != "released" and self._held.get(st.rid) is st)
+        return self._held_blocks - closing, closing
+
+    def held_kv_tokens(self) -> int:
+        """The prompt KV this rank holds for the pool (`_held_blocks` pages x tokens_per_block): pages that are taken
+        until their pulls land and their close runs -- the attention-DP router's held-KV key counts them
+        (adp_router TLLM_ADP_ROUTE_HELD_POOL). O(1), no lock (one int read)."""
+        return self._held_blocks * self.tokens_per_block
+
     def _deferred_fa(self) -> int:
         """The full-attention pages (any group without pool groups) of the releases deferred now."""
         key = self.groups.fa if self.groups is not None else -1
@@ -3167,12 +3180,14 @@ class GenPool:
                         self._count("landed_stale")
                         continue
                     st.blocks_state[lo:hi] = DONE
-                    self._count("given_up_blocks", max(0, hi - lo))
-                    if len(row) > 5:  # why (protocol.FIELDS landed): pull | moved (a next turn's load) | lost
-                        cause = RELEASE_CAUSES.get(str(row[5]), "other")
-                        self._count(f"released_blocks_{cause}", max(0, hi - lo))
-                        if cause in ("pull", "moved"):
-                            self._mark_freeable_locked(st, lo, hi, 1 if cause == "pull" else 2)
+                    # why (protocol.FIELDS landed): pull | moved (a next turn's load) | lost; none: a row without one
+                    cause = RELEASE_CAUSES.get(str(row[5]), "other") if len(row) > 5 else "none"
+                    self._count("task0_released_blocks", max(0, hi - lo))  # every task-0 row, each block once
+                    self._count(f"released_blocks_{cause}", max(0, hi - lo))
+                    if cause in ("pull", "moved"):
+                        self._mark_freeable_locked(st, lo, hi, 1 if cause == "pull" else 2)
+                    else:  # (given up: the pool has them nowhere from this rank -- never a landed pull or a move)
+                        self._count("given_up_blocks", max(0, hi - lo))
                     continue
                 t = st.tasks.get(tid)
                 if t is not None and t.state == "dead" and st.break_kept_at is not None and not retry:
@@ -3737,6 +3752,7 @@ class GenPool:
             counts = dict(sorted(self.counts.items()))
         with self._lock:
             held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
+            held_split = self._held_split_locked()
             lazy = self._lazy_stats_locked() if self.lazy else None
             ready_now = sum(1 for st in self._ready if st.state != "released")
             lost_waiting = len(self._lost_wait)
@@ -3763,7 +3779,8 @@ class GenPool:
                 "window_release": {"on": self.release_window, "ok": self._window_release_ok,
                                    "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
                 "released_blocks_by_cause": {c: counts.get(f"released_blocks_{c}", 0)
-                                             for c in (*RELEASE_CAUSES, "other")},
+                                             for c in (*RELEASE_CAUSES, "other", "none")},
+                "held_split_pages": dict(zip(("awaiting_pull", "awaiting_close"), held_split)),
                 "release_close": {"budget_ms": round(self.release_budget_s * 1e3, 3),
                                   "us_per_block": round(self._close_s_per_block * 1e6, 4),
                                   "steps": closes, "ms_max": round(self._close_ms_max, 3),
@@ -3875,7 +3892,10 @@ class GenPool:
         self.timer = {k: [0, 0.0, 0.0] for k in self.timer}
         with self._count_lock:
             counts = " ".join(f"{k} {v}" for k, v in sorted(self.counts.items()) if v)
-        return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages, p99 "
+        with self._lock:
+            pull_wait, close_wait = self._held_split_locked()
+        return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages = "
+                f"{pull_wait} awaiting their pulls + {close_wait} awaiting their close, p99 "
                 f"{p99} over {len(samples)} steps); step quota epoch {self._quota_epoch}: {self._quota_bytes:.0f} B "
                 f"= {self._step_pages} pages a step (rate {self._quota_bps / (1 << 30):.2f} GiB/s); decode model step "
                 f"{self.model.step_s * 1e3:.1f} ms, {self.model.tok_per_step:.2f} tokens/step; executor thread {calls}")

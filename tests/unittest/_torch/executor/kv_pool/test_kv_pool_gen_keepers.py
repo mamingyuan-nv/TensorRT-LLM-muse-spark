@@ -95,8 +95,9 @@ def test_a_keeper_s_released_blocks_are_counted_by_the_directory_s_cause(world):
     c = pool.counts
     assert (c["released_blocks_pull"], c["released_blocks_moved"], c["released_blocks_lost"],
             c["released_blocks_other"]) == (2, 2, 1, 1)
-    assert c["given_up_blocks"] == 8  # every task-0 row, with a cause or without one, as before
-    assert pool.stats()["released_blocks_by_cause"] == {"pull": 2, "moved": 2, "lost": 1, "other": 1}
+    # every task-0 row once (task0_released_blocks); given up: those landed nowhere else -- not a pull, not a move
+    assert (c["task0_released_blocks"], c["given_up_blocks"], c["released_blocks_none"]) == (8, 4, 2)
+    assert pool.stats()["released_blocks_by_cause"] == {"pull": 2, "moved": 2, "lost": 1, "other": 1, "none": 2}
     assert st.pending() == 0
     w.until(lambda: 7 not in pool._held)  # every block it held is released: the keeper goes
     assert 7 in w.freed_rids
