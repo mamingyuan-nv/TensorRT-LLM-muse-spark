@@ -125,6 +125,34 @@ def gen_fit_bind() -> bool:
     return raw == "1"
 
 
+# Pool holds in the held-KV key (TLLM_ADP_ROUTE_HELD_POOL=1, default off; read identically on every rank, generation
+# server with TLLM_ADP_ROUTE_BY_HELD_KV=1 only). With the unified KV pool's pull write-back
+# (TRTLLM_KV_POOL_GEN_WRITEBACK=pull) a finished request's prompt pages stay on its rank until the movers have pulled
+# them (kv_pool gen_side `take`):
+# taken pages, but no active request, so the held-KV key saw an empty rank and its lowest-rank tie-break sent every
+# idle-round request to rank 0 (smoke 2203562: rank 0 held 44 finished chains = 162,751 pages, 88.5 % of its FA pool,
+# the other 15 ranks none). With the knob each rank reports the KV it holds for the pool (gen_side.held_kv_tokens) in
+# the rank-state allgather, and the key counts it beside the active requests' KV -- the mean KV per request that scales
+# the KV term stays the active requests' own. Placement only: which rank decodes a request; no token changes.
+ROUTE_HELD_POOL_ENV = "TLLM_ADP_ROUTE_HELD_POOL"
+
+
+def route_held_pool() -> bool:
+    """Whether the held-KV key counts the pool's held pages (TLLM_ADP_ROUTE_HELD_POOL=1)."""
+    raw = (os.environ.get(ROUTE_HELD_POOL_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{ROUTE_HELD_POOL_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
+def _pool_held_kv_tokens() -> int:
+    """The KV tokens this rank holds for the unified pool (kv_pool gen_side), 0 without a generation pool."""
+    from ..kv_pool import gen_side
+
+    pool = gen_side.active()
+    return int(pool.held_kv_tokens()) if pool is not None else 0
+
+
 def gen_fit_bind_max_rounds() -> int:
     """Placement rounds a request may stay unbound under fit-aware late binding (0: never forced)."""
     raw = (os.environ.get(GEN_FIT_BIND_MAX_ROUNDS_ENV, "") or "").strip()
@@ -363,6 +391,9 @@ class RankState:
     # Exchanged only under the knob.
     kv_room_pages: int = -1
     kv_room_slots: int = -1
+    # The KV tokens this rank holds for the unified pool (finished requests' pages until their pulls land,
+    # gen_side.held_kv_tokens); exchanged only under TLLM_ADP_ROUTE_HELD_POOL.
+    pool_held_tokens: int = 0
 
     def copy_iter_stats_from(self, iter_stats_payload: RankIterStatsPayload | None) -> None:
         if iter_stats_payload is None:
@@ -373,6 +404,7 @@ class RankState:
         """Serialize to a flat list for allgather transport."""
         late = [self.num_unstarted_ctx] if ctx_late_bind_slots() else []
         fit = [self.kv_room_pages, self.kv_room_slots] if gen_fit_bind() else []
+        pool = [self.pool_held_tokens] if route_held_pool() else []
         return [
             self.rank,
             self.num_active_requests,
@@ -380,6 +412,7 @@ class RankState:
             self.num_retiring_requests,
             *late,
             *fit,
+            *pool,
             *self.iter_stats.serialize(),
         ]
 
@@ -404,6 +437,12 @@ class RankState:
                 )
             kv_room_pages = values.pop(rank_state_prefix_field_count)
             kv_room_slots = values.pop(rank_state_prefix_field_count)
+        pool_held_tokens = 0
+        if route_held_pool():
+            # Every rank reads the same knob: the pool's held tokens follow the prefix (and the fields above).
+            if len(values) <= rank_state_prefix_field_count:
+                raise ValueError("RankState payload is missing pool_held_tokens (TLLM_ADP_ROUTE_HELD_POOL is set)")
+            pool_held_tokens = values.pop(rank_state_prefix_field_count)
         max_field_count = rank_state_prefix_field_count + len(fields(RankIterStatsPayload))
         if len(values) < 1:
             raise ValueError("RankState payload is missing required field rank")
@@ -428,6 +467,7 @@ class RankState:
             num_unstarted_ctx=num_unstarted_ctx,
             kv_room_pages=kv_room_pages,
             kv_room_slots=kv_room_slots,
+            pool_held_tokens=pool_held_tokens,
         )
 
 
@@ -697,6 +737,7 @@ class DefaultADPRouter(ADPRouter):
             logger.info(
                 "DefaultADPRouter: held-KV placement (TLLM_ADP_ROUTE_BY_HELD_KV): longest new request first to the rank "
                 "of least max(held KV / (cap x mean KV per request), slots used / cap) below max_num_active_requests"
+                + ("; held KV counts the KV pool's held pages (TLLM_ADP_ROUTE_HELD_POOL)" if route_held_pool() else "")
             )
         if self._knobs.by_remaining or self._knobs.count_cap:
             weight = (
@@ -733,10 +774,16 @@ class DefaultADPRouter(ADPRouter):
             num_active_tokens = sum(_held_kv_tokens(req) for req in active_requests)
         else:
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
+        pool_held = (
+            _pool_held_kv_tokens()
+            if self._knobs.held_kv and not self._knobs.by_remaining and route_held_pool()
+            else 0
+        )
         return RankState(
             rank=self.dist.tp_rank,
             num_active_requests=len(active_requests),
             num_active_tokens=num_active_tokens,
+            pool_held_tokens=pool_held,
         )
 
     def route_requests(
@@ -791,6 +838,7 @@ class DefaultADPRouter(ADPRouter):
                     rounds=self._gen_fit_rounds,
                     max_rounds=self.gen_fit_max_rounds,
                 )
+            pool_held = [s.pool_held_tokens for s in all_rank_states] if route_held_pool() else None
             placed = self._place_by_held_kv(
                 remaining_unscheduled,
                 all_ranks_new_requests,
@@ -800,11 +848,12 @@ class DefaultADPRouter(ADPRouter):
                 expected_num_active_requests,
                 room_left,
                 fit=fit,
+                pool_held=pool_held,
             )
             if fit is not None:
                 fit.note_round(remaining_unscheduled, placed[0])
             self._log_placement_round(new_requests, remaining_unscheduled, all_rank_states, all_ranks_num_active_requests,
-                                      all_ranks_num_active_tokens, placed[0])
+                                      all_ranks_num_active_tokens, placed[0], pool_held)
             return placed
 
         all_ranks_new_requests = self._balance_requests_across_ranks(
@@ -818,7 +867,8 @@ class DefaultADPRouter(ADPRouter):
 
         return all_ranks_new_requests, expected_num_active_requests
 
-    def _log_placement_round(self, new_requests, unscheduled, all_rank_states, counts, tokens, placement) -> None:
+    def _log_placement_round(self, new_requests, unscheduled, all_rank_states, counts, tokens, placement,
+                             pool_held=None) -> None:
         """TLLM_ADP_PLACEMENT_LOG=<N> (diagnostic, default 0): rank 0 logs the first N placement rounds of the generation-server
         placement (held KV): each new request's token count and each rank's (count, held KV tokens) before it."""
         if _PLACEMENT_LOG[0] <= 0 or not unscheduled or getattr(self.dist, "rank", 0) != 0:
@@ -828,7 +878,8 @@ class DefaultADPRouter(ADPRouter):
         logger.info(
             f"ADP placement round: {len(new_tokens)} new ({len(new_requests) - len(unscheduled)} with an explicit rank), "
             f"tokens {sorted(new_tokens, reverse=True)[:16]} (sum {sum(new_tokens)}); before: counts {counts} held KV "
-            f"{tokens}; placed counts {[len(placement[s.rank]) for s in all_rank_states]}"
+            f"{tokens}" + (f" pool held KV {pool_held}" if pool_held is not None else "")
+            + f"; placed counts {[len(placement[s.rank]) for s in all_rank_states]}"
         )
 
     @staticmethod
@@ -841,6 +892,7 @@ class DefaultADPRouter(ADPRouter):
         expected_num_active_requests: int,
         room_left: Optional[List[int]] = None,
         fit: Optional["GenFitRound"] = None,
+        pool_held: Optional[List[int]] = None,
     ) -> Tuple[Dict[int, List], int]:
         """Held-KV placement (TLLM_ADP_ROUTE_BY_HELD_KV) of the requests without an explicit rank: balance the binding one
         of a rank's two resources, its KV and its request slots.
@@ -861,9 +913,14 @@ class DefaultADPRouter(ADPRouter):
         that fits on no rank is left unplaced (the caller puts it back in the waiting queue). A request unbound for
         ``max_rounds`` rounds that fits nowhere reserves the rank with the most room (``GenFitRound.reserve``): no other
         request is bound there until it fits there (or elsewhere) and is bound.
+
+        ``pool_held`` (TLLM_ADP_ROUTE_HELD_POOL): per rank the KV tokens it holds for the unified pool (pull
+        write-back). They count in each rank's held KV -- in the load and its tie-break -- but not in the mean KV per
+        request (they are no request): an idle rank holding pool pages is no longer an empty rank.
         """
         counts = list(all_ranks_num_active_requests)
         held = list(all_ranks_num_active_tokens)
+        pool = list(pool_held) if pool_held is not None else [0] * len(held)
         for rank, placed in all_ranks_new_requests.items():
             held[rank] += sum(_num_input_tokens(item.request) for item in placed)
         ordered = sorted(
@@ -884,7 +941,8 @@ class DefaultADPRouter(ADPRouter):
                 open_ranks = True
                 if fit is not None and (not fit.fits(rank, num_tokens) or (rank in reserved and not may_use_reserved)):
                     continue
-                key = (max((held[rank] + num_tokens) / full_kv, (count + 1) / cap), held[rank], count, rank)
+                kv = held[rank] + pool[rank]
+                key = (max((kv + num_tokens) / full_kv, (count + 1) / cap), kv, count, rank)
                 if best is None or key < best:
                     best = key
             if best is None and fit is not None and open_ranks:
