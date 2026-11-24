@@ -1135,6 +1135,7 @@ class Directory:
         self._clean_q: deque = deque()  # (retired at, tid): a clean retired task goes after retired_clean_s
         self._pushed: Optional[set] = None  # `_evict_oldest`: the arenas whose heaps its eviction pushed into
         self._lat: Dict[str, list] = {}  # op -> [the last 4096 times in handle (s), the most since the start]
+        self._iv: Dict[str, list] = {}  # op -> [n, s, the most] since the last stats line (msg_us n / s / max_iv)
         self.tombs: Dict[str, Tuple[float, str]] = {}
         self._tomb_q: deque = deque()
         self.quarantine: Dict[str, List[_Host]] = {}
@@ -1313,10 +1314,18 @@ class Directory:
         return out
 
     def _took(self, key: str, dt: float) -> None:
-        """A message of type `key` (or a tick) took `dt` s: us_per_msg's totals, msg_us's p99 / max."""
+        """A message of type `key` (or a tick) took `dt` s: us_per_msg's totals (`cpu`, the process's own count and
+        seconds), msg_us's p99 / max, and the interval's n / s / max_iv (`_iv`, handed to the next stats line)."""
         c = self.cpu.setdefault(key, [0, 0.0])
         c[0] += 1
         c[1] += dt
+        iv = self._iv.get(key)
+        if iv is None:
+            iv = self._iv[key] = [0, 0.0, 0.0]
+        iv[0] += 1
+        iv[1] += dt
+        if dt > iv[2]:
+            iv[2] = dt
         lat = self._lat.get(key)
         if lat is None:
             lat = self._lat[key] = [deque(maxlen=4096), 0.0]
@@ -6941,10 +6950,11 @@ class Directory:
                               "kept_host": c.get("moved_kept_host", 0)}}
 
     def stats(self, full: bool = False) -> dict:
-        """The stats line's dict, all at once (`_stats_gen`)."""
+        """The stats line's dict, all at once (`_stats_gen`) -- a look: msg_us's interval numbers (n, s, max_iv) are
+        the running interval's, not reset (only a stats line, `stats_line` or a sliced one, starts a new interval)."""
         return self._drain(self._stats_gen(full))
 
-    def _stats_gen(self, full: bool = False):
+    def _stats_gen(self, full: bool = False, line: bool = False):
         """The stats line (every `stats_every_s`, and at the end), a generator that yields between its parts (an
         arena, a walk's slice of rows, a message type: `stats_sliced`), its dict the result. Besides the tables'
         sizes and the counters:
@@ -7093,7 +7103,7 @@ class Directory:
         yield
         hold = self.hold_stats()
         yield
-        msg_us = yield from self._msg_stats_walk()
+        msg_us = yield from self._msg_stats_walk(line)
         yield
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
@@ -7168,11 +7178,19 @@ class Directory:
         the start (the stall bounds: p99 <= 2 ms, max <= 50 ms)."""
         return self._drain(self._msg_stats_walk())
 
-    def _msg_stats_walk(self):
+    def _msg_stats_walk(self, line: bool = False):
+        """msg_us: per type p99 (last 4096) and max (since the start), us; and the interval's n, s (seconds, not
+        rounded: the lines' sum is the process's total, `cpu`) and max_iv (us). `line`: a stats line -- the interval
+        is taken whole at once and a new one starts (a type with nothing in an interval: n 0, s 0.0, max_iv 0.0)."""
+        iv = self._iv
+        if line:
+            self._iv = {}
         out = {}
         for op, (v, most) in sorted(self._lat.items()):
             k = len(v) - int(0.99 * (len(v) - 1))  # (the p99 is the k-th largest: no sort of all 4096)
-            out[op] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
+            n, sec, top = iv.get(op) or (0, 0.0, 0.0)
+            out[op] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(most * 1e6, 1),
+                       "max_iv": round(top * 1e6, 1), "n": n, "s": sec}
             yield
         return out
 
@@ -7204,7 +7222,9 @@ class Directory:
         return self._frozen
 
     def stats_line(self, full: bool = False) -> str:
-        return "[kv-pool directory] " + json.dumps(self.stats(full), separators=(",", ":"), default=str)
+        """A stats line: its interval numbers (msg_us n / s / max_iv) end here, the next interval starts."""
+        st = self._drain(self._stats_gen(full, line=True))
+        return "[kv-pool directory] " + json.dumps(st, separators=(",", ":"), default=str)
 
     def stats_begin(self) -> bool:
         """stats_sliced: a stats line starts -- the server's, every stats_every_s; its parts come with `stats_step`
@@ -7235,7 +7255,7 @@ class Directory:
             return done.value
 
     def _line_gen(self):
-        st = yield from self._stats_gen(False)
+        st = yield from self._stats_gen(False, line=True)
         st["stats_age_s"] = round(self.clock() - self._line_t0, 3)  # (its parts' time on the way)
         parts = []
         for k, v in st.items():  # (json.dumps of the whole dict, a top-level key at a time)

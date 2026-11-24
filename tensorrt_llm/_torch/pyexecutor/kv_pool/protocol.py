@@ -50,6 +50,19 @@ Conventions of every message (the field catalog is `FIELDS`)
 - Grain runs on the wire are `[numa, segment, offset, count]` of the machine the message names; an object's runs
   cover its pages back to back (`split_pages` cuts them into per-page runs; a page may straddle two runs).
 - Payloads are binary: chains as 16 B hashes, signatures as 8 B little-endian xxh3_64 words (`pack_u64`).
+
+The directory's stats line (`[kv-pool directory] {json}` every stats_every_s, and a full one at the end): its timing
+- `msg_us` {type: {p99, max, max_iv, n, s}}, per message type and the directory's own work: `tick`, `stats` (the
+  server making and writing the line before), `encode` (packing an output frame; a push to many links packed once),
+  `send` (one write of a link's queued frames).
+  - p99 (of the last 4096) and max (since the start): us, as before.
+  - max_iv (us), n (a count) and s (seconds, not rounded): this line's interval, since the stats line before it.
+    Every stats line -- at once or in parts (stats_sliced), the last full one too -- takes the interval whole when
+    it reaches msg_us and starts the next; a look at the stats (`Directory.stats`) resets nothing. A type that had
+    nothing in an interval is still listed, with zeros: n 0, s 0.0, max_iv 0.0 (never left out).
+  - Exact: over every line so far, n and s add up to the process's own count and seconds per type
+    (`Directory.cpu`, us_per_msg's), but for what came after the last line -- s to floating-point rounding only.
+- `us_per_msg` (us per message since the start) and `cpu_s` (every type's seconds summed, ms rounding): as before.
 """
 
 import dataclasses
