@@ -176,6 +176,25 @@ WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write 
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
 MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
 GEN_PIECE_MIB_ENV = "TRTLLM_KV_POOL_GEN_PIECE_MIB"  # one pull of a gen rank's HBM into the landing pad (32 MiB)
+#: "1" (default off; set it alike on every ctx rank): the loader threads' copies go through the driver's batch copy
+#: (gen_side.DriverBatchCopy: cuMemcpyBatchAsync through ctypes.CDLL, the copy plan three numpy arrays, the call
+#: without the GIL) instead of the CUDA runtime's list API (l1_peer CopyEngine, whose call also runs without the GIL
+#: but which builds three Python lists and converts them element by element on the loader thread, holding the GIL, for
+#: every batch). Its host-to-device self-test runs on the rank's GPU at start-up; a failed one stops the pool's start.
+LOAD_DRIVER_COPY_ENV = "TRTLLM_KV_POOL_LOAD_DRIVER_COPY"
+#: Milliseconds (default 0: off): a loader thread's submit gives the GIL away (a zero sleep) between two of its batches
+#: once it has held the submit that long since the last time, so a long load's issue loop does not keep the executor
+#: thread from the interpreter for the whole load.
+LOAD_YIELD_MS_ENV = "TRTLLM_KV_POOL_LOAD_YIELD_MS"
+#: "1" (default off; set it alike on every ctx rank): asynchronous saves. The executor thread's `snapshot` only queues
+#: the pass (the worker records the pass's event on its stream first); a planner thread runs the pass's copy-on-save
+#: -- the per-page bookkeeping, the write-target wait, the copy plan and its issue on the save stream after that
+#: event, through the driver's batch copy (gen_side.DriverBatchCopy: the call without the GIL) -- and the worker
+#: records each pass's copy event. Before the executor next frees, slides or allocates pages (the scheduler's pass,
+#: a context update, a release) it joins them (`drain_saves`, then its streams wait for the copy events), and every
+#: call that ends a request here (`handoff`, `release`, `note_end`, `close`) drains the queue first, so no state a
+#: pass sets is read before the pass ran.
+SAVE_ASYNC_ENV = "TRTLLM_KV_POOL_SAVE_ASYNC"
 #: PAD_INFLIGHT_ENV's largest value (a load of 4 GiB in 32 MiB pieces waited on two at a time took about 0.27 s)
 PAD_INFLIGHT_MAX = 64
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
@@ -1225,7 +1244,8 @@ class CtxPool:
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
                  pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False, lender=None,
-                 landed_after_h2d: Optional[bool] = None, ctx_copy: Optional[bool] = None):
+                 landed_after_h2d: Optional[bool] = None, ctx_copy: Optional[bool] = None,
+                 save_async: bool = False, save_thread_init: Optional[Callable[[], None]] = None):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -1349,7 +1369,8 @@ class CtxPool:
             "grants", "grants_returned", "stale_grants", "loads", "load_failed", "load_pages", "load_bytes",
             "load_moved_pages", "arena_waits", "readback_pages", "readback_tasks", "readback_bad",
             "suspect_grants", "verify_timeouts", "lost", "save_pages", "save_dropped", "save_after_lost",
-            "sign_tasks", "sign_refused", "win_pages", "win_signed", "win_refused", "win_given_up", "win_unlisted",
+            "saves_queued", "sign_tasks", "sign_refused", "win_pages", "win_signed", "win_refused", "win_given_up",
+            "win_unlisted",
             "short_tail_ends", "short_tail_noted", "win_renoted",
             "write_waits", "write_mismatch", "fa_write_pages", "fa_write_missing", "fa_tasks_copied",
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
@@ -1385,7 +1406,15 @@ class CtxPool:
         self._unmappable_seen: Set[Tuple[str, int]] = set()  # arenas a load could never map (logged once each)
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
         self.ms = {k: Samples() for k in ("lookup", "bind", "load_copy", "load_readback", "load_verdict",
-                                          "save_pass")}  # (lookup, bind: a request's round trip, queueing included)
+                                          "save_pass", "save_plan")}  # (lookup, bind: a request's round trip,
+        #                                            queueing included; save_plan: an asynchronous pass on its thread)
+        #: SAVE_ASYNC_ENV: the passes `snapshot` queued and not run yet (FIFO), how many there are, and the planner
+        #: thread (threads=True) -- without threads, `drain_saves` runs them on its caller (the CPU tests' world)
+        self.save_async = bool(save_async)
+        self._snap_q: Deque[tuple] = deque()
+        self._snap_cv = threading.Condition()
+        self._snap_running = 0
+        self._save_thread_init = save_thread_init
         self.hook_ms = {k: Samples() for k in HOOKS}  # executor-thread time per hook call
         self._final_logged = False
         self.load_blocks = dict.fromkeys([f"le_{b}" for b in LOAD_BUCKETS] + [f"over_{LOAD_BUCKETS[-1]}"], 0)
@@ -1417,8 +1446,10 @@ class CtxPool:
         self._stall_waits = Samples()
         self._threads: List[threading.Thread] = []
         if threads:
-            for name, target in (("lookup", self._lookup_loop), ("directory", self._outbox_loop),
-                                 ("save", self._save_loop)):
+            loops = [("lookup", self._lookup_loop), ("directory", self._outbox_loop), ("save", self._save_loop)]
+            if self.save_async:
+                loops.append(("saveplan", self._save_plan_loop))
+            for name, target in loops:
                 t = threading.Thread(target=target, name=f"kvpool-ctx-{name}-{rank}", daemon=True)
                 t.start()
                 self._threads.append(t)
@@ -3104,6 +3135,74 @@ class CtxPool:
     def snapshot(self, saves: Sequence[Any], *, order_after: Optional[Callable[[], None]] = None,
                  order_before: Optional[Callable[[], None]] = None,
                  landing: Optional[Mapping[int, Callable[[], Optional[bool]]]] = None) -> int:
+        """The pass's copy-on-save (`_snapshot_now`); with SAVE_ASYNC_ENV only queued for the planner thread (FIFO:
+        passes run in their order), returning the pages queued -- `order_after` / `order_before` then run there, so
+        the caller's orderings must not depend on the moment they run (the worker's wait on the pass's recorded event,
+        and a copy event the executor joins)."""
+        if not self.save_async:
+            return self._snapshot_now(saves, order_after=order_after, order_before=order_before, landing=landing)
+        with self._snap_cv:
+            self._snap_q.append((list(saves), order_after, order_before, landing))
+            self._snap_cv.notify_all()
+        self.counts["saves_queued"] += 1
+        return sum(len(getattr(entry, "pages", ()) or ()) for entry in saves)
+
+    def drain_saves(self, timeout_s: Optional[float] = None) -> bool:
+        """SAVE_ASYNC_ENV: every pass queued so far has run (its copies issued, its orderings called); without the
+        planner thread (threads=False) they run here. Whether it finished within `timeout_s` (None: no limit). Nothing
+        to do without the switch."""
+        if not self.save_async:
+            return True
+        if not self._threads:
+            while True:
+                with self._snap_cv:
+                    if not self._snap_q:
+                        return True
+                    item = self._snap_q.popleft()
+                self._run_queued_pass(item)
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        with self._snap_cv:
+            while self._snap_q or self._snap_running:
+                if self._closed:
+                    return False
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    return False
+                self._snap_cv.wait(left if left is not None else 0.5)
+        return True
+
+    def _run_queued_pass(self, item) -> None:
+        saves, order_after, order_before, landing = item
+        started = time.perf_counter()
+        try:
+            self._snapshot_now(saves, order_after=order_after, order_before=order_before, landing=landing)
+        except Exception as exc:  # noqa: BLE001 - _snapshot_now never raises; a broken ordering callable is logged
+            self.counts["save_errors"] += 1
+            _warn(self.counts["save_errors"], f"rank {self.rank}: a queued save pass failed: {exc!r}")
+        self.ms["save_plan"].add((time.perf_counter() - started) * 1e3)
+
+    def _save_plan_loop(self) -> None:
+        """SAVE_ASYNC_ENV's planner thread: the queued passes in order (`save_thread_init` first: the device)."""
+        if self._save_thread_init is not None:
+            self._save_thread_init()
+        while True:
+            with self._snap_cv:
+                while not self._snap_q and not self._closed:
+                    self._snap_cv.wait(0.5)
+                if not self._snap_q:
+                    return  # closed and drained
+                item = self._snap_q.popleft()
+                self._snap_running += 1
+            try:
+                self._run_queued_pass(item)
+            finally:
+                with self._snap_cv:
+                    self._snap_running -= 1
+                    self._snap_cv.notify_all()
+
+    def _snapshot_now(self, saves: Sequence[Any], *, order_after: Optional[Callable[[], None]] = None,
+                      order_before: Optional[Callable[[], None]] = None,
+                      landing: Optional[Mapping[int, Callable[[], Optional[bool]]]] = None) -> int:
         """Copy-on-save into the arena, in the pass (executor thread): `saves` are RequestTransfers (request_id,
         pages of PageTransfer(block_hash, layer_group_id, page_index)). `order_after()` makes the copy stream wait
         for the pass; `order_before()` makes the pass's stream wait for the copies (nothing reuses a page before its
@@ -3517,6 +3616,7 @@ class CtxPool:
         {blocks: n} and a payload of n int32 pages (-1: no page) and n u64 generation words read now, and the n
         blocks are raised to CTX_COPY_HIGH in the reuse tree until `copy_done` (or CTX_COPY_S). Returns whether it
         was sent."""
+        self.drain_saves()  # SAVE_ASYNC_ENV: the request's last pass registered its writes first
         key = None
         made = None
         if copy is not None and self.copy_state == "on":
@@ -3877,6 +3977,7 @@ class CtxPool:
 
     def note_end(self, rid: int, reason: str) -> None:
         """Why a request is about to free its pages (send_failed, timeout, cancelled, error, ...), for `release`."""
+        self.drain_saves()
         with self._lock:
             st = self._state(rid)
             if st is not None and not st.end_reason:
@@ -3889,6 +3990,7 @@ class CtxPool:
         `keep`: the request runs again under the same id (a claim that did not fit the pass, a failed load's
         restart): only its grants go back, its write target and lookup answer stay (a failed load dropped the answer
         already), and it is not tombstoned. Returns whether the request was known here."""
+        self.drain_saves()  # SAVE_ASYNC_ENV: what the request's queued passes set is in place first
         with self._lock:
             if not keep:
                 self._stalled.pop(int(rid), None)  # never admitted: its stall is not a wait for room any more
@@ -4063,11 +4165,14 @@ class CtxPool:
 
     def close(self) -> None:
         global _ACTIVE
+        self.drain_saves(timeout_s=30.0)  # SAVE_ASYNC_ENV: the queued passes issue before the save thread stops
         with self._lock:
             self._closed = True
             self._lock.notify_all()
         with self._save_cv:
             self._save_cv.notify_all()
+        with self._snap_cv:
+            self._snap_cv.notify_all()
         for t in self._threads:
             t.join(timeout=5.0)
         if self.timeline:  # the lines the directory thread did not write, and those of requests still here
@@ -4202,6 +4307,84 @@ class SendGate:
 # production wiring (the worker calls this at layout registration; GPU and the real links)
 
 
+def _driver_copy_h2d_self_test(engine, device_index: int) -> Optional[str]:
+    """Pinned host pieces -> scattered device pieces through `engine` (the loads' direction), compared byte for byte
+    on the rank's GPU; None = ok, else why."""
+    import torch
+
+    try:
+        host = torch.randint(0, 256, (1 << 20, ), dtype=torch.uint8).pin_memory()
+        dev = torch.zeros(1 << 20, dtype=torch.uint8, device=f"cuda:{device_index}")
+        stream = torch.cuda.Stream(device=device_index)
+        torch.cuda.synchronize(device_index)
+        piece = 32 << 10
+        order = np.arange(0, 1 << 20, piece, dtype=np.int64)[::-1].copy()  # reversed: a real scatter
+        engine.copy(int(dev.data_ptr()) + order, int(host.data_ptr()) + np.arange(len(order), dtype=np.int64) * piece,
+                    np.full(len(order), piece, dtype=np.int64), int(stream.cuda_stream))
+        stream.synchronize()
+        if not torch.equal(dev.cpu(), host.view(-1, piece).flip(0).reshape(-1)):
+            return "bytes differ after the copy"
+        return None
+    except Exception as exc:  # noqa: BLE001 - reported, the caller refuses to start
+        return f"{type(exc).__name__}: {exc}"
+
+
+def load_copy_engine(device_index: Optional[int], environ=os.environ):
+    """The loader copiers' engine: gen_side.DriverBatchCopy with LOAD_DRIVER_COPY_ENV=1 (its host-to-device self-test
+    passed on `device_index`; raises otherwise), else None (BatchCopier's default engine)."""
+    raw = (environ.get(LOAD_DRIVER_COPY_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{LOAD_DRIVER_COPY_ENV} must be 0 or 1, got {raw!r}")
+    if raw == "0":
+        return None
+    from .gen_side import DriverBatchCopy  # (gen_side imports this module: not at the top)
+
+    engine = DriverBatchCopy()
+    why = _driver_copy_h2d_self_test(engine, 0 if device_index is None else int(device_index))
+    if why is not None:
+        raise RuntimeError(f"{LOAD_DRIVER_COPY_ENV}=1: the driver batch copy failed its host-to-device self-test: {why}")
+    return engine
+
+
+def save_async_on(environ=os.environ) -> bool:
+    """SAVE_ASYNC_ENV: 0 (default) or 1."""
+    raw = (environ.get(SAVE_ASYNC_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{SAVE_ASYNC_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
+def save_copy_engine(device_index: Optional[int]):
+    """SAVE_ASYNC_ENV's save copier engine: gen_side.DriverBatchCopy (the call without the GIL), its device-to-host
+    self-test passed on `device_index` (raises otherwise)."""
+    from .gen_side import DriverBatchCopy  # (gen_side imports this module: not at the top)
+
+    engine = DriverBatchCopy()
+    why = engine.self_test(0 if device_index is None else int(device_index))
+    if why is not None:
+        raise RuntimeError(f"{SAVE_ASYNC_ENV}=1: the driver batch copy failed its device-to-host self-test: {why}")
+    return engine
+
+
+def _set_device(device_index: Optional[int]) -> None:
+    """The planner thread's CUDA device (its copies' driver calls need the device's context current)."""
+    import torch
+
+    torch.cuda.set_device(0 if device_index is None else int(device_index))
+
+
+def load_yield_s(environ=os.environ) -> float:
+    """LOAD_YIELD_MS_ENV in seconds (0: off)."""
+    raw = (environ.get(LOAD_YIELD_MS_ENV, "") or "").strip()
+    try:
+        ms = float(raw) if raw else 0.0
+    except ValueError as exc:
+        raise ValueError(f"{LOAD_YIELD_MS_ENV} must be a number of milliseconds, got {raw!r}") from exc
+    if ms < 0:
+        raise ValueError(f"{LOAD_YIELD_MS_ENV} must not be negative, got {raw!r}")
+    return ms / 1e3
+
+
 def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]], rank: int,
                    device_index: Optional[int], load_streams: Sequence[Any], save_stream: Any) -> CtxPool:
     """Attach to this machine's mover, check this rank's GPU against its machine's export (remote.check_slot: the
@@ -4247,14 +4430,19 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     ring, check = rank_areas(export, slot)
     pad = rank_pad(export, slot)
     limits = ReaderLimits(machine, share=1.0 / slots)
-    load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits) for st in load_streams]
-    save_copier = BatchCopier(int(save_stream.cuda_stream), max_inflight=64)
+    yield_s = load_yield_s()
+    load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits, engine=load_copy_engine(device_index),
+                                yield_after_s=yield_s) for st in load_streams]
+    save_async = save_async_on()
+    save_copier = BatchCopier(int(save_stream.cuda_stream), max_inflight=64,
+                              engine=save_copy_engine(device_index) if save_async else None)
     lender = _make_lender(directory, layout, machine, rank, slot, slots, device_regions) if victim_lender.enabled() \
         else None
     pool = CtxPool(directory=directory, mover=mover, layout=layout, machine=machine, rank=rank, local_arena=local,
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
                    ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits,
-                   pad=pad, load_is_move=s.load_is_move, timeline=s.timeline, lender=lender)
+                   pad=pad, load_is_move=s.load_is_move, timeline=s.timeline, lender=lender, save_async=save_async,
+                   save_thread_init=(lambda: _set_device(device_index)) if save_async else None)
     if lender is not None:
         lender.host_spans = lambda runs: pool._spans([Grains(machine, *(int(x) for x in r)) for r in runs])
     if pool.ctx_copy and lender is None:  # with a lender its source is the copy's too (CtxPool.start_copy)
@@ -4275,7 +4463,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     pool.cumem_at_start = cumem_calls()  # what it maps from now on is counted on its stats line (cumem_serving)
     _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
-         f"{len(load_copiers)} loaders, load-is-move {'on' if pool.load_is_move else 'off'}"
+         f"{len(load_copiers)} loaders, load-is-move {'on' if pool.load_is_move else 'off'}, saves "
+         f"{'asynchronous (' + SAVE_ASYNC_ENV + '=1)' if save_async else 'in the pass'}"
          + (" (inert: a read-back share below 1 moves nothing)" if pool.load_is_move and s.readback < 1.0 else "")
          + (f", request timelines on ({TIMELINE_ENV})" if pool.timeline else "")
          + (f", lends its free KV pages (victim pages, {victim_lender.DEFAULTS['step_bytes'] >> 20} MiB a step at most by "

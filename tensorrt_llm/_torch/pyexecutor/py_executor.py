@@ -458,6 +458,69 @@ def _host_sub(executor, name: str):
     return ht.sub(name) if ht is not None else _NO_SUB
 
 
+#: TLLM_HOST_PHASE_FORWARD_SUBS=1 (default off; with TLLM_HOST_PHASE_TIMING): the forward phase's pieces as sub-timers
+#: -- forward.pre (from _forward_step's start to the model call: keep-alive, head-split plan, route capture, dummy
+#: counts), forward.model (the model engine's forward: input preparation, the layers' launches and the KV connector's
+#: per-layer hooks, whose pre / post halves the connector times as layer_hooks.pre / layer_hooks.post). Read once;
+#: diagnostic only.
+_FORWARD_SUBS = os.environ.get("TLLM_HOST_PHASE_FORWARD_SUBS", "0") == "1"
+
+
+def _forward_sub(executor, name: str):
+    """``_host_sub`` for the forward phase's pieces when _FORWARD_SUBS is on; the shared no-op context otherwise."""
+    return _host_sub(executor, name) if _FORWARD_SUBS else _NO_SUB
+
+
+#: TLLM_EXECUTOR_GC_FREEZE=1 (default off; read when warmup ends): once, at the end of the executor's warmup, a full
+#: collection, then gc.freeze() (every object alive then -- the model, the KV cache manager, the pool's tables -- moves
+#: to the permanent generation, so no later collection walks it) and generation 0's threshold raised to
+#: TLLM_EXECUTOR_GC_GEN0 (default 50,000; the other generations' thresholds stay): fewer and shorter collections on the
+#: executor thread while serving. Rank-local; nothing else changes.
+GC_FREEZE_ENV = "TLLM_EXECUTOR_GC_FREEZE"
+GC_GEN0_ENV = "TLLM_EXECUTOR_GC_GEN0"
+
+
+def _freeze_gc_after_warmup(environ=os.environ, gc_module=None) -> Optional[Tuple[int, int, int]]:
+    """GC_FREEZE_ENV: collect, freeze and raise generation 0's threshold; the new thresholds, or None when off."""
+    raw = (environ.get(GC_FREEZE_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{GC_FREEZE_ENV} must be 0 or 1, got {raw!r}")
+    if raw == "0":
+        return None
+    gen0_raw = (environ.get(GC_GEN0_ENV, "") or "").strip()
+    try:
+        gen0 = int(gen0_raw) if gen0_raw else 50000
+    except ValueError as exc:
+        raise ValueError(f"{GC_GEN0_ENV} must be an integer, got {gen0_raw!r}") from exc
+    if gen0 <= 0:
+        raise ValueError(f"{GC_GEN0_ENV} must be positive, got {gen0}")
+    if gc_module is None:
+        import gc as gc_module
+    gc_module.collect()
+    gc_module.freeze()
+    _, gen1, gen2 = gc_module.get_threshold()
+    gc_module.set_threshold(gen0, gen1, gen2)
+    return gen0, gen1, gen2
+
+
+def _join_async_saves(executor, worker=None) -> None:
+    """TRTLLM_KV_POOL_SAVE_ASYNC: before `executor`'s thread frees, slides or allocates pages, the save passes the
+    pool's planner thread still has queued run and the KV cache manager's and the execution streams wait for their
+    copies (MooncakeStoreConnectorWorker.join_async_saves), timed as the host timer's `save_join` sub (the planner's
+    time the executor waits for). Nothing without the switch."""
+    if worker is None:
+        worker = getattr(getattr(executor, "kv_connector_manager", None), "worker", None)
+    join = getattr(worker, "join_async_saves", None)
+    if join is None or not getattr(getattr(worker, "kv_pool", None), "save_async", False):
+        return
+    streams = [getattr(getattr(executor, "kv_cache_manager", None), "_stream", None),
+               getattr(executor, "execution_stream", None)]
+    unique = [x for i, x in enumerate(streams) if x is not None and all(x is not y for y in streams[:i])]
+    if unique:
+        with _host_sub(executor, "save_join"):  # the host timer's sub: what the executor waits for the planner
+            join(unique)
+
+
 def _join_pending_page_reads(executor, requests) -> None:
     """The unified KV pool's landed-after-H2D mode: before `executor`'s thread frees or slides pages of `requests`,
     the KV cache manager's stream waits for their page reads still running on a pool loader stream (a load's
@@ -465,6 +528,7 @@ def _join_pending_page_reads(executor, requests) -> None:
     them. Nothing without such reads (the worker's O(1) check); a module function, so the executor stand-ins of the
     tests that bind PyExecutor methods need nothing for it."""
     worker = getattr(getattr(executor, "kv_connector_manager", None), "worker", None)
+    _join_async_saves(executor, worker)
     join = getattr(worker, "join_pending_page_reads", None)
     if join is None or not requests:
         return
@@ -2068,7 +2132,14 @@ class PyExecutor:
 
     @is_warmup.setter
     def is_warmup(self, value: bool):
+        ended = getattr(self, "_is_warmup", False) and not value
         self._is_warmup = value
+        if ended and not getattr(self, "_gc_frozen", False):
+            frozen = _freeze_gc_after_warmup()
+            if frozen is not None:
+                self._gc_frozen = True
+                logger.info(f"{GC_FREEZE_ENV}=1: warmup over -- objects alive now frozen out of collection "
+                            f"(gc.freeze), thresholds now {frozen}")
         # Set warmup flag in model engine to trigger torch compile and avoid moe load balancer statistics update
         self.model_engine.is_warmup = value
         if self.draft_model_engine is not None:
@@ -8540,6 +8611,7 @@ class PyExecutor:
     def _schedule(self):
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
+        _join_async_saves(self)  # the scheduler allocates pages: the last passes' save copies first
         if hasattr(self.kv_cache_manager, "prepare_expect_snapshot_points"):
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)
@@ -10078,6 +10150,7 @@ class PyExecutor:
     def _forward_step(self,
                       scheduled_requests: ScheduledRequests,
                       new_tensors_device: Optional[SampleStateTensors] = None):
+        forward_t0 = time.perf_counter() if _FORWARD_SUBS else None
         # Before any GPU work of the step: no idle-keepalive chunk may run alongside a forward (it waits for the
         # chunks in flight and restarts the idle clock; gpu_keepalive.yield_for_work). Rank-local.
         keepalive = getattr(self, "_gpu_keepalive", None)
@@ -10159,8 +10232,12 @@ class PyExecutor:
             self.execution_stream.wait_stream(torch.cuda.current_stream())
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
             with torch.cuda.stream(self.execution_stream):
-                outputs = forward(scheduled_requests, self.resource_manager,
-                                  new_tensors_device, cache_indirection_buffer)
+                ht = getattr(self, "_ht_cur", None) if forward_t0 is not None else None
+                if ht is not None:
+                    ht.note_sub("forward.pre", time.perf_counter() - forward_t0)
+                with _forward_sub(self, "forward.model"):
+                    outputs = forward(scheduled_requests, self.resource_manager,
+                                      new_tensors_device, cache_indirection_buffer)
                 self._maybe_record_hang_diagnostic_phase(
                     "forward_returned",
                     scheduled_requests,

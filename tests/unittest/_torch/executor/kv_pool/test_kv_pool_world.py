@@ -449,7 +449,8 @@ WORLD_LOST_HOLD_S = 150 * STEP
 #: pools' copy_sync claims the drain without running the stream, so a failed batch is reported drained with its piece
 #: still queued (as every failed batch was before 6df373caee); gen_break_frees_named and gen_lost_frees_before_ack,
 #: the generation ranks' (gen_side.GEN_ABLATIONS).
-WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named", "gen_lost_frees_before_ack", "pad_answer_fifo")
+WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named", "gen_lost_frees_before_ack", "pad_answer_fifo",
+                   "ctx_late_saves")
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
 #: Steps a returning session starts: an earlier session's whole chain again, looked up long after its ends were made
@@ -997,7 +998,7 @@ class CtxRank:
             local_arena=world.arenas[machine], arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, mode="unique",
             readback=1.0, threads=False, clock=lambda: world.t, limits=self.limits, pad=pad,
-            load_is_move=world.m4, landed_after_h2d=world.landed_early,
+            load_is_move=world.m4, landed_after_h2d=world.landed_early, save_async=world.save_async,
             tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5, check_take_s=0.05,
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=0.05 if world.pad_faults else 2.0, retry_s=STEP,
@@ -1021,6 +1022,7 @@ class CtxRank:
         self.turns: List[Turn] = []
         #: the local-tree arm: its reuse tree -- block hash -> the FA bytes its pages held at a hand-off, oldest first
         self.tree: "OrderedDict[bytes, bytes]" = OrderedDict()
+        self.late_saves: List[Tuple[float, list]] = []  # the `ctx_late_saves` ablation's passes, by the step they ran
 
     def streams(self) -> List[StreamOrderedCopies]:
         return [self.load_stream, self.save_stream]
@@ -1350,7 +1352,7 @@ class World:
                  pad_h2d_fails: bool = False, pad_faults: bool = False, pull_parts: bool = False,
                  gen_lost_ack: Optional[bool] = None, local_tree: bool = False, early_demote: bool = False,
                  partial_release: bool = False, release_window: bool = False, partial_tail: bool = False,
-                 landed_early: bool = False,
+                 landed_early: bool = False, save_async: bool = False,
                  pull_source_rule: Optional[str] = None, pad_merge: Optional[str] = None,
                  pad_shuffle: bool = False, keep: bool = False):
         """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
@@ -1508,6 +1510,11 @@ class World:
         #: the context ranks' LANDED_AFTER_H2D (the landed-after-H2D arm); `poisoned`: rid -> the blocks a turn
         #: computed over a load whose verdict turned bad (never to be signed: `poison`)
         self.landed_early = bool(landed_early)
+        #: the asynchronous-save arm (SAVE_ASYNC_ENV): each context rank's `snapshot` only queues its pass, which runs
+        #: at the rank's next step start -- the executor's join before its scheduler allocates pages -- or when the
+        #: request ends here (`handoff` / `release` drain first). The `ctx_late_saves` ablation: a pass's copy-on-save
+        #: issued only two steps later, after its request may have ended and its pages been reused (no join)
+        self.save_async = bool(save_async)
         self.poisoned: Dict[str, set] = {}
         self.gen_source = NicSource(self) if self.pull or self.pad_faults else FakeGenSource()  # every context
         #                                                                    machine's mover pulls
@@ -2662,6 +2669,8 @@ class World:
         self.count("corruptions")
 
     def _ctx_step(self, c: CtxRank) -> None:
+        if self.save_async:  # the executor's join: the queued passes' copies issued before any page is reused
+            c.pool.drain_saves()
         c.pool.complete_saves()  # the pass's copies ran before the next pass reuses its pages (stream order)
         while c.freed:  # M4: pages about to be reused that are the one copy of what their request moved
             rid = c.freed.pop()
@@ -2702,7 +2711,12 @@ class World:
             elif t.state == "verdict":
                 self._verdict(c, t)
         saves = [x for x in saves if x.pages]
-        if saves:
+        if "ctx_late_saves" in self.ablate:  # the ablation: each pass's copy-on-save two steps late, after reuse
+            if saves:
+                c.late_saves.append((self.t, saves))
+            while c.late_saves and c.late_saves[0][0] <= self.t - 2 * STEP + 1e-9:
+                c.pool.snapshot(c.late_saves.pop(0)[1])
+        elif saves:
             c.pool.snapshot(saves)
         if self.landed_early:  # the executor's round: a bad verdict voids its request's pass (judged at `_verdict`)
             for rid in c.pool.take_bad_verdicts():
@@ -3312,7 +3326,8 @@ class World:
                     self.count(key, g.pool.counts.get(key, 0))
             for c in self.ctx:
                 for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "pad_recovered", "remote_task_refused",
-                            "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted"):
+                            "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted",
+                            "saves_queued"):
                     self.count(f"ctx_{key}", c.pool.counts[key])
                 if c.pool.pad.in_use():  # every read has ended by now: a slice retired for one is back (`stuck`)
                     self.fail("stuck", f"{c.peer}: {c.pool.pad.in_use()} landing pad slices still out "
@@ -3427,6 +3442,25 @@ def test_the_g1_world_keeps_every_invariant(seed):
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
     assert nan_after_plan_hit(w), w.stats
     assert lost_ack_hit(w), w.stats
+
+
+@pytest.mark.parametrize("arm", ("d2h", "m1x3"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_async_save_world_keeps_every_invariant(seed, arm):
+    """SAVE_ASYNC_ENV: every context rank's passes queued and run at its next step start (the executor's join) or at
+    the request's end here: every check holds -- d2h, and M1x3's pool arm (pull, M4, landed-after-H2D)."""
+    kw = dict(gen_writeback="pull", load_is_move=True, landed_early=True) if arm == "m1x3" else {}
+    w = World(seed, save_async=True, **kw).run()
+    assert all(w.stats.get(k) for k in ("ctx_saves_queued", "loads", "handoffs", "gen_done")), w.stats
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_late_saves_issued_after_their_pages_were_reused_are_caught(seed):
+    """The asynchronous saves' ablation: each pass's copy-on-save issued two steps late, with no join -- after its
+    request may have handed off and its pages gone to another request. Every seed must fail a check."""
+    with pytest.raises(Violation) as err:
+        World(seed, ablate=("ctx_late_saves", )).run()
+    print(f"\n[world late saves {seed}] {str(err.value)[:300]}")
 
 
 @pytest.mark.parametrize("seed", SEEDS)

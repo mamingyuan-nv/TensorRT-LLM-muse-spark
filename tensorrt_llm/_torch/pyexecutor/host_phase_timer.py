@@ -32,8 +32,14 @@ Environment (read once at executor construction):
 * ``TLLM_HOST_PHASE_STALL_MS=<ms>``: stall line threshold (default 150; 0: no stall lines). Any one phase segment (the
   time between two marks) longer than this logs a stall line at once -- the phase, its wall time, the executor
   thread's own CPU and the other threads' CPU in it (``time.thread_time`` / ``time.process_time``, read at every mark),
-  the GC pauses inside it by generation and the sub-timers that ran in it -- at most STALL_MAX_PER_WINDOW per window
-  (the summary counts the rest).
+  the GC pauses inside it by generation and the sub-timers that ran in it -- at most ``TLLM_HOST_PHASE_STALL_MAX``
+  (default 20) per window (the summary counts the rest).
+
+* ``TLLM_HOST_PHASE_GIL=1`` (default off): the executor thread's time off its CPU per phase -- each segment's wall
+  time less the thread's own CPU, the other threads' CPU over it, and the smaller of the two (the time it most likely
+  waited for the interpreter lock while another thread ran Python: a segment's off-CPU time with no other thread
+  running is a blocking wait, a GPU event or a collective's sleep, not the lock) -- for every segment, not only those
+  over the stall threshold; summed per phase into one part of the summary line.
 
 GC (also only with the timer on): a ``gc.callbacks`` hook times every collection of the process, whichever thread ran
 it (the executor waits on the GIL meanwhile), by generation; each pause is charged to the executor's current phase
@@ -65,6 +71,8 @@ ENV_SLOW_MAX = "TLLM_HOST_PHASE_SLOW_MAX"
 ENV_GPU_GAP = "TLLM_HOST_PHASE_GPU_GAP"
 ENV_COLLECTIVES = "TLLM_HOST_COLLECTIVE_TIMING"
 ENV_STALL_MS = "TLLM_HOST_PHASE_STALL_MS"
+ENV_STALL_MAX = "TLLM_HOST_PHASE_STALL_MAX"
+ENV_GIL = "TLLM_HOST_PHASE_GIL"
 
 DEFAULT_SLOW_MS = 30.0
 DEFAULT_SLOW_MAX = 20
@@ -204,10 +212,13 @@ class HostPhaseTimer:
     def __init__(self, window: int, slow_ms: float = DEFAULT_SLOW_MS, slow_max: int = DEFAULT_SLOW_MAX,
                  rank: int = 0, clock: Callable[[], float] = time.perf_counter,
                  log: Optional[Callable[[str], None]] = None, gap_probe: Optional[GpuGapProbe] = None,
-                 stall_ms: float = 0.0, cpu_clocks: Optional[Tuple[Callable[[], float], Callable[[], float]]] = None
-                 ) -> None:
+                 stall_ms: float = 0.0, cpu_clocks: Optional[Tuple[Callable[[], float], Callable[[], float]]] = None,
+                 gil: bool = False, stall_max: int = STALL_MAX_PER_WINDOW) -> None:
         if window <= 0:
             raise ValueError("window must be positive")
+        if int(stall_max) < 0:
+            raise ValueError("stall_max must be >= 0")
+        self.stall_max = int(stall_max)
         self.window = int(window)
         self.slow_s = float(slow_ms) / 1e3
         self.slow_max = int(slow_max)
@@ -246,6 +257,13 @@ class HostPhaseTimer:
         self._stall_logged = 0
         self._stall_dropped = 0
         self._stall_dropped_max = 0.0
+        #: GIL (ENV_GIL): per phase, this window's seconds of the executor thread off its CPU, of the other threads'
+        #: CPU and of the smaller of the two per segment (the likely interpreter-lock wait); the CPU clocks are read at
+        #: every mark whenever this or the stall lines are on.
+        self.gil = bool(gil)
+        self._gil_off: List[float] = [0.0] * len(PHASES)
+        self._gil_other: List[float] = [0.0] * len(PHASES)
+        self._gil_est: List[float] = [0.0] * len(PHASES)
         #: GC (``gc_start`` / ``gc_stop``, from ``gc.callbacks``): per generation [collections, seconds, max seconds] of
         #: the window, the window's gen-2 pauses, the GC seconds per phase, the window's start (wall).
         self._gc: Dict[int, List[float]] = {}
@@ -279,7 +297,7 @@ class HostPhaseTimer:
         self._cur = IterRecord(it=int(it))
         self._last_mark = self._clock()
         self._phase_for_coll = 0
-        if self.stall_s > 0:
+        if self.stall_s > 0 or self.gil:
             self._seg_cpu = (self._cpu_clocks[0](), self._cpu_clocks[1]())
             self._seg_subs = {}
             self._seg_gc = {}
@@ -342,9 +360,16 @@ class HostPhaseTimer:
         if self._gc_pending:
             self._gc_phase[idx] += self._gc_pending
             self._gc_pending = 0.0
-        if self.stall_s > 0:
+        if self.stall_s > 0 or self.gil:
             own, proc = self._cpu_clocks[0](), self._cpu_clocks[1]()
-            if seg > self.stall_s:
+            if self.gil:
+                own_d = own - self._seg_cpu[0]
+                off = max(seg - own_d, 0.0)
+                other = max(proc - self._seg_cpu[1] - own_d, 0.0)
+                self._gil_off[idx] += off
+                self._gil_other[idx] += other
+                self._gil_est[idx] += min(off, other)
+            if self.stall_s > 0 and seg > self.stall_s:
                 self._stall(cur, phase, seg, own - self._seg_cpu[0], proc - self._seg_cpu[1])
             self._seg_cpu = (own, proc)
             if self._seg_subs:
@@ -354,7 +379,7 @@ class HostPhaseTimer:
 
     def _stall(self, cur: IterRecord, phase: str, seg: float, own_cpu: float, proc_cpu: float) -> None:
         """One phase segment longer than ``stall_s``: its line now, or counted once the window's lines are used up."""
-        if self._stall_logged >= STALL_MAX_PER_WINDOW:
+        if self._stall_logged >= self.stall_max:
             self._stall_dropped += 1
             self._stall_dropped_max = max(self._stall_dropped_max, seg)
             return
@@ -486,6 +511,8 @@ class HostPhaseTimer:
         gc_part = self._gc_line(n)
         if gc_part:
             parts.append(gc_part)
+        if self.gil:
+            parts.append(self._gil_line(n))
         if self.stall_s > 0:
             parts.append(f"stall lines {self._stall_logged} logged, {self._stall_dropped} dropped"
                          + (f" (dropped max {self._stall_dropped_max * 1e3:.1f} ms)" if self._stall_dropped else ""))
@@ -501,6 +528,17 @@ class HostPhaseTimer:
             parts.append(cpu)
         parts.append("phase mean/p90/max ms: " + ", ".join(phase_parts))
         return "; ".join(parts)
+
+    def _gil_line(self, n: int) -> str:
+        """The window's GIL part (ENV_GIL): per phase with any off-CPU time, ms per step of the likely lock wait /
+        off-CPU / other threads' CPU, and the critical-window phases' lock-wait total; resets the window's sums."""
+        est, off, other = self._gil_est, self._gil_off, self._gil_other
+        self._gil_est, self._gil_off, self._gil_other = ([0.0] * len(PHASES) for _ in range(3))
+        crit = sum(est[_PHASE_INDEX[p]] for p in CRIT_TAIL_PHASES + CRIT_HEAD_PHASES)
+        per = ", ".join(f"{name} {est[i] / n * 1e3:.2f}/{off[i] / n * 1e3:.2f}/{other[i] / n * 1e3:.2f}"
+                        for i, name in enumerate(PHASES) if off[i] > 0 or other[i] > 0)
+        return (f"gil wait est ms/step in the critical window {crit / n * 1e3:.2f}; gil est/off-cpu/other cpu "
+                f"ms/step by phase: {per or 'none'}")
 
     def _gc_line(self, n: int) -> str:
         """The window's GC: per generation collections / total / max ms, gen-2 per minute and pause p99, GC ms per step
@@ -657,13 +695,20 @@ def from_env(rank: int, dist: Any = None, environ=os.environ) -> Optional[HostPh
         except Exception:  # diagnostic only: run without the probe
             probe = None
     stall_ms = _env_float(environ, ENV_STALL_MS, DEFAULT_STALL_MS)
+    stall_max = _env_int(environ, ENV_STALL_MAX, STALL_MAX_PER_WINDOW)
+    if stall_max < 0:
+        raise ValueError(f"{ENV_STALL_MAX} must be >= 0, got {stall_max}")
+    gil = (environ.get(ENV_GIL, "0") or "0").strip()
+    if gil not in ("0", "1"):
+        raise ValueError(f"{ENV_GIL} must be 0 or 1, got {gil!r}")
     timer = HostPhaseTimer(window, slow_ms=slow_ms, slow_max=slow_max, rank=rank, gap_probe=probe,
-                           stall_ms=max(stall_ms, 0.0))
+                           stall_ms=max(stall_ms, 0.0), gil=gil == "1", stall_max=stall_max)
     timer.install_gc()
     wrapped: List[str] = []
     if dist is not None and (environ.get(ENV_COLLECTIVES, "0") or "0").strip() == "1":
         wrapped = CollectiveTimer(dist, timer).install()
     timer._log(f"host-phase timing on: window {window} iterations, slow window > {slow_ms:g} ms (at most {slow_max} "
-               f"lines per window), stall lines > {stall_ms:g} ms, gc timed, gpu gap probe "
+               f"lines per window), stall lines > {stall_ms:g} ms (at most {stall_max} per window), gc timed, gil per phase "
+               f"{'on' if gil == '1' else 'off'}, gpu gap probe "
                f"{'on' if probe is not None else 'off'}, collectives timed {','.join(wrapped) if wrapped else 'none'}")
     return timer

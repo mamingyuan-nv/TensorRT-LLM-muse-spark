@@ -832,7 +832,8 @@ class BatchCopier:
 
     def __init__(self, stream: int, *, engine=None, events=None, limits: Optional[SourceLimits] = None,
                  batch_pages: int = 64, max_inflight: int = 4, sleep: Callable[[float], None] = time.sleep,
-                 device: Optional[int] = None):
+                 device: Optional[int] = None, yield_after_s: float = 0.0,
+                 clock: Callable[[], float] = time.perf_counter):
         if int(batch_pages) < MIN_BATCH_PAGES:
             raise ValueError(f"batch_pages {batch_pages}: at least {MIN_BATCH_PAGES} pages per batch")
         if int(max_inflight) < 1:
@@ -849,6 +850,10 @@ class BatchCopier:
         self.batch_pages = int(batch_pages)
         self.max_inflight = int(max_inflight)
         self._sleep = sleep
+        #: > 0 (ctx_side.LOAD_YIELD_MS_ENV): a submit gives the GIL away (a zero sleep) between two batches once it has
+        #: held it that long since its start or its last yield; 0: never.
+        self.yield_after_s = float(yield_after_s)
+        self._clock = clock
         self._lock = threading.Lock()  # _open and the tickets' fields
         self._event_lock = threading.Lock()  # every events.wait / query / release
         self._submit_lock = threading.RLock()
@@ -889,8 +894,13 @@ class BatchCopier:
             cuts.append(n)
         with self._submit_lock:
             start = 0
+            held_since = self._clock() if self.yield_after_s > 0 else 0.0
             try:
                 for stop in cuts:
+                    if self.yield_after_s > 0 and start and self._clock() - held_since >= self.yield_after_s:
+                        self._sleep(0)  # the executor thread gets the interpreter between two batches
+                        self.stats["yields"] = self.stats.get("yields", 0) + 1
+                        held_since = self._clock()
                     self._issue(ticket, d[start:stop], s[start:stop], z[start:stop])
                     start = stop
             except BaseException as exc:
