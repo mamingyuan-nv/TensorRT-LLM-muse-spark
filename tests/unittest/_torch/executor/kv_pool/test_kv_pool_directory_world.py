@@ -830,6 +830,11 @@ class World:
                 self._pace(rank, nbytes)
                 r = self.reqs.get(m["rid"])
                 first = self._pull_block(m)
+                twice = [b for b in range(first, first + len(m["pages"]))
+                         if self._pull_live(self.pulling.get((m["rid"], b)), m["task"])]
+                if twice:
+                    self.fail("pull", f"a pull of {m['rid']} (task {m['task']}) orders blocks {twice} another pull of "
+                                      "which is still in flight: one segment pulled twice")
                 for i, x in enumerate(kp.unpack_u64(p)):  # checked against its writer's signatures: it has them
                     b = first + i
                     self.pulling[(m["rid"], b)] = m["task"]
@@ -848,6 +853,11 @@ class World:
                                 f"{OPTS['gen_egress_bps']:.0f} B/s x the window + {OPTS['gen_egress_burst']:.0f} B "
                                 f"(level {level:.0f} B after)")
         self.egress[rank] = (level, self.t)
+
+    def _pull_live(self, tid, me: int) -> bool:
+        """Task `tid` (the last pull of a block) is another pull still in flight."""
+        t = self.d.tasks.get(tid) if tid is not None and tid != me else None
+        return t is not None and t.kind == "pull" and t.state == "pulling"
 
     def _pace(self, rank: int, nbytes: int) -> None:
         """M1b's write-back as the budget loop runs it: no pull of a gen GPU in its instance's quiet part (the tax's
@@ -2236,6 +2246,9 @@ class World:
                     self.fail("hold", f"{r.rid}'s generation rank holds blocks {extra[:8]} the directory does not "
                                       "list in its hold")
                 self.fail("hold", f"{r.rid}'s generation rank still holds blocks {sorted(r.held)[:8]} after the drain")
+        if "I1" not in self.ablate and self.d.counts.get("owner_overwritten"):
+            self.fail("pull", f"{self.d.counts['owner_overwritten']} landings overwrote a host copy: a segment landed "
+                              "twice")
         held = {to: len(hs) for to, hs in self.d.quarantine.items() if hs}
         if held:
             self.fail("quarantine", f"grains still quarantined after the drain: {held}")
