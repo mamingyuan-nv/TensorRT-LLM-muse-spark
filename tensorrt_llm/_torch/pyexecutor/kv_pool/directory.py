@@ -556,6 +556,16 @@ DEFAULTS = {
     #                           inclusive: a run decides); TRTLLM_KV_POOL_HOLD_COMMITTED=1 on
     "hold_share": 0.10,  # ... the budget: min(this share of the rank's FA pool -- its hello's fa_pool_pages --,
     "hold_s": 2.0,  # ... its pull rate P x this many seconds)
+    "hold_bind_per_rank": False,  # ... and a bind's chain is predicted inclusive -- the context rank writes its new
+    #                               blocks itself (fa_write), the generation rank will own nothing of it -- when no
+    #                               generation rank has room for its private bytes within its own budget (budget -
+    #                               held >= private, or holding nothing: one chain larger than a budget may go to an
+    #                               empty rank), in place of the ranks' summed holds against the summed budgets (a
+    #                               bind does not know its rank yet; the router's held-KV key places it on the least
+    #                               held one). Counted valve_bind_per_rank_*; a valve chain
+    #                               whose context write found no room is the pool's loss (dropped_on_hold_cap_*).
+    #                               Off by default (it changes which chains go inclusive);
+    #                               TRTLLM_KV_POOL_HOLD_BIND_PER_RANK=1 on
     "hold_sample_s": 1.0,  # ... its held bytes sampled this often (the stats line's p50 / p99)
     "pull_old_s": 10.0,  # the stats line counts pull tasks in flight longer than this, per source rank
     "pull_gibps_fixed": 0.0,  # > 0, pull modes: every instance's P fixed at this many GiB/s per gen GPU -- the tax
@@ -1146,6 +1156,9 @@ class Directory:
         self._resv_grow_q: set = set()  # rids whose chain's rest grew past its reservation (`_resv_grow`)
         self._held: Dict[Tuple[str, int], int] = {}  # gen (instance, rank) -> pages held: ended decodes, not landed
         self._over: set = set()  # ... the ranks holding past their budget (the hold valve; kept on every change)
+        self._valve_bind: Dict[str, float] = {}  # hold_bind_per_rank: rid -> its bind, made inclusive by the valve
+        self._valve_tasks: Dict[int, Tuple[float, int]] = {}  # ... its context rank's FA writes: tid -> (made, pages)
+        self._valve_write_s: deque = deque(maxlen=4096)  # ... their issue -> landed (the context rank's host write)
         self._held_total = 0  # ... all of them together (a bind's valve: it does not know its rank)
         self._hold_budget_total = 0.0  # ... against the sum of their budgets (`_hold_budget_sum`)
         self._backlog_pages = 0  # every gen rank's pages not landed (held or still decoding): `hold_committed`
@@ -1934,6 +1947,19 @@ class Directory:
         return self.hold_valve and self.gen_writeback == "pull" and held > 0 and \
             held * self.fa_page_bytes > self._hold_budget(key)
 
+    def _hold_no_rank_room(self, private: int) -> bool:
+        """`hold_bind_per_rank`: no generation rank has room for `private` bytes within its own hold budget -- none
+        holds nothing, and the most room any has (budget - held) is less --, so wherever the router's held-KV key
+        places the chain (the least held rank) it would push that rank past its budget. False without generation
+        ranks."""
+        if not (self.hold_valve and self.gen_writeback == "pull" and self.gen_peers):
+            return False
+        for k in self.gen_peers:
+            held = self._held.get(k, 0)
+            if held == 0 or self._hold_budget(k) - held * self.fa_page_bytes >= private:
+                return False
+        return True
+
     def _hold_check(self, key: Tuple[str, int]) -> None:
         """`_over` after a change of the rank's held pages or budget (P, its hello's FA pool)."""
         if self._hold_over_now(key):
@@ -1970,7 +1996,10 @@ class Directory:
         margin, inst, expect, theta = worst
         # the hold valve: the ranks together holding past their budgets (a bind does not know its rank yet) -- or,
         # with hold_committed, what they will hold once the decodes in flight end
-        over = private > 0 and self._hold_global_over()
+        if self.hold_bind_per_rank:  # no rank has room for it within its own budget
+            over = private > 0 and self._hold_no_rank_room(private)
+        else:
+            over = private > 0 and self._hold_global_over()
         committed = private > 0 and not over and self._hold_committed_over(private)
         held = over or committed
         side = "inclusive" if margin < 0 or held else "candidate"
@@ -1978,6 +2007,10 @@ class Directory:
         self._count(f"sel_predicted_{side}_bytes", private)
         if held and margin >= 0:
             self._count("sel_hold_predicted_chains")  # inclusive for the hold budget alone
+            if over and self.hold_bind_per_rank:
+                self._count("valve_bind_per_rank_chains")
+                self._count("valve_bind_per_rank_bytes", private)
+                self._valve_bind[req.rid] = self.clock()  # (its context rank's writes: `_fa_writes`)
             if committed:
                 self._count("sel_hold_committed_chains")  # ... by what is committed, held alone under it
                 self._count("sel_hold_committed_bytes", private)
@@ -2283,7 +2316,19 @@ class Directory:
         c = self.counts
         inclusive = c.get("sel_predicted_inclusive_chains", 0) + c.get("sel_inclusive_chains", 0)
         chains = inclusive + c.get("sel_release_chains", 0)
+        valve = None
+        if self.hold_bind_per_rank:
+            for k in [k for k, (t0, _) in self._valve_tasks.items() if now - t0 > 600.0]:
+                del self._valve_tasks[k]  # (a write that never landed: failed or timed out)
+            for k in [k for k, t0 in self._valve_bind.items() if now - t0 > 600.0]:
+                del self._valve_bind[k]  # (a bind that wrote nothing)
+            w = sorted(self._valve_write_s)
+            valve = {"chains": c.get("valve_bind_per_rank_chains", 0), "bytes": c.get("valve_bind_per_rank_bytes", 0),
+                     "ctx_write_bytes": c.get("valve_bind_ctx_write_blocks", 0) * self.fa_page_bytes,
+                     "ctx_write_s": {"p50": pct(w, 0.5), "p99": pct(w, 0.99), "n": len(w)},
+                     "dropped_on_hold_cap_bytes": c.get("dropped_on_hold_cap_bytes", 0)}
         return {"hold": ranks, "hold_total": total,
+                **({"valve_bind_per_rank": valve} if valve is not None else {}),
                 "sel_inclusive_share": round(inclusive / chains, 4) if chains else None,
                 "pull_wait_s": {"p50": pct(waits, 0.5), "p99": pct(waits, 0.99), "n": len(waits)},
                 "gen_move_release_s": {"p50": pct(moved, 0.5), "p99": pct(moved, 0.99), "n": len(moved)},
@@ -4318,9 +4363,14 @@ class Directory:
         cands = self._writer_arenas(peer, device=self.device_fa)  # lever D: device arenas too
         out = []
         fresh = self._new_run(req, start, CTX, now)
+        valve = self._valve_bind.pop(req.rid, None) is not None  # (hold_bind_per_rank made it inclusive)
         for i, s in enumerate(fresh):
             got = self._alloc(cands, s.n, self.fa_grains, valve=self._ctx_valve(req), kind="ctx_fa", keep=req.chain)
             if got is None:
+                if valve:  # the valve's own chain found no room on its context machine: the pool's loss, counted
+                    lost = sum(x.n for x in fresh[i:])
+                    self._count("dropped_on_hold_cap_blocks", lost)
+                    self._count("dropped_on_hold_cap_bytes", lost * self.fa_page_bytes)
                 self._count("fa_no_room")
                 self._count("fa_no_room_" + ("no_arena" if not cands else "valve_off" if self._ctx_valve(req) is None
                                              else "nothing_to_give_up"))
@@ -4340,6 +4390,9 @@ class Directory:
             s.task = t
             req.owned.append(s)
             out.append(self._fa_info(t))
+            if valve:
+                self._valve_tasks[t.tid] = (now, s.n)
+                self._count("valve_bind_ctx_write_blocks", s.n)
         return out
 
     def _new_run(self, req: _Req, start: int, owner: str, now: float) -> List[_Seg]:
@@ -5199,6 +5252,10 @@ class Directory:
         if t.state != "checking":
             self._count("landed_unexpected")
             return
+        if self._valve_tasks:  # hold_bind_per_rank: a valve chain's context write, issue to its landing
+            made = self._valve_tasks.pop(tid, None)
+            if made is not None:
+                self._valve_write_s.append(self.clock() - made[0])
         verdict = self._verdict(msg, int(msg.get("group", self.fa_group)))
         if verdict == "accept":
             self._apply(t)
@@ -7764,6 +7821,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["hold_committed"] = True  # a bind's valve by what is committed too
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
+    if os.environ.get("TRTLLM_KV_POOL_HOLD_BIND_PER_RANK", "").strip() == "1" and "hold_bind_per_rank" not in options:
+        options["hold_bind_per_rank"] = True  # a bind's valve by each rank's own budget (no rank has room)
     if os.environ.get("TRTLLM_KV_POOL_GEN_MOVE", "").strip() == "0" and "gen_move" not in options:
         options["gen_move"] = False  # gen moves off (pull mode: on by default)
     fixed = os.environ.get("TRTLLM_KV_POOL_PULL_GIBPS_FIXED", "").strip()
