@@ -3253,6 +3253,11 @@ class DecoderRunner(ScheduledModelRunner):
         # Any full pass invalidates the steady-state cache; it is re-recorded
         # at the end of this pass when the batch qualifies.
         self._steady_gen_cache = None
+        # TLLM_HOST_PHASE_PREPARE_SUBS: the pieces below as sub-timers (prep.<piece>), None otherwise.
+        laps_of = getattr(self, "host_laps", None)
+        laps = laps_of() if laps_of is not None else None
+        if laps is not None:
+            laps.next("prep.ctx_requests")
 
         # Hoist self.use_mrope to a function-scope local so the per-request /
         # per-context-request mrope branches use LOAD_FAST instead of LOAD_ATTR.
@@ -3443,6 +3448,8 @@ class DecoderRunner(ScheduledModelRunner):
             text_token_indices_ctx = None
             mm_token_indices = None
 
+        if laps is not None:
+            laps.next("prep.gen_requests")
         # Requests with draft tokens are treated like extend requests. Dummy extend requests should be
         # at the end of extend_requests.
         extend_requests = []
@@ -3899,6 +3906,8 @@ class DecoderRunner(ScheduledModelRunner):
             # reachable for text-only batches on MRoPE models.
             mrope_delta_read_seq_slots.clear()
 
+        if laps is not None:
+            laps.next("prep.host_tensors")
         previous_batch_len = len(previous_batch_indices)
 
         def previous_seq_slots_device():
@@ -4190,8 +4199,12 @@ class DecoderRunner(ScheduledModelRunner):
         # and KVCacheParams holds the list by reference. Snapshot the true
         # pre-prepare counts so the steady-gen recording below stores values
         # that the per-step prepare() can re-clamp from scratch.
+        if laps is not None:
+            laps.next("prep.attn_metadata")
         num_cached_tokens_snapshot = list(num_cached_tokens_per_seq)
         attn_metadata.prepare()
+        if laps is not None:
+            laps.next("prep.extra_lora")
         extra_model_inputs = extra_inputs.build(attn_metadata, resource_manager)
 
         peft_cache_manager = resource_manager and resource_manager.get_resource_manager(
@@ -4218,6 +4231,8 @@ class DecoderRunner(ScheduledModelRunner):
             spec_metadata.num_generations = scheduled_requests.num_generation_requests
             spec_metadata.seq_lens = sequence_lengths
 
+        if laps is not None:
+            laps.next("prep.dp_counts")
         spec_all_rank_counts = None
         if spec_metadata is not None and self._config.enable_attention_dp:
             (attn_all_rank_num_tokens, spec_all_rank_counts) = (
@@ -4230,6 +4245,8 @@ class DecoderRunner(ScheduledModelRunner):
                 mapping=self.mapping,
                 dist=self.dist,
             )
+        if laps is not None:
+            laps.next("prep.padding_inputs")
         # A breakable-graph batch that will not replay must not be padded
         # either: the eager path runs attention on attn_metadata.num_tokens
         # (real) tokens while the rest of the model body keeps the padded
@@ -4311,6 +4328,8 @@ class DecoderRunner(ScheduledModelRunner):
         if bool(lora_params):
             inputs["lora_params"] = lora_params
 
+        if laps is not None:
+            laps.next("prep.spec_metadata")
         if spec_metadata is not None:
             total_draft_lens = sum(draft_lens)
             spec_metadata.draft_tokens = self.draft_tokens_cuda[:total_draft_lens]
@@ -4336,6 +4355,8 @@ class DecoderRunner(ScheduledModelRunner):
             if self._config.enable_attention_dp:
                 set_spec_metadata_all_rank_num_tokens(spec_metadata, *spec_all_rank_counts)
 
+        if laps is not None:
+            laps.next("prep.tail")
         if mm_token_indices is not None:
             ship_multimodal_indices(
                 inputs,
@@ -4419,6 +4440,8 @@ class DecoderRunner(ScheduledModelRunner):
                 }
 
         gather_ids_device = self.gather_ids_cuda[: len(gather_ids)] if enable_spec_decode else None
+        if laps is not None:
+            laps.end()
         return inputs, gather_ids_device, runtime_draft_len
 
     @nvtx_range("_prepare_inputs")

@@ -459,6 +459,13 @@ def _host_sub(executor, name: str):
     return ht.sub(name) if ht is not None else _NO_SUB
 
 
+def _host_laps(executor):
+    """TLLM_HOST_PHASE_PREPARE_SUBS: the current iteration's ``Laps`` for the decoder runner's input preparation
+    (host_phase_timer.HostPhaseTimer.laps), or None."""
+    ht = getattr(executor, "_ht_cur", None)
+    return ht.laps() if ht is not None else None
+
+
 #: TLLM_HOST_PHASE_FORWARD_SUBS=1 (default off; with TLLM_HOST_PHASE_TIMING): the forward phase's pieces as sub-timers
 #: -- forward.pre (from _forward_step's start to the model call: keep-alive, head-split plan, route capture, dummy
 #: counts), forward.model (the model engine's forward), and inside it the decoder runner's forward.prepare_inputs (the
@@ -10275,6 +10282,7 @@ class PyExecutor:
             runner = getattr(self.model_engine, "_runner", None)
             if runner is not None and getattr(runner, "host_sub", None) is None:
                 runner.host_sub = lambda name, executor=self: _host_sub(executor, name)
+                runner.host_laps = lambda executor=self: _host_laps(executor)
         # Before any GPU work of the step: no idle-keepalive chunk may run alongside a forward (it waits for the
         # chunks in flight and restarts the idle clock; gpu_keepalive.yield_for_work). Rank-local.
         keepalive = getattr(self, "_gpu_keepalive", None)

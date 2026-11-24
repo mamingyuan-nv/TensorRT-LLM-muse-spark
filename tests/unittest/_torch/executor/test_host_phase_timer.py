@@ -518,3 +518,97 @@ def test_gil_env(monkeypatch, value, ok):
     else:
         with pytest.raises(ValueError, match=hpt.ENV_GIL):
             hpt.from_env(rank=0, environ=env)
+
+
+def _pieces_of(summary):
+    subs = summary[summary.index("subs ms/step"):summary.index("phase mean/p90/max ms:")]
+    return {name: float(mean) for name, mean in __import__("re").findall(r"(prep\.[a-z_]+) ([0-9.]+)/", subs)}
+
+
+def test_prepare_pieces_cover_their_stretch_and_are_off_by_default():
+    """TLLM_HOST_PHASE_PREPARE_SUBS: ``laps()`` splits a stretch into consecutive ``prep.<piece>`` sub-timers that add
+    up to it; off (the default) it is None, and outside an iteration too."""
+    timer, clock, lines = _timer(window=1)
+    assert timer.prepare_subs is False
+    timer.begin(0)
+    assert timer.laps() is None
+    timer.end()
+    timer.prepare_subs = True
+    assert timer.laps() is None  # outside an iteration: warm-up forwards count nowhere
+    lines.clear()
+    timer.begin(1)
+    with timer.sub("forward.prepare_inputs"):
+        laps = timer.laps()
+        laps.next("prep.ctx_requests")
+        clock.advance(2.0)
+        laps.next("prep.attn_metadata")
+        clock.advance(5.0)
+        laps.next("prep.spec_metadata")
+        clock.advance(1.0)
+        laps.end()
+        laps.end()  # a second end charges nothing
+    timer.mark("forward")
+    timer.end()
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    pieces = _pieces_of(summary)
+    assert pieces == {"prep.ctx_requests": 2.0, "prep.attn_metadata": 5.0, "prep.spec_metadata": 1.0}
+    assert "forward.prepare_inputs 8.00/8.0 (1.0)" in summary
+
+
+def test_prepare_pieces_and_sub_timers_are_profiler_ranges_only_while_a_profiler_records():
+    torch = pytest.importorskip("torch")
+    timer, clock, lines = _timer(window=1)
+    timer.prepare_subs = True
+    timer.begin(0)
+    with timer.sub("forward.model"):
+        laps = timer.laps()
+        laps.next("prep.ctx_requests")
+        laps.end()
+    assert timer._subs["prep.ctx_requests"][1] == 1  # timed with no profiler, and no range opened
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        with timer.sub("forward.model"):
+            laps = timer.laps()
+            laps.next("prep.ctx_requests")
+            laps.next("prep.attn_metadata")
+            laps.end()
+    timer.end()
+    names = [e.name for e in prof.events()]
+    assert names.count("forward.model") == 1
+    assert names.count("prep.ctx_requests") == 1 and names.count("prep.attn_metadata") == 1
+    timer.prepare_subs = False  # without the switch, a sub-timer is no range even under a profiler
+    timer.begin(1)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        with timer.sub("forward.model"):
+            pass
+    timer.end()
+    assert "forward.model" not in [e.name for e in prof.events()]
+
+
+@pytest.mark.parametrize("value,ok", [("0", True), ("1", True), ("", True), ("2", False), ("on", False)])
+def test_prepare_subs_env(value, ok):
+    env = {hpt.ENV_WINDOW: "10", hpt.ENV_GPU_GAP: "0", hpt.ENV_PREPARE_SUBS: value}
+    if not ok:
+        with pytest.raises(ValueError, match=hpt.ENV_PREPARE_SUBS):
+            hpt.from_env(0, environ=env)
+        return
+    timer = hpt.from_env(0, environ=env)
+    timer.uninstall_gc()
+    assert timer.prepare_subs is (value == "1")
+
+
+def test_the_runner_marks_its_input_preparation_as_consecutive_pieces():
+    """The decoder runner's _prepare_tp_inputs: the pieces in source order, each started once, ended before the
+    return -- and only after the fast paths' early returns, so a fast-path step times no piece."""
+    import re
+    path = os.path.join(os.path.dirname(_PATH), "engine", "runners", "decoder", "runner.py")
+    src = open(os.path.abspath(path)).read()
+    body = src[src.index("    def _prepare_tp_inputs("):src.index("    @nvtx_range(\"_prepare_inputs\")")]
+    pieces = re.findall(r'laps\.next\("(prep\.[a-z_]+)"\)', body)
+    assert pieces == ["prep.ctx_requests", "prep.gen_requests", "prep.host_tensors", "prep.attn_metadata",
+                      "prep.extra_lora", "prep.dp_counts", "prep.padding_inputs", "prep.spec_metadata", "prep.tail"]
+    first = body.index('laps.next("prep.ctx_requests")')
+    assert body.rindex("return inputs, gather_ids, runtime_draft_len", 0, first) < first  # the fast paths precede it
+    end = body.index("laps.end()")
+    assert end < body.index("return inputs, gather_ids_device, runtime_draft_len") and body.count("laps.end()") == 1
+    assert body.index("attn_metadata.prepare()") < body.index('laps.next("prep.extra_lora")')
+    assert body.index('laps.next("prep.attn_metadata")') < body.index("attn_metadata.prepare()")

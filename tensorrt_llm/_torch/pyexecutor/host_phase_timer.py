@@ -35,6 +35,11 @@ Environment (read once at executor construction):
   the GC pauses inside it by generation and the sub-timers that ran in it -- at most ``TLLM_HOST_PHASE_STALL_MAX``
   (default 20) per window (the summary counts the rest).
 
+* ``TLLM_HOST_PHASE_PREPARE_SUBS=1`` (default off; a measurement, with ``TLLM_HOST_PHASE_FORWARD_SUBS=1``): the decoder
+  runner's input preparation (``forward.prepare_inputs``) split into consecutive pieces, each a sub-timer named
+  ``prep.<piece>`` (``Laps``); and while a torch profiler records (the executor's ``/start_profile`` window), every
+  sub-timer and piece is also a ``torch.profiler.record_function`` range of the same name, so a trace shows them.
+
 * ``TLLM_HOST_PHASE_GIL=1`` (default off): the executor thread's time off its CPU per phase -- each segment's wall
   time less the thread's own CPU, the other threads' CPU over it, and the smaller of the two (the time it most likely
   waited for the interpreter lock while another thread ran Python: a segment's off-CPU time with no other thread
@@ -73,6 +78,7 @@ ENV_COLLECTIVES = "TLLM_HOST_COLLECTIVE_TIMING"
 ENV_STALL_MS = "TLLM_HOST_PHASE_STALL_MS"
 ENV_STALL_MAX = "TLLM_HOST_PHASE_STALL_MAX"
 ENV_GIL = "TLLM_HOST_PHASE_GIL"
+ENV_PREPARE_SUBS = "TLLM_HOST_PHASE_PREPARE_SUBS"
 
 DEFAULT_SLOW_MS = 30.0
 DEFAULT_SLOW_MAX = 20
@@ -261,6 +267,9 @@ class HostPhaseTimer:
         #: CPU and of the smaller of the two per segment (the likely interpreter-lock wait); the CPU clocks are read at
         #: every mark whenever this or the stall lines are on.
         self.gil = bool(gil)
+        #: PREPARE_SUBS (ENV_PREPARE_SUBS; set by from_env): ``laps`` for the runner's input preparation, and profiler
+        #: ranges for every sub-timer while a torch profiler records.
+        self.prepare_subs = False
         self._gil_off: List[float] = [0.0] * len(PHASES)
         self._gil_other: List[float] = [0.0] * len(PHASES)
         self._gil_est: List[float] = [0.0] * len(PHASES)
@@ -277,6 +286,10 @@ class HostPhaseTimer:
     def sub(self, name: str) -> "_SubTimer":
         """Time a named piece of a phase: ``with timer.sub("start_batch"): ...``; summed per summary window."""
         return _SubTimer(self, name)
+
+    def laps(self) -> Optional["Laps"]:
+        """A ``Laps`` over a stretch of this iteration (``TLLM_HOST_PHASE_PREPARE_SUBS``), else None."""
+        return Laps(self) if self.prepare_subs and self._cur is not None else None
 
     def note_sub(self, name: str, seconds: float) -> None:
         if self._cur is None:
@@ -577,18 +590,64 @@ class HostPhaseTimer:
 
 
 class _SubTimer:
-    __slots__ = ("_timer", "_name", "_t0")
+    __slots__ = ("_timer", "_name", "_t0", "_range")
 
     def __init__(self, timer: HostPhaseTimer, name: str) -> None:
-        self._timer, self._name, self._t0 = timer, name, 0.0
+        self._timer, self._name, self._t0, self._range = timer, name, 0.0, None
 
     def __enter__(self) -> "_SubTimer":
+        if self._timer.prepare_subs:
+            self._range = _profiler_range(self._name)
         self._t0 = self._timer._clock()
         return self
 
     def __exit__(self, *exc) -> bool:
         self._timer.note_sub(self._name, self._timer._clock() - self._t0)
+        if self._range is not None:
+            self._range.__exit__(None, None, None)
+            self._range = None
         return False
+
+
+def _profiler_range(name: str):
+    """An entered ``torch.profiler.record_function(name)`` while a torch profiler records, else None."""
+    try:
+        import torch
+        if not torch.autograd._profiler_enabled():
+            return None
+        rf = torch.profiler.record_function(name)
+        rf.__enter__()
+        return rf
+    except Exception:  # diagnostic only
+        return None
+
+
+class Laps:
+    """Consecutive named pieces of one stretch of code (``TLLM_HOST_PHASE_PREPARE_SUBS``): ``next(name)`` ends the
+    piece in progress and starts ``name``; ``end()`` ends the last. Each piece is a sub-timer of the timer
+    (``note_sub``), and a profiler range of the same name while a torch profiler records. Pieces cover the stretch
+    without gaps, so they add up to the stretch's sub-timer (``forward.prepare_inputs``) up to the code before the
+    first ``next`` and after ``end``."""
+
+    __slots__ = ("_timer", "_name", "_t0", "_range")
+
+    def __init__(self, timer: HostPhaseTimer) -> None:
+        self._timer, self._name, self._t0, self._range = timer, None, 0.0, None
+
+    def next(self, name: str) -> None:
+        self.end()
+        self._name = name
+        self._range = _profiler_range(name)
+        self._t0 = self._timer._clock()
+
+    def end(self) -> None:
+        if self._name is None:
+            return
+        self._timer.note_sub(self._name, self._timer._clock() - self._t0)
+        if self._range is not None:
+            self._range.__exit__(None, None, None)
+            self._range = None
+        self._name = None
 
 
 def _thread_group(name: str) -> str:
@@ -701,8 +760,12 @@ def from_env(rank: int, dist: Any = None, environ=os.environ) -> Optional[HostPh
     gil = (environ.get(ENV_GIL, "0") or "0").strip()
     if gil not in ("0", "1"):
         raise ValueError(f"{ENV_GIL} must be 0 or 1, got {gil!r}")
+    prepare_subs = (environ.get(ENV_PREPARE_SUBS, "0") or "0").strip()
+    if prepare_subs not in ("0", "1"):
+        raise ValueError(f"{ENV_PREPARE_SUBS} must be 0 or 1, got {prepare_subs!r}")
     timer = HostPhaseTimer(window, slow_ms=slow_ms, slow_max=slow_max, rank=rank, gap_probe=probe,
                            stall_ms=max(stall_ms, 0.0), gil=gil == "1", stall_max=stall_max)
+    timer.prepare_subs = prepare_subs == "1"
     timer.install_gc()
     wrapped: List[str] = []
     if dist is not None and (environ.get(ENV_COLLECTIVES, "0") or "0").strip() == "1":
@@ -710,5 +773,6 @@ def from_env(rank: int, dist: Any = None, environ=os.environ) -> Optional[HostPh
     timer._log(f"host-phase timing on: window {window} iterations, slow window > {slow_ms:g} ms (at most {slow_max} "
                f"lines per window), stall lines > {stall_ms:g} ms (at most {stall_max} per window), gc timed, gil per phase "
                f"{'on' if gil == '1' else 'off'}, gpu gap probe "
-               f"{'on' if probe is not None else 'off'}, collectives timed {','.join(wrapped) if wrapped else 'none'}")
+               f"{'on' if probe is not None else 'off'}, collectives timed {','.join(wrapped) if wrapped else 'none'}, "
+               f"prepare pieces and profiler ranges {'on' if timer.prepare_subs else 'off'}")
     return timer
