@@ -806,6 +806,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 bind=bind,
                 max_new=getattr(state.request, "py_max_new_tokens", None),
                 tail=state.pool_tail,
+                computed_from=computed_from,  # (the hand-off's `local`: below it, this rank's own reuse tree)
             )
 
     def _pool_lookup(

@@ -212,6 +212,87 @@ def _read_non_negative_int_env(name: str, default: int) -> int:
     return value
 
 
+#: TRTLLM_SCHED_FREE_PAGES_GAUGE_S (default 0: off; a readout, in every arm alike): every this many seconds a
+#: scheduling pass samples each GPU pool group's free and evictable pages (one native statistics call, no lock taken
+#: by the gauge itself), and every FREE_PAGES_GAUGE_REPORT_S it logs the samples in GiB -- the decode side's spare
+#: KV capacity over time (M1 lead 11-23, the coordinator: the task-1 ledger's free FA GiB per generation rank, p10 /
+#: p50 / p90 over the scored window; no run logged it before).
+FREE_PAGES_GAUGE_ENV = "TRTLLM_SCHED_FREE_PAGES_GAUGE_S"
+FREE_PAGES_GAUGE_REPORT_S = 60.0
+
+
+class _FreePagesGauge:
+    """The GPU pool groups' free / evictable pages, sampled at most every `every_s` and logged every `report_s` as
+    one line per group: ``[V2Scheduler] free pages gauge: group <pg> (<life cycles>) total <GiB>; free GiB [...];
+    free+evictable GiB [...]`` (the samples since the last line, 0.1 GiB). A failure is counted and logged once,
+    never raised."""
+
+    def __init__(self, every_s: float, report_s: float = FREE_PAGES_GAUGE_REPORT_S, clock=time.monotonic):
+        self.every_s, self.report_s, self._clock = float(every_s), float(report_s), clock
+        self._last_sample: Optional[float] = None
+        self._last_report: Optional[float] = None
+        self._groups: Optional[dict] = None  # {pool group: [life cycle labels]}
+        self._samples: dict = {}  # {pool group: [(free GiB, free + evictable GiB)]}
+        self._total_gib: dict = {}
+        self.errors = 0
+        self.lines = 0
+
+    def maybe_sample(self, mgr) -> None:
+        now = self._clock()
+        if self._last_sample is not None and now - self._last_sample < self.every_s:
+            return
+        self._last_sample = now
+        if self._last_report is None:
+            self._last_report = now
+        try:
+            from ..kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+
+            if self._groups is None:
+                groups: dict = {}
+                for _, (pool_group, window, _kind) in sorted(mgr._stats_life_cycle_metadata().items()):
+                    groups.setdefault(int(pool_group), []).append("full" if window is None else str(window))
+                self._groups = groups
+            stats = mgr._get_storage_statistics(GPU_LEVEL)
+            for pg in self._groups:
+                st = stats[pg]
+                gib = sum(int(x) for x in st.slot_sizes) / float(1 << 30)
+                free, evictable = int(st.free), int(st.evictable)
+                self._total_gib[pg] = (free + evictable + int(st.unavailable)) * gib
+                self._samples.setdefault(pg, []).append((free * gib, (free + evictable) * gib))
+        except Exception as err:  # noqa: BLE001 - a readout never costs the executor
+            self.errors += 1
+            if self.errors == 1:
+                logger.warning(f"[V2Scheduler] free pages gauge: the GPU pool readout failed ({err!r}); counting")
+            return
+        if now - self._last_report >= self.report_s:
+            self._report(now)
+
+    def _report(self, now: float) -> None:
+        for pg, rows in sorted(self._samples.items()):
+            logger.info(
+                f"[V2Scheduler] free pages gauge: group {pg} ({','.join(self._groups.get(pg, []))}) total "
+                f"{self._total_gib.get(pg, 0.0):.1f} GiB over {now - self._last_report:.0f} s; free GiB "
+                f"[{', '.join(f'{a:.1f}' for a, _ in rows)}]; free+evictable GiB "
+                f"[{', '.join(f'{b:.1f}' for _, b in rows)}]"
+            )
+        self.lines += 1
+        self._samples = {}
+        self._last_report = now
+
+
+def _free_pages_gauge_from_env() -> Optional[_FreePagesGauge]:
+    raw = os.environ.get(FREE_PAGES_GAUGE_ENV, "").strip()
+    if not raw or raw == "0":
+        return None
+    try:
+        every = float(raw)
+    except ValueError as err:
+        raise ValueError(f"{FREE_PAGES_GAUGE_ENV} must be a number of seconds, got {raw!r}") from err
+    if every <= 0:
+        return None
+    return _FreePagesGauge(every)
+
+
 def _read_share_env(name: str) -> float:
     """A fraction in [0, 1] from the environment; unset means 0."""
     raw = os.environ.get(name)
@@ -844,6 +925,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS", DEFAULT_GEN_GROWTH_RESERVE_TOKENS
         )
         self._gen_init_holds = 0
+        self._free_gauge = _free_pages_gauge_from_env()  # FREE_PAGES_GAUGE_ENV (off by default)
         # Every input to the prefix-aware skip is fixed for this scheduler's
         # lifetime: the knob is a constructor argument, and both manager
         # attributes are assigned once in ``KVCacheManagerV2.__init__``. Resolve
@@ -1048,6 +1130,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     def schedule_request(
         self, active_requests: RequestList, inflight_request_ids: set[int]
     ) -> SchedulerOutput:
+        if self._free_gauge is not None:
+            self._free_gauge.maybe_sample(self.kv_cache_manager)
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
         # Main scheduling loop
         (

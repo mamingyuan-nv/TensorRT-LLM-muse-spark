@@ -62,6 +62,9 @@ A request, stage by stage (spec 2.6):
    `release_transfer` success sends `handoff` (gen: the generation peer `_add_req_info` copied, `handoff_table`;
    blocks; loaded; used; max_new): the directory registers the new end unit and moves resumed private segments
    (I14) -- only those inside `used`.
+The hand-off's `local` (same form; left out when the connector told neither): the blocks below where this run's
+prefill started -- its bind's `first`, else note_unit's `computed_from` -- that its loads did not write: what its rank's
+own reuse tree served (the directory counts only what is in neither as recomputed).
 `used` ([[first block, count], ...], on every `load_done`, `moved` and `handoff`; [] when nothing came from the pool):
 the full-attention blocks this request's loads wrote from the pool -- a load_done the blocks of its load (every grant
 of one load carries the same), moved and handoff the union over its loads since it last ran again. A bind grants
@@ -196,7 +199,7 @@ CTX_COPY_HIGH, CTX_COPY_LOW = 90, 35
 #: verdict is pending or bad (guard 4) -- and the executor's restarts for a bad verdict and its joins of a read-back
 #: still running before it frees or slides pages (activity: the page-reuse guard, 5, working)
 GUARD_COUNTERS = ("guard_published_before_verdict", "guard_commit_unheld", "guard_moved_before_verdict",
-                  "guard_handoff_before_verdict", "verdict_restarts", "page_read_joins")
+                  "guard_handoff_before_verdict", "verdict_restarts", "page_read_joins", "guard_poisoned_signs")
 #: what the executor may add to (note_executor)
 EXECUTOR_COUNTERS = ("guard_commit_unheld", "verdict_restarts", "page_read_joins")
 CTX_COPY_S = 20.0  # the directory's ctx_copy_s: a copy is lowered at its copy_done, or this long after its hand-off
@@ -563,7 +566,7 @@ class DirectoryLink:
       (copy-mode FA writes, a window write given up -- failed first, drained in a message of its own: the directory
       reads drained before failed); verified {rid, ok false, error, meta {grants}} (a read-back that failed here:
       every object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded,
-      signed_from, used, max_new} (whether the chain stays inclusive is the directory's: its bind prediction;
+      signed_from, used, local, max_new} (whether the chain stays inclusive is the directory's: its bind prediction;
       `signed_from`, the block from which this writer signs every block: what it loaded, what its save dedupe left
       out and a save that found no ring grains are below it; `used`, the blocks its loads wrote, module doc).
     The mover's `sig` / `win_landed` / `verified` reach the directory from the mover itself."""
@@ -1149,6 +1152,14 @@ class _Req:
     #: (a bind grants [0, hit), the scheduler loads only [first, hit))
     used_pass: Tuple[Tuple[int, int], ...] = ()
     used: Tuple[Tuple[int, int], ...] = ()
+    #: where this run's prefill starts, below it the rank's own reuse tree: its first bind's `first` (the scheduler's
+    #: load start), else the first `computed_from` note_unit was told (a request without a load) -- None: not told
+    #: (the hand-off's `local` is then left out)
+    local_first: Optional[int] = None
+    computed_from: Optional[int] = None
+    #: LANDED_AFTER_H2D_ENV: what its passes published while its verdict was pending (guard 1's tripwire, per request):
+    #: a bad verdict after it makes them guard_poisoned_signs -- computed over pages that were not the truth, signed
+    early_published: int = 0
     tl: Optional[Timeline] = None  # TIMELINE_ENV: its timeline (None while off)
 
     @property
@@ -1631,12 +1642,15 @@ class CtxPool:
 
     @_hook("note_unit")
     def note_unit(self, rid: int, end_block: int, win_blocks: Sequence[int] = (), *, bind: bool = True,
-                  max_new: Optional[int] = None, tail: Optional[int] = None) -> None:
+                  max_new: Optional[int] = None, tail: Optional[int] = None,
+                  computed_from: Optional[int] = None) -> None:
         """Where the request's prompt ends -- its new end unit, the chain's blocks -- and the blocks of that end's
         window snapshot in snapshot order (sinks, then the run ending at the end: scheduler.endpoint_unit_blocks);
         `max_new`: its maximum new tokens; `tail`: that snapshot's own rewind tail (`end_tail`: no more than the
         blocks the request computes past its resume point, so the snapshot is whole) -- the directory holds the end
-        to it (counted short_tail_noted when below the connector's). A run again (a restart, the state kept) from
+        to it (counted short_tail_noted when below the connector's); `computed_from`: the first block it computes
+        (the first one told in a run counts: below it a request without a load used its rank's own reuse tree, the
+        hand-off's `local`). A run again (a restart, the state kept) from
         another resume point notes its own snapshot: one not whole yet replaces the first (its write target given up
         -- failed, then drained -- the next bind asks for one of the new snapshot's; counted win_renoted). With
         `bind`, a request without a bind binds now (hit 0) for its write targets."""
@@ -1649,6 +1663,8 @@ class CtxPool:
                 st.tl.mark("admission", self._clock())
             if max_new is not None:
                 st.max_new = int(max_new)
+            if computed_from is not None and st.computed_from is None:
+                st.computed_from = max(0, int(computed_from))
             if st.end_block is None:
                 st.end_block = int(end_block)
                 if st.end_block == st.blocks:
@@ -1713,6 +1729,8 @@ class CtxPool:
                 st.tl.mark("admission", self._clock())
             if st.bind_id and st.bind_load and st.bind_job is not None and st.bind_job["key"] == key:
                 return st.bind_id  # the same reservation listed again (a metadata rebuild): one bind
+            if st.local_first is None and int(end) > 0:
+                st.local_first = max(0, int(first))  # below it this run used its rank's own reuse tree
             if st.bind_id and st.bind_load:
                 self._return_grants_locked(st)  # another range: the old bind's load never ran, its grants go back
             st.snapshot = tuple(int(b) for b in snapshot)
@@ -1936,6 +1954,27 @@ class CtxPool:
         if not dead and (st.write is not None or (job["from"] == 0 and job["win_pages"] > 0)):
             st.write_final = st.write is None  # a first-round answer without one: the directory had no room
             st.write_event.set()
+
+    @staticmethod
+    def _local_runs(st: _Req) -> Optional[Tuple[Tuple[int, int], ...]]:
+        """The hand-off's `local`: the full-attention blocks this run served from its rank's own reuse tree -- below
+        its bind's `first`, else below its first `computed_from` -- never one its loads wrote (`used`); None when
+        neither was told."""
+        start = st.local_first if st.local_first is not None else st.computed_from
+        if start is None:
+            return None
+        start = min(int(start), st.blocks)
+        out: List[Tuple[int, int]] = []
+        at = 0  # [0, start) less `used` (sorted, disjoint): O(its runs) on the executor thread
+        for first, count in st.used:
+            if first >= start:
+                break
+            if first > at:
+                out.append((at, first - at))
+            at = max(at, first + count)
+        if at < start:
+            out.append((at, start - at))
+        return tuple(out)
 
     def _remote_refused_locked(self, st: _Req, target: WriteTarget, what: str) -> None:
         """Under self._lock: a write target on another machine is refused -- no write leaves this machine (M0c; the
@@ -2924,6 +2963,8 @@ class CtxPool:
         st.verdict_told = True
         (self._good_verdicts if st.verdict.ok else self._bad_verdicts).append(st.rid)
         self.counts["good_verdicts" if st.verdict.ok else "bad_verdicts"] += 1
+        if not st.verdict.ok and st.early_published:  # published over this load before its bad verdict (guard 1)
+            self.counts["guard_poisoned_signs"] += st.early_published
         self._deferred_locked(st)
 
     def _settle_deferred_locked(self, st: _Req, why: str) -> None:
@@ -3318,10 +3359,18 @@ class CtxPool:
         """LANDED_AFTER_H2D_ENV, guard 1's tripwire: what `step` is about to publish whose request's verdict (or
         in-pass landing) is still pending -- 0 unless the hold-back let it through (guard_published_before_verdict)."""
         with self._lock:
-            early = sum(1 for st in ([t.st for t in step.signs] + list(step.windows) + [x[0] for x in step.fa_tasks])
-                        if not st.lost_sent and self._publish_state_locked(st) == "hold")
+            early = poisoned = 0
+            for st in [t.st for t in step.signs] + list(step.windows) + [x[0] for x in step.fa_tasks]:
+                state = "drop" if st.lost_sent else self._publish_state_locked(st)
+                if state == "hold":
+                    early += 1
+                    st.early_published += 1  # (poisoned if its verdict turns bad: _verdict_final_locked)
+                elif state == "drop" and not st.lost_sent and st.verdict is not None and not st.verdict.ok:
+                    poisoned += 1  # published after its verdict turned bad
             if early:
                 self.counts["guard_published_before_verdict"] += early
+            if poisoned:
+                self.counts["guard_poisoned_signs"] += poisoned
 
     def note_executor(self, key: str, n: int = 1) -> None:
         """LANDED_AFTER_H2D_ENV: the executor's part of the guards' counters on this rank's stats line
@@ -3519,6 +3568,9 @@ class CtxPool:
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
                       "loaded": loaded, "signed_from": max(loaded, signed), "used": used_field(st.used),
                       **({"short_tail": True} if short else {})}
+            local = self._local_runs(st)
+            if local is not None:
+                fields["local"] = used_field(local)
             if max_new is not None:
                 fields["max_new"] = int(max_new)
             payload = b""
@@ -3864,7 +3916,8 @@ class CtxPool:
                 self._send_locked(st.rid, "lost", rid=st.drid, why=str(reason or "restart"), side="ctx",
                                   drained=st.writes_inflight <= 0 and st.signs_inflight <= 0, scope="moved")
             st.move_blocks, st.computed, st.moved_sent = 0, False, False
-            st.used_pass, st.used = (), ()
+            st.used_pass, st.used, st.local_first, st.computed_from = (), (), None, None
+            st.early_published = 0
             st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
             st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot, st.gen_reads = {}, (), (), {}, []
             st.vwin = None

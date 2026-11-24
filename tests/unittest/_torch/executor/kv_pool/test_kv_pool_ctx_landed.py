@@ -357,6 +357,27 @@ def test_what_a_pass_publishes_is_dropped_when_the_verdict_turns_bad(on):
         w.close()
 
 
+@pytest.mark.parametrize("ablate", [False, True], ids=["guarded", "ablated"])
+def test_a_block_signed_over_a_load_whose_verdict_turned_bad_is_counted_poisoned(on, monkeypatch, ablate):
+    """guard_poisoned_signs, the world's `poison` on the GPU path (a readout, hard 0 in a gated run): what a pass
+    published while its load's verdict was pending, once that verdict turns bad -- 0 with the hold (nothing went
+    out); ablated (nothing held back), the pass's sign task, counted at the bad verdict."""
+    if ablate:
+        monkeypatch.setattr(kc.CtxPool, "_hold_back", lambda self, step: None)
+    w, hashes = bad_world(9)
+    try:
+        assert turn(w, 9, hashes, 6, Hooks(w), urid=109)[0].ok
+        save_pass(w, 9, hashes, range(6, 9), seed=9)
+        w.pool.complete_saves()
+        assert w.pool.counts["guard_poisoned_signs"] == 0  # (pending: not yet known to be poisoned)
+        w.mover.run_held()  # bad
+        assert not w.pool.verdict(9).ok
+        assert w.pool.counts["guard_published_before_verdict"] == int(ablate)
+        assert w.pool.counts["guard_poisoned_signs"] == int(ablate)
+    finally:
+        w.close()
+
+
 @pytest.mark.parametrize("outcome,ablate", [(True, False), (False, False), (False, True)],
                          ids=["landed", "failed", "failed_ablated"])
 def test_an_in_pass_landing_s_saves_wait_for_its_outcome_too(on, monkeypatch, outcome, ablate):

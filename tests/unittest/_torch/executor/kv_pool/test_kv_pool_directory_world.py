@@ -62,7 +62,15 @@ Checked at the moment it happens:
             chain lands there while another machine could take it, even by evicting, or was only busy)
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
-  supersede an end is deleted for its successor only once that one has landed whole (I13)
+  supersede an end is deleted for its successor only once that one has landed whole (I13) -- or, I53 ablated,
+            readable whole: its window landed, each row landed or held on the pages its rank's gen_end named (the
+            world's HBM holds them; or its rank lost them, the `lost` on its way: it must come), signed
+  demote    an end is demoted for its successor (early_demote) only once that one is readable whole, as above
+  recover   a successor that demoted the end it continued and went before it landed whole leaves that end an end
+            again, unless that end went itself (evicted, lost, superseded by an end that landed whole): the next
+            turn resumes there (I53)
+  pinned    the lazy world: host windows of ends hanging from them, neither stranded nor demoted, never more than
+            the live leaf ends (#4)
   strand    an end whose line a landed end continued -- the end it continued, and on while those never completed --
             is gone once that one landed whole, up to a branch point (I51)
   quota     one per-step quota and one budget per instance epoch; an epoch a rank holds never goes back (I9)
@@ -122,6 +130,8 @@ Checked at the moment it happens:
   sigcopy   a copy the directory hands over (a move: the request's copy the one copy) holds the bytes its stored
             signatures describe -- never a block the request served from its own tree instead of loading it (I61;
             I60: moves take only what the loads wrote, the `used` the context rank reports)
+  misses    a hand-off counts no more blocks as missed (G1b: the pool had them, the turn recomputed them) than its
+            context rank computed -- never one it served from its own tree (its `local`; GL 2175988's stale_delete)
   drop      M3: every hand-off asks to drop its chain (want_drop); drop_ok goes out only when that hand-off registered
             the request's end, live -- never for one that registered none (a refused or conflicting signature, its
             window gone, an unsigned prefix, a duplicate), whose context rank's copy may be the only one
@@ -237,6 +247,8 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
             precopy_step_s=STEPS_S[0], quiet_period_s=0.3, quiet_s=0.02, tax_every_s=0.3, theta_every_s=0.05,
             demand_window_s=0.3, theta_min=float(1 << 20), gen_egress_bps=3e8, gen_egress_burst=float(12 << 20),
             hold_valve=False,  # (the hold valve: its own world below -- these worlds' exposure is tuned without it)
+            early_demote=True,  # (off by default in the pool: these worlds run it, I53 ablates it, recover / demote /
+            #                     lru check it)
             pull_burst_s=0.0025, pull_plan_gap_s=0.0001, pull_recheck_s=0.05)  # (the planner's pacing, scaled 1/100)
 #: ... and the lazy world's: its marks (the pool's), a held request's plan every 5 steps, the held series each 10
 LAZY_OPTS = dict(lazy_low=0.10, lazy_band=0.10, lazy_recheck_s=0.05, lazy_series_s=0.1)
@@ -244,6 +256,10 @@ FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy
               check_slow=0.1, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
               idle=0.12, abandon=0.05, late_sig=0.25, sig_dropped=0.04, pull_refused=0.04, pull_failed=0.04,
               pull_unsafe=0.02, pull_slow=0.04, pull_corrupt=0.04, late_handoff=0.08)
+#: The prefills (counted in the world's order) whose every save is dropped -- never signed -- whatever the dice, in
+#: the coverage run (World(forced_sig_drops=True)): a writer sig that never comes on every seed (refused_sig_timeout
+#: covered however the pool's choices move the dice); the other worlds as they were (their ablations' reach)
+FORCED_SIG_DROPS = frozenset(range(30, 400, 30))
 
 
 class Violation(AssertionError):
@@ -346,6 +362,7 @@ class Req:
         self.fa = {}
         self.local_k = 0  # blocks [0, local_k) served from its rank's own tree, not loaded (`local_reuse`)
         self.local_rolled = False
+        self.computed = None  # blocks its context rank computed (set at its prefill)
         self.used = set()  # blocks its loads wrote from the pool (the `used` it reports)
         self.write = None
         self.d2h_pending = 0
@@ -385,17 +402,22 @@ class World:
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
                  pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
-                 pull=None, numas=None, chase: int = 0, long_prefill=(), local_reuse: float = 0.0):
+                 pull=None, numas=None, chase: int = 0, long_prefill=(), local_reuse: float = 0.0,
+                 local_field: bool = True, forced_sig_drops: bool = False):
         """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
         (NUMAS by default); `chase`: sessions of their own whose next turn starts at its last one's decode end, on
         the other generation rank (`Session.probe` "chase"); `long_prefill`: per value a session of its own whose
         turns prefill that many steps more -- their windows written that late, their hand-offs too (probe "long":
         no fault of the context side hits them, so each such turn must register its end); `local_reuse`: the share
         of bound turns that serve a prefix of their grant from their rank's own GPU tree -- bytes of another writer
-        (`local_fa`) -- and load only the rest from the pool, the `used` they report (I60's case, GL 2175988)."""
+        (`local_fa`) -- and load only the rest from the pool, the `used` they report (I60's case, GL 2175988) --,
+        and a quarter of that share of the turns the pool would resume serve all of it so, binding nothing;
+        `local_field`: hand-offs carry `local`, what their context rank served itself (False: as before the field);
+        `forced_sig_drops`: FORCED_SIG_DROPS."""
         self.rng = random.Random(seed)
         self.local_reuse = float(local_reuse)
         self.local_rng = random.Random(seed * 7 + 1)  # (its own dice: the other faults fall as without it)
+        self.local_field = local_field
         self.numas = dict(NUMAS, **(numas or {}))
         self.device = device  # lever D: each context rank lends its GPU's spare HBM (device_fa), and gives it back
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
@@ -463,6 +485,10 @@ class World:
         self.ask_seq = 0
         self.stats = {}
         self.done_now = set()  # the ends that completed on the message in hand (I51's `landed_together`)
+        self.loss_in_flight = set()  # rids a readable-whole check took as lost on their rank, the `lost` on its way
+        self.demoted_keys = set()  # ends demoted (early_demote), as the events say: their LRU order is earlier
+        self.fate = {}  # end key -> how it last went (a void's cause, evicted, superseded): `recover`
+        self.recover_q = []  # void events of ends that had demoted the one they continued (checked after the message)
         sys_chain = self._chain(b"sys", SYS_BLOCKS)
         self.sys = sys_chain
         for m in MACHINES:
@@ -492,6 +518,8 @@ class World:
         for i in range(chase):  # (turning all along)
             self._new_session(b"", (20 + 30 * i) * STEP, probe="chase").turns = 255
         self.long_extra = {}  # sid -> the steps its turns' prefills take more (`long_prefill`)
+        self.prefills = 0  # (FORCED_SIG_DROPS)
+        self.forced_sig_drops = FORCED_SIG_DROPS if forced_sig_drops else frozenset()
         for i, extra in enumerate(long_prefill):
             ls = self._new_session(b"", (10 + 20 * i) * STEP, probe="long")
             ls.turns = 2
@@ -558,7 +586,14 @@ class World:
         parts = list(task.parts) if task is not None else []
         owners = [self.d.units[uid].key for o, _ in parts if isinstance(o, kd._Seg) for uid in o.units
                   if uid in self.d.units] + [o.unit.key for o, _ in parts if isinstance(o, kd._Win) and o.unit]
+        missed = self._missed() if op == "handoff" and r is not None and r.computed is not None else None
         out = self.d.handle(msg, payload)
+        if missed is not None and self._missed() - missed > r.computed:
+            self.fail("misses", f"{rid}'s hand-off counted {self._missed() - missed} blocks missed, its context rank "
+                                f"computed {r.computed} (loaded {r.hit}, local_k {r.local_k}, local "
+                                f"{msg.get('local', '-')})")
+        elif missed is not None:
+            self.count("misses_checked")
         if op == "load_done" and isinstance(msg.get("used"), list):
             self._pins_after_load(msg)
         if before is not None:
@@ -600,6 +635,9 @@ class World:
             if not tomb and getattr(r, "rows_gone", False) and (u is None or not u.live):
                 self.count("long_rows_gone")  # rows it registers on went meanwhile (the end it resumed, to the LRU; its
                 #                               own, to a turn of its chain handed off later): nothing to register
+            elif tomb and r.gen_dead:
+                self.count("long_gen_cancelled")  # its generation rank cancelled it -- a gen-side fault, which may
+                #                                   come before the context rank's hand-off: nothing to register
             elif tomb or u is None or not u.live or u.end != r.n:
                 self.fail("long", f"{rid}'s prefill ({self.long_extra[r.sess.sid]} steps more) registered no end ("
                                   + ("expired before its hand-off" if tomb else f"counts {self._long_counts()}") + ")")
@@ -659,6 +697,37 @@ class World:
             self.fail("exclusive", f"{rid} moved {private} B with decode {expect:.3f} s, threshold {theta:.0f} B x s")
         self.count("exclusive_chains")
 
+    def _lru_age(self, key: bytes) -> float:
+        """An end's place in the pool's LRU as the world sees it: its last use, demote_predecessor_s earlier while it
+        is an early-demoted predecessor (the demote / restore events)."""
+        return self.use.get(key, -1.0) - (self.d.demote_predecessor_s if key in self.demoted_keys else 0.0)
+
+    def _unreadable(self, snap) -> str:
+        """Why an end, as the supersede event found it (`by_rows`), was not readable whole where it was (empty: it
+        was): its window landed on the host, each row host-owned and landed, or held by a generation rank on the pages
+        its gen_end named -- the world's HBM holds that request's block there -- and signed by its writer."""
+        if snap is None:
+            return "no rows"
+        if snap["win"] != kp.OWNED:
+            return f"window {snap['win']}"
+        for start, n, owner, state, signed, cp in snap["rows"]:
+            if owner == kp.HOST and state == kp.OWNED:
+                continue
+            if owner != kp.GEN or cp is None or not signed:
+                return f"row at {start}: {owner} {state}, gen copy {cp is not None}, signed {signed}"
+            rank, _, first, pages, rid = cp
+            for i, page in enumerate(pages):
+                held = self.hbm.get((rank, page))
+                if held is None and self.hbm_gone.get((rank, page)) == "lost":
+                    self.count("loss_in_flight")  # its rank lost the request: the `lost` is on its way (the pool's
+                    self.loss_in_flight.add(rid)  # view is a readable copy until then); it must come (end of run)
+                    continue
+                if held is None or held[0].rid != rid or held[1] != first + i:
+                    return (f"block {first + i} is not on rank {rank}'s page {page} (held there: "
+                            f"{held[0].rid if held else None} {held[1] if held else None}, released: "
+                            f"{self.hbm_gone.get((rank, page))})")
+        return ""
+
     def _after(self, out) -> None:
         for (m, nu), a in self.d.arenas.items():
             base = self._gi(m, nu, 0, 0)
@@ -671,6 +740,14 @@ class World:
         for kind, e in self.d.events:
             self._event(kind, e)
         self.d.events.clear()
+        while self.recover_q:  # (I53) its loss left the end it continued an end again, unless that one went itself
+            e = self.recover_q.pop()
+            x = self.d.by_end.get(e["early_key"])
+            if x is not None and x.live:
+                self.count("recovered")
+            elif self.fate.get(e["early_key"]) in (None, "superseded_early"):
+                self.fail("recover", f"the end at {e['end']} went before it landed whole ({e['cause']}) and the end it "
+                                     "continued is gone with it: its next turn has nothing to resume at")
         for dest, m, p in out:
             op = m["op"]
             if "re" in m:
@@ -837,6 +914,10 @@ class World:
                 self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room on {sorted(keys)} while the end "
                                      f"at {u.end} (still landing, read by nobody) held landed grains there")
 
+    def _missed(self) -> int:
+        """G1b's recomputed blocks so far, every reason (other_unsigned is part of other)."""
+        return sum(self.d.counts.get(f"miss_{why}", 0) for why in kd.MISS_REASONS)
+
     def _pins_after_load(self, msg: dict) -> None:
         """(I60) After a load_done that says what its loads wrote: nothing of its grant stays marked or pinned to move
         that the loads did not write -- the pin would hold a host copy to the hand-off for a move that never comes."""
@@ -924,15 +1005,15 @@ class World:
                 if e["stranded"] and x.live and x.source is not None and x.source.uid == e["uid"]:
                     self.fail("leaf", f"evicted the end at {e['end']} as stranded, which the end at {x.end} "
                                       "continues (not landed yet)")
-            for x in () if e["stranded"] else self.d.units.values():  # I17: nothing registered descends from it on
-                if x.live and x.end > e["end"]:  # its chain
+            for x in () if e["stranded"] or e["demoted"] else self.d.units.values():  # I17: nothing registered
+                if x.live and x.end > e["end"]:  # descends from it on its chain (but a stranded or demoted end)
                     seg = next((s for s in x.path if s.start < e["end"] <= s.start + s.n), None)
                     i = e["end"] - 1 - seg.start if seg is not None else -1
                     if seg is not None and seg.hashes[i * H:(i + 1) * H] == e["key"]:
                         self.fail("leaf", f"evicted the end at {e['end']} while the end at {x.end} descends from it")
-            mine = self.use.get(e["key"], -1.0)
-            others = [self.use.get(k, -1.0) for k in e["alts"]]  # (in every arena the allocation could use: the
-            if others and mine > min(others) + 1e-9:  # pool's one LRU, I40)
+            mine = self._lru_age(e["key"])
+            others = [self._lru_age(k) for k in e["alts"]]  # (in every arena the allocation could use: the pool's one
+            if others and mine > min(others) + 1e-9:  # LRU, I40; a demoted end first by demote_predecessor_s)
                 self.fail("lru", f"evicted an end last used at {mine:.2f} while one last used at {min(others):.2f} "
                                  f"was evictable ({e['how']}, {e['among']} candidate arenas)")
             if e["among"] > 1:
@@ -941,6 +1022,23 @@ class World:
                 if any(x is y for x in rows for y in e["rows"]):
                     self.fail("pin", f"evicted a segment {rid} moves at its hand-off, before the hand-off")
             self.count("evictions")
+            self.fate[e["key"]] = "evicted"
+            self.demoted_keys.discard(e["key"])
+        elif kind == "void":
+            if e["cause"] != "superseded":  # (a supersede's own event names its fate: superseded, or _early)
+                self.fate[e["key"]] = e["cause"]
+            self.demoted_keys.discard(e["key"])
+            if e.get("early_key") is not None:  # it demoted the end it continued and went before it landed whole
+                self.recover_q.append(e)
+        elif kind == "demote":  # (early_demote) only once the end that demoted it is readable whole where it is
+            why = self._unreadable(e["by_rows"])
+            if why:
+                self.fail("demote", f"the end at {e['end']} was demoted for one not readable whole: {why}")
+            self.demoted_keys.add(e["key"])
+            self.count("demotes")
+        elif kind == "restore":
+            self.demoted_keys.discard(e["key"])
+            self.count("restores")
         elif kind == "complete":
             if e["line"] and e["line"][0][0] in self.done_now:
                 self.count("landed_together")  # it and the end it continued completed on this one message
@@ -952,10 +1050,15 @@ class World:
                 if x is not None and x.live:
                     self.fail("strand", f"the end at {x.end} stays, neither superseded nor a leaf, though the end at "
                                         f"{e['end']} that continued its line landed whole")
-        elif kind == "supersede":
-            if e["by_pending"]:
-                self.fail("supersede", f"the end at {e['end']} was deleted for one with {e['by_pending']} parts "
-                                       "still landing")
+        elif kind == "supersede":  # (by one that landed whole: its line resumes there; or, I53, not yet)
+            self.fate[e["key"]] = "superseded_early" if e["by_pending"] else "superseded"
+            self.demoted_keys.discard(e["key"])
+            if e["by_pending"]:  # (I53 ablated) only for one readable whole where it is
+                why = self._unreadable(e["by_rows"])
+                if why:
+                    self.fail("supersede", f"the end at {e['end']} was deleted for one with {e['by_pending']} parts "
+                                           f"still landing, not readable whole: {why}")
+                self.count("supersedes_early")
             self.count("supersedes")
         elif kind == "move":
             if not e["private"]:
@@ -1105,6 +1208,9 @@ class World:
             if m["status"] != "ok":
                 self.fail("protocol", f"lookup of {r.rid}: {m}")
             r.want = m["resume"]
+            if self.local_reuse and r.want and not r.sess.probe and self.local_rng.random() < self.local_reuse / 4:
+                r.local_rolled, r.local_k, r.want = True, r.want, 0  # its rank's tree holds all the pool would serve:
+                self.count("local_full_turns")  # it binds for nothing (2175988: loaded 0, granted 0, the latest end)
             r.wait_until = self.t + 0.8
             self._bind(r, 0)
         elif op == "bind":
@@ -1259,25 +1365,30 @@ class World:
                 return
             return  # a read-back is still on its way
         r.prefilled = True
+        self.prefills += 1
+        forced = self.prefills in self.forced_sig_drops and not r.sess.probe  # (a probe's chain: its own checks)
         hit = 0 if r.fallback else r.want
         r.hit = hit
-        nan = self._roll(r) < FAULTS["nan"] and hit < r.n
+        own = 0 if r.fallback else max(hit, min(r.local_k, r.n))  # loaded, or served from its rank's own tree
+        r.computed = r.n - own
+        nan = self._roll(r) < FAULTS["nan"] and own < r.n
         for b in range(r.n):
-            if b < hit and b < r.local_k:  # served from its rank's own tree: its bytes, not the pool's
+            if b < own and b < r.local_k:  # served from its rank's own tree: its bytes, not the pool's
                 r.fa[b] = local_fa(r.chain[b * H:(b + 1) * H])
-            elif b < hit:
+            elif b < own:
                 r.fa[b] = r.loaded[("fa", b)]
             else:
                 data = bytearray(true_fa(r.chain[b * H:(b + 1) * H]))
                 if nan and b == r.n - 1:
                     data[3] = 0x7F
                 r.fa[b] = bytes(data)
-        if hit < r.n:
-            cuts = sorted({hit, r.n} | ({self.rng.randint(hit, r.n)} if r.n - hit > 2 else set()))
+        if own < r.n:
+            cuts = sorted({own, r.n} | ({self.rng.randint(own, r.n)} if r.n - own > 2 else set()))
             for lo, hi in zip(cuts, cuts[1:]):
                 if hi > lo:
                     roll = self._roll(r) if r.sess.probe != "fast" else FAULTS["sig_dropped"]  # (fast: late)
-                    if roll < FAULTS["sig_dropped"]:  # its save was dropped for lack of ring grains: never signed
+                    if roll < FAULTS["sig_dropped"] or forced:  # its save was dropped for lack of ring grains: never
+                        #                                         signed
                         self.count("sig_dropped")
                         continue
                     r.signed.update(range(lo, hi))
@@ -1407,6 +1518,8 @@ class World:
                "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new,
                "used": block_ranges(set() if r.fallback else r.used),  # (I60: what its loads wrote)
                "want_drop": True}  # (M3: it would drop its chain once the pool registered it -- `drop`)
+        if self.local_field:  # what it served from its own tree: neither loaded nor computed
+            msg["local"] = block_ranges(set() if r.fallback else set(range(min(r.local_k, r.n))))
         if self._roll(r) < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True
@@ -2031,6 +2144,15 @@ class World:
             if stale:
                 self.fail("hold", f"{r.rid}'s generation rank holds blocks {stale[:8]} as needed, the directory does "
                                   "not list them in its hold, and nothing about them is on its way")
+        if self.lazy:  # (#4) host windows the LRU cannot take -- ends hanging from them, neither stranded nor
+            live = [u for u in d.units.values() if u.live]  # early-demoted -- never past the live leaf ends
+            pinned = sum(1 for u in live if u.kids and u.win.state == kp.OWNED and u.win.host is not None and
+                         not d._stranded(u) and not d._demoted(u))
+            leaves = sum(1 for u in live if not u.kids)
+            if pinned > leaves:
+                self.fail("pinned", f"{pinned} host windows pinned under ends that hang from them, {leaves} live leaf "
+                                    "ends")
+            self.stats["pinned_max"] = max(self.stats.get("pinned_max", 0), pinned)
         reach = d.reachability()  # the G1b metrics first: unreachable bytes, stranded windows and FA heads
         if any(reach.values()):
             self.fail("stranded", f"an end left behind part of it: {reach}")
@@ -2117,6 +2239,9 @@ class World:
         held = {to: len(hs) for to, hs in self.d.quarantine.items() if hs}
         if held:
             self.fail("quarantine", f"grains still quarantined after the drain: {held}")
+        never = sorted(self.loss_in_flight - self.lost_seen)
+        if never:  # a readable-whole check took these as lost on their rank: their `lost` must have come
+            self.fail("demote", f"losses taken as on their way never reached the directory: {never[:4]}")
         if self.d._resv:
             self.fail("stuck", f"pull reservations left after the drain: {sorted(self.d._resv)[:5]}")
         stuck = [r.rid for r in self.reqs.values() if not r.done_gen]
@@ -2172,7 +2297,8 @@ LRU_I40 = dict(LRU, sessions=32, options={})
 #: The chase world (I51): 10 sessions of their own, each turn at once on the other rank, reading its last turn's
 #: blocks there; pre-copies slow (d2h): an end and the one it continued often complete on one landing (2-9 times a
 #: seed)
-CHASE = dict(roomy=True, every_source=True, chase=10, pull=False, options={"precopy_gibps": 0.1})
+CHASE = dict(roomy=True, every_source=True, chase=10, pull=False,
+             options={"precopy_gibps": 0.1, "early_demote": False})  # (I51: ends that land whole first)
 #: The long-prefill world (I52): two sessions of their own whose prefills take 6.5 and 10 s here -- 130 and 200 s at
 #: the pool's 30 s win_timeout_s and 120 s lookup_ttl_s (this world's 1.5 and 8 s, x20 and x15) --, their windows
 #: written that late; roomy (their windows always have room)
@@ -2188,7 +2314,7 @@ CTX_VALVE = {"ctx_write_valve": True}
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_randomized_world_keeps_every_invariant(seed):
-    w = World(seed).run()
+    w = World(seed, forced_sig_drops=True).run()
     missing = [k for k in COVERAGE + COVERAGE_MODE[w.pull] if not w.d.counts.get(k)]
     assert not missing, f"seed {seed} did not exercise {missing}: {w.d.counts} {w.stats}"
     assert w.stats.get("evictions", 0) and w.stats.get("supersedes", 0) and w.stats.get("moves", 0)
@@ -2255,12 +2381,12 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-#: Not in this generic ablation: I31, I37, I40, I41, I51, I52, I56 and I60 have worlds of their own here;
+#: Not in this generic ablation: I31, I37, I40, I41, I51, I52, I53, I56 and I60 have worlds of their own here;
 #: load-is-move's I32 and I33 (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move
 #: arm, the world with the real context side -- this world plays no context rank's read-back or passes; I54 (a writer
 #: that checks its own device arena write, cancelled meanwhile) by test_kv_pool_directory_genread.py and the device
 #: arm's cancel cases.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I52", "I54", "I56",
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I52", "I53", "I54", "I56",
                     "I60")  # (I43: gen moves of keepers, pull_lazy with M4 -- test_kv_pool_world.py's load-is-move
 #                             arm)
 #: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
@@ -2341,21 +2467,23 @@ def test_without_the_ctx_write_valve_a_context_rank_loses_new_ends_it_had_room_f
 
 
 #: The local-reuse world (I60, I61; GL 2175988): most bound turns serve a prefix of their grant -- half of them all of
-#: it -- from their rank's own GPU tree (another writer's bytes) and report only the rest as `used`
+#: it -- from their rank's own GPU tree (another writer's bytes) and report only the rest as `used`; a fifth of the
+#: turns the pool would resume serve all of it so and bind for nothing (the hand-off's `local`: no misses)
 LOCAL = dict(local_reuse=0.8)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_a_local_reuse_world_moves_only_what_the_loads_wrote(seed):
-    """LOCAL: every check holds -- among them sigcopy, no copy handed over under signatures of other bytes --, turns
-    served prefixes locally, and moves left those segments the host's (move_unloaded_kept_blocks); no message without
-    `used`."""
+    """LOCAL: every check holds -- among them sigcopy, no copy handed over under signatures of other bytes, and
+    misses, no hand-off counting a block its context rank served itself --, turns served prefixes locally, and moves
+    left those segments the host's (move_unloaded_kept_blocks); no message without `used` or `local`."""
     w = World(seed, **LOCAL).run()
     c = w.d.counts
     assert w.stats.get("local_reuse_turns") and c.get("move_unloaded_kept_blocks") and w.stats.get("sigcopy_checked")
     assert c.get("move_marks_released_blocks") and w.stats.get("pins_checked"), c  # (their pins let go early)
+    assert w.stats.get("local_full_turns") and c.get("miss_local_excluded_blocks") and w.stats.get("misses_checked")
     assert not c.get("moved_without_used") and not c.get("handoff_moves_without_used")
-    assert not c.get("load_done_without_used"), c
+    assert not c.get("load_done_without_used") and not c.get("handoff_without_local"), c
 
 
 def test_without_moves_of_only_what_was_loaded_a_local_reuse_world_hands_over_other_bytes():
@@ -2364,11 +2492,58 @@ def test_without_moves_of_only_what_was_loaded_a_local_reuse_world_hands_over_ot
     assert set(_caught("I60", **LOCAL).values()) == {"sigcopy"}
 
 
+def test_without_the_local_field_a_local_reuse_world_counts_what_its_context_ranks_served_as_misses():
+    """Hand-offs without `local` -- as before the field --: a turn that bound for nothing, its rank's tree holding
+    all the pool would resume, has those blocks counted as recomputed, more than its context rank computed, on every
+    seed (misses)."""
+    seen = {}
+    for seed in SEEDS:
+        try:
+            World(seed, local_field=False, **LOCAL).run()
+        except Violation as exc:
+            seen[seed] = exc.check
+    assert len(seen) == len(SEEDS) and set(seen.values()) == {"misses"}, seen
+
+
 def test_with_the_old_deadlines_a_long_prefill_registers_no_end():
     """I52 ablated -- a window write timed out win_timeout_s after its bind, a request expired at lookup_ttl_s
     whatever it writes, its grains freed at once --: a long prefill registers no end, or its late window write lands
     in grains handed out again, on every seed (long, freed)."""
     assert set(_caught("I52", **LONG).values()) <= {"long", "freed", "handout"}
+
+
+#: The lazy chase world (#4, early_demote): pull_lazy, chase sessions of their own turning at once on the other
+#: rank -- every turn's end continues one held there, not landed
+LAZY_CHASE = dict(lazy=True, every_source=True, chase=8)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_lazy_chase_world_pins_no_window_past_its_leaf_ends(seed):
+    """Early demotion in the lazy chase world: every check holds -- among them `pinned` (host windows the LRU cannot
+    take, never more than the live leaf ends), `demote` (only for a successor readable whole), `recover` and `lru`
+    (a demoted end ahead of every normal end within demote_predecessor_s of its age) --, ends are demoted and some of
+    them taken by the LRU first."""
+    w = World(seed, **LAZY_CHASE).run()
+    assert w.stats.get("demotes") and w.d.counts.get("early_demoted"), (w.stats, w.d.counts)
+
+
+def test_without_early_demotion_the_lazy_chase_world_pins_windows():
+    """early_demote off: a predecessor's window stays pinned until its successor landed whole -- past the live leaf
+    ends on some seed (pinned)."""
+    caught = []
+    for seed in SEEDS:
+        try:
+            World(seed, **dict(LAZY_CHASE, options={"early_demote": False})).run()
+        except Violation as exc:
+            caught.append((seed, exc.check))
+    print(f"\n[pinned] early_demote off: {caught}")
+    assert caught and {c for _, c in caught} == {"pinned"}, caught
+
+
+def test_without_demotion_a_lost_successor_leaves_nothing_to_resume():
+    """I53 ablated -- a successor readable whole supersedes the end it continued at once --: one lost before it landed
+    whole leaves neither end, on every seed of the roomy world (recover)."""
+    assert set(_caught("I53", roomy=True).values()) == {"recover"}
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2381,8 +2556,11 @@ def test_a_tight_world_lands_every_chain_whole(seed):
 
 
 def test_without_the_reservation_a_tight_world_half_lands_chains():
-    """I31 ablated -- placed segment by segment -- chains half land in the tight world on every seed (halfland)."""
-    assert set(_caught("I31", **TIGHT).values()) == {"halfland"}
+    """I31 ablated -- placed segment by segment -- chains half land in the tight world on every seed (halfland).
+    Without early demotion (I31 does not depend on it; with it seed 7 never half-lands: the LRU takes the demoted
+    predecessors first)."""
+    world = dict(TIGHT, options=dict(TIGHT.get("options") or {}, early_demote=False))
+    assert set(_caught("I31", **world).values()) == {"halfland"}
 
 
 @pytest.mark.parametrize("invariant", sorted(LAZY_CAUGHT_BY))
@@ -2414,6 +2592,32 @@ def test_without_source_last_an_lru_world_lands_chains_on_their_source():
     """I41 ablated -- destinations by free grains alone --: chains land on their source rank's machine though
     another machine could take them, on every seed (source)."""
     assert set(_caught("I41", **LRU).values()) == {"source"}
+
+
+#: The valve's world (pull seeds): budgets of P x 0.2 s, held bytes sampled every 0.02 s
+VALVE = {"hold_valve": True, "hold_s": 0.2, "hold_sample_s": 0.02, "hold_committed": True}
+
+
+@pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
+def test_the_committed_trigger_keeps_held_bytes_near_their_budget(seed):
+    """hold_committed: binds go inclusive by what is committed -- every rank's pages not landed and the candidates
+    bound, not handed off --, so the ranks' held bytes stay within 1.5 x the sum of their budgets at p99 (the M1x3
+    report bound), and the trigger worked (sel_hold_committed_chains)."""
+    w = World(seed, options=VALVE).run()
+    ht = w.d.stats()["hold_total"]
+    assert ht["p99"] is not None and ht["p99"] <= 1.5 * ht["budget_bytes"], ht
+    assert w.d.counts.get("sel_hold_committed_chains"), w.d.counts
+
+
+def test_held_alone_lets_held_bytes_overshoot_their_budget():
+    """hold_committed off -- binds go inclusive only once the ranks hold past the budget --: the decodes bound
+    meanwhile end on top of it, past 1.5 x at p99 on some pull seed."""
+    over = []
+    for seed in [s for s in SEEDS if s % 2 == 1]:
+        ht = World(seed, options=dict(VALVE, hold_committed=False)).run().d.stats()["hold_total"]
+        over.append(round((ht["p99"] or 0) / ht["budget_bytes"], 2))
+    print(f"\n[valve] held alone: p99 / budget {over}")
+    assert max(over) > 1.5, over
 
 
 @pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
@@ -2475,6 +2679,9 @@ def test_the_room_valve_on_its_landing_index_decides_as_over_every_unit(kind):
     every unit, as before): the very same messages on all 8 seeds (and the debug invariants hold: every unit with a
     part landing is in the index). The valve is rare here; test_kv_pool_directory_placement's valve arm is busy."""
     world, scans = PLAN_WORLDS[kind], 0
+    if kind != "lazy":  # (the valve's index does not depend on early demotion; with it the LRU takes demoted
+        world = dict(world, options=dict(world.get("options", {}), early_demote=False))  # predecessors first and
+        #                  these worlds' valve never runs -- pull_lazy has no valve, and its `pinned` needs demotion)
     for seed in SEEDS:
         every = dict(world, options=dict(world.get("options", {}), void_index=False))
         counts = {}

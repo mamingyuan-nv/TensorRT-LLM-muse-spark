@@ -214,3 +214,40 @@ def test_one_hot_rank_alone_does_not_make_every_bind_inclusive():
     b, _ = p.bind("r4", 0, max_new=1)
     assert b["fa_write"] and p.d.counts["sel_hold_predicted_chains"] == 1
     assert p.d.stats()["sel_inclusive_share"] == 0.5  # (r2 at its hand-off, r4 at its bind; r1 and r3 exclusive)
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_what_is_committed_triggers_the_valve_before_the_decodes_end(committed):
+    """`hold_committed`: r1 decoding on rank 0 (1 MiB owned, nothing held yet) and r2 bound a candidate (2 MiB
+    private, not handed off: 1 + 2 MiB with its own, within the 4 MiB of both budgets) commit 3 MiB; r3's bind, its
+    own 2 MiB with them past the budgets, is inclusive though nothing is held (sel_hold_committed_chains / _bytes).
+    Off (the default): held alone, r3 is a candidate."""
+    p = pool(hold_committed=committed)
+    handed(p, "r1", n=1)
+    c2 = chain("r2", 2)
+    p.lookup("r2", c2)
+    b2, _ = p.bind("r2", 0, max_new=1)
+    assert not b2.get("fa_write") and p.d._bound_private == 2 * MIB
+    st = p.d.stats()["hold_total"]
+    assert st["held_bytes"] == 0 and st["committed_bytes"] == 3 * MIB and not st["committed_over"]
+    c3 = chain("r3", 2)
+    p.lookup("r3", c3)
+    b3, _ = p.bind("r3", 0, max_new=1)
+    assert bool(b3.get("fa_write")) == committed
+    assert p.d.counts.get("sel_hold_committed_chains", 0) == int(committed)
+    assert p.d.counts.get("sel_hold_committed_bytes", 0) == (2 * MIB if committed else 0)
+    p.sign("r2", c2, 0, 2)
+    p.win("r2", b2["write"])
+    p.handoff("r2", c2, 0, gen=1)  # its private bytes are rank 1's backlog now
+    assert p.d._bound_private == (0 if committed else 2 * MIB) and p.d._committed() == 3 * MIB + (
+        0 if committed else 2 * MIB)
+
+
+def test_a_candidate_that_goes_before_its_hand_off_commits_nothing_more():
+    p = pool(hold_committed=True)
+    c2 = chain("r2", 4)
+    p.lookup("r2", c2)
+    p.bind("r2", 0, max_new=1)
+    assert p.d._bound_private == 4 * MIB
+    p.lost("r2", side="ctx", peer="ctx0")
+    assert p.d._bound_private == 0 and p.d._committed() == 0

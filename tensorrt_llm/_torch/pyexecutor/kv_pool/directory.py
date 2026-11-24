@@ -189,7 +189,13 @@ chain's moved segments and the request's new blocks become the generation rank's
 only -- never a row below its writer's `signed_from`, I22; the new end unit is registered) -> `precopy_plan` (asked
 by the generation rank when its pre-copy is due: grains of its own machine) -> `copied` -> the slot machine's mover
 -> `landed` (the host becomes the owner; the generation rank may release those pages, I2) -> `gen_end` (what it
-must hold) -> tombstone (I8). When the new end has landed whole, the end it continued is deleted (I13).
+must hold) -> tombstone (I8). When the new end has landed whole, the end it continued is deleted (I13). Before that,
+once the new end is readable whole -- its window landed, each of its rows landed or held by a gen rank whose gen_end
+named the pages, every block signed (`early_demote`) -- the end it continued is demoted: kept, window and rows, but
+the LRU's at its own age less demote_predecessor_s, first in line under pressure (no window pinned through the pulls
+or a lazy hold); the new end's landing deletes it, its loss before that restores it (early_restored: its next turn
+resumes there). Until the new end landed whole what it shares with that end does not move at a next turn's bind
+(no sooner than before).
 
 The rewind (mainline's TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL; a context rank's lookup carries its connector's
 `tail`, ctx_side REWIND_TAIL_ENV): an end's window snapshot holds the windows of every point up to its own tail below
@@ -258,6 +264,8 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
       a leaf (stranded_sources), pinned until the newest end goes
   I52 a context rank's window and FA writes timed out win_timeout_s after their bind, its request expired after
       lookup_ttl_s whatever it writes, its grains freed at once: a prefill longer than that registers no end
+  I53 (`early_demote`, off by default) an end readable whole supersedes the one it continued at once (no
+      demotion): lost before it landed whole, it leaves neither end -- its next turn has nothing to resume at
   I54 a writer-side release -- `copied` drained, `lost` drained (I20), a stale `copied` -- frees grains quarantined
       to it as the checker of a check still running (a device arena: its writer checks its own write): they go back
       to the free list under the writer's read-back
@@ -317,10 +325,11 @@ PULL_BAD_RECENT_S = 60.0
 PULL_BAD_MOVES = 65536
 #: Hand-offs without a new end (Directory._no_end): the ends of the last NO_END_KEEP of them, for the repeats.
 NO_END_KEEP = 65536
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 54, 56, 60))  # (I27-I29:
-#             pool-infra's C; I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I43: gen
-#             moves; I51: supersede; I52: long prefills; I54: a check's quarantine; I55: C's; I56: ctx writes' valve;
-#             I60: moves only of what a load wrote)
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 53, 54, 56,
+                                     60))  # (I27-I29: pool-infra's C; I32-I33: M4's; I34-I36: M3's; I37-I39:
+#             lever D's; I40-I41: the pool's one LRU; I43: gen moves; I51: supersede; I52: long prefills; I53: early
+#             demotion; I54: a check's quarantine; I55: C's; I56: ctx writes' valve; I60: moves only of what a load
+#             wrote)
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -487,6 +496,13 @@ DEFAULTS = {
     #                      machine (NIC loopback), 2 in its NVLink domain (`domains`; unknown: never), 1 elsewhere
     #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line).
     #                      Off: the source rank's machine last (`_plan_pulls`)
+    "early_demote": False,  # the end an end continued is demoted once that one is readable whole -- window landed,
+    #                        every row landed or gen-held with its pages named and signed: kept, but first in the
+    #                        LRU (demote_predecessor_s); that end's landing supersedes it, its loss restores it (I53).
+    #                        Off by default (it changes eviction choices: a run decides); TRTLLM_KV_POOL_EARLY_DEMOTE=1
+    #                        on. Off: kept unevictable until that end landed whole, as before
+    "demote_predecessor_s": 600.0,  # ... ordered in the pool's LRU as if last used this much earlier (its real age
+    #                                stays its age: eviction ages, evicted_young)
     "evict_stranded": True,  # a stranded end (one end below it, not the end a live one continues: stranded_sources)
     #                       is the LRU's at its own age, as a leaf -- its window goes, its rows stay with the end
     #                       below (TRTLLM_KV_POOL_EVICT_STRANDED=0: only leaves, as before)
@@ -494,6 +510,11 @@ DEFAULTS = {
     #                      not landed -- gets its next hand-offs inclusive (nothing moves), and while the ranks
     #                      together hold past the sum of their budgets every bind is (the context rank writes the
     #                      host copy, the rank frees at decode end) (TRTLLM_KV_POOL_HOLD_VALVE=0: off)
+    "hold_committed": False,  # ... and at a bind (pull mode) by what is committed too: every gen rank's pages not
+    #                           landed (held, or still decoding) plus the private bytes of candidates bound and not
+    #                           handed off yet -- this bind's own included --, against the sum of the budgets: what
+    #                           held alone sees only at the decode ends. Off by default (it changes which chains go
+    #                           inclusive: a run decides); TRTLLM_KV_POOL_HOLD_COMMITTED=1 on
     "hold_share": 0.10,  # ... the budget: min(this share of the rank's FA pool -- its hello's fa_pool_pages --,
     "hold_s": 2.0,  # ... its pull rate P x this many seconds)
     "hold_sample_s": 1.0,  # ... its held bytes sampled this often (the stats line's p50 / p99)
@@ -942,16 +963,17 @@ class _Win:
 
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
-                 "live", "order", "client", "succ", "forked")  # order: its place in the pool's LRU -- last_use,
-#          demote_small_s less if small; client: its last use by a client -- a lookup, bind, load_done or decode end;
-#          succ: live ends that continue it, not completed; forked: two ends below it once
+                 "live", "order", "client", "succ", "forked", "early", "early_key", "demoted")  # order: its place in
+#          the pool's LRU (`_order`); client: its last use by a client -- a lookup, bind, load_done or decode end;
+#          succ: live ends that continue it, not completed; forked: two ends below it once; early / early_key: the end
+#          (block, key) it demoted while readable whole, till it landed whole; demoted: the end that demoted it
 
 
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
-                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at")
+                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at", "committed")
 
     def __setattr__(self, name: str, value) -> None:
         if name in _REQ_REST_FIELDS:
@@ -1086,6 +1108,8 @@ class Directory:
         self._over: set = set()  # ... the ranks holding past their budget (the hold valve; kept on every change)
         self._held_total = 0  # ... all of them together (a bind's valve: it does not know its rank)
         self._hold_budget_total = 0.0  # ... against the sum of their budgets (`_hold_budget_sum`)
+        self._backlog_pages = 0  # every gen rank's pages not landed (held or still decoding): `hold_committed`
+        self._bound_private = 0  # ... and the predicted private bytes of candidates bound, not handed off
         self._hold_budget_key = None  # ... computed for these ranks and Ps
         self._gen_v = 0  # the generation ranks' hellos and departures so far
         self._held_total_series: deque = deque(maxlen=600)  # ... sampled with theirs (bytes)
@@ -1793,6 +1817,7 @@ class Directory:
         key = (str(s.gen[0]), int(s.gen[1]))
         backlog = self._state(key[0])["backlog"]
         backlog[key[1]] = backlog.get(key[1], 0) + pages
+        self._backlog_pages += pages
         if pages > 0:
             req = self.reqs.get(s.rid)
             if req is not None and req.ended and not s.held:  # (owned after its decode ended: a late hand-off)
@@ -1832,6 +1857,21 @@ class Directory:
         does not know its rank, and one hot rank alone must not make every chain a duplicate."""
         return self.hold_valve and self.gen_writeback == "pull" and self._held_total > 0 and \
             self._held_total * self.fa_page_bytes > self._hold_budget_sum()
+
+    def _committed(self) -> int:
+        """`hold_committed`: what the generation ranks will hold once the decodes in flight end -- their pages not
+        landed, held or still decoding, and the private bytes of the candidates bound, not handed off yet."""
+        return self._backlog_pages * self.fa_page_bytes + self._bound_private
+
+    def _hold_committed_over(self, extra: int = 0) -> bool:
+        """A bind's valve by what is committed (`hold_committed`, pull mode) -- with `extra`, the bound candidate's
+        own private bytes, in flight from its bind on: past the sum of the budgets."""
+        return self.hold_valve and self.hold_committed and self.gen_writeback == "pull" and \
+            self._committed() + extra > self._hold_budget_sum() > 0
+
+    def _uncommit(self, req: _Req) -> None:
+        self._bound_private -= req.committed
+        req.committed = 0
 
     def _hold_budget(self, key: Tuple[str, int]) -> float:
         """A generation rank's hold budget, bytes: min(hold_share of its FA pool -- its hello's fa_pool_pages, when
@@ -1883,13 +1923,22 @@ class Directory:
             if worst is None or private * expect - theta < worst[0]:
                 worst = (private * expect - theta, inst, expect, theta)
         margin, inst, expect, theta = worst
-        # the hold valve: the ranks together holding past their budgets (a bind does not know its rank yet)
-        held = private > 0 and self._hold_global_over()
+        # the hold valve: the ranks together holding past their budgets (a bind does not know its rank yet) -- or,
+        # with hold_committed, what they will hold once the decodes in flight end
+        over = private > 0 and self._hold_global_over()
+        committed = private > 0 and not over and self._hold_committed_over(private)
+        held = over or committed
         side = "inclusive" if margin < 0 or held else "candidate"
         self._count(f"sel_predicted_{side}_chains")
         self._count(f"sel_predicted_{side}_bytes", private)
         if held and margin >= 0:
             self._count("sel_hold_predicted_chains")  # inclusive for the hold budget alone
+            if committed:
+                self._count("sel_hold_committed_chains")  # ... by what is committed, held alone under it
+                self._count("sel_hold_committed_bytes", private)
+        if side == "candidate":
+            req.committed = private
+            self._bound_private += private
         self._event("predict", rid=req.rid, instance=inst, side=side, private=private, expect_s=expect, theta=theta,
                     new=max(0, req.n - end), held=held)
         return side
@@ -2184,7 +2233,8 @@ class Directory:
         waiting = [now - t0 for t0 in self._resv_wait_t0.values()]
         v = sorted(self._held_total_series)
         total = {"held_bytes": self._held_total * self.fa_page_bytes, "budget_bytes": int(self._hold_budget_sum()),
-                 "over": self._hold_global_over(), "p50": pct(v, 0.5), "p99": pct(v, 0.99)}
+                 "over": self._hold_global_over(), "p50": pct(v, 0.5), "p99": pct(v, 0.99),
+                 "committed_bytes": self._committed(), "committed_over": self._hold_committed_over()}
         c = self.counts
         inclusive = c.get("sel_predicted_inclusive_chains", 0) + c.get("sel_inclusive_chains", 0)
         chains = inclusive + c.get("sel_release_chains", 0)
@@ -2327,7 +2377,7 @@ class Directory:
         `reused` (a bind resumes it): counted if it was demoted (demoted_reused). `client` (a lookup, bind, load_done
         or its decode's end, not a landing): its age by the client's clock (the stats' evict_end_*: the M1x3 target,
         every arena's p10 >= 305 s by the decode-end clock), registration's too."""
-        if reused and getattr(u, "order", None) is not None and u.order < u.last_use:
+        if reused and getattr(u, "order", None) is not None and u.order < u.last_use and not self._demoted(u):
             self._count("demoted_reused")
         if client or force:
             u.client = now
@@ -2347,7 +2397,7 @@ class Directory:
             keys = {x.host.arena.key for x in u.path if x.host is not None}
             if u.win.host is not None:
                 keys.add(u.win.host.arena.key)
-        u.order = u.last_use - (self.demote_small_s if self._small(u) else 0.0)
+        u.order = self._order(u)
         # equal ages (a lookup touches every end of a chain at once; exclusive mode writes one whole): its tail first
         item = (u.order, 0 if "I17" in self.ablate else -u.end, u.seq, u.uid)
         for k in keys:
@@ -2365,10 +2415,11 @@ class Directory:
             self._entries, self._entries_cap = n, 2 * n + 64
 
     def _small(self, u: _Unit) -> bool:
-        """Small-end demotion (mainline's evictor): a leaf end shallower than demote_small_tokens -- or a stranded
-        one (`evict_stranded`: the LRU's as a leaf, its order as a leaf's)."""
+        """Small-end demotion (mainline's evictor): a leaf end shallower than demote_small_tokens -- or a stranded or
+        early-demoted one (the LRU's as a leaf: its order as a leaf's, `_order`)."""
         return (self.demote_small_tokens > 0 and self.demote_small_s > 0 and self.tokens_per_block > 0 and
-                (not u.kids or self._evict_stranded(u)) and u.end * self.tokens_per_block < self.demote_small_tokens)
+                (not u.kids or self._evict_stranded(u) or self._demoted(u)) and
+                u.end * self.tokens_per_block < self.demote_small_tokens)
 
     def _own(self, u: _Unit) -> List[_Seg]:
         return [s for s in u.path if len(s.units) == 1 and u.uid in s.units]
@@ -2378,7 +2429,8 @@ class Directory:
         (`evict_stranded`: its rows stay with the end below, its window goes) -- nobody reads and nothing lands
         into. With victim pages, a part a lender holds is no obstacle unless a grant reads it: evicting the unit gives
         those pages back."""
-        if not u.live or (u.kids and "I17" not in self.ablate and not self._evict_stranded(u)) or u.pending:
+        if not u.live or (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and
+                          not self._demoted(u)) or u.pending:
             return False
         if u.win.host is None:
             if self.victims is None or self.victims.held(u.win.key) is None or self.victims.reading(u.win.key):
@@ -2410,7 +2462,8 @@ class Directory:
             if u is None or u.seq != item[2]:
                 self._entries -= 1
                 continue
-            if (u.kids and "I17" not in self.ablate and not self._evict_stranded(u)) or u.pending:
+            if (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and not self._demoted(u)) or \
+                    u.pending:
                 self._entries -= 1  # not a leaf, or still landing: its next touch, landing or last kid's going
                 continue  # pushes it again (else every scan would pop it and push it back)
             if (u.win.host is not None and u.win.host.arena is arena) or any(
@@ -2463,12 +2516,15 @@ class Directory:
                     if x is not u and self._evictable(x) and (not arenas or any(self._touches(x, a) for a in arenas))]
             self._event("evict", key=u.key, end=u.end, how=how, machine=machine, last_use=u.last_use, uid=u.uid,
                         alts=alts, removed=[s.key for s in own], rows=own, stranded=self._stranded(u),
+                        demoted=self._demoted(u),
                         arena=list(arena.key) if arena is not None else None, among=len(arenas))
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
-        demoted = u.order < u.last_use
-        if demoted:
-            self._count("evicted_demoted")  # (its real age below stays its age: never counted evicted_young)
+        demoted = u.order < u.last_use  # (either demotion: its real age below stays its age, never evicted_young)
+        if self._demoted(u):
+            self._count("evicted_demoted_pred")  # an early-demoted predecessor (its successor has not landed whole)
+        elif demoted:
+            self._count("evicted_demoted")  # a small end
         if "I17" in self.ablate:  # regardless of what descends from it: its whole path goes, the chain's head too
             for x in u.path:
                 if self.segs.get(x.key) is x and x.owner == HOST:
@@ -2517,6 +2573,10 @@ class Directory:
         self.units.pop(u.uid, None)
         if u.source is not None:  # it never completed: one end fewer continues its source (the pointer stays: the
             u.source.succ -= 1  # walk up the line of an end that continued this one passes through it, I51)
+        early_key = u.early_key if u.early is not None and cause != "superseded" else None
+        if early_key is not None and "I53" in self.ablate:  # it superseded the end it continued at once, and goes
+            self._count("superseded_early_lost")  # before it landed whole: neither end is there to resume at
+            self._count("superseded_early_lost_blocks", u.early)
         if self.by_end.get(u.key) is u:
             del self.by_end[u.key]
         self._remember(self._gone_end, u.key, self._bucket(cause))
@@ -2541,12 +2601,15 @@ class Directory:
                     parent.kids.add(kid)
                     parent.forked |= len(parent.kids) > 1
         u.kids = set()
+        if early_key is not None:
+            self._restore(u)
         if parent is not None:
             self._strand_check(parent)
         if u.source is not None:
             self._strand_check(u.source)
         if cause != "evicted":
-            self._event("void", key=u.key, end=u.end, cause=cause, rid=u.rid, uid=u.uid, by=self._by)
+            self._event("void", key=u.key, end=u.end, cause=cause, rid=u.rid, uid=u.uid, by=self._by,
+                        early_key=early_key)
             self._count(f"void_{cause}")
 
     @staticmethod
@@ -2712,6 +2775,96 @@ class Directory:
         """Every part of `u` is owned by the host: the end it continued may go now (I13). Evictable from now on: back
         into its arenas' heaps (`_heap_top` dropped it while it was landing), whatever its age."""
         self._push(u)
+        u.early = u.early_key = None
+        self._succeed(u)
+
+    def _early(self, u: Optional[_Unit]) -> None:
+        """`early_demote`: `u`, still landing, is readable whole now -- the ends of its line (the one it continued,
+        and on while those never completed: I51's walk, up to a branch point) are demoted: kept, window and rows,
+        but the LRU's at their own age less demote_predecessor_s (`_order`), however many ends hang from them. Its
+        landing supersedes them (I13); its loss before that restores them (`_void`, early_restored). I53 ablated:
+        they go at once (a loss of `u` leaves neither)."""
+        if u is None or not self.early_demote or not u.live or u.source is None or not u.pending or \
+                u.early is not None or not self._readable_whole(u):
+            return
+        u.early, u.early_key = u.source.end, u.source.key
+        if "I53" in self.ablate:
+            self._count("superseded_early")
+            self._succeed(u)
+            return
+        rows = self._rows_now(u) if self.record_events else None
+        src = u.source
+        while src is not None:
+            if src.live and src is not u:
+                if src.kids - {u.uid}:
+                    return  # a branch point other ends hang from: as it is
+                src.demoted = u
+                self._count("early_demoted")
+                self._event("demote", key=src.key, end=src.end, by=u.key, by_end=u.end, by_uid=u.uid, by_rows=rows)
+                self._reorder(src)  # (the LRU's now, first in line)
+            src = src.source
+
+    def _reorder(self, u: _Unit) -> None:
+        """`u`'s order changed with its age unchanged (demoted, restored): its heap entries under the old order are
+        stale from now on (a new seq), the new one goes in."""
+        u.seq = next(self._hseq)
+        self._push(u)
+
+    def _demoted(self, u: _Unit) -> bool:
+        """`u` is an early-demoted predecessor (`early_demote`): the end that demoted it lives, not landed whole."""
+        return u.demoted is not None and u.demoted.live
+
+    def _order(self, u: _Unit) -> float:
+        """`u`'s place in the pool's LRU: its last use, less demote_small_s if a small end (mainline's evictor), less
+        demote_predecessor_s if an early-demoted predecessor -- the one order both demotions feed (its real age
+        stays its age everywhere else: eviction ages, evicted_young)."""
+        return u.last_use - (self.demote_small_s if self._small(u) else 0.0) - (
+            self.demote_predecessor_s if self._demoted(u) else 0.0)
+
+    def _restore(self, u: _Unit) -> None:
+        """`u` goes before it landed whole: the ends it demoted are ends as before (early_restored) -- the next turn
+        resumes at the one it continued."""
+        x = u.source
+        while x is not None:
+            if x.live and x.demoted is u:
+                x.demoted = None
+                self._count("early_restored")
+                self._event("restore", key=x.key, end=x.end, uid=x.uid)
+                self._reorder(x)  # (its order as before; `_heap_top` drops it if it is no leaf)
+            x = x.source
+
+    def demoted_stats(self) -> dict:
+        """The early-demoted predecessors now: units, their windows' bytes, the bytes of rows only they hold."""
+        units = [u for u in self.units.values() if self._demoted(u)]
+        win = sum(u.win.pages * self.win_grains * GRAIN_BYTES for u in units if u.win.host is not None)
+        rows = sum(s.n * self.fa_page_bytes for u in units for s in u.path if s.owner == HOST and
+                   all(self.units[x].live and self._demoted(self.units[x]) for x in s.units if x in self.units))
+        return {"demoted_pred_units": len(units), "demoted_pred_win_bytes": win, "demoted_pred_row_bytes": rows}
+
+    def _readable_now(self, s: _Seg) -> None:
+        """`s` became readable (its last sig, its gen pages): the ends on it may be readable whole now."""
+        if self.early_demote:
+            for uid in list(s.units):
+                self._early(self.units.get(uid))
+
+    def _rows_now(self, u: _Unit) -> dict:
+        """`u` as a reader would find it now (the supersede event's, record_events): its window's state and each row
+        (start, n, owner, state, signed, its gen copy (rank, generation, first, pages, rid) while live)."""
+        rows = []
+        for s in u.path:
+            cp = s.gencopy
+            rows.append((s.start, s.n, s.owner, s.state, s.full(), (int(cp.gen[1]), cp.generation, cp.first,
+                                                                    list(cp.pages), cp.rid)
+                         if cp is not None and cp.live else None))
+        return {"win": u.win.state, "rows": rows}
+
+    def _readable_whole(self, u: _Unit) -> bool:
+        """`u`'s window landed and each of its rows landed or is gen-held, its pages named, every block signed
+        (`_gen_readable` ready): a next turn reads all of it where it is."""
+        return u.win.state == OWNED and all(s.state == OWNED or self._gen_readable(s) == "ready" for s in u.path)
+
+    def _succeed(self, u: _Unit) -> None:
+        """`u` landed whole (I53 ablated: or readable whole): the end it continued goes (I13, I51)."""
         src, u.source = u.source, None
         if src is not None:
             src.succ -= 1
@@ -2735,8 +2888,13 @@ class Directory:
             up = src.source
             if src.live and src is not by:
                 if src.kids - {by.uid}:
+                    if src.demoted is by:  # (one hangs from it since it was demoted: a branch point, an end again)
+                        src.demoted = None
+                        self._event("restore", key=src.key, end=src.end, uid=src.uid)
+                        self._reorder(src)
                     return  # a branch point other ends hang from
-                self._event("supersede", key=src.key, end=src.end, by=by.key, by_end=by.end, by_pending=by.pending)
+                self._event("supersede", key=src.key, end=src.end, by=by.key, by_end=by.end, by_pending=by.pending,
+                            by_uid=by.uid, by_rows=self._rows_now(by) if self.record_events and by.pending else None)
                 self._count("superseded")
                 self._void(src, "superseded")
             if "I51" in self.ablate:
@@ -3002,6 +3160,7 @@ class Directory:
         req = self.reqs.pop(rid, None)
         if req is not None:
             req.dead = True
+            self._uncommit(req)
         self._resv_free(rid)  # nothing of it is pulled any more
         self._by_segment.discard(rid)
         self._pull_wait_t0.pop(rid, None)
@@ -3025,6 +3184,7 @@ class Directory:
         r.gen_moves = []  # its bind's gen moves (`gen_move`): segments another rank holds that it takes along
         r.gone_why = ""  # what of its writes went before its hand-off: win_no_room, fa_no_room, win_failed, win_refused
         r.handed_at = None  # when it handed off
+        r.committed = 0  # a candidate bound and not handed off: its predicted private bytes (`hold_committed`)
         self.reqs[rid] = r
         return r
 
@@ -3323,12 +3483,16 @@ class Directory:
                 req.grants.pop(g.gid, None)
 
     def _moves(self, req: _Req, unit: Optional[_Unit], s: _Seg) -> bool:
-        """2.2 rule 3: only a private segment of the unit this request continues moves."""
+        """2.2 rule 3: only a private segment of the unit this request continues moves. Not, while that unit has not
+        landed whole, one below the end it superseded early (I53 ablated: no sooner than that end's going at its
+        landing would have let it)."""
         if req.mode == "copy" or s.move_by is not None:
             return False
         if "I14" in self.ablate:
             return True
-        return unit is not None and s.units == {unit.uid}
+        if unit is None:
+            return False
+        return s.units == {unit.uid} and (unit.early is None or s.start >= unit.early)
 
     def _gen_moves(self, req: _Req, unit: Optional[_Unit], s: _Seg, inclusive: bool) -> bool:
         """`gen_move` (pull mode; pull_lazy with load-is-move: a keeper): a gen-held segment this bind reads, private
@@ -4385,6 +4549,7 @@ class Directory:
                 s.known |= mask
                 if s.full():
                     self._repull(s)  # signed late (after its gen_end): the movers' to pull now
+                    self._readable_now(s)
         return ok
 
     def _on_sig(self, msg: dict, payload: bytes) -> None:
@@ -4462,6 +4627,8 @@ class Directory:
                 w.unit.pending -= 1
                 if w.unit.pending == 0:
                     self._complete(w.unit)
+                else:
+                    self._early(w.unit)
             return
         self._count("win_refused")
         self._landed_io(h)
@@ -4509,6 +4676,7 @@ class Directory:
             return
         now = self.clock()
         self._writes_due(req, now)
+        self._uncommit(req)  # (its private bytes are the rank's backlog now, or nobody's: inclusive)
         gen = msg.get("gen") or ["", -1, ""]
         req.gen = (str(gen[0]), int(gen[1]), str(gen[2]) if len(gen) > 2 else "")
         req.gen_peer = req.gen_peer or self.gen_peers.get((req.gen[0], req.gen[1]))
@@ -4628,7 +4796,10 @@ class Directory:
         self._plan_hand(now)
         if req.ended:
             self._unhold(req)
-        self._count_misses(req, loaded)
+        local = self._ranges(msg.get("local"))
+        if local is None:
+            self._count("handoff_without_local")  # (its misses count what its context rank served itself too)
+        self._count_misses(req, loaded, local)
         if msg.get("want_drop"):  # M3: the context rank may drop its chain once the pool registered it -- only then
             if req.unit is not None and req.unit.live:
                 self._send(req.peer, {"op": "drop_ok", "rid": rid})
@@ -4719,16 +4890,23 @@ class Directory:
                 self._count("unheld_blocks", first - b)
             b = max(b, first + count)
 
-    def _count_misses(self, req: _Req, loaded: int) -> None:
+    def _count_misses(self, req: _Req, loaded: int, local: Optional[List[Tuple[int, int]]] = None) -> None:
         """G1b, once per request at its hand-off: every block the pool had and this turn recomputed counts under one
         reason -- past what it loaded, what its bind could not serve (`_misses`), and what was granted but not used
-        (failed_load)."""
+        (failed_load). `local`: the blocks its context rank served from its own GPU tree (the hand-off's `local`) --
+        not recomputed, never a miss (miss_local_excluded_blocks; 2175988: 2,755,114 of its 2,761,926 stale_delete
+        blocks were these)."""
         rows, req.miss = req.miss or [], []
         failed = max(0, min(req.granted, req.n) - loaded)
         if failed:
             self._count("miss_failed_load", failed)
         for first, count, reason in rows:
-            n = first + count - max(first, loaded, req.granted)
+            lo, hi = max(first, loaded, req.granted), first + count
+            n = hi - lo
+            if n > 0 and local:
+                mine = sum(max(0, min(hi, b) - max(lo, a)) for a, b in local)
+                self._count("miss_local_excluded_blocks", mine)
+                n -= mine
             if n > 0:
                 if reason == "other_unsigned":
                     self._count("miss_other", n)
@@ -4746,6 +4924,7 @@ class Directory:
         u.uid, u.key, u.end, u.path, u.win = next(self._ids), key, req.n, path, req.win
         self._gone_end.pop(key, None)
         u.kids, u.rid, u.live, u.parent, u.source, u.succ, u.forked = set(), req.rid, True, None, None, 0, False
+        u.early = u.early_key = u.demoted = None
         for s in path[:-1]:
             p = self.by_end.get(s.hashes[-HB:])
             if p is not None and p.live and p.end == s.start + s.n:
@@ -4783,6 +4962,8 @@ class Directory:
             src.succ += 1
         if u.pending == 0:
             self._complete(u)
+        else:
+            self._early(u)  # (its gen_end came first, every row signed: readable whole already)
 
     def _on_precopy_plan(self, msg: dict, payload: bytes) -> None:
         rid, peer = str(msg.get("rid")), msg.get("peer")
@@ -5042,6 +5223,7 @@ class Directory:
             self._lose_unpullable(req, "no_puller")  # no mover lands pulls: nothing could write it back
             return
         generation, pages = req.gen_pages
+        attached = []
         for s in self._gen_owned(req):
             if s.gencopy is not None:
                 continue
@@ -5049,6 +5231,7 @@ class Directory:
             if len(mine) == s.n and min(mine) >= 0:
                 s.gencopy = _GenCopy(req.rid, gen, generation, s.start, list(mine))
                 req.gencopies.append(s.gencopy)
+                attached.append(s)
                 self._count("gen_copies")
                 if self.gen_writeback == "pull" or (self.gen_writeback == "pull_lazy" and "I23" in self.ablate):
                     self._pull_queue.setdefault("/".join(map(str, gen)), deque()).append(s)
@@ -5057,6 +5240,9 @@ class Directory:
                 if self.gen_writeback in PULL_MODES:  # not readable on its rank: nothing could write it back
                     self._count("pull_lost_unheld_blocks", s.n)
                     self._lose(s, "unheld")
+        for s in attached:  # readable where they are now: the ends on them may be readable whole
+            if self.segs.get(s.key) is s:
+                self._readable_now(s)
         if self.gen_writeback == "pull_lazy" and req.ended:
             self._lazy_hold(req, "/".join(map(str, gen)))
 
@@ -5137,8 +5323,10 @@ class Directory:
                     busy.update(keys)
                     break
                 q = self._pull_queue.get(key)
-                while q and not self._pullable(q[0]):
-                    q.popleft()
+                while q and not (self._pullable(q[0]) and self._pull_wanted(q[0])):
+                    if self._pullable(q[0]):  # pull_lazy: its chain is not selected (any more) -- a queued segment
+                        self._count("pull_queue_unwanted")  # that a gen move gave to another request, say: queued
+                    q.popleft()  # again when its chain is selected (`_lazy_check`)
                 if not q:
                     busy.add(key)
                     continue
@@ -6273,7 +6461,9 @@ class Directory:
           move_used {kept_blocks (segments a move would have taken that the request's loads did not write: their
           host copy stays, I60), marks_released_blocks (... their mark and pin let go at the load_done, not at the
           hand-off), moved_without_used / handoff_moves_without_used / load_done_without_used (messages
-          without `used`: their moves fell back to [from, hit) of the bind -- 0 in a gated run)};
+          without `used`: their moves fell back to [from, hit) of the bind -- 0 in a gated run), handoff_without_local
+          (hand-offs without `local`: their misses count what the context rank served from its own tree) and
+          miss_local_excluded_blocks (blocks it did, never a miss)};
           ctx_write_room {voids (still-landing units a context rank's write gave up for room, I56), win_no_room,
           fa_no_room, fa_no_room_blocks}.
         - quarantined_now {grains, bytes, by_cause}: grains quarantined now (neither KV nor free), by why -- the
@@ -6304,6 +6494,10 @@ class Directory:
           them (I51 keeps the completion race out); stranded_sources_by_reason {window_landing, branch_left,
           registered_below} (`stranded_by_reason`). With `evict_stranded` each is the LRU's at its own age, as a
           leaf: its window goes, its rows stay with the end below.
+        - Early demotion (`early_demote`): early_demote {demoted (ends demoted once their successor was readable
+          whole), restored (such a successor lost before it landed whole: the end it demoted is an end again),
+          evicted (demoted ends the LRU took: evicted_demoted_pred), demoted_pred_units / demoted_pred_win_bytes /
+          demoted_pred_row_bytes (now: the demoted ends, their windows, the rows only they hold -- the audit's)}.
         - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, in
           `tick` ("tick") and, in the server, in making and writing the stats line ("stats": the line before this
           one's and earlier), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
@@ -6376,7 +6570,8 @@ class Directory:
         if full or self.debug or (every > 0 and (self._stats_n % every == 0 or self._audit[0] is None)):
             self._audit = (now, {"orphan_bytes": self.orphan_bytes(), **self.reachability(),
                                  "stranded_sources": self.stranded_sources(),
-                                 "stranded_sources_by_reason": self.stranded_by_reason()})
+                                 "stranded_sources_by_reason": self.stranded_by_reason(),
+                                 **self.demoted_stats()})
         self._stats_n += 1
         audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3)) if self._audit[0] is not None else {}
         yield
@@ -6402,6 +6597,8 @@ class Directory:
                 "pull_loopback_share": round(sum(self._pull_loop.values()) / pulled, 4) if pulled else None,
                 **hold,
                 **audit,
+                "early_demote": {"demoted": counts.get("early_demoted", 0), "restored": counts.get("early_restored", 0),
+                                 "evicted": counts.get("evicted_demoted_pred", 0)},
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
                 "lost_resume_points": counts.get("lost_resume_points", 0),
@@ -6412,7 +6609,9 @@ class Directory:
                               "marks_released_blocks": counts.get("move_marks_released_blocks", 0),
                               "moved_without_used": counts.get("moved_without_used", 0),
                               "handoff_moves_without_used": counts.get("handoff_moves_without_used", 0),
-                              "load_done_without_used": counts.get("load_done_without_used", 0)},
+                              "load_done_without_used": counts.get("load_done_without_used", 0),
+                              "handoff_without_local": counts.get("handoff_without_local", 0),
+                              "miss_local_excluded_blocks": counts.get("miss_local_excluded_blocks", 0)},
                 "ctx_write_room": {"voids": counts.get("ctx_write_room_voids", 0),
                                    "win_no_room": counts.get("win_no_room", 0),
                                    "fa_no_room": counts.get("fa_no_room", 0),
@@ -6640,6 +6839,11 @@ class Directory:
             budgets = sum(self._hold_budget(k) for k in self.gen_peers)
             assert math.isclose(self._hold_budget_sum(), budgets, rel_tol=1e-9, abs_tol=1.0), \
                 f"hold budgets {self._hold_budget_total} != {budgets}"
+            backlog = sum(n for st in self._inst.values() for n in st["backlog"].values())
+            assert self._backlog_pages == backlog, f"backlog in all {self._backlog_pages} != {backlog}"
+            bound = sum(r.committed for r in self.reqs.values())
+            assert self._bound_private == bound and all(r.committed == 0 for r in self.reqs.values() if r.handed), \
+                f"bound private {self._bound_private} != {bound} (or a handed request still committed)"
         if self.victims is not None:
             bad = self.victims.check()
             assert not bad, f"victim pages: {bad}"
@@ -7261,8 +7465,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["alloc_extents"] = True  # a multi-page object's pages carved from whole extents (off: page by page)
     if os.environ.get("TRTLLM_KV_POOL_STATS_SLICED", "").strip() == "1" and "stats_sliced" not in options:
         options["stats_sliced"] = True  # the stats line in parts between inputs (off: at once, as before)
+    if os.environ.get("TRTLLM_KV_POOL_EARLY_DEMOTE", "").strip() == "1" and "early_demote" not in options:
+        options["early_demote"] = True  # an end readable whole demotes the one it continued (I53)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
+    if os.environ.get("TRTLLM_KV_POOL_HOLD_COMMITTED", "").strip() == "1" and "hold_committed" not in options:
+        options["hold_committed"] = True  # a bind's valve by what is committed too
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
     if os.environ.get("TRTLLM_KV_POOL_GEN_MOVE", "").strip() == "0" and "gen_move" not in options:

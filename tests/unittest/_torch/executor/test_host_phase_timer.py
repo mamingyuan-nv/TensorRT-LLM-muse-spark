@@ -246,6 +246,13 @@ def test_from_env(monkeypatch):
     assert "tp_allgather" in vars(dist)
     with pytest.raises(ValueError):
         hpt.from_env(0, environ={hpt.ENV_WINDOW: "x"})
+    import gc
+    assert timer.gc_installed and timer.gc_callback in gc.callbacks and timer.stall_s == pytest.approx(0.15)
+    for cb in [cb for cb in gc.callbacks if getattr(cb, "__self__", None).__class__ is hpt.HostPhaseTimer]:
+        cb.__self__.uninstall_gc()
+    off = hpt.from_env(0, environ={hpt.ENV_WINDOW: "10", hpt.ENV_GPU_GAP: "0", hpt.ENV_STALL_MS: "0"})
+    assert off.stall_s == 0.0
+    off.uninstall_gc()
 
 
 def test_sub_timers_are_summed_per_window_and_only_inside_an_iteration():
@@ -300,3 +307,114 @@ def test_thread_groups_and_the_real_proc_read():
     if os.path.isdir("/proc/self/task"):
         name, cpu = snap[threading.get_native_id()]
         assert name == threading.current_thread().name and cpu >= 0.0
+
+
+# ---- stall lines and GC (TLLM_HOST_PHASE_STALL_MS, gc.callbacks) -----------------------------------------------------
+
+
+class FakeCpu:
+    """The executor thread's and the process's CPU clocks (seconds), advanced by hand."""
+
+    def __init__(self):
+        self.own = 0.0
+        self.proc = 0.0
+
+    def clocks(self):
+        return (lambda: self.own, lambda: self.proc)
+
+
+def _stall_timer(window=4, stall_ms=150.0):
+    clock, cpu, lines = FakeClock(), FakeCpu(), []
+    timer = hpt.HostPhaseTimer(window, rank=3, clock=clock, log=lines.append, stall_ms=stall_ms,
+                               cpu_clocks=cpu.clocks())
+    return timer, clock, cpu, lines
+
+
+def test_a_long_phase_segment_logs_a_stall_line_with_its_cpu_subs_and_gc():
+    """A 400 ms resources segment: the executor thread used 10 ms of CPU, the other threads 380 ms, a gen-2 GC of 300 ms
+    and a sub-timer ran in it; the line names the phase, and a short segment logs nothing."""
+    timer, clock, cpu, lines = _stall_timer()
+    timer.begin(7)
+    clock.advance(5.0)
+    timer.mark("head")
+    clock.advance(100.0)
+    with timer.sub("start_batch.start_load"):
+        clock.advance(20.0)
+    timer.gc_callback("start", {"generation": 2})
+    clock.advance(300.0)
+    timer.gc_callback("stop", {"generation": 2})
+    cpu.own += 0.010
+    cpu.proc += 0.390
+    timer.mark("resources")
+    stalls = [s for s in lines if s.startswith("host-phase stall")]
+    assert len(stalls) == 1
+    line = stalls[0]
+    assert "rank=3 it=7 phase=resources: 420.0 ms (> 150)" in line
+    assert "executor thread cpu 10.0 ms, other threads cpu 380.0 ms" in line
+    assert "gc [gen2 300.0 ms (1)]" in line and "subs [start_batch.start_load 20.0]" in line
+    clock.advance(10.0)
+    timer.mark("pre_forward")  # short: no line, and the last segment's subs and GC do not carry over
+    assert len([s for s in lines if s.startswith("host-phase stall")]) == 1
+    assert timer._seg_subs == {} and timer._seg_gc == {}
+
+
+def test_stall_lines_are_capped_per_window_and_counted_on_the_summary():
+    timer, clock, cpu, lines = _stall_timer(window=1)
+    timer.begin(0)
+    for _ in range(hpt.STALL_MAX_PER_WINDOW + 3):
+        clock.advance(200.0)
+        timer.mark("head")
+    timer.end()
+    assert len([s for s in lines if s.startswith("host-phase stall")]) == hpt.STALL_MAX_PER_WINDOW
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert f"stall lines {hpt.STALL_MAX_PER_WINDOW} logged, 3 dropped (dropped max 200.0 ms)" in summary
+    assert timer._stall_logged == 0 and timer._stall_dropped == 0  # the next window starts over
+
+
+def test_gc_pauses_are_summed_by_generation_and_charged_to_their_phase():
+    timer, clock, cpu, lines = _stall_timer(window=2, stall_ms=0.0)
+    timer.gc_installed = True
+    for it in range(2):
+        timer.begin(it)
+        timer.gc_callback("start", {"generation": 0})
+        clock.advance(1.0)
+        timer.gc_callback("stop", {"generation": 0})
+        timer.mark("head")
+        if it == 1:
+            timer.gc_callback("start", {"generation": 2})
+            clock.advance(400.0)
+            timer.gc_callback("stop", {"generation": 2})
+        clock.advance(10.0)
+        timer.mark("pre_forward")
+        timer.end()
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert "gc n/ms/max: gen0 2/2.0/1.0, gen2 1/400.0/400.0" in summary
+    assert "gc gen2 per min" in summary and "pause p99 400.0 ms" in summary
+    assert "gc ms/step by phase: head 1.00, pre_forward 200.00" in summary
+    # Before the sub-timer and phase parts, which readouts parse to the end of the line.
+    assert summary.index("gc n/ms/max") < summary.index("phase mean/p90/max ms:")
+    assert "stall lines" not in summary  # stall lines off
+
+
+def test_without_stall_lines_no_cpu_clock_is_read():
+    calls = []
+    timer = hpt.HostPhaseTimer(2, rank=0, clock=FakeClock(), log=lambda s: None, stall_ms=0.0,
+                               cpu_clocks=(lambda: calls.append(1) or 0.0, lambda: calls.append(2) or 0.0))
+    timer.begin(0)
+    timer.mark("head")
+    timer.end()
+    assert calls == []
+
+
+def test_the_step_split_parsers_still_read_a_summary_with_gc_and_stall_parts():
+    import re
+    timer, clock, cpu, lines = _stall_timer(window=1)
+    timer.gc_installed = True
+    timer.begin(0)
+    with timer.sub("verdicts.commit"):
+        clock.advance(2.0)
+    timer.mark("head")
+    timer.end()
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    subs = re.search(r"subs ms/step mean/max \(calls/step\): (.*?); (?:threads cpu|phase mean)", summary)
+    assert subs and subs.group(1) == "verdicts.commit 2.00/2.0 (1.0)"
