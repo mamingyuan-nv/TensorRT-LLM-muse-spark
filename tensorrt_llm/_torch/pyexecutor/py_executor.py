@@ -2606,6 +2606,25 @@ class PyExecutor:
         return self.is_shutdown and len(self.active_requests) == 0 and \
             len(self.waiting_queue) == 0 and not self._has_pending_connector_transfers()
 
+    def _stop_processing_together(self) -> bool:
+        """should_stop_processing, decided by the attention-DP ranks together once shutdown is requested.
+
+        should_stop_processing looks at this rank's own requests and transfers only. Under attention DP a rank that
+        is done must not leave the loop while a peer still has work (a context request still in transfer, say): the
+        leaving rank's last _flush_pending_transfer_responses enters a tp_gather that pairs with the peer's next
+        per-iteration collective (handle_errors_synced's vote, the rank-state gather), and the gathered payload is
+        garbage -- a GB300 ctx smoke (2196802) crashed in _publish_responses on ints and hard-killed every rank. So
+        once is_shutdown (the shutdown request is broadcast: every rank sees it in the same iteration) the ranks
+        agree with one tp_allgather a check, and a rank that is done goes on as an idle ADP rank until all are.
+        While serving (is_shutdown False) no collective is added.
+        """
+        if not self.is_shutdown:
+            return False
+        local = bool(self.should_stop_processing)
+        if not (self.enable_attention_dp and self.dist.world_size != 1):
+            return local
+        return all(bool(x) for x in self.dist.tp_allgather(local))
+
     def _has_pending_connector_transfers(self) -> bool:
         connector = getattr(self, "kv_connector_manager", None)
         if connector is None:
@@ -4675,7 +4694,7 @@ class PyExecutor:
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
-        if self.should_stop_processing:
+        if self._stop_processing_together():
             return None, None
 
         self._handle_control_request()
