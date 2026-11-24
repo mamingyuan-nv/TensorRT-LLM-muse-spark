@@ -126,7 +126,7 @@ class StubPool:
         order_before()
         self.snapshots.append([page.page_index for entry in saves for page in entry.pages])
 
-    def note_reference(self, compared, bad, missing, first_bad=None):
+    def note_reference(self, compared, bad, missing, first_bad=None, classes=None, first_unexplained=None):
         self.references.append((compared, bad, missing, first_bad))
 
     def close(self):

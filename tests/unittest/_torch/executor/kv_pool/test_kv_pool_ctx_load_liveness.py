@@ -220,3 +220,39 @@ def test_off_load_done_and_the_stats_keys_are_todays(monkeypatch):
     finally:
         w.close()
 
+
+# ---- the reference comparison's bad pages by why, on the pool's counts (worker._reference_compare's classes) -------
+
+
+def test_the_reference_classes_are_counted_and_only_the_unexplained_are_warned_of(monkeypatch):
+    w = World()
+    try:
+        warned = []
+        monkeypatch.setattr(kc, "_warn", lambda n, text: warned.append(text))
+        classes = {"ref_after_release_pages": 5, "ref_multi_writer_pages": 2, "ref_unsigned_window_pages": 1,
+                   "ref_unexplained_pages": 0}
+        w.pool.note_reference(8, 8, 0, "k0", classes, None)
+        assert not warned  # every bad page explained: counted, never warned of
+        w.pool.note_reference(3, 1, 0, "k1", dict(classes, ref_after_release_pages=0, ref_multi_writer_pages=0,
+                                                  ref_unsigned_window_pages=0, ref_unexplained_pages=1), "k1")
+        c = w.pool.counts
+        assert (c["ref_after_release_pages"], c["ref_multi_writer_pages"], c["ref_unsigned_window_pages"],
+                c["ref_unexplained_pages"], c["reference_bad"]) == (5, 2, 1, 1, 9)
+        assert len(warned) == 1 and "unexplained (first k1)" in warned[0]
+        w.pool.note_reference(2, 1, 0, "k2")  # without the evidence: as before, every bad page warned of
+        assert len(warned) == 2 and "differ from the reference store's copy (first k2)" in warned[1]
+    finally:
+        w.close()
+
+
+def test_a_load_keeps_its_page_signatures_for_the_comparison_only_when_asked(monkeypatch):
+    w, _source, hashes = world(monkeypatch, liveness=False)
+    try:
+        assert attempt(w, 1, hashes, 609).ok and w.pool.loaded_sigs(1) is None
+        w.pool.keep_loaded_sigs = True
+        w.pool.release(1, "restart", keep=True)
+        assert attempt(w, 1, hashes, 609).ok
+        sigs = w.pool.loaded_sigs(1)
+        assert sigs and all(isinstance(v, int) for v in sigs.values()) and w.pool.loaded_sigs(1) is None
+    finally:
+        w.close()

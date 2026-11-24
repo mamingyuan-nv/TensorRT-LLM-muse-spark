@@ -196,7 +196,8 @@ def test_the_comparison_records_every_page_and_the_claim_of_a_bad_one(monkeypatc
     # After the release another request's save took page 11 (the bad one): the comparison read its bytes.
     worker._evidence_claims.note([SimpleNamespace(request_id=4, pages=[transfers.pages[1]])], "save", now=100.75)
     worker._reference_compare(transfers, 0, witness=witness)
-    assert noted == [(2, 1, 0, keys[1])]  # the counts as before
+    # the counts as before, with the bad page's class: no guarded check, no pool signature -- unexplained
+    assert noted == [(2, 1, 0, keys[1], dict(dict.fromkeys(RE.REF_CLASSES, 0), ref_unexplained_pages=1), keys[1])]
     out = {r["op"]: r for r in records(log)}
     load = out["ref_load"]
     assert (load["rid"], load["compared"], load["bad"], load["t_load"], load["t_landed"]) == (9, 2, 1, 100.0, 100.5)
@@ -204,6 +205,7 @@ def test_the_comparison_records_every_page_and_the_claim_of_a_bad_one(monkeypatc
     assert good == [f"{0:032x}", 1, 10, RE.page_hash(pages[0]), None]
     assert bad[:5] == [f"{1:032x}", 1, 11, RE.page_hash(stored[1]), None]
     assert bad[5] == RE.page_hash(pages[1]) and bad[6] == [4, "save", 250.0]  # 250 ms after the release
+    assert bad[7] == "ref_unexplained_pages" and load["classes"]["ref_unexplained_pages"] == 1
     detail = out["ref_bad"]
     assert detail["key"] == keys[1] and detail["claim"] == [4, "save", 250.0] and detail["raw"]
     assert detail["diff"][0]["bytes_differ"] == 1 and detail["diff"][0]["buffers_differ"] == [3]
@@ -376,3 +378,48 @@ def test_the_off_arms_get_records_the_sampled_keys_bytes(log):
                          [[ctypes.addressof(s)] for s in slots], [[32], [32]])
     get = next(r for r in records(log) if r["op"] == "get")
     assert get["rids"] == [8] and get["pages"] == [[key(0), RE.page_hash(data[0])], [key(1), RE.page_hash(data[1])]]
+
+
+# ---- the bad pages by why (the coordinator's reclassification, 11-24) ------------------------------------------------
+
+
+def test_a_bad_page_is_classed_after_release_multi_writer_unsigned_window_or_unexplained():
+    other = RE.page_hash(b"another writer's bytes")
+    assert RE.classify_bad(1, None, other, None, False) == "ref_after_release_pages"  # landed right (guarded receipt)
+    assert RE.classify_bad(0, 7, other, True, False) == "ref_multi_writer_pages"  # intact store copy, not the pool's
+    assert RE.classify_bad(0, 7, other, True, True) == "ref_unsigned_window_pages"
+    assert RE.classify_bad(0, 7, f"{7:016x}", True, False) == "ref_unexplained_pages"  # the store has the pool's
+    assert RE.classify_bad(0, 7, other, False, False) == "ref_unexplained_pages"  # a store copy failing its receipt
+    assert RE.classify_bad(0, None, other, True, False) == "ref_unexplained_pages"  # no signature the load checked
+    assert RE.classify_bad(None, 7, other, None, False) == "ref_unexplained_pages"  # no receipt check at all
+
+
+def test_the_comparison_counts_each_bad_page_by_why_and_warns_of_the_unexplained_alone(monkeypatch, log):
+    """Four bad pages, one of each class: page 10 landed right (its guarded checksum has a receipt), page 11 is
+    another writer's intact copy in the store, page 12 the same of a window page, page 13 has the pool's own version
+    in the store but different bytes on the device and no receipt for them -- unexplained, the one warned of."""
+    pages = [bytes([i + 1]) * 64 for i in range(4)]
+    stored = [bytes([9]) * 64, bytes([8]) * 64, bytes([7]) * 64, bytes([6]) * 64]
+    worker, transfers, keys, noted = comparing_worker(monkeypatch, log, pages, stored)
+    transfers.pages[2] = SimpleNamespace(layer_group_id=0, page_index=12)  # a window page
+    sig = lambda b: int(RE.page_hash(b), 16)  # noqa: E731
+    pool = {(1, 10): sig(pages[0]), (1, 11): sig(pages[1]), (0, 12): sig(pages[2]), (1, 13): sig(stored[3])}
+    taken = []
+    worker.kv_pool = SimpleNamespace(note_reference=lambda *a: noted.append(a), win_group=0,
+                                     loaded_sigs=lambda rid: taken.append(rid) or dict(pool))
+    worker._object_consistent = lambda k, data: True  # every store copy passes its own receipt
+    worker._receipts = True
+    worker._trailer_regions = 1
+    worker._receipts_present = lambda names: [1, 0, 0, 0]
+    sums = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    done = SimpleNamespace(synchronize=lambda: None)
+    worker._reference_compare(transfers, 0, witness=[1.0, 2.0, (keys, [[64]] * 4, sums, done, None)])
+    assert taken == [9]
+    (compared, bad, missing, first_bad, classes, first_unexplained), = noted
+    assert (compared, bad, missing, first_bad) == (4, 4, 0, keys[0])
+    assert classes == {"ref_after_release_pages": 1, "ref_multi_writer_pages": 1, "ref_unsigned_window_pages": 1,
+                       "ref_unexplained_pages": 1} and first_unexplained == keys[3]
+    load = next(r for r in records(log) if r["op"] == "ref_load")
+    assert [row[7] for row in load["pages"]] == ["ref_after_release_pages", "ref_multi_writer_pages",
+                                                 "ref_unsigned_window_pages", "ref_unexplained_pages"]
+    assert all(log.counts[k] == 1 for k in RE.REF_CLASSES)

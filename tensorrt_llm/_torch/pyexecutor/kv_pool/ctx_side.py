@@ -1225,6 +1225,8 @@ class _Req:
     #: with that grant's load_done
     load_first_at: float = 0.0
     unanswered: Dict[str, int] = dataclasses.field(default_factory=dict)
+    #: `keep_loaded_sigs` (the reference arm's evidence): its last load's page signatures, (group, page) -> signature
+    loaded_sigs: Optional[Dict[Tuple[int, int], int]] = None
     unreadable: Dict[int, Dict[Tuple[str, str], list]] = dataclasses.field(default_factory=dict)
     vwin: Optional[VictimRead] = None  # the window snapshot in a lender's lent pages (victim pages)
     snapshot: Tuple[int, ...] = ()  # the resumed end's window snapshot blocks, in snapshot order
@@ -1406,6 +1408,9 @@ class CtxPool:
         #: the next owner's bytes): a pad check mismatch on one is counted false_mismatch_void (suspected) -- a good
         #: object the directory may void for it; with LOAD_LIVENESS_ENV's retirement it should stay ~0
         self._pad_once_retired: Set[int] = set()
+        #: the reference arm's evidence (mooncake_store worker): each load keeps the signatures its read-back checks
+        #: the landed pages against, for the comparison's classes (`loaded_sigs`)
+        self.keep_loaded_sigs = False
         self.copy_state = "new" if self.ctx_copy else "off"
         self.copy_source: Optional[dict] = None
         self.copy_source_factory: Optional[Callable[..., Any]] = None  # start_ctx_pool's (a NixlGenSource)
@@ -2435,6 +2440,8 @@ class CtxPool:
                 st.move_blocks += sum(1 for bound in fa_loaded if bound.move)
             self.counts["load_pages"] += len(loaded)
             self.counts["load_bytes"] += nbytes
+            if self.keep_loaded_sigs:
+                st.loaded_sigs = {(int(g), int(i)): int(bound.sig) for g, i, bound in loaded}
             self.counts["load_moved_pages"] += sum(1 for _g, _i, bound in loaded if bound.move)
             self.load_blocks[bucket] += 1
             self._return_grants_locked(st)  # the copies reading the grains ran: the read counts go back (I3)
@@ -3018,15 +3025,36 @@ class CtxPool:
         for ticket in tickets:
             copier.wait(ticket)
 
-    def note_reference(self, compared: int, bad: int, missing: int, first_bad: Optional[str] = None) -> None:
-        """The reference arm's comparison of one load with the Mooncake store's copy (worker._reference_compare)."""
+    def note_reference(self, compared: int, bad: int, missing: int, first_bad: Optional[str] = None,
+                       classes: Optional[Mapping[str, int]] = None, first_unexplained: Optional[str] = None) -> None:
+        """The reference arm's comparison of one load with the Mooncake store's copy (worker._reference_compare).
+        With its evidence (`classes`, reference_evidence.classify_bad): its bad pages counted by why on the stats line
+        -- ref_after_release_pages, ref_multi_writer_pages, ref_unsigned_window_pages, ref_unexplained_pages -- and
+        only the unexplained ones warned of; without it, every bad page as before."""
         with self._lock:
             self.counts["reference_compared"] += int(compared)
             self.counts["reference_bad"] += int(bad)
             self.counts["reference_missing"] += int(missing)
-        if bad:
-            _warn(self.counts["reference_bad"], f"rank {self.rank}: {bad} loaded pages differ from the reference "
-                  f"store's copy (first {first_bad})")
+            for why, n in (classes or {}).items():
+                self.counts[why] = self.counts.get(why, 0) + int(n)
+            unexplained = self.counts.get("ref_unexplained_pages", 0)
+        if classes is None:
+            if bad:
+                _warn(self.counts["reference_bad"], f"rank {self.rank}: {bad} loaded pages differ from the reference "
+                      f"store's copy (first {first_bad})")
+        elif classes.get("ref_unexplained_pages"):
+            _warn(unexplained, f"rank {self.rank}: {int(classes['ref_unexplained_pages'])} loaded pages differ from "
+                  f"the reference store's copy, unexplained (first {first_unexplained})")
+
+    def loaded_sigs(self, rid: int) -> Optional[Dict[Tuple[int, int], int]]:
+        """The request's last load's page signatures ((group, page) -> the writer's signature its read-back checks),
+        taken once (`keep_loaded_sigs`; the reference comparison's classes), or None."""
+        with self._lock:
+            st = self._state(rid)
+            if st is None:
+                return None
+            out, st.loaded_sigs = st.loaded_sigs, None
+            return out
 
     def note_recomputed(self, blocks: int, reason: str, on_gen: int = 0) -> None:
         """Blocks the pool owned (host grains, or a generation rank's HBM: on gen and not landed counts) that a request

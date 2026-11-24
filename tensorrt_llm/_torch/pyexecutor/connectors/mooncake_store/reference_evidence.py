@@ -105,6 +105,32 @@ def page_hash(data) -> str:
     return "b2:" + hashlib.blake2b(bytes(data), digest_size=8).hexdigest()
 
 
+#: The reference comparison's bad pages by why (the coordinator's reclassification, 11-24), counted on the pool's
+#: stats line: only the unexplained ones are warned of, and every readout holds them at 0 (`classify_bad`).
+REF_CLASSES = ("ref_after_release_pages", "ref_multi_writer_pages", "ref_unsigned_window_pages",
+               "ref_unexplained_pages")
+
+
+def classify_bad(guarded: Optional[int], pool_sig: Optional[int], stored_hash: str, stored_consistent: Optional[bool],
+                 window: bool) -> str:
+    """One bad page of the reference comparison (the store's bytes differ from the device's), by why:
+
+    * ref_after_release_pages: its guarded checksum -- taken on the loader's stream behind the H2D, before the release
+      -- has a receipt in the store (`guarded` 1): the page landed right, and the comparison, after the release
+      (worker._reference_compare runs once load() returned), read a new owner's bytes;
+    * ref_multi_writer_pages (full attention) / ref_unsigned_window_pages (a window page): no such receipt, but the
+      store's copy is intact (`stored_consistent`: it passes its own receipt) and is not the version the pool loaded
+      (`stored_hash`, its xxh3, is not `pool_sig`, the signature the load's read-back checked the landed page against):
+      another writer's equally valid bytes of the same block (the same tokens computed in another batch);
+    * ref_unexplained_pages: anything else -- the only class a readout fails on."""
+    if guarded == 1:
+        return "ref_after_release_pages"
+    pool_hash = None if pool_sig is None else f"{int(pool_sig) & 0xFFFFFFFFFFFFFFFF:016x}"
+    if pool_hash is not None and stored_consistent is True and stored_hash != pool_hash:
+        return "ref_unsigned_window_pages" if window else "ref_multi_writer_pages"
+    return "ref_unexplained_pages"
+
+
 def key_sampled(key: str, every: int) -> bool:
     """1 in `every` keys by their last 8 hex digits (DIGEST2's rule), so both arms sample the same keys."""
     if every <= 0:

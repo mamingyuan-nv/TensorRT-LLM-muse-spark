@@ -2131,6 +2131,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         compared = bad = missing = 0
         first_bad = None
         evidence = self._evidence_compare_start(transfers, keys, sizes, witness) if witness is not None else None
+        if evidence is not None:  # the bad pages by why (reference_evidence.classify_bad): the pool's signatures
+            from .reference_evidence import REF_CLASSES
+
+            take = getattr(self.kv_pool, "loaded_sigs", None)
+            evidence["pool_sigs"] = (take(transfers.request_id) if callable(take) else None) or {}
+            evidence["classes"] = dict.fromkeys(REF_CLASSES, 0)
+            evidence["first_unexplained"] = None
         for start, (batch_keys, batch_addresses, batch_sizes) in zip(range(0, len(keys), self._batch_size), zip(
             _batched(keys, self._batch_size), _batched(addresses, self._batch_size), _batched(sizes, self._batch_size)
         )):
@@ -2154,7 +2161,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._evidence_page(evidence, start + i, str(key), stored[: len(loaded)], loaded, differs)
         if evidence is not None:
             self._evidence_compare_end(evidence, compared, bad, missing)
-        self.kv_pool.note_reference(compared, bad, missing, first_bad)
+            self.kv_pool.note_reference(compared, bad, missing, first_bad, evidence["classes"],
+                                        evidence["first_unexplained"])
+        else:
+            self.kv_pool.note_reference(compared, bad, missing, first_bad)
 
     # ---- REFERENCE_EVIDENCE_ENV (reference_evidence.py): which copy of a page is wrong ----
 
@@ -2215,7 +2225,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         return state
 
     def _evidence_page(self, state: dict, position: int, key: str, stored: bytes, loaded: bytes, differs: bool) -> None:
-        from .reference_evidence import key_block, page_diff, page_hash
+        from .reference_evidence import classify_bad, key_block, page_diff, page_hash
 
         ev = self._evidence
         page = state["pages"][position]
@@ -2227,7 +2237,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             released = witness[1] if witness[1] is not None else witness[0]
             claim_row = [claim[0], claim[1], round((claim[2] - released) * 1e3, 3)] if claim else None
             state["claimed"] += claim is not None
-            row += [page_hash(loaded), claim_row]
+            consistent = self._object_consistent(key, stored) if guarded != 1 else None
+            pool_sig = state.get("pool_sigs", {}).get((int(page.layer_group_id), int(page.page_index)))
+            why = classify_bad(guarded, pool_sig, row[3], consistent,
+                               int(page.layer_group_id) == int(getattr(self.kv_pool, "win_group", -1)))
+            if "classes" in state:
+                state["classes"][why] += 1
+                if why == "ref_unexplained_pages" and state["first_unexplained"] is None:
+                    state["first_unexplained"] = key
+            row += [page_hash(loaded), claim_row, why]
             if ev.detail_bad():
                 state["detailed"] += 1
                 record = {"op": "ref_bad", "rid": state["rid"], "key": key, "pos": position, "lg": row[1],
@@ -2254,9 +2272,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             ev.count("guard_receipt_absent", sum(1 for g in guarded if g == 0))
             ev.count("ref_bad_guard_found", sum(1 for r in bad_rows if r[4] == 1))
             ev.count("ref_bad_guard_absent", sum(1 for r in bad_rows if r[4] == 0))
+        for why, n in (state.get("classes") or {}).items():
+            ev.count(why, n)
         ev.write({"op": "ref_load", "rid": state["rid"], "t_load": witness[0], "t_landed": witness[1],
                   "t_cmp0": state["t0"], "t_cmp1": time.time(), "compared": compared, "bad": bad, "missing": missing,
-                  "guarded": guarded is not None, "pages": state["rows"]})
+                  "guarded": guarded is not None, "classes": state.get("classes"), "pages": state["rows"]})
 
     def _evidence_mark(self, entries, keys, kept: int, stream, copy_stream) -> Optional[dict]:
         """Executor thread, the ring copy about to be queued: its sampled pages (by key) with their request, page id
@@ -2417,6 +2437,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # REFERENCE_EVIDENCE_ENV with the reference arm: [load start, release time, guarded device checksums].
             witness = ([time.time(), None, None]
                        if getattr(self, "_evidence", None) is not None and self._reference_arm else None)
+            if witness is not None and not getattr(self.kv_pool, "keep_loaded_sigs", True):
+                self.kv_pool.keep_loaded_sigs = True  # the comparison's classes need the signatures the load checked
 
             def after_readback(rid, stream=stream, gate=gate, ticket=ticket, unpublished=unpublished,
                                transfers=transfers, witness=witness):
