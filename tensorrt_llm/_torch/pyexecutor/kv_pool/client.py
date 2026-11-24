@@ -43,13 +43,24 @@ import itertools
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from typing import Callable, Dict, Optional, Tuple
 
-from .protocol import FRAME, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, UNKNOWN, pack_frame
+from .protocol import FRAME, LARGE_FRAME_BYTES, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, UNKNOWN, pack_frame
 
 __all__ = ["DirectoryClient", "DirectoryRefused", "connect", "resolve_address"]
+
+
+def _say(text: str) -> None:
+    print(f"[kv-pool client] {text}", file=sys.stderr, flush=True)
+
+#: A frame of LARGE_FRAME_BYTES or more, and every hello -- which carries the rank's NIXL agent description: a 189 GiB
+#: pool in 32 MiB registrations is tens of MB (2216765: a gen hello refused "closed" at its start) -- goes out with a
+#: deadline of its own (SEND_TIMEOUT_S, `_send_all`), the socket's 50 ms timeout (the receiver thread's tick) left as
+#: it is; a smaller frame keeps the 50 ms (a directory that takes nothing of it for that long breaks the link).
+SEND_TIMEOUT_S = 60.0
 
 Answer = Dict[str, object]
 Callback = Callable[[Answer], None]
@@ -128,15 +139,39 @@ class DirectoryClient:
             self.counts["send_failed"] += 1
             return False
         frame = pack_frame(header, payload)
+        big = len(frame) >= LARGE_FRAME_BYTES or header.get("op") == "hello"
+        started = time.monotonic()
         try:
             with self._send_lock:
-                self._sock.sendall(frame)
-        except OSError:
+                if big:
+                    self._send_all(frame, started + SEND_TIMEOUT_S)
+                else:
+                    self._sock.sendall(frame)
+        except OSError as exc:
             self.counts["send_failed"] += 1
+            if big:
+                _say(f"{self.role} of {self.machine}: a {len(frame)} B {header.get('op')} frame did not go out in "
+                     f"{time.monotonic() - started:.2f} s ({type(exc).__name__}: {exc}): the link is closed")
             self._broken()
             return False
         self.counts["sent"] += 1
+        if len(frame) >= LARGE_FRAME_BYTES:
+            _say(f"{self.role} of {self.machine}: sent a {len(frame)} B {header.get('op')} frame in "
+                 f"{time.monotonic() - started:.2f} s")
         return True
+
+    def _send_all(self, frame: bytes, deadline: float) -> None:
+        """All of `frame` by `deadline` (monotonic): send() calls under the socket's own 50 ms timeout, each taking
+        what the kernel takes or timing out with nothing taken -- the timeout the receiver thread's recv uses is never
+        changed (one socket, one timeout, both threads). Raises socket.timeout past the deadline."""
+        view = memoryview(frame)
+        sent = 0
+        while sent < len(view):
+            try:
+                sent += self._sock.send(view[sent:])
+            except socket.timeout:
+                if time.monotonic() >= deadline:
+                    raise
 
     def send(self, op: str, payload: bytes = b"", **fields) -> bool:
         """One-way: True if it went out. Never raises on a dead directory (an unknown op is a programming error)."""

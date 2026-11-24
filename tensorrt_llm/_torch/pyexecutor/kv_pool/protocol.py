@@ -557,6 +557,8 @@ def split_pages(runs: Sequence[Sequence[int]], pages: int, grains_per_page: int)
 FRAME = struct.Struct("<IQ")
 MAX_HEADER = 64 << 20
 MAX_PAYLOAD = 1 << 30
+#: Frames this large are logged on both ends; the client sends them (and every hello) with a deadline of their own.
+LARGE_FRAME_BYTES = 1 << 20
 
 
 def pack_frame(header: Dict[str, Any], payload: bytes = b"") -> bytes:

@@ -118,6 +118,62 @@ class FakeDirectory:
                 s.close()
 
 
+class SlowDirectory(FakeDirectory):
+    """A directory slow to take a frame in: 64 KB a read, a pause between reads (one busy with other links)."""
+
+    def __init__(self, pause_s=0.002):
+        self.pause_s = pause_s
+        super().__init__()
+
+    def _serve(self):
+        self.conn, _ = self.sock.accept()
+        buf = bytearray()
+        while True:
+            try:
+                data = self.conn.recv(1 << 16)
+            except OSError:
+                return
+            if not data:
+                return
+            buf += data
+            time.sleep(self.pause_s)
+            while len(buf) >= kp.FRAME.size:
+                hlen, plen = kp.FRAME.unpack_from(buf)
+                if len(buf) < kp.FRAME.size + hlen + plen:
+                    break
+                msg = json.loads(bytes(buf[kp.FRAME.size:kp.FRAME.size + hlen]))
+                del buf[:kp.FRAME.size + hlen + plen]
+                self.got.append({k: (len(v) if k == "desc" else v) for k, v in msg.items()})
+                if msg["op"] == "hello":
+                    self.answer(msg, status="ok", peer="c1", exports={})
+
+
+def test_a_50_mb_hello_reaches_a_slow_directory(capsys, monkeypatch):
+    """2216765: a gen rank's hello carries its NIXL agent description (189 GiB in 32 MiB registrations: tens of MB);
+    sent whole under the socket's 50 ms receive tick it timed out half-way, the link broke, and the rank stopped at
+    start with DirectoryRefused "closed". The hello now has SEND_TIMEOUT_S of its own; the tick is untouched."""
+    desc = "ab" * (25 << 20)  # 50 MiB of hex, as the agent description travels
+    fake = SlowDirectory()
+    t0 = time.monotonic()
+    c = kc.connect(fake.address, "gen", "m1", numa=0, fingerprint=FP, desc=desc)
+    took = time.monotonic() - t0
+    assert c.hello["status"] == "ok" and fake.got[0]["op"] == "hello" and fake.got[0]["desc"] == len(desc)
+    assert took > 0.05  # it did outlast the tick it used to die on
+    assert c._sock.gettimeout() == 0.05  # the receiver thread's tick, never changed
+    err = capsys.readouterr().err
+    assert "[kv-pool client] gen of m1: sent a " in err and " B hello frame in " in err
+    c.close()
+    fake.close()
+    # The same hello with the old budget, the 50 ms tick: the 2216765 failure, and now said with the frame's size.
+    monkeypatch.setattr(kc, "SEND_TIMEOUT_S", 0.05)
+    fake = SlowDirectory(pause_s=0.02)
+    with pytest.raises(kc.DirectoryRefused, match="closed"):
+        kc.connect(fake.address, "gen", "m1", numa=0, fingerprint=FP, desc=desc)
+    err = capsys.readouterr().err
+    assert " B hello frame did not go out in " in err and "the link is closed" in err
+    fake.close()
+
+
 def test_hello_through_the_address_file_and_a_refused_layout(server):
     srv, path = server
     c = kc.connect(path, "ctx", "m0", numa=0, fingerprint=FP)
