@@ -44,7 +44,12 @@ from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, DFlashWor
 
 dflash = importlib.import_module(DFlashWorker.__module__)
 
-pytestmark = pytest.mark.cpu_only
+# Not hardware-agnostic: DFlashSpecMetadata.prepare polls the refusal count only outside a CUDA graph capture
+# (torch.cuda.is_current_stream_capturing), which raises on a CUDA build of torch without a device (jhb cpu nodes,
+# 2208322). The tensors stay on the CPU; the test needs a CUDA device present.
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="DFlash's prepare asks the CUDA runtime about graph capture"
+)
 
 PAGE = 32
 BLOCK = 8  # the drafter block

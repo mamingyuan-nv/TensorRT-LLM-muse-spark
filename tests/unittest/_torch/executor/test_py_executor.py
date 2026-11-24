@@ -1764,6 +1764,11 @@ def _make_adp_request(
 
 
 class _StubADPExecutor:
+    # The tests call PyExecutor's ADP methods unbound on this stub; the helpers those methods call on self are the
+    # real ones (d83f4ea9c2 split them out of _finalize_adp_dummy_allocation and _revert_gen_alloc unchanged).
+    _roll_back_adp_dummy = PyExecutor._roll_back_adp_dummy
+    _revert_gen_alloc_of = PyExecutor._revert_gen_alloc_of
+
     def __init__(
         self,
         *,
