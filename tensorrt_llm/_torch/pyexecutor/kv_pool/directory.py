@@ -3819,10 +3819,16 @@ class Directory:
         if role == "gen":
             self._gen_v += 1
             self._hold_check((info["instance"], info["rank"]))  # (its FA pool: its budget)
+        # the gen and victim sources: in a mover's answer alone -- it runs the NIC pulls; no context or generation rank
+        # reads them (2216763: 314 MB of hello answers at the start, a generation rank's up to 20.8 MB, read by nobody)
+        sources = {}
+        if role == "mover":
+            sources["gen_sources"] = self._gen_sources()
+            if self.victims is not None:
+                sources["victim_sources"] = self.victims.sources()
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
-                    version=self._v, gen_sources=self._gen_sources(), gen_writeback=self.gen_writeback,
-                    **({"victim_sources": self.victims.sources()} if self.victims is not None else {}))
+                    version=self._v, gen_writeback=self.gen_writeback, **sources)
 
     def _fabric(self, machine: str, fabric) -> Optional[str]:
         """A rank's NVLink domain from its hello's `fabric` (remote.fabric_of: NVML's clusterUuid and cliqueId) as
