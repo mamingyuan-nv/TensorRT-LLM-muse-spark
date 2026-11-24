@@ -37,6 +37,7 @@ and a mover whose hello export said `writeback` executes them (here a fake one: 
 __extra_import_path__ = ["."]
 
 import time
+from collections import deque
 
 import pytest
 from directory_fakes import FP, Pool, chain, export, kp, sig_of
@@ -556,3 +557,23 @@ def test_a_multi_part_pull_lands_each_part_on_its_own_verdict(parts):
     assert p.d.counts["pull_part_refused"] == 1 and p.d.counts["pull_landed"] == 1
     again = [x for x, _ in pulls(p)]
     assert [x["source"]["pages"] for x in again] == [[54, 55, 56, 57]] and p.d.orphan_bytes() == 0
+
+
+@pytest.mark.parametrize("when", ["queued", "landed"])
+def test_a_second_queue_entry_of_a_segment_never_pulls_it_twice(when):
+    """A segment queued twice (a gen move's or load-is-move's stale entry on the old rank's queue and its new rank's):
+    the entry that comes second is popped -- while the first pull is in flight (pull_dup_queued), or once it landed
+    (pull_dup_landed) --, never a second pull order."""
+    p = pool()
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    orders = pulls(p)
+    assert len(orders) == 2
+    if when == "landed":
+        landed(p, orders[0][0])
+        assert p.seg(c, 0).owner == "host"
+    p.d._pull_queue.setdefault("g/0", deque()).append(p.seg(c, 0))  # (a stale second entry)
+    p.tick(0.0)
+    assert len(pulls(p)) == 2 and p.d.counts.get(f"pull_dup_{when}") == 1 and \
+        p.d.counts.get(f"pull_dup_{when}_blocks") == 4
+    assert not p.d.counts.get("pull_dup_landed" if when == "queued" else "pull_dup_queued")

@@ -5324,13 +5324,26 @@ class Directory:
                     break
                 q = self._pull_queue.get(key)
                 while q and not (self._pullable(q[0]) and self._pull_wanted(q[0])):
-                    if self._pullable(q[0]):  # pull_lazy: its chain is not selected (any more) -- a queued segment
+                    x = q[0]
+                    if self._pullable(x):  # pull_lazy: its chain is not selected (any more) -- a queued segment
                         self._count("pull_queue_unwanted")  # that a gen move gave to another request, say: queued
-                    q.popleft()  # again when its chain is selected (`_lazy_check`)
+                    elif self.segs.get(x.key) is x and x.owner == HOST:  # (again when its chain is selected)
+                        self._count("pull_dup_landed")  # a second entry of a segment that landed meanwhile
+                        self._count("pull_dup_landed_blocks", x.n)
+                    elif x.task is not None and x.task.kind == "pull":
+                        self._count("pull_dup_queued")  # ... whose pull, from its other entry, is in flight
+                        self._count("pull_dup_queued_blocks", x.n)
+                    q.popleft()
                 if not q:
                     busy.add(key)
                     continue
                 s = q[0]
+                at = "/".join(map(str, s.gencopy.gen))
+                if at != key:  # a gen move gave it to another rank since it was queued: that rank's queue and P
+                    q.popleft()  # bucket (the pull reads that rank's HBM -- charged here, it would overrun the other's)
+                    self._pull_queue.setdefault(at, deque()).append(s)
+                    self._count("pull_queue_rank_moved")
+                    continue
                 k = max(1, self.pull_task_bytes // self.fa_page_bytes)
                 if s.n > k:
                     self._split(s, k)  # at most pull_task_bytes a task: the tail is queued behind
@@ -6454,7 +6467,10 @@ class Directory:
           ordered into it), loopback_bytes (... from its own gen ranks: NIC loopback), loopback_share}} and
           pull_loopback_share (all machines: the share of pulled bytes whose destination is their source machine);
           counts pull_on_source / pull_off_source (pull tasks on their source rank's own machine, NIC loopback, or
-          not), pull_source_fallback (chains no other machine could take), pull_source_waits.
+          not), pull_source_fallback (chains no other machine could take), pull_source_waits; pull_queue_rank_moved
+          (a queued segment a gen move or a load-is-move gave to another rank: moved to that rank's queue),
+          pull_dup_landed / pull_dup_queued (and _blocks: a second queue entry of a segment that landed meanwhile,
+          or whose pull from its other entry is in flight -- popped, never a second pull).
         - handoff_no_end {reason: [hand-offs, blocks]}: hand-offs that registered no new end, by why
           (`_no_end_reason`, and the early ones: after_tomb_<why>, unknown, unverified, refused), with total and
           repeat (a chain through an earlier such hand-off's end: a conversation that keeps missing the pool);
