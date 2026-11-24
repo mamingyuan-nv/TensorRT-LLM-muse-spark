@@ -471,6 +471,38 @@ def _forward_sub(executor, name: str):
     return _host_sub(executor, name) if _FORWARD_SUBS else _NO_SUB
 
 
+#: TLLM_EXECUTOR_GC_FREEZE=1 (default off; read when warmup ends): once, at the end of the executor's warmup, a full
+#: collection, then gc.freeze() (every object alive then -- the model, the KV cache manager, the pool's tables -- moves
+#: to the permanent generation, so no later collection walks it) and generation 0's threshold raised to
+#: TLLM_EXECUTOR_GC_GEN0 (default 50,000; the other generations' thresholds stay): fewer and shorter collections on the
+#: executor thread while serving. Rank-local; nothing else changes.
+GC_FREEZE_ENV = "TLLM_EXECUTOR_GC_FREEZE"
+GC_GEN0_ENV = "TLLM_EXECUTOR_GC_GEN0"
+
+
+def _freeze_gc_after_warmup(environ=os.environ, gc_module=None) -> Optional[Tuple[int, int, int]]:
+    """GC_FREEZE_ENV: collect, freeze and raise generation 0's threshold; the new thresholds, or None when off."""
+    raw = (environ.get(GC_FREEZE_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{GC_FREEZE_ENV} must be 0 or 1, got {raw!r}")
+    if raw == "0":
+        return None
+    gen0_raw = (environ.get(GC_GEN0_ENV, "") or "").strip()
+    try:
+        gen0 = int(gen0_raw) if gen0_raw else 50000
+    except ValueError as exc:
+        raise ValueError(f"{GC_GEN0_ENV} must be an integer, got {gen0_raw!r}") from exc
+    if gen0 <= 0:
+        raise ValueError(f"{GC_GEN0_ENV} must be positive, got {gen0}")
+    if gc_module is None:
+        import gc as gc_module
+    gc_module.collect()
+    gc_module.freeze()
+    _, gen1, gen2 = gc_module.get_threshold()
+    gc_module.set_threshold(gen0, gen1, gen2)
+    return gen0, gen1, gen2
+
+
 def _join_pending_page_reads(executor, requests) -> None:
     """The unified KV pool's landed-after-H2D mode: before `executor`'s thread frees or slides pages of `requests`,
     the KV cache manager's stream waits for their page reads still running on a pool loader stream (a load's
@@ -2081,7 +2113,14 @@ class PyExecutor:
 
     @is_warmup.setter
     def is_warmup(self, value: bool):
+        ended = getattr(self, "_is_warmup", False) and not value
         self._is_warmup = value
+        if ended and not getattr(self, "_gc_frozen", False):
+            frozen = _freeze_gc_after_warmup()
+            if frozen is not None:
+                self._gc_frozen = True
+                logger.info(f"{GC_FREEZE_ENV}=1: warmup over -- objects alive now frozen out of collection "
+                            f"(gc.freeze), thresholds now {frozen}")
         # Set warmup flag in model engine to trigger torch compile and avoid moe load balancer statistics update
         self.model_engine.is_warmup = value
         if self.draft_model_engine is not None:
