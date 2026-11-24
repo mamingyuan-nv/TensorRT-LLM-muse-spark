@@ -690,6 +690,9 @@ ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
 ADP_PAD_PENDING_LOAD_ENV = "TLLM_ADP_PAD_PENDING_LOAD"
 #: Seconds between the per-rank ``ADP forward verdicts`` INFO lines (attention DP only; default 0 = off).
 ADP_VERDICT_REPORT_ENV = "TLLM_ADP_VERDICT_REPORT_S"
+#: ``TLLM_KV_STEP_GUARD=1``: before ``_can_queue``'s allgather, take out of the batch every generation row whose KV
+#: allocation does not cover this step's writes (``PyExecutor._guard_kv_step``). Default off.
+KV_STEP_GUARD_ENV = "TLLM_KV_STEP_GUARD"
 DEFAULT_ADP_VERDICT_REPORT_S = 0.0
 
 
@@ -826,6 +829,10 @@ class PyExecutor:
         self._adp_pad_pending_load = (self.enable_attention_dp and os.environ.get(ADP_PAD_PENDING_LOAD_ENV, "0") == "1")
         self._adp_verdict_report_s = (float(os.environ.get(ADP_VERDICT_REPORT_ENV, DEFAULT_ADP_VERDICT_REPORT_S))
                                       if self.enable_attention_dp else 0.0)
+        self._kv_step_guard = os.environ.get(KV_STEP_GUARD_ENV, "0") == "1"
+        if self._kv_step_guard:
+            logger.info(f"KV step guard on ({KV_STEP_GUARD_ENV}=1): a generation row whose KV allocation does not "
+                        "cover its step leaves the batch (kv_step_short_rows, adp_pad_short; warned when non-zero)")
         # The model's attention-DP context admission (runtime_hooks.ContextAdmission), or None.
         self._context_admission = (
             runtime_hooks_of(getattr(model_engine, "model",
@@ -4571,8 +4578,12 @@ class PyExecutor:
         can_queue check.  V1 allocates in prepare_resources() after the
         can_queue check, so no revert is needed.
         """
+        self._revert_gen_alloc_of(scheduled_batch.generation_requests)
+
+    def _revert_gen_alloc_of(self, requests) -> None:
+        """``_revert_gen_alloc`` for these generation requests."""
         if self._is_kv_manager_v2:
-            for req in scheduled_batch.generation_requests:
+            for req in requests:
                 # The empty-batch padding dummy joins after scheduling, so its
                 # capacity was never grown; reverting would shrink it.
                 if getattr(req, "py_skip_gen_alloc_revert", False):
@@ -4580,6 +4591,65 @@ class PyExecutor:
                 self.kv_cache_manager.revert_allocate_generation(req)
                 if self.enable_joint_kv_cache_reuse:
                     self.draft_kv_cache_manager.revert_allocate_generation(req)
+
+    def _guard_kv_step(self, scheduled_batch: ScheduledRequests) -> None:
+        """Take out of this rank's batch every generation row whose KV allocation does not cover this step
+        (``TLLM_KV_STEP_GUARD=1``; nothing otherwise).
+
+        A generation row writes this step's ``1 + D`` tokens from position ``N - 1`` (``N`` its
+        ``max_beam_num_tokens``, ``D`` its draft tokens), so its cache must hold ``N + D`` tokens. The capacity is
+        read from the KV cache manager on the host, not from the device block table: the default V2 backend maps an
+        unallocated page to page 0, so a short row would write into another request's page with no error; the
+        verdict is the same on both table backends. Under the overlap scheduler ``N`` is the host's, at most the
+        device's, so a row flagged here is short for certain.
+
+        Runs once the batch is final and before ``_can_queue``'s allgather. A short real row stays queued: it leaves
+        the batch, its capacity growth is reverted and the scheduler takes it again next iteration
+        (``kv_step_short_rows``). A short padding row is dropped and rolled back as a vetoed pad is
+        (``adp_pad_short``); a batch left empty goes to the fleet-wide empty-batch veto. One pass reads two integers
+        per row; only short rows are touched. Not under helix or a manager whose KV compression owns the history,
+        where a row's capacity is not its token count.
+        """
+        if not getattr(self, "_kv_step_guard", False):
+            return
+        gen = scheduled_batch.generation_requests
+        manager = self.kv_cache_manager
+        kv_cache_map = getattr(manager, "kv_cache_map", None)
+        if (not gen or not isinstance(kv_cache_map, dict)
+                or getattr(manager, "_has_cp_helix", False) is True
+                or getattr(manager, "kv_compression_manages_history", False) is True):
+            return
+        caches = list(map(kv_cache_map.get, [req.py_request_id for req in gen]))
+        short = [
+            i for i, (req, cache) in enumerate(zip(gen, caches))
+            if cache is not None and cache.capacity < req.max_beam_num_tokens + len(req.py_draft_tokens or ())
+        ]
+        if not short:
+            return
+        details = [(gen[i].py_request_id, caches[i].capacity,
+                    gen[i].max_beam_num_tokens + len(gen[i].py_draft_tokens or ())) for i in short]
+        dropped = set(short)
+        scheduled_batch.generation_requests = [req for i, req in enumerate(gen) if i not in dropped]
+        pads, real = [], []
+        for i in short:
+            req = gen[i]
+            is_pad = req.is_attention_dp_dummy or getattr(req, "py_from_adp_pad_reserve", False) is True
+            (pads if is_pad else real).append(req)
+        self._revert_gen_alloc_of(real)
+        for pad in pads:
+            if pad is getattr(self, "_pending_adp_dummy_request", None):
+                self._pending_adp_dummy_request = None
+            self._roll_back_adp_dummy(pad)
+        before = (getattr(self, "_kv_step_short_rows", 0), getattr(self, "_adp_pad_short", 0))
+        self._kv_step_short_rows = before[0] + len(real)
+        self._adp_pad_short = before[1] + len(pads)
+        after = (self._kv_step_short_rows, self._adp_pad_short)
+        if any(b == 0 < a or a // 1000 > b // 1000 for b, a in zip(before, after)):
+            logger.warning(
+                f"KV step guard: kv_step_short_rows={after[0]} adp_pad_short={after[1]} -- generation rows whose KV "
+                f"allocation does not cover this step's writes were taken out of the batch (this step: "
+                f"(request id, capacity, tokens needed) = {details[:8]}); real rows stay queued, padding rows were "
+                f"dropped")
 
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Commit one context frontier to target and draft caches."""
@@ -4606,7 +4676,11 @@ class PyExecutor:
             self._adp_pending_load_pads = getattr(self, "_adp_pending_load_pads", 0) + 1  # ROUND2 1: a forwarded pad
         if dummy_request is None or can_queue:
             return
+        self._roll_back_adp_dummy(dummy_request)
 
+    def _roll_back_adp_dummy(self, dummy_request: LlmRequest) -> None:
+        """Undo an attention-DP padding dummy that will not be forwarded: give back what it took and drop it from
+        ``active_requests`` (``_finalize_adp_dummy_allocation``, ``_guard_kv_step``)."""
         if getattr(dummy_request, "py_from_adp_pad_reserve", False) is True:
             # F2: give back what this use took (a sequence slot, if resources
             # were prepared); the reserve's KV cache stays for the next pad.
@@ -4941,6 +5015,8 @@ class PyExecutor:
                 self._handle_errors(error_msg, requests=self.active_requests)
                 return None, None
 
+        # The batch is final for this rank; _can_queue's allgather comes next.
+        self._guard_kv_step(scheduled_batch)
         self.num_scheduled_requests = scheduled_batch.batch_size
         self.num_dummy_requests = sum(1 for r in scheduled_batch.all_requests()
                                       if r.is_attention_dp_dummy)
