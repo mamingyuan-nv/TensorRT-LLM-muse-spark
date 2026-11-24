@@ -304,6 +304,24 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
 #: generation rank's window pool group, LAZY_WIN_SLOTS pages (2 a request) beside its GEN_SLOTS full-attention ones:
 #: the window group binds when the requests are short, the full-attention one when they are long.
 LAZY_OPTS = dict(gen_writeback="pull_lazy", lazy_recheck_s=0.1, lazy_series_s=0.1)
+#: The keep arm (World(keep=True): pull_lazy with keep_on_gen, design 89 step 3): its FA low water at the lazy marks'
+#: share of GEN_SLOTS, the early band at the coordinator's ratio (7.8 / 19 GiB), pure LRU (no small-end or early
+#: demotion), and only the first generation machine's mover landing pulls, into KEEP_SEGMENTS a NUMA node (its arenas
+#: fill, so old held chains are dropped, not only demoted; the context machines' keep their windows and loads)
+KEEP_LOW_PAGES, KEEP_BAND_PAGES = 3, 2
+KEEP_OPTS = dict(keep_on_gen=True, demote_small_tokens=0)
+KEEP_SEGMENTS = 1
+#: ... and its orphans: every KEEP_ORPHAN_EVERY steps from KEEP_ORPHAN_FROM a client of its own takes one turn of
+#: KEEP_ORPHAN_BLOCKS on generation rank 0
+#: (30 tokens; the arm's other clients go to the other ranks, so the orphans age there until the rank is short),
+#: whose end nobody resumes; at its hand-off a sibling forks inside its blocks and turns KEEP_ORPHAN_TURNS
+#: times at once on rank 1 (2 tokens and a block each), its ends -- younger than the orphan's once its decode ended --
+#: on the orphan's held segments (I79's case on every seed)
+KEEP_ORPHAN_FROM, KEEP_ORPHAN_EVERY = 20, 10
+KEEP_STEPS = 480  # (the keep arm's runs: half again the default's steps, more orphans dropped while siblings turn)
+KEEP_ORPHAN_BLOCKS, KEEP_ORPHAN_TURNS = (16, 24), 40
+#: keep_on_gen's invariants (directory.KEEP_INVARIANTS), each by its own check in the keep arm
+KEEP_CAUGHT_BY = {"I65": "stuck", "I68": "lruage", "I77": "release", "I79": "sibling"}
 LAZY_WIN_SLOTS = 12
 #: ... and the chance a step makes the next land pull's NIC read fail, unstoppable, or one bit off (each)
 LAZY_NIC_FAULT = 0.02
@@ -840,7 +858,7 @@ class MoverSim:
 class Session:
     __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe",
                  "m4_cancel", "lazy_burst", "undrained", "short_left", "break_probe", "given_up", "local_probe",
-                 "gen_move_probe")
+                 "gen_move_probe", "keep_probe")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -857,6 +875,7 @@ class Session:
         self.given_up = False  # ... and the one handed to that rank once it broke (given up at its receipt)
         self.local_probe = False  # LOCAL_PROBE_STEP's client (the local-tree arm)
         self.gen_move_probe = False  # the eager-pull arm's gen-move probe (GEN_MOVE_PROBE_STEP)
+        self.keep_probe = ""  # the keep arm's "orphan" or "sibling" (KEEP_ORPHAN_EVERY)
 
 
 class Turn:
@@ -1123,7 +1142,7 @@ class World:
                  gen_lost_ack: Optional[bool] = None, local_tree: bool = False, early_demote: bool = False,
                  partial_release: bool = False, release_window: bool = False, partial_tail: bool = False,
                  landed_early: bool = False,
-                 pull_source_rule: Optional[str] = None):
+                 pull_source_rule: Optional[str] = None, keep: bool = False):
         """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
         several segments of one chain, the real Mover answering a verdict a part. `local_tree`: the local-tree arm
         (the module doc). `early_demote` (#4, off by default in the pool: its own arm -- it moves what the LRU
@@ -1132,9 +1151,12 @@ class World:
         rest), `release_window` their
         window groups too, released at holds (RELEASE_WINDOW_ENV; 2175988 and M1x3 run both). `partial_tail`: the
         partial-tail arm, `landed_early` the landed-after-H2D arm (the module doc). `pull_source_rule`: the directory's
-        (default its own, room); "never" also arms the `loopback` check."""
+        (default its own, room); "never" also arms the `loopback` check. `keep`: the keep arm (pull_lazy; KEEP_OPTS)."""
         if gen_writeback not in ("d2h", "pull", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h, pull or pull_lazy")
+        if keep and gen_writeback != "pull_lazy":
+            raise ValueError("the keep arm is pull_lazy's")
+        self.keep = bool(keep)
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
         #: the movers pull from generation HBM (M1b): pull_lazy, or pull -- every finished chain at once (eager)
         self.pull = gen_writeback in ("pull", "pull_lazy")
@@ -1193,7 +1215,12 @@ class World:
                               **(LAZY_OPTS if self.lazy else {"gen_writeback": "pull"} if self.pull else {}),
                               **({"pull_parts": True} if self.pull_parts else {}),
                               **({"pull_source_rule": pull_source_rule} if pull_source_rule else {}),
-                              **({"early_demote": True} if early_demote else {}))
+                              **({"early_demote": True} if early_demote else {}),
+                              **(KEEP_OPTS if keep else {}))
+        if keep:  # (its marks in the directory's FA pages)
+            self.d.keep_low_water_gib = KEEP_LOW_PAGES * self.d.fa_page_bytes / (1 << 30)
+            self.d.keep_early_band_gib = KEEP_BAND_PAGES * self.d.fa_page_bytes / (1 << 30)
+            self.d._keep_take = self._keep_order(self.d._keep_take)  # (lazy_order as it takes a chain)
         self.never_loopback = pull_source_rule == "never"  # (the `loopback` check)
         if self.pull:
             self._count_moved_pulls()
@@ -1206,6 +1233,10 @@ class World:
         self.unsafe_rids: set = set()  # rids an unsafe land pull of which left its reservation short (quarantine)
         self.lazy_ended: Dict[str, float] = {}  # pull_lazy: rid -> when the directory took its first gen_end
         self.lazy_under: Dict[str, tuple] = {}  # pull_lazy: gen "g/<rank>" -> (its room in hand, selections since)
+        self.left_under: Dict[str, tuple] = {}  # keep: gen -> (... , chains left on it for younger ends under it)
+        self.keep_harmed: Dict[bytes, tuple] = {}  # keep: an end key -> (its end, the drop): a younger end it voided
+        self.keep_tail = None  # keep: (the host LRU's oldest place -- or the chain's, none --, the chain) at a drop
+        self.keep_forked: set = set()  # keep: the orphans' sessions whose sibling forked
         self.use: Dict[bytes, float] = {}
         self.demoted_keys = set()  # ends demoted (early_demote), as the events say: their LRU order is earlier
         #: rid -> the segments a bind of it marked to move at its hand-off (key -> (start, blocks, grant)), until its
@@ -1270,16 +1301,17 @@ class World:
             exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
                                                                     pad_grains=PAD_GRAINS * self.pad_inflight // 2)),
                                      kind="cumem", pid=1)
-            if self.pull:  # its arena registered for the write-back: the directory's land pulls go here
-                exports[machine]["writeback"] = True
+            if self.pull and not keep:  # its arena registered for the write-back: the directory's land pulls go here
+                exports[machine]["writeback"] = True  # (the keep arm: the generation machines' alone)
                 exports[machine]["pull_parts"] = self.pull_parts
         for machine, _ranks in gen_side:
-            self.arenas[machine] = ka.AnonArena.create(machine, {n: SEGMENTS * SEG for n in range(GEN_NUMAS)},
+            segs = KEEP_SEGMENTS if keep else SEGMENTS
+            self.arenas[machine] = ka.AnonArena.create(machine, {n: segs * SEG for n in range(GEN_NUMAS)},
                                                        segment_bytes=SEG, lock=False)
-            exports[machine] = fake_cumem_export(machine, SEGMENTS, role="gen", numas=GEN_NUMAS,
+            exports[machine] = fake_cumem_export(machine, segs, role="gen", numas=GEN_NUMAS,
                                                  devices_by_numa=self.gen_gpus[machine])
-            if self.pull:  # ... and here: every mover the gate starts reads generation HBM (g1_node.py --gen-source)
-                exports[machine]["writeback"] = True
+            if self.pull and (not keep or machine == gen_side[0][0]):  # ... and here: every mover the gate starts
+                exports[machine]["writeback"] = True  # reads generation HBM (g1_node.py --gen-source; keep: g0's)
                 exports[machine]["pull_parts"] = self.pull_parts
         ctx_machines = {m for m, _ in ctx_side}
         self.gen_machines = {m for m, _ in gen_side}
@@ -1536,6 +1568,8 @@ class World:
         tomb = rid in self.d.tombs
         e = {"t": self.t, "kind": "msg", "msg": json.dumps(msg, default=str), "payload": bytes(payload).hex()}
         landing = self._landing_parts(msg)  # a landing's objects, before the report changes them
+        if landing and self.keep and self._keep_demote_landing(msg):
+            landing = []  # keep_on_gen: a demote's landing is no use of its ends -- they keep their age
         if src.startswith("gen:") and op in ("copied", "lost") and msg.get("drained"):
             self._check_drained(src, msg)
         out = self.d.handle(msg, payload)
@@ -1677,6 +1711,8 @@ class World:
             r = self.turns.get(int(m["rid"])) if str(m.get("rid", "")).isdigit() else None
             if op == "lookup" and r is not None and m.get("status") == kp.OK:
                 self._check_answer(r, m)
+                if self.keep_harmed:
+                    self._keep_resumed(r, int(m["resume"]))
             elif op == "bind" and m.get("status") in (kp.OK, kp.WAIT):
                 if m.get("grant") and m.get("reads"):  # read until its load_done: never on the free list meanwhile
                     gps = SEG // GRAIN_BYTES
@@ -1754,6 +1790,21 @@ class World:
             self._load_moved(e)
         elif kind == "lazy_select":
             self._lazy_selected(e)
+        elif kind == "keep_take":
+            self._keep_taken(e)
+        elif kind == "keep_left":  # its own parts gone, the rest left for younger ends: it counts for no chain
+            rep, last = self.d._room.get(str(e["gen"])), self.left_under.get(str(e["gen"]))
+            self.left_under[str(e["gen"])] = (rep, last[1] + 1 if last is not None and last[0] is rep else 1)
+            self.count("keep_left")
+        elif kind == "keep_forced":  # every candidate tried and an admission still short: the room the rank reported
+            rep = self.d._room.get(str(e["gen"])) or {}
+            if rep.get("need_pages", 0) <= rep.get("free_pages", 0):
+                self.fail("forced", f"{e['rid']}'s chain was dropped with the younger ends' segments while its "
+                                    f"rank's admissions were not short: {rep}")
+            self.count("keep_forced")
+        elif kind == "void" and e["cause"] == "tail_keep_drop" and self.keep_tail is not None and \
+                str(e["rid"]) != self.keep_tail[1] and self._lru_age(e["key"]) > self.keep_tail[0]:
+            self.keep_harmed[e["key"]] = (int(e["end"]), self.keep_tail[1])  # (I79's harm, if a next turn misses)
         elif kind == "pull_no_room" and str(e["rid"]) in self.land_pulled and str(e["rid"]) not in self.unsafe_rids \
                 and not e["oversize"]:
             self.fail("halfland", f"{e['rid']}'s chain began landing and has no room for blocks [{e['start']}, "
@@ -1791,17 +1842,26 @@ class World:
         want, short = 0, False
         for g in ("", "win_"):
             total, free = (rep[f"{g}total_pages"], rep[f"{g}free_pages"]) if rep is not None else (0, 0)
+            n, pages = (rep["held_finished"], rep[f"{g}held_finished_pages"]) if rep is not None else (0, 0)
+            if self.keep and not g and total > 0:  # keep_on_gen's FA marks: bytes -- the low water, the band's top
+                lo = max(self.d.keep_low_water_gib * (1 << 30) / self.d.fa_page_bytes, float(rep["need_pages"]))
+                top = lo + self.d.keep_early_band_gib * (1 << 30) / self.d.fa_page_bytes
+                if free >= top:
+                    continue
+                short = True
+                want = max(want, math.ceil(((lo if free < lo else top) - free) / (pages / n)) if n and pages else
+                           1 << 30)
+                continue
             mark = max(low, rep[f"{g}need_pages"] / total) if total > 0 else 0.0
             if total <= 0 or free >= mark * total:
                 continue
             short = True
-            n, pages = rep["held_finished"], rep[f"{g}held_finished_pages"]
             want = max(want, math.ceil((min(1.0, mark + band) * total - free) / (pages / n)) if n and pages else
                        1 << 30)
         if not short:
             self.fail("lazy_eager", f"{rid} selected on {key} while its room was not short: {rep}")
         rank = int(key.rsplit("/", 1)[1])
-        mine = self.lazy_ended.get(rid)
+        mine = None if self.keep else self.lazy_ended.get(rid)  # (keep: by the one LRU, `_keep_order`)
         for q, at in self.lazy_ended.items():
             if q == rid or q in self.lazy_selected or mine is None or at >= mine - 1e-9:
                 continue
@@ -1812,11 +1872,62 @@ class World:
         last = self.lazy_under.get(key)
         n = last[1] + 1 if last is not None and last[0] is rep else 1
         self.lazy_under[key] = (rep, n)
-        if n > want:
+        spared = self.left_under.get(key)  # (keep: chains left on the rank for younger ends count for none)
+        spared = spared[1] if spared is not None and spared[0] is rep else 0
+        if n > want + spared:
             self.fail("lazy_count", f"{rid} is chain {n} selected on {key} under one room report, which asks for "
-                                    f"{want}: {rep}")
+                                    f"{want}{f' (and {spared} left for younger ends)' if spared else ''}: {rep}")
         self.lazy_selected.add(rid)
         self.count("lazy_selected")
+
+    def _keep_order(self, take):
+        """keep_on_gen's lazy_order, as the directory takes a chain (its orders then: a drop's voids change them): no
+        held chain of the rank older by the pool's one LRU is left unselected -- but one left on it for younger ends."""
+        def probe(key, rid, held, sel, freed, tail, now, again=False):
+            if not again:
+                mine = self.d._chain_order(rid, held)
+                left = self.d._keep_left.get(key, {})
+                older = [x for x in held if x not in sel and x not in left and
+                         self.d._chain_order(x, held) < mine - 1e-9]
+                if older:
+                    self.fail("lazy_order", f"{rid} taken on {key} before the older held chains {older}")
+            return take(key, rid, held, sel, freed, tail, now, again)
+        return probe
+
+    def _keep_taken(self, e: dict) -> None:
+        """keep_on_gen: a chain the watermark took is dropped only when older than the host LRU's oldest end and no
+        puller's host arena had free room for it as it decided (lruage, I68); the ends a drop voids that are younger
+        than that end -- or than the chain, no host end could give way -- are remembered (sibling, I79)."""
+        if e["demote"]:
+            self.count("keep_demotes")
+            self.keep_tail = None
+            return
+        self.count("keep_drops")
+        if e["tail"] is not None and e["order"] > e["tail"] + 1e-9:
+            self.fail("lruage", f"{e['rid']}'s held chain was dropped at LRU place {e['order']:.3f}, younger than the "
+                                f"host's oldest end ({e['tail']:.3f}): it is demoted")
+        room = sorted(k for k, free in e["free"].items() if free >= e["need"])
+        if room:
+            self.fail("lruage", f"{e['rid']}'s held chain ({e['need']} grains) was dropped though {room} had free "
+                                f"room for it: {e['free']}")
+        self.keep_tail = (e["tail"] if e["tail"] is not None else e["order"], str(e["rid"]))
+
+    def _keep_resumed(self, r: "Turn", resume: int) -> None:
+        """I79's harm: a lookup that resumes short of an end a keep drop voided while it was younger than the host
+        LRU's oldest -- its turn recomputes what the pool held."""
+        chain = b"".join(r.hashes)
+        for key, (end, by) in list(self.keep_harmed.items()):
+            if r.n < end or chain[(end - 1) * H:end * H] != key:
+                continue
+            if resume < end:
+                self.fail("sibling", f"{r.drid}'s lookup resumed at {resume}, not at the end {end} that the drop of "
+                                     f"{by}'s held chain voided -- a younger end than the host LRU's oldest")
+            del self.keep_harmed[key]
+
+    def _keep_demote_landing(self, msg: dict) -> bool:
+        """keep_on_gen: `msg` reports a demoted chain's pull landing (no use of its ends)."""
+        t = self.d.tasks.get(int(msg.get("task") or 0)) if msg.get("op") == "landed" else None
+        return t is not None and t.kind == "pull" and self.d.keep_mark(t.rid) is not None
 
     def _unsafe_ended(self) -> None:
         """pull_lazy: a NIC read whose end is due -- unstoppable, or in flight when NIXL said ERR -- and whose answer
@@ -1979,7 +2090,8 @@ class World:
         s.busy = True
         rid = next(self._rids)
         ctx = self.rng.choice(self.ctx) if ctx is None else ctx
-        max_new = self.rng.choice((2, 4, 8, 30, 60))
+        max_new = {"orphan": 30, "sibling": 2}.get(s.keep_probe) or self.rng.choice((2, 4, 8, 30, 60))  # (the keep
+        #     arm's orphan decodes while its sibling turns quickly: ends younger than the orphan stand on its blocks)
         t = Turn(rid, s, list(s.hashes), ctx, max_new)
         self.turns[rid] = t
         ctx.turns.append(t)
@@ -2514,10 +2626,12 @@ class World:
                 self.count("short_turns")
             elif t.sess.local_probe:
                 n = LOCAL_PROBE_GROW
+            elif t.sess.keep_probe == "sibling":  # (a block a turn: it turns long within its rank's pages)
+                n = 1
             else:
                 n = self.rng.randint(1, self.tail + 5) if self.tail else self.rng.randint(1, 4)
             t.sess.hashes = keep + self._chain(f"s{self.seed}-{t.sess.sid}-{t.rid}".encode(), n, keep[-1:])[1:]
-        t.sess.next_at = self.t + self.rng.randint(0, 20) * STEP
+        t.sess.next_at = self.t + self.rng.randint(0, 20) * STEP if t.sess.keep_probe != "sibling" else self.t
 
     def _rewrite(self, t: Turn) -> int:
         """The rollback arm: how many blocks at the end of the turn's prompt its session's next turn rewrites (0: it
@@ -2537,7 +2651,16 @@ class World:
         return k
 
     def _hand_off(self, c: CtxRank, t: Turn) -> None:
-        g = self.gen[0] if t.sess.lazy_burst else self.rng.choice(self.gen)
+        g = self.gen[0] if t.sess.lazy_burst else self.rng.choice(self.gen[1:] if self.keep else self.gen)  # (keep:
+        #                                                     rank 0 is its orphans' -- they age there, untouched)
+        if t.sess.keep_probe:  # the keep arm's orphan on rank 0, its sibling on rank 1 -- forked at the orphan's
+            g = self.gen[int(t.sess.keep_probe == "sibling") % len(self.gen)]  # hand-off, inside its blocks
+            if t.sess.keep_probe == "orphan" and t.sess.sid not in self.keep_forked and len(t.hashes) > 2:
+                self.keep_forked.add(t.sess.sid)
+                sib = self._new_session(t.hashes[:len(t.hashes) - self.rng.randint(1, 2)],  # (inside its own blocks:
+                                        self.t + self.rng.randint(2, 10) * STEP)  # the rank's, not its prefix's)
+                sib.keep_probe, sib.turns = "sibling", KEEP_ORPHAN_TURNS
+                self.count("keep_siblings")
         if self.local_tree and len(self.gen) > 1:  # LOCAL_PROBE_STEP's client on a rank the break probe never breaks
             if t.sess.local_probe:
                 g = self.gen[-1]
@@ -2829,6 +2952,10 @@ class World:
             self._gm_release()
         if self.lazy and self.step_no == self.steps + LAZY_BURST_STEP:
             self._lazy_burst()
+        if self.keep and live and self.step_no >= KEEP_ORPHAN_FROM and self.step_no % KEEP_ORPHAN_EVERY == 0:
+            s = self._new_session([], self.t, extra=self.rng.randint(*KEEP_ORPHAN_BLOCKS))  # a chain nobody else writes
+            s.keep_probe, s.turns = "orphan", 1
+            self.count("keep_orphans")
         if self.step_no in REVISITS:
             old = self.rng.choice(self.sessions[:max(1, len(self.sessions) // 2)])
             back = self._new_session(list(old.hashes), self.t, extra=self.rng.randint(1, 3))
@@ -3210,6 +3337,37 @@ def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
     assert all(w.stats.get(k) for k in exercised), w.stats
     unsafe = w.stats.get("mover_unsafe_land", 0)  # every land read that may still write, answered so
     assert unsafe == w.stats.get("nic_unsafe", 0) + w.stats["nic_err_in_flight"], w.stats
+
+
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_keep_world_keeps_every_invariant(seed, topology):
+    """The keep arm (keep_on_gen, design 89 step 3) on both topologies: every check holds -- among them lruage (a
+    drop only of a chain older than the host's oldest end with no free room for it), sibling (a younger end's next
+    lookup resumes it), forced, lazy_order by the one LRU as each chain is taken, lazy_eager / lazy_count by the byte
+    marks and the band, and the drain's stuck --, and the watermark demoted and dropped chains under its low water
+    and kept segments for younger ends."""
+    w = World(seed, topology=topology, gen_writeback="pull_lazy", keep=True, steps=KEEP_STEPS).run()
+    st = w.d.keep_stats()
+    print(f"\n[world {topology} keep {seed}] {st}")
+    assert all(st[k] for k in ("demoted_chains", "dropped_chains", "low_chains", "episodes")), st
+    assert st["kept_segments"] + st["left_segments"] and w.stats.get("keep_siblings"), (st, w.stats)
+
+
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("inv", sorted(KEEP_CAUGHT_BY))
+def test_with_a_keep_invariant_ablated_the_keep_world_fails_on_every_seed(inv, topology):
+    """keep_on_gen's invariants ablated in the keep arm, each caught on all eight seeds by its own check: I65 (a
+    demote's landing never tells its rank) by stuck, I68 (every chain taken dropped) by lruage, I77 (a drop's
+    segments left standing) by release, I79 (a younger end's segments dropped too) by sibling -- real harm."""
+    seen = {}
+    for seed in SEEDS:
+        try:
+            World(seed, ablate={inv}, topology=topology, gen_writeback="pull_lazy", keep=True, steps=KEEP_STEPS).run()
+        except Violation as v:
+            seen[seed] = v.check
+    print(f"\n[ablation {topology}] {inv}: caught on {len(seen)} of {len(SEEDS)} seeds: {seen}")
+    assert len(seen) == len(SEEDS) and set(seen.values()) == {KEEP_CAUGHT_BY[inv]}, seen
 
 
 @pytest.mark.parametrize("topology", sorted(TOPOLOGIES))
