@@ -116,6 +116,7 @@ if __package__ in (None, ""):  # run by path: this directory is the package; ten
 from . import PAD_FAST_DESCS_ENV, PAD_MERGE_ENV  # noqa: E402
 from . import arena as pool_arena  # noqa: E402
 from . import fastpass  # noqa: E402
+from .keep_check import keep_on  # noqa: E402
 from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
 from .protocol import GRAIN_BYTES, Grains, encode  # noqa: E402
 from .victim import read_usable  # noqa: E402
@@ -196,13 +197,39 @@ class MoverError(RuntimeError):
     """A task, layout, ring or connection the mover refuses."""
 
 
-def gen_writeback() -> bool:
-    """Whether this machine writes generation blocks back by pull (GEN_WRITEBACK_ENV pull or pull_lazy -- the same
-    land pulls into this arena, only planned at other times; d2h, the default, is not)."""
+def gen_writeback_mode() -> str:
+    """GEN_WRITEBACK_ENV as this process reads it: one of GEN_WRITEBACK (d2h, the default, when unset); an unknown
+    value refused."""
     value = os.environ.get(GEN_WRITEBACK_ENV, "").strip().lower() or GEN_WRITEBACK[0]
     if value not in GEN_WRITEBACK:
         raise MoverError(f"{GEN_WRITEBACK_ENV}={value!r}: {' | '.join(GEN_WRITEBACK)}")
-    return value != "d2h"
+    return value
+
+
+def gen_writeback() -> bool:
+    """Whether this machine writes generation blocks back by pull (GEN_WRITEBACK_ENV pull or pull_lazy -- the same
+    land pulls into this arena, only planned at other times; d2h, the default, is not)."""
+    return gen_writeback_mode() != "d2h"
+
+
+#: The switches every component of a pool run must read alike (the gates compare the "effective" lines each prints at
+#: its start and stop a run whose components disagree: 11-24, a pool-full arm had pull_lazy on its movers only).
+PULL_GIBPS_FIXED_ENV = "TRTLLM_KV_POOL_PULL_GIBPS_FIXED"
+POOL_ENV = "TRTLLM_KV_POOL"
+
+
+def effective_text() -> str:
+    """The mover's "effective" line: the pool's mode switches as this process reads them, a JSON object (sorted keys)
+    -- writeback (GEN_WRITEBACK_ENV: d2h | pull | pull_lazy), pull_gibps_fixed (PULL_GIBPS_FIXED_ENV as the directory
+    parses it, None unset or 0; the mover does not use it), keep_on_gen (keep_check.keep_on), pool (POOL_ENV, raw)."""
+    fixed = os.environ.get(PULL_GIBPS_FIXED_ENV, "").strip()
+    try:
+        p = (float(fixed) or None) if fixed else None  # 0: not fixed (the directory's reading)
+    except ValueError:
+        p = fixed  # (said as it is: the directory refuses it)
+    doc = {"component": "mover", "writeback": gen_writeback_mode(), "pull_gibps_fixed": p, "keep_on_gen": keep_on(),
+           "pool": os.environ.get(POOL_ENV, "").strip()}
+    return "effective " + json.dumps(doc, sort_keys=True)
 
 
 def _xxh3():
@@ -3714,6 +3741,7 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
     engines = int(cfg.get("engines", 0))
     timeout_s = float(cfg.get("attach_timeout_s", ATTACH_TIMEOUT_S))
     gen_writeback()  # an unknown write-back switch fails before anything waits on this mover
+    _log(machine, effective_text())  # the mode as read here, before anything else (the gates compare components)
     checks, refusal = required_pass(cfg, machine)  # the C pass built and verified at the start, once
     if refusal:  # said at once, before it listens (a gate stops here); its engines are refused with it below
         _log(machine, f"ERROR: {refusal}")

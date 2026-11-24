@@ -855,3 +855,42 @@ def test_a_movers_sigint_bounds_its_exit_and_says_every_threads_stack(monkeypatc
     with pytest.raises(KeyboardInterrupt):
         installed[km.signal.SIGINT](km.signal.SIGINT, None)
     assert armed == [(7.0, True)] and km.EXIT_GRACE_S == 300.0 and km.signal.SIGTERM not in installed
+
+
+def test_the_mover_says_its_effective_mode_at_once_as_it_reads_it(monkeypatch, tmp_path):
+    """The gates compare each component's "effective" line and stop a run whose components disagree (11-24: a
+    pool-full arm had pull_lazy on its movers only): the write-back mode itself (not a bool), P as the directory
+    parses it, keep-on-gen, the pool switch -- printed before the mover waits for anything."""
+    for k in (km.GEN_WRITEBACK_ENV, km.PULL_GIBPS_FIXED_ENV, "TRTLLM_KV_POOL_KEEP_ON_GEN", km.POOL_ENV):
+        monkeypatch.delenv(k, raising=False)
+    doc = json.loads(km.effective_text().split(" ", 1)[1])
+    assert doc == {"component": "mover", "keep_on_gen": False, "pool": "", "pull_gibps_fixed": None, "writeback": "d2h"}
+    monkeypatch.setenv(km.GEN_WRITEBACK_ENV, "pull_lazy")
+    monkeypatch.setenv(km.PULL_GIBPS_FIXED_ENV, "4")
+    monkeypatch.setenv("TRTLLM_KV_POOL_KEEP_ON_GEN", "1")
+    monkeypatch.setenv(km.POOL_ENV, "unique")
+    text = km.effective_text()
+    assert text == ('effective {"component": "mover", "keep_on_gen": true, "pool": "unique", "pull_gibps_fixed": 4.0, '
+                    '"writeback": "pull_lazy"}')
+    assert km.gen_writeback() is True and km.gen_writeback_mode() == "pull_lazy"
+    monkeypatch.setenv(km.PULL_GIBPS_FIXED_ENV, "0")  # not fixed, as the directory reads it
+    assert json.loads(km.effective_text().split(" ", 1)[1])["pull_gibps_fixed"] is None
+    monkeypatch.setenv(km.GEN_WRITEBACK_ENV, "pull_soon")
+    with pytest.raises(km.MoverError, match="pull_soon"):
+        km.effective_text()
+    # by path: the line comes first, before the mover listens
+    layout = muse_layout()
+    cfg = {"machine": "m0", "arena": "anon", "numa_bytes": {"0": 2 * SEG}, "segment_bytes": SEG,
+           "layout": km.layout_doc(layout), "threads": 1, "socket": short_socket_path("effective"), "engines": 1,
+           "attach_timeout_s": 1}
+    env = dict(os.environ, **{km.GEN_WRITEBACK_ENV: "pull"})
+    proc = start_mover(tmp_path, cfg, env=env)
+    try:
+        rows_with(tmp_path / "mover.out", ("listening", ), proc=proc)
+        out = (tmp_path / "mover.out").read_text()
+        line = next(x for x in out.splitlines() if " effective {" in x)
+        assert line.startswith("[kv-pool mover] m0: effective ") and '"writeback": "pull"' in line
+        assert out.index(" effective {") < out.index('"listening"')
+    finally:
+        proc.kill()
+        proc.wait(30)
