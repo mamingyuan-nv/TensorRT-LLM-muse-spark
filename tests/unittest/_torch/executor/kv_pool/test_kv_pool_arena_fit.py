@@ -233,14 +233,14 @@ def test_the_other_node_is_asked_its_whole_room_when_the_shortfall_is_larger():
 
 
 def test_o5_the_available_room_no_pass_and_the_dynamic_floor_under_boosted_watermarks(capsys):
-    """fit_room "available" (O5, 2199156): no reclaim pass; each node's room is its MemFree plus its reclaimable page
-    cache less the larger of its floor and its zones' high watermarks (boost included) plus the margin; the free
-    memory in blocks of 2 MiB and more left out; the same sum checked before and after every segment, the watermarks
-    read again each time (2194607's NUMA 0 stopped at the boosted watermarks)."""
+    """fit_room "available" (O5, 2199156; 2199333): no reclaim pass; each node's room is its free memory in blocks of
+    2 MiB and more plus its reclaimable page cache less the larger of its floor and its zones' high watermarks (boost
+    included) plus the margin; the same sum checked before and after every segment, the watermarks read again each
+    time (2194607's NUMA 0 stopped at the boosted watermarks)."""
     drv = FakeCuMemDriver()
     drv.node_free_bytes = {0: 10 * SEG, 1: FLOOR + 40 * SEG}
     drv.reclaimable_bytes = {0: 40 * SEG, 1: 0}
-    drv.contiguous_bytes = {0: SEG, 1: SEG}  # fragmented: left out
+    drv.contiguous_bytes = {0: SEG, 1: FLOOR + 40 * SEG}  # NUMA 0 fragmented: its blocks + its cache count
     drv.watermarks = {0: {"Normal": {"min": 6 * SEG, "low": 7 * SEG, "high": 8 * SEG, "boost": 5 * SEG}}, 1: {}}
     margin = 2 * SEG
     a = fitted(drv, {0: 30 * SEG, 1: 30 * SEG}, fit=True, fit_room="available", wmark_margin=margin)
@@ -248,7 +248,8 @@ def test_o5_the_available_room_no_pass_and_the_dynamic_floor_under_boosted_water
         assert drv.reclaims == []  # no pass: the creates make the kernel reclaim
         f0, f1 = a.fit["nodes"][0], a.fit["nodes"][1]
         assert f0["dyn_floor_bytes"] == max(FLOOR, 8 * SEG + margin) == 10 * SEG  # the boosted high + margin
-        assert f0["room_segments"] == 10 + 40 - 10 and f0["ask_segments"] == 30  # MemFree + cache - dynamic floor
+        assert f0["room_segments"] == 1 + 40 - 10 and f0["ask_segments"] == 30  # blocks + cache - dynamic floor
+        assert f0["memfree_raw_bytes"] == 10 * SEG  # the line says the node's own MemFree
         assert f1["dyn_floor_bytes"] == FLOOR and f1["room_segments"] == 40 and a.fit["room"] == "available"
         assert a.segments(0) == 30 and a.segments(1) == 30 and a.fit["short_segments"] == 0
     finally:
@@ -397,6 +398,53 @@ def test_a_floored_pass_stops_at_the_floor_where_the_page_cache_gives_way_only_i
     assert node.lowest < 20 * U and node.lowest <= 4 * U
 
 
+def test_every_create_is_timed_and_a_slow_one_counted():
+    import time
+
+    drv = FakeCuMemDriver()
+    real, calls = drv.create, {"n": 0}
+
+    def create(*a, **kw):  # the second create stalls (a direct reclaim inside cuMemCreate)
+        calls["n"] += 1
+        if calls["n"] == 2:
+            time.sleep(1.05)
+        return real(*a, **kw)
+
+    drv.create = create
+    a = fitted(drv, {0: 3 * SEG})
+    try:
+        st = a.create_stats()[0]
+        assert st["count"] == 3 and st["over_slow"] == 1 and st["max_s"] >= 1.0 and st["slow_s"] == 1.0
+    finally:
+        a.close()
+
+
+def test_o5_counts_no_free_memory_in_blocks_smaller_than_2_mib():
+    """2199333's NUMA 1 at its start: MemFree 323.5 GiB, 275.9 of it in blocks of 2 MiB and more, 110.3 reclaimable;
+    it ran out at 84 of 102 segments with 47.5 GiB free, 0.1 of it in such blocks. The room: blocks + reclaimable -
+    the dynamic floor -- the smaller blocks never counted."""
+    g = GIB
+    room = {"memfree": int(323.5 * g), "contiguous": int(275.9 * g), "reclaimable": int(110.3 * g)}
+    floor = 31 * g + 4 * g  # the boosted high + 4
+    fit = ka.fit_to_contiguous({1: 102}, 4 * g, {1: floor},
+                               {1: dict(room, memfree=ka.CuMemArena._available(room), contiguous=None)})
+    asked = fit["nodes"][1]["ask_segments"]
+    assert asked == int((275.9 + 110.3 - 35) * g) // (4 * g) == 87 and asked * 4 <= 275.9 + 110.3 - 35
+    old = ka.fit_to_contiguous({1: 102}, 4 * g, {1: floor}, {1: dict(room, memfree=room["memfree"] + room[
+        "reclaimable"], contiguous=None)})
+    assert old["nodes"][1]["ask_segments"] == 99  # what 815d2c49c6 asked: past the blocks there were
+
+
+def test_build_vmstat_sums_allocstall_and_reads_the_rest(tmp_path):
+    path = tmp_path / "vmstat"
+    path.write_text("allocstall_dma 1\nallocstall_normal 4\ncompact_stall 2\npgscan_direct 9\npgsteal_direct 7\n"
+                    "pgsteal_kswapd 5\npgmigrate_success 3\noom_kill 0\nnr_free_pages 100\n")
+    assert km.build_vmstat(str(path)) == {"allocstall": 5, "compact_stall": 2, "pgscan_direct": 9,
+                                          "pgsteal_direct": 7, "pgsteal_kswapd": 5, "pgmigrate_success": 3,
+                                          "oom_kill": 0}
+    assert km.build_vmstat(str(tmp_path / "missing")) == {}
+
+
 def test_zone_watermarks_are_read_per_node(tmp_path):
     page = ka.mmap.PAGESIZE
     path = tmp_path / "zoneinfo"
@@ -477,7 +525,13 @@ def test_the_mover_fits_its_arena_and_says_plan_start_fit_shrink_and_parity(monk
         shrink = next(i for i, x in enumerate(lines) if SHRINK_RE.search(x))
         parity = next(i for i, x in enumerate(lines) if PARITY_RE.search(x))
         assert start < shrink < parity  # the plan's start first: the smoke judges the floor from it
-        assert "MemFree" in lines[start] and ">= 2 MiB" in lines[start]
+        assert "MemFree" in lines[start] and ">= 2 MiB" in lines[start] and "; vmstat {" in lines[start]
+        assert "dynamic floor max(floor, zoneinfo high (boost included) + 4 GiB)" in lines[start]
+        assert any(x.startswith("[kv-pool mover] m0: arena build:") and "vmstat change" in x for x in lines)
+        assert set(report["build_vmstat"]) >= {"s"}
+        build = next(x for x in lines if "arena build:" in x)
+        assert re.search(r"creates longest [\d.]+ s, \d+ over 1 s \(\d+ creates\)", build)
+        assert report["build_creates"]["over_slow"] == 0 and report["build_creates"]["nodes"][0]["count"] >= 25
         assert "arena fit: NUMA 0: MemFree" in err and "watermarks" in err
         assert "off reference 646 GiB" in lines[parity] and f"the plan {report['lend_gib']} GiB" in lines[parity]
         assert "at the arena: NUMA 0 MemFree" in lines[parity] and ">= 2 MiB free" in lines[parity]

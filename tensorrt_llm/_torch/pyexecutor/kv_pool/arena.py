@@ -105,6 +105,8 @@ SEGMENT_BYTES = 16 << 30
 #: A cuMem node whose creates still run out of memory after its reclaim passes keeps the segments it has if they are at
 #: least this share of what it was asked (the arena is reported shrunk), and refuses below it.
 SHRINK_FLOOR = 0.75
+#: A cuMemCreate of a host segment over this many seconds is a stall (create_stats; the smoke judges none).
+CREATE_SLOW_S = 1.0
 #: numa_reclaim: what a node keeps free beyond the arena it is about to make (kernel watermarks, other users), the
 #: size of the anonymous chunks it faults, and what of the node's free + clean page cache it never takes.
 RECLAIM_MARGIN_BYTES = 2 << 30
@@ -754,10 +756,9 @@ class CuMemArena(HostArena):
                         compacted[numa]["thp"] = arena._thp_compact(numa, counts[numa] * segment_bytes, floors[numa])
                 rooms = {n: arena._node_room(n) for n in counts}
                 fit_floors = dict(floors)
-                if fit_room == "available":  # MemFree + reclaimable cache less the dynamic floor
+                if fit_room == "available":  # free blocks of 2 MiB and more + reclaimable cache - dynamic floor
                     fit_floors = {n: arena._dyn_floor(n, floors[n], rooms[n].get("watermarks")) for n in counts}
-                    rooms = {n: dict(r, memfree=None if r.get("memfree") is None else r["memfree"] + int(
-                        r.get("reclaimable") or 0), contiguous=None, contiguous_ignored=r.get("contiguous"))
+                    rooms = {n: dict(r, memfree=arena._available(r), contiguous=None, memfree_raw=r.get("memfree"))
                              for n, r in rooms.items()}
                 arena.fit = fit_to_contiguous(counts, segment_bytes, fit_floors, rooms, passes=passes,
                                               compacted=compacted, before=before)
@@ -903,6 +904,21 @@ class CuMemArena(HostArena):
             self._exports.pop(numa, None)
         return {"made": made, "stop": stop, "oom_after": oom_after, "types": types}
 
+    def _note_create(self, numa: int, seconds: float) -> None:
+        row = self.__dict__.setdefault("_creates", {}).setdefault(int(numa), {"count": 0, "total_s": 0.0, "max_s": 0.0,
+                                                                              "slow": 0})
+        row["count"] += 1
+        row["total_s"] += seconds
+        row["max_s"] = max(row["max_s"], seconds)
+        row["slow"] += seconds > CREATE_SLOW_S
+
+    def create_stats(self) -> Dict[int, dict]:
+        """Every node's cuMemCreate calls so far: count, total and longest seconds, and how many took over
+        CREATE_SLOW_S (an allocation stall the smoke counts)."""
+        return {n: {"count": r["count"], "total_s": round(r["total_s"], 3), "max_s": round(r["max_s"], 3),
+                    "over_slow": int(r["slow"]), "slow_s": CREATE_SLOW_S}
+                for n, r in sorted(self.__dict__.get("_creates", {}).items())}
+
     def _node_room(self, numa: int) -> dict:
         """A node's room for fit_to_contiguous: MemFree, its free memory in blocks of 2 MiB and more, its zones'
         watermarks (None / {} unknown)."""
@@ -954,9 +970,10 @@ class CuMemArena(HostArena):
                                        + (f" boost {gib(w['boost'])}" if w.get("boost") else "")
                                        for z, w in sorted(r.get(key, {}).items()))
                 for when, key in (("before", "watermarks_before"), ("after", "watermarks")) if r.get(key))
-            print(f"[kv-pool arena] {self.machine}: arena fit: NUMA {n}: MemFree "
-                  f"{gib(r['memfree_before_reclaim_bytes'])} -> {gib(r['memfree_after_reclaim_bytes'])} GiB over its "
-                  f"reclaim pass, now {gib(r['memfree_bytes'])} GiB, >= 2 MiB free "
+            pas = (f"{gib(r['memfree_before_reclaim_bytes'])} -> {gib(r['memfree_after_reclaim_bytes'])} GiB over its "
+                   "reclaim pass" if r.get("memfree_before_reclaim_bytes") is not None else "no reclaim pass")
+            print(f"[kv-pool arena] {self.machine}: arena fit: NUMA {n}: MemFree {pas}, now "
+                  f"{gib(r.get('memfree_raw_bytes'))} GiB (room basis {gib(r['memfree_bytes'])} GiB), >= 2 MiB free "
                   f"{gib(r['contiguous_before_bytes'])} -> {gib(r['contiguous_bytes'])} GiB, reclaimable page cache "
                   f"(FilePages - Mapped - Shmem - Dirty - Writeback) {gib(r.get('reclaimable_before_bytes'))} -> "
                   f"{gib(r.get('reclaimable_bytes'))} GiB, floor "
@@ -1001,10 +1018,8 @@ class CuMemArena(HostArena):
         if floor is None:
             return None
         free = self._node_free(numa)
-        if getattr(self, "_room", "contiguous") == "available":  # MemFree + reclaimable cache, the dynamic floor
-            read = getattr(self._driver, "node_reclaimable", None)
-            extra = read(int(numa)) if read is not None else None
-            free = None if free is None else free + int(extra or 0)
+        if getattr(self, "_room", "contiguous") == "available":  # blocks + reclaimable cache, the dynamic floor
+            free = None if free is None else self._available(self._node_room(numa))
             floor = self._dyn_floor(numa, floor)
         seg = self.segment_bytes
         if at == "before" and (free is None or free - seg >= floor):
@@ -1017,6 +1032,14 @@ class CuMemArena(HostArena):
         if said:
             out["said"] = said
         return out
+
+    @staticmethod
+    def _available(room: Mapping) -> Optional[int]:
+        """fit_room "available"'s room before the floor: the node's free memory in blocks of 2 MiB and more (its
+        MemFree where unknown -- 2199333's NUMA 1: 47.6 GiB of its MemFree in smaller blocks never came together) plus
+        its reclaimable page cache."""
+        base = room.get("contiguous") if room.get("contiguous") is not None else room.get("memfree")
+        return None if base is None else int(base) + int(room.get("reclaimable") or 0)
 
     def _dyn_floor(self, numa: int, floor: int, marks: Optional[Mapping] = None) -> int:
         """The larger of `floor` and the node's zones' watermarks (the arena's `wmark`, high by default; boost included:
@@ -1191,14 +1214,18 @@ class CuMemArena(HostArena):
 
     def _create_segment(self, numa: int, types: int, card: int) -> Tuple[int, int]:
         """(handle, handle types used): FABRIC only from the first segment on if the driver refuses both types (out of
-        memory is not a refusal of the types: it goes to the caller, to reclaim and try again)."""
+        memory is not a refusal of the types: it goes to the caller, to reclaim and try again). Every cuMemCreate is
+        timed (create_stats: the kernel's reclaim and migration for it run inside it)."""
+        t0 = time.perf_counter()
         try:
             handle = self._call(card, self._driver.create, self.segment_bytes, numa, types)
         except ArenaError as exc:
             if "OUT_OF_MEMORY" in str(exc) or not types & HANDLE_POSIX_FD or self._handles:
+                self._note_create(numa, time.perf_counter() - t0)
                 raise
             types = HANDLE_FABRIC
             handle = self._call(card, self._driver.create, self.segment_bytes, numa, types)
+        self._note_create(numa, time.perf_counter() - t0)
         self._handles.append(handle)
         return handle, types
 
@@ -2006,6 +2033,7 @@ def fit_to_contiguous(counts: Mapping[int, int], segment_bytes: int, floors: Map
                     "memfree_before_reclaim_bytes": first[0].get("memfree_before"),
                     "memfree_after_reclaim_bytes": first[0].get("memfree_after"),
                     "watermarks": dict(rooms[n].get("watermarks") or {}),
+                    "memfree_raw_bytes": rooms[n].get("memfree_raw", free),
                     "watermarks_before": dict(((before or {}).get(n) or {}).get("watermarks") or {}),
                     "reclaimable_before_bytes": ((before or {}).get(n) or {}).get("reclaimable"),
                     "reclaimable_bytes": rooms[n].get("reclaimable"),

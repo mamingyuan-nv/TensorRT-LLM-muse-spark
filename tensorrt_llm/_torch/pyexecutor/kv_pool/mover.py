@@ -2625,7 +2625,26 @@ def run_preplan(machine: str, cmd: str, pin_gib: float, timeout_s: float) -> dic
     return {"argv": argv, "rc": rc, "s": s, "lines": len(lines)}
 
 
-def plan_start_text(nodes: Sequence[int]) -> str:
+#: The kernel's counters the "plan start" and "arena build" lines carry (/proc/vmstat; allocstall_* summed): the
+#: reclaim, compaction and stalls the arena's build caused.
+BUILD_VMSTAT = ("allocstall", "compact_stall", "pgscan_direct", "pgsteal_direct", "pgsteal_kswapd", "pgmigrate_success",
+                "oom_kill")
+
+
+def build_vmstat(path: str = "/proc/vmstat") -> Dict[str, int]:
+    """BUILD_VMSTAT now ({} if unreadable); a counter named as a prefix sums every counter it starts."""
+    out: Dict[str, int] = {}
+    with contextlib.suppress(OSError, ValueError):
+        with open(path) as f:
+            for line in f:
+                name, _, value = line.partition(" ")
+                for key in BUILD_VMSTAT:
+                    if name == key or (key == "allocstall" and name.startswith("allocstall_")):
+                        out[key] = out.get(key, 0) + int(value)
+    return out
+
+
+def plan_start_text(nodes: Sequence[int], fit: Optional[Mapping] = None) -> str:
     """The "plan start" line (the smoke judges every NUMA node's MemFree floor from it): its time, MemAvailable, and
     each node's MemFree, free memory in blocks of 2 MiB and more, clean and reclaimable page cache, and its zones'
     min / low / high watermarks (boost included) and boost, GiB."""
@@ -2645,7 +2664,13 @@ def plan_start_text(nodes: Sequence[int]) -> str:
     with contextlib.suppress(OSError, ValueError):
         with open("/proc/meminfo") as f:
             avail = next((int(x.split()[1]) * 1024 for x in f if x.startswith("MemAvailable:")), None)
-    return f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; " + "; ".join(parts)
+    rule = ""
+    if fit is not None:  # the dynamic floor's terms, as the arena takes them (zoneinfo's watermarks include the boost)
+        floors = ", ".join(f"{n}: {b / (1 << 30):g}" for n, b in sorted(fit["floors"].items()))
+        rule = (f"; fit room {fit.get('fit_room')}, floor {{{floors}}} GiB, dynamic floor max(floor, zoneinfo "
+                f"{fit.get('wmark')} (boost included) + {fit.get('wmark_margin_bytes', 0) / (1 << 30):g} GiB)")
+    return (f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; " + "; ".join(parts) + rule
+            + f"; vmstat {json.dumps(build_vmstat(), sort_keys=True)}")
 
 
 def plan_parity_text(fit: Mapping, segment_bytes: int, lend_gib: float, ref_gib: Optional[float]) -> str:
@@ -2661,7 +2686,7 @@ def plan_parity_text(fit: Mapping, segment_bytes: int, lend_gib: float, ref_gib:
                 f"{100.0 * made / ref_gib:.1f}% made")
     gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
     out += "; at the arena: " + "; ".join(  # the node as it was then: its history apart from the pool's design
-        f"NUMA {n} MemFree {gib(r.get('memfree_bytes'))} GiB, reclaimable page cache "
+        f"NUMA {n} MemFree {gib(r.get('memfree_raw_bytes', r.get('memfree_bytes')))} GiB, reclaimable page cache "
         f"{gib(r.get('reclaimable_bytes'))} GiB, >= 2 MiB free {gib(r.get('contiguous_bytes'))} GiB"
         for n, r in sorted(fit["nodes"].items()))
     return out
@@ -3054,7 +3079,8 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
             _, first = plan_numa_bytes(cfg["numa_plan"], segment_bytes)
             ran = run_preplan(machine, preplan, first["lend_gib"],
                               float(os.environ.get(PREPLAN_TIMEOUT_S_ENV, "").strip() or PREPLAN_TIMEOUT_S))
-        _log(machine, plan_start_text(nodes))
+        vm0, t0 = build_vmstat(), time.monotonic()  # the build's counters from the plan's start
+        _log(machine, plan_start_text(nodes, fit))
         numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], segment_bytes)
         if preplan:
             plan_report["preplan"] = ran
@@ -3070,6 +3096,18 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
         if plan_report is not None:
             plan_report["checkpoint_drop"] = note
     arena = _make_arena(cfg, machine, numa_bytes, server, pids, fit=fit)
+    if plan_report is not None:  # what the build cost the kernel, since the plan's start (always said)
+        vm1 = build_vmstat()
+        delta = {k: vm1.get(k, 0) - vm0.get(k, 0) for k in BUILD_VMSTAT if k in vm1 or k in vm0}
+        plan_report["build_vmstat"] = dict(delta, s=round(time.monotonic() - t0, 3))
+        stats = arena.create_stats() if hasattr(arena, "create_stats") else {}
+        longest = max((r["max_s"] for r in stats.values()), default=0.0)
+        slow = sum(r["over_slow"] for r in stats.values())
+        plan_report["build_creates"] = {"max_s": longest, "over_slow": slow, "slow_s": pool_arena.CREATE_SLOW_S,
+                                        "nodes": stats}
+        _log(machine, f"arena build: {time.monotonic() - t0:.1f} s since the plan's start; vmstat change "
+             f"{json.dumps(delta, sort_keys=True)} (pages, counts); creates longest {longest:.3f} s, "
+             f"{slow} over {pool_arena.CREATE_SLOW_S:g} s ({sum(r['count'] for r in stats.values())} creates)")
     if fit is not None and plan_report is not None:
         plan_report["fit"] = getattr(arena, "fit", None)
         _log(machine, plan_parity_text(arena.fit, segment_bytes, plan_report["lend_gib"], fit["parity_ref_gib"]))
