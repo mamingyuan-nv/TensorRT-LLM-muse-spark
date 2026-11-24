@@ -7046,8 +7046,11 @@ class Directory:
             with load-is-move, counts.bind_keep_<reason>_blocks: the host blocks binds read and did not move.
           - (a context rank's own line: tree_host_dup_bytes, its reuse tree's blocks the pool holds too, from
             `host_prefix`.)"""
-        free = sum(a.free for a in self.arenas.values())
-        total = sum(a.total for a in self.arenas.values())
+        # The arenas as they are now: a sliced line yields between them, and arenas join and leave meanwhile (2220914:
+        # a live dict iterator across the yield, "dictionary changed size during iteration" at a rank's pool
+        # registration, the directory dead). free / total add what each arena's row reads: the line adds up.
+        arenas = list(self.arenas.values())
+        free = total = 0
         per_msg = {op: round(c[1] / c[0] * 1e6, 1) for op, c in self.cpu.items() if c[0]}
         ages = sorted(self._evict_ages)
         counts = self.counts
@@ -7057,11 +7060,13 @@ class Directory:
         self._inflow_at = (now, dict(self._inflow), dict(self._pull_in))
         machines: Dict[str, Dict[str, float]] = {}
         fill: Dict[str, Dict[str, int]] = {}  # grains per arena -- "<machine>/<numa>", or "<machine>/gpu<d>" for a
-        for a in self.arenas.values():  # device arena: the readout's minimum fill over arenas
+        for a in arenas:  # device arena: the readout's minimum fill over arenas
             f = fill.setdefault(a.arena_id if a.owner is not None else f"{a.machine}/{a.numa}",
                                 {"free": 0, "total": 0, "reserved": 0, "inflow_Bps": 0, "inflow_bytes": 0})
-            f["free"] += a.free
-            f["total"] += a.total
+            a_free, a_total = a.free, a.total
+            free, total = free + a_free, total + a_total
+            f["free"] += a_free
+            f["total"] += a_total
             f["reserved"] += int(np.count_nonzero(a.state == RESERVED))
             f["inflow_Bps"] += round((self._inflow.get(a.key, 0) - inflow0.get(a.key, 0)) / dt)
             f["inflow_bytes"] += self._inflow.get(a.key, 0)
@@ -7258,7 +7263,7 @@ class Directory:
         st = yield from self._stats_gen(False, line=True)
         st["stats_age_s"] = round(self.clock() - self._line_t0, 3)  # (its parts' time on the way)
         parts = []
-        for k, v in st.items():  # (json.dumps of the whole dict, a top-level key at a time)
+        for k, v in list(st.items()):  # (json.dumps of the whole dict, a top-level key at a time)
             parts.append(json.dumps(k) + ":" + json.dumps(v, separators=(",", ":"), default=str))
             yield
         return "[kv-pool directory] {" + ",".join(parts) + "}"
