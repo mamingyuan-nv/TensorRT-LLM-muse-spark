@@ -74,6 +74,18 @@ CTX_COPY_ENV = "TRTLLM_KV_POOL_CTX_COPY"
 #: a generation rank's or a lender's HBM out at once (ctx_side.pad_inflight; the depth alone -- 2196212: eight is the
 #: knee). Checks are unchanged: a piece is copied H2D only once its check passed.
 PAD_INFLIGHT_ENV = "TRTLLM_KV_POOL_PAD_INFLIGHT"
+#: Load liveness (the coordinator's generic fixes, the context rank's part), off unless 1 (set it alike on every ctx
+#: rank): a prefix load through the landing pad -- a generation rank's or a lender's HBM -- never loops. A load that
+#: fails re-offerable recomputes instead (counted load_deadline_recompute, its blocks and tokens) once the request's
+#: first load is LOAD_DEADLINE_S_ENV old or one source left UNANSWERED_MAX_ENV of its pulls unanswered in a row; every
+#: source a load could not read rides its grants' load_done (`unreadable`: kind, source, why, the blocks -- the
+#: directory quarantines the source). A pad slice whose pull was answered unsafe, or not answered at all, is retired
+#: for good (slices_retired, by source): NIXL's release and remove_remote_agent do not stop a posted read, so neither
+#: a `pull_ended` nor a timeout makes it safe -- only a late answer that the read did not write (read, failed, void,
+#: refused) brings it back. Below PAD_FLOOR_SLICES_ENV usable slices the rank's pad loads recompute (counted
+#: pad_floor_recompute) instead of starving on the slices left. (PAD_FENCE_ENV: the mover's synchronous fence of a
+#: source, which alone could free retired slices -- reserved, off.)
+LOAD_LIVENESS_ENV = "TRTLLM_KV_POOL_LOAD_LIVENESS"
 #: The pull descriptors merged, off unless 1 (the mover's environment; mover.NixlPullSource `merge`): a read's
 #: neighbouring descriptors -- following each other on both sides, inside one VMM chunk and one of the agent's own
 #: registrations -- go as one. On Muse Spark's V2 layout (a pool a region) nothing has neighbours on both sides: it

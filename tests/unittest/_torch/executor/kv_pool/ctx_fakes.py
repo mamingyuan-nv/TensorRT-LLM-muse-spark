@@ -324,7 +324,7 @@ class Mover:
 
     def _reads(self, task: dict) -> None:
         """The task's grains as its CPU touches them: read (a check), or written first (a pull's landing pad)."""
-        for page in task["pages"]:
+        for page in task.get("pages") or ():  # (a fence_source names none)
             for numa, seg, off, count in page:
                 address = self.arena.address(Grains(self.machine, numa, seg, off, count))
                 for st in self.streams:
@@ -345,6 +345,8 @@ class Mover:
             self.results.append((header, op, fields, out))
         if on_result is not None:
             on_result(op, fields, out)
+        if header.get("kind") == "fence_source":  # (a rank's own: never the directory's)
+            return
         if fields.get("pull") in (None, "read"):  # MoverServer: a pull that checked nothing is the engine's alone
             self.world.post({"op": op, "peer": self.peer, **fields}, out)
 

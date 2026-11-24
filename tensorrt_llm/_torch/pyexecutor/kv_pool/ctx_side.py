@@ -142,8 +142,8 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
-from . import (CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, PAD_INFLIGHT_ENV, REWIND_TAIL_ENV, TIMELINE_ENV,
-               check_pool_only)
+from . import (CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, LOAD_LIVENESS_ENV, PAD_INFLIGHT_ENV, REWIND_TAIL_ENV,
+               TIMELINE_ENV, check_pool_only)
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since, is_device_location
 from .keep_check import keep_on
@@ -188,6 +188,19 @@ BIND_WAIT_S_ENV = "TRTLLM_KV_POOL_BIND_WAIT_S"  # segments still landing, waited
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
+#: LOAD_LIVENESS_ENV's limits: a request's prefix loads re-offered at most this long after its first one (60 s); a
+#: source's pulls left unanswered in a row before a load recomputes (2); the landing pad's usable slices below which
+#: the rank's pad loads recompute (unset: PAD_INFLIGHT, two -- a load keeps that many pieces in flight)
+LOAD_DEADLINE_S_ENV = "TRTLLM_KV_POOL_LOAD_DEADLINE_S"
+UNANSWERED_MAX_ENV = "TRTLLM_KV_POOL_UNANSWERED_MAX"
+PAD_FLOOR_SLICES_ENV = "TRTLLM_KV_POOL_PAD_FLOOR_SLICES"
+#: Reserved, off unless 1 (and never on until the mover answers it): once one source's retired slices reach
+#: RETIRED_FENCE_SLICES, ask the mover to fence that source (a `fence_source` task naming those pieces' pull tasks;
+#: the data-plane design: a pad pull agent of its own per source, destroyed synchronously -- its QPs with it -- and
+#: made again). Its answer `fenced` {"ok", "unsafe_tasks"}: with ok, a retired slice whose task is not in
+#: unsafe_tasks comes back. A mover without the task answers an error: the slices stay retired.
+PAD_FENCE_ENV = "TRTLLM_KV_POOL_PAD_FENCE"
+RETIRED_FENCE_SLICES = 2
 MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
 #: Read here only for the startup line's effective JSON (their readers: mover.GEN_WRITEBACK_ENV and the directory, the
 #: directory's P, py_executor.CTX_NO_REUSE_ENV): what this rank's environment says, for the gates to compare.
@@ -300,6 +313,9 @@ class CtxTunables:
     gen_piece_bytes: int = 32 << 20  # one read of a gen rank's HBM: p99 <= 20 ms at 10.7 GB/s per GPU (lead 11-22)
     gen_read_timeout_s: float = 10.0
     pad_inflight: int = 2  # landing pad pieces in flight per load (PAD_INFLIGHT_ENV)
+    load_deadline_s: float = 60.0  # LOAD_LIVENESS_ENV: LOAD_DEADLINE_S_ENV, UNANSWERED_MAX_ENV, PAD_FLOOR_SLICES_ENV
+    unanswered_max: int = 2
+    pad_floor_slices: int = 0  # 0: pad_inflight
     max_requests: int = 8192  # request states kept at most (oldest released first, counted)
     max_kept: int = 1024  # states kept for a request that runs again (`release(keep=True)`), oldest dropped first
     tombstones: int = 65536
@@ -315,7 +331,10 @@ class CtxTunables:
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
                    check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)),
                    gen_piece_bytes=int(_env_float(GEN_PIECE_MIB_ENV, 32.0) * (1 << 20)),
-                   pad_inflight=pad_inflight())
+                   pad_inflight=pad_inflight(),
+                   load_deadline_s=_env_float(LOAD_DEADLINE_S_ENV, 60.0),
+                   unanswered_max=max(1, int(_env_float(UNANSWERED_MAX_ENV, 2.0))),
+                   pad_floor_slices=max(0, int(_env_float(PAD_FLOOR_SLICES_ENV, 0.0))))
 
 
 def pad_inflight() -> int:
@@ -1201,6 +1220,12 @@ class _Req:
     fa_pages: Dict[int, BoundPage] = dataclasses.field(default_factory=dict)
     win_pages: Tuple[BoundPage, ...] = ()
     gen_reads: List[Any] = dataclasses.field(default_factory=list)  # GenRead and full-attention VictimRead rows
+    #: LOAD_LIVENESS_ENV (kept across its restarts): when its first load started, its pulls left unanswered by source,
+    #: and per grant the sources its load could not read ((kind, source) -> [why, [[first, count], ...]]), sent once
+    #: with that grant's load_done
+    load_first_at: float = 0.0
+    unanswered: Dict[str, int] = dataclasses.field(default_factory=dict)
+    unreadable: Dict[int, Dict[Tuple[str, str], list]] = dataclasses.field(default_factory=dict)
     vwin: Optional[VictimRead] = None  # the window snapshot in a lender's lent pages (victim pages)
     snapshot: Tuple[int, ...] = ()  # the resumed end's window snapshot blocks, in snapshot order
     snapshot_slot: Dict[int, int] = dataclasses.field(default_factory=dict)
@@ -1332,7 +1357,8 @@ class CtxPool:
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
                  pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False, lender=None,
                  landed_after_h2d: Optional[bool] = None, ctx_copy: Optional[bool] = None,
-                 save_async: bool = False, save_thread_init: Optional[Callable[[], None]] = None,
+                 load_liveness: Optional[bool] = None, save_async: bool = False,
+                 save_thread_init: Optional[Callable[[], None]] = None,
                  plan_numpy: bool = False):
         from .remote import RegionPool
 
@@ -1368,6 +1394,18 @@ class CtxPool:
         #: CTX_COPY_ENV (increment 8): the hand-off's readable copy -- "new" until `start_copy` published its source,
         #: then "on" (or "off": no source, no copy); see `start_copy`
         self.ctx_copy = (os.environ.get(CTX_COPY_ENV, "0").strip() == "1" if ctx_copy is None else bool(ctx_copy))
+        #: LOAD_LIVENESS_ENV: a load through the landing pad never loops (see the env's doc)
+        self.load_liveness = (os.environ.get(LOAD_LIVENESS_ENV, "0").strip() == "1"
+                              if load_liveness is None else bool(load_liveness))
+        self._src_unanswered: Dict[str, int] = {}  # source -> its pulls left unanswered in a row (this rank)
+        self._retired: Dict[str, List[dict]] = {}  # source -> its pieces whose pad slices are retired
+        self.pad_fence = os.environ.get(PAD_FENCE_ENV, "0").strip() == "1"  # reserved (see the env)
+        self._fence_pending: Set[str] = set()  # sources a fence_source is out for
+        self._below_floor = False  # the pad's usable slices are below its floor (logged once each time)
+        #: pad slices back in use after carrying a read that was answered late or unsafe (its late write could land in
+        #: the next owner's bytes): a pad check mismatch on one is counted false_mismatch_void (suspected) -- a good
+        #: object the directory may void for it; with LOAD_LIVENESS_ENV's retirement it should stay ~0
+        self._pad_once_retired: Set[int] = set()
         self.copy_state = "new" if self.ctx_copy else "off"
         self.copy_source: Optional[dict] = None
         self.copy_source_factory: Optional[Callable[..., Any]] = None  # start_ctx_pool's (a NixlGenSource)
@@ -1487,6 +1525,12 @@ class CtxPool:
                                copy_lowered_gone=0, copy_done_unknown=0,
                                copy_prio_errors=0, copy_source_errors=0)
             directory.on_copy_done = self._on_copy_done
+        if self.load_liveness:  # LOAD_LIVENESS_ENV: its counters only with it
+            self.counts.update(load_deadline_recompute=0, load_deadline_recompute_blocks=0,
+                               load_deadline_recompute_tokens=0, load_deadline_age=0, load_deadline_unanswered=0,
+                               unreadable_reported=0, slices_retired=0, slices_recovered_late=0,
+                               pad_ended_kept=0, pad_floor_recompute=0,
+                               fences=0, fence_failed=0, slices_recovered_fence=0)
         if self.timeline:
             self.counts.update(timelines=0, timeline_errors=0)
             self._tl_page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
@@ -2159,7 +2203,14 @@ class CtxPool:
         for gid in st.grants:
             if gid not in st.grants_done:
                 st.grants_done.add(gid)
-                self._send_locked(st.rid, "load_done", rid=st.drid, grant=gid, used=used_field(st.used_pass))
+                rows = st.unreadable.pop(gid, None)  # LOAD_LIVENESS_ENV: the sources this grant could not read
+                if rows:
+                    self.counts["unreadable_reported"] += len(rows)
+                    self._send_locked(st.rid, "load_done", rid=st.drid, grant=gid, used=used_field(st.used_pass),
+                                      unreadable=[[kind, source, why, ranges]
+                                                  for (kind, source), (why, ranges) in sorted(rows.items())])
+                else:
+                    self._send_locked(st.rid, "load_done", rid=st.drid, grant=gid, used=used_field(st.used_pass))
                 n += 1
         self.counts["grants_returned"] += n
         return n
@@ -2241,6 +2292,8 @@ class CtxPool:
             st = self._state(rid)
             if st is not None and st.bind_load:
                 st.load_started = True
+                if self.load_liveness and not st.load_first_at:
+                    st.load_first_at = self._clock()
             tl = st.tl if st is not None else None
             if tl is not None:
                 tl.loads.append({"start": self._clock() - tl.t0} if queued_at is None else
@@ -2508,6 +2561,10 @@ class CtxPool:
         if not items:
             return [], None
         self.counts["gen_read_loads"] += 1
+        if self.load_liveness:
+            below = self._pad_below_floor()
+            if below is not None:
+                return [], below
         if not self._pad_rows:
             self.counts["gen_reads_unreadable"] += 1
             return [], ("no landing pad on this rank for pulls of generation HBM", False)
@@ -2538,17 +2595,32 @@ class CtxPool:
 
         def free(p: dict, abandon: bool = False) -> None:
             """The piece's slice back, once: now if the mover answered, else (`abandon`) with its late answer; while
-            the answer says the read may still write it, retired -- back with the mover's `pull_ended`."""
+            the answer says the read may still write it, retired -- back with the mover's `pull_ended`.
+            LOAD_LIVENESS_ENV: a slice whose pull went unanswered (abandoned) or was answered unsafe is retired for good
+            (`_retire`, listed by source): only a late answer that its read did not write brings it back."""
             with p["lock"]:
                 hold = self._pad_may_still_write(p["done"].is_set(), p["fields"], p["ended"])
-                if abandon and not p["done"].is_set() and hold:
+                abandoned = abandon and not p["done"].is_set() and hold
+                if abandoned:
                     p["abandoned"] = True
+                    listed, p["listed"] = p["listed"], True
+                elif p["freed"]:
                     return
-                if p["freed"]:
-                    return
-                p["freed"] = True
-                unsafe = hold and p["done"].is_set()
-                p["retired"] = unsafe
+                else:
+                    p["freed"] = True
+                    unsafe = hold and p["done"].is_set()
+                    p["retired"] = unsafe
+                    listed = p["listed"]
+                    if self.load_liveness and unsafe:
+                        p["listed"] = True
+            if abandoned:
+                if self.load_liveness and not listed:
+                    self._retire(p)
+                return
+            if listed and not unsafe:  # its late answer: its read did not write -- off the retired list, back
+                self._unretire(p)
+            elif self.load_liveness and unsafe and not listed:  # answered unsafe in time: retired for good
+                self._retire(p)
             if unsafe:
                 with self._lock:
                     self.counts["pad_retired"] += 1
@@ -2556,10 +2628,19 @@ class CtxPool:
                       "may still write its landing pad slice: that slice is retired"
                       + (" until the read has ended" if (p["fields"] or {}).get("ends") else ""))
             else:
+                if listed:  # back after its late answer
+                    self._pad_once_retired.add(p["region"].index)
                 self.pad.release(p["region"])
 
         def ended(p: dict) -> None:
-            """The mover's `pull_ended`: the piece's read, answered unsafe, has ended -- a retired slice back."""
+            """The mover's `pull_ended`: the piece's read, answered unsafe, has ended -- a retired slice back.
+            LOAD_LIVENESS_ENV: not back -- the transport does not promise that read stopped (pad_ended_kept)."""
+            if self.load_liveness:
+                with p["lock"]:
+                    p["ended"] = True
+                with self._lock:
+                    self.counts["pad_ended_kept"] += 1
+                return
             with p["lock"]:
                 p["ended"] = True
                 back, p["retired"] = p["retired"], False
@@ -2581,10 +2662,14 @@ class CtxPool:
             if not answered:
                 free(p, abandon=True)  # the mover may still write the slice: freed by its late answer
                 self.counts["gen_read_errors"] += 1
+                if self.load_liveness:
+                    self._note_unreadable(st, p, "timeout")
                 return f"the mover did not answer a pull of {source}'s HBM in time", True
             fields = p["fields"]
             how = fields.get("pull")
             self.wait_s["gen_read"] += float(fields.get("read_s") or 0.0)
+            if self.load_liveness:
+                self._src_answered(source)
             if how != "read":  # nothing was checked, nothing of it is used; the source's bytes are not suspect
                 free(p)
                 if how == "void":  # a lent slot taken back (or re-lent) since the answer: a miss (I29)
@@ -2594,6 +2679,8 @@ class CtxPool:
                     self.counts["gen_reads_unreadable"] += 1
                     return f"the mover refused a pull of {source}'s HBM: {fields.get('error')}", False
                 self.counts["gen_read_errors"] += 1
+                if self.load_liveness:
+                    self._note_unreadable(st, p, "unsafe" if how == "unsafe" else "failed")
                 return f"a read of {source}'s HBM failed: {fields.get('error')}", True
             kind = "victim_read" if victim else "gen_read"  # victim counters only once there are victim reads
             for k, n in (("pieces", 1), ("pages", len(p["piece"])), ("bytes", len(p["piece"]) * page_bytes)):
@@ -2601,6 +2688,9 @@ class CtxPool:
             if not self._pad_checked(fields):
                 free(p)
                 bad = bool(fields.get("mismatch_pages") or fields.get("bad_pages"))
+                if fields.get("mismatch_pages") and p["region"].index in self._pad_once_retired:
+                    with self._lock:  # (a late write of the read the slice carried before may be what differs)
+                        self.counts["false_mismatch_void"] = self.counts.get("false_mismatch_void", 0) + 1
                 self.counts["gen_read_bad"] += int(bad)
                 self.counts["gen_read_errors"] += int(not bad)
                 why = ("gen_read_mismatch" if fields.get("mismatch_pages") else
@@ -2670,7 +2760,7 @@ class CtxPool:
                 source = f"{key[1]}/{key[2]}" if victim else f"{key[0]}/{key[1]}"
                 p = {"piece": piece, "key": key, "region": region, "done": threading.Event(), "fields": None,
                      "abandoned": False, "freed": False, "retired": False, "ended": False, "lock": threading.Lock(),
-                     "group": group, "source": source}
+                     "group": group, "source": source, "listed": False}
 
                 def on_result(op, fields, _payload, p=p):
                     if op == "pull_ended":  # after an answer with `ends`: its read has ended
@@ -2695,7 +2785,7 @@ class CtxPool:
                           "timeout_s": float(self.tun.gen_read_timeout_s),
                           "meta": {"grants": sorted({row.grant for row, _k, _r in piece}), "stage": "pad"}}
                 try:
-                    self.mover.post(header, pack_u64([row.sigs[k] for row, k, _r in piece]), on_result)
+                    p["task"] = self.mover.post(header, pack_u64([row.sigs[k] for row, k, _r in piece]), on_result)
                 except Exception as exc:  # noqa: BLE001 - never read, never used
                     self.pad.release(region)
                     failure = (f"a pull of {source}'s HBM could not be posted: {exc}", True)
@@ -2715,6 +2805,173 @@ class CtxPool:
                 free(p, abandon=True)
         return tickets, failure
 
+    # ---- LOAD_LIVENESS_ENV: a load through the landing pad never loops ----
+
+    @staticmethod
+    def _piece_source(key: tuple) -> Tuple[str, str, int]:
+        """A pad piece's source as the directory names it: (kind, instance, rank) -- "gen" or "victim"."""
+        if key[0] == "victim":
+            return "victim", str(key[1]), int(key[2])
+        return "gen", str(key[0]), int(key[1])
+
+    def _note_unreadable(self, st: _Req, p: dict, why: str) -> None:
+        """A pull of piece `p`'s source failed for the request (`why`: timeout -- unanswered, counted for its source in
+        a row --, unsafe, failed): every grant of the request with rows of that source names it, with those rows'
+        blocks, on its load_done (`unreadable`; the directory quarantines the source)."""
+        kind, instance, rank = self._piece_source(p["key"])
+        source = f"{instance}/{rank}"
+        victim = kind == "victim"
+        with self._lock:
+            if why == "timeout":
+                st.unanswered[source] = st.unanswered.get(source, 0) + 1
+                self._src_unanswered[source] = self._src_unanswered.get(source, 0) + 1
+            rows = [r for r in st.gen_reads if isinstance(r, VictimRead) == victim and str(r.instance) == instance
+                    and int(r.rank) == rank]
+            grants = {int(r.grant) for r in rows}
+            vw = st.vwin
+            if victim and vw is not None and str(vw.instance) == instance and int(vw.rank) == rank:
+                grants.add(int(vw.grant))  # its window: the source, no full-attention blocks
+            for g in grants:
+                entry = st.unreadable.setdefault(g, {}).setdefault((kind, source), [why, []])
+                have = {(a, b) for a, b in entry[1]}
+                have |= {(int(r.first), int(r.count)) for r in rows if int(r.grant) == g}
+                entry[1] = [[a, b] for a, b in sorted(have)]
+
+    def _src_answered(self, source: str) -> None:
+        """The mover answered a pull of `source` (whatever it says): its unanswered pulls in a row start again."""
+        with self._lock:
+            self._src_unanswered.pop(source, None)
+
+    def _load_deadline(self, st: _Req, reason: str) -> bool:
+        """Whether a load that failed re-offerable may be offered again: not once the request's first load is
+        load_deadline_s old, nor once one of the sources it could not read left unanswered_max pulls unanswered in a
+        row (the request's, or this rank's): it recomputes then -- counted load_deadline_recompute (its blocks and
+        tokens; load_deadline_age / load_deadline_unanswered: which limit)."""
+        age = self._clock() - st.load_first_at if st.load_first_at else 0.0
+        with self._lock:
+            streak = max([*st.unanswered.values(), *(self._src_unanswered.get(s, 0) for s in st.unanswered)],
+                         default=0)
+        over_age, over_streak = age >= self.tun.load_deadline_s, streak >= self.tun.unanswered_max
+        if not (over_age or over_streak):
+            return True
+        hit = int(st.bind_job["hit"]) if st.bind_job is not None else 0
+        with self._lock:
+            self.counts["load_deadline_recompute"] += 1
+            self.counts["load_deadline_recompute_blocks"] += hit
+            self.counts["load_deadline_recompute_tokens"] += hit * int(self.tokens_per_block)
+            self.counts["load_deadline_age" if over_age else "load_deadline_unanswered"] += 1
+            n = self.counts["load_deadline_recompute"]
+        limit = (f"{age:.1f} s after its first load" if over_age else
+                 f"{streak} pulls of one source unanswered in a row")
+        _warn(n, f"rank {self.rank}: load deadline: request {st.drid} ({limit}; {reason}) recomputes {hit} blocks "
+              f"instead of being offered again ({n} so far)")
+        return False
+
+    def _retire(self, p: dict) -> None:
+        """Piece `p`'s pad slice is retired for good (its pull unanswered, or answered unsafe): listed for its source
+        (slices_retired), back only with a late answer that its read did not write (`_unretire`) -- or, reserved
+        (PAD_FENCE_ENV), the mover's fence of the source (`_on_fence`)."""
+        source = p["source"]
+        with self._lock:
+            self.counts["slices_retired"] += 1
+            listed = self._retired.setdefault(source, [])
+            listed.append(p)
+            ask = (self.pad_fence and len(listed) >= RETIRED_FENCE_SLICES and source not in self._fence_pending)
+            if ask:
+                self._fence_pending.add(source)
+                covered = list(listed)
+            n = self.counts["slices_retired"]
+        _warn(n, f"rank {self.rank}: a pad slice is retired for good (a pull of {source}'s HBM unanswered or answered "
+              f"unsafe: it may still write it); {self._retired_slices()} of {len(self._pad_rows)} retired")
+        if ask:
+            self._ask_fence(p["key"], source, covered)
+
+    def _unretire(self, p: dict) -> None:
+        """A retired piece's late answer: its read did not write (read, failed, void, refused) -- off the list."""
+        with self._lock:
+            listed = self._retired.get(p["source"])
+            if listed is not None and any(q is p for q in listed):
+                listed[:] = [q for q in listed if q is not p]
+                if not listed:
+                    self._retired.pop(p["source"], None)
+                if self.load_liveness:
+                    self.counts["slices_recovered_late"] += 1
+
+    def _retired_slices(self) -> int:
+        with self._lock:
+            return sum(len(v) for v in self._retired.values())
+
+    def _pad_floor(self) -> int:
+        """The landing pad's usable slices below which this rank's pad loads recompute (PAD_FLOOR_SLICES_ENV)."""
+        return int(self.tun.pad_floor_slices or self.tun.pad_inflight)
+
+    def _pad_below_floor(self) -> Optional[Tuple[str, bool]]:
+        """The failure of a pad load once the pad's usable slices (all but the retired ones) are below its floor --
+        it recomputes (not re-offerable; counted pad_floor_recompute) -- or None. Logged once each time it falls
+        below, and once when it is back above (a late answer brought slices back)."""
+        total, retired, floor = len(self._pad_rows), self._retired_slices(), self._pad_floor()
+        below = total > 0 and total - retired < floor
+        with self._lock:
+            crossed, self._below_floor = below != self._below_floor, below
+            if below:
+                self.counts["pad_floor_recompute"] += 1
+        if crossed:
+            _log("warning" if below else "info", f"rank {self.rank}: landing pad "
+                 + (f"below its floor: {total - retired} of {total} slices usable ({retired} retired for good, floor "
+                    f"{floor}): this rank's pulls of generation / lender HBM recompute from here on" if below else
+                    f"back above its floor ({total - retired} of {total} slices usable, floor {floor})"))
+        if not below:
+            return None
+        return (f"the landing pad is below its floor ({total - retired} of {total} slices usable, {retired} retired "
+                f"for good; floor {floor})", False)
+
+    def _ask_fence(self, key: tuple, source: str, covered: List[dict]) -> None:
+        """Reserved (PAD_FENCE_ENV): ask this machine's mover to fence `source` -- posted behind every pull of
+        `covered` -- naming their pull tasks. Not posted: the slices stay retired."""
+        kind, instance, rank = self._piece_source(key)
+        header = {"kind": "fence_source", "source": {"kind": kind, "instance": instance, "rank": rank},
+                  "tasks": sorted(int(p["task"]) for p in covered if p.get("task") is not None)}
+        try:
+            self.mover.post(header, b"", lambda op, fields, _payload: self._on_fence(source, covered, fields))
+        except Exception as exc:  # noqa: BLE001 - not posted: the slices stay retired, asked again later
+            with self._lock:
+                self._fence_pending.discard(source)
+                self.counts["fence_failed"] += 1
+                n = self.counts["fence_failed"]
+            _warn(n, f"rank {self.rank}: a fence of source {source} could not be posted: {exc}")
+
+    def _on_fence(self, source: str, covered: List[dict], fields: Mapping[str, Any]) -> None:
+        """Reserved (PAD_FENCE_ENV): the mover's answer to `_ask_fence` -- op `fenced` with `ok` (no pull of `source`
+        posted before it writes any more, but those it lists in `unsafe_tasks`). With ok, the slices of `covered`
+        whose task is not listed (and no late answer freed meanwhile) come back; otherwise they stay retired."""
+        ok = bool(fields.get("ok")) and "error" not in fields
+        unsafe = {int(t) for t in fields.get("unsafe_tasks") or ()}
+        freed: List[dict] = []
+        if ok:
+            for p in covered:
+                if p.get("task") is None or int(p["task"]) in unsafe:
+                    continue
+                with p["lock"]:
+                    if p["done"].is_set() and not p["retired"] and p["freed"]:  # its late answer freed it
+                        continue
+                    p["freed"], p["retired"] = True, False
+                freed.append(p)
+        with self._lock:
+            self._fence_pending.discard(source)
+            self.counts["fences" if ok else "fence_failed"] += 1
+            self.counts["slices_recovered_fence"] += len(freed)
+            listed = self._retired.get(source)
+            if listed is not None:
+                listed[:] = [q for q in listed if not any(q is p for p in freed)]
+                if not listed:
+                    self._retired.pop(source, None)
+        for p in freed:
+            self._pad_once_retired.add(p["region"].index)
+            self.pad.release(p["region"])
+        _log("info" if ok else "warning", f"rank {self.rank}: source {source} "
+             + (f"fenced by the mover: {len(freed)} retired pad slices back" if ok else
+                f"not fenced ({fields.get('error') or 'not ok'}): its slices stay retired"))
+
     @staticmethod
     def _pad_may_still_write(answered: bool, fields: Optional[Mapping[str, Any]], ended: bool = False) -> bool:
         """Whether the mover may still write a pull's pad slice: no answer yet (a loader that gave up waiting frees it
@@ -2726,6 +2983,7 @@ class CtxPool:
         """A slice retired for a read answered unsafe, back once the mover's `pull_ended` says that read has ended
         (its endpoints closed, its transfer let go: nothing of it writes any more). Counted `pad_recovered`. The CPU
         world's ablation patches this: the slice stays retired."""
+        self._pad_once_retired.add(region.index)
         self.pad.release(region)
         with self._lock:
             self.counts["pad_recovered"] += 1
@@ -2925,6 +3183,8 @@ class CtxPool:
 
     def _load_failed(self, st: Optional[_Req], reason: str, reoffer: bool) -> LoadResult:
         self.counts["load_failed"] += 1
+        if reoffer and self.load_liveness and st is not None:
+            reoffer = self._load_deadline(st, reason)
         if st is not None and st.bind_job is not None:
             hit = int(st.bind_job["hit"])
             gen = st.answer.on_gen(0, hit) if st.answer is not None else 0
@@ -4350,6 +4610,9 @@ class CtxPool:
                 "rollback_window_blocks": self.rewind_window, "rollback_depth": dict(self._rollback_depth),
                 **self._dup_fields(),
                 **({"ctx_copy": self.copy_state, "copies_open": len(self._copies)} if self.ctx_copy else {}),
+                **({"slices_retired_now": {k: len(v) for k, v in list(self._retired.items()) if v},
+                    "pad_slices": len(self._pad_rows), "pad_floor": self._pad_floor()}
+                   if self.load_liveness else {}),
                 **({"gen_load_cpu": self._gen_cpu_snapshot()} if self.gen_load_cpu is not None else {}),
                 **({"victim_lender": self.lender.stats()} if self.lender is not None else {})}
 
@@ -4714,7 +4977,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
         {"component": "ctx", "rank": int(rank), "writeback": os.environ.get(GEN_WRITEBACK_ENV, "").strip() or "d2h",
          "keep_on_gen": keep_on(), "pull_gibps_fixed": _float_env(PULL_GIBPS_FIXED_ENV) or None,
          "pool": os.environ.get("TRTLLM_KV_POOL", ""), "load_is_move": bool(pool.load_is_move),
-         "no_reuse": os.environ.get(CTX_NO_REUSE_ENV, "").strip() == "1",
+         "load_liveness": bool(pool.load_liveness),
+         "no_reuse": os.environ.get(CTX_NO_REUSE_ENV, "").strip() == "1", "readback": float(s.readback),
          "directory_writeback": (getattr(directory, "hello", None) or {}).get("gen_writeback")}, sort_keys=True))
     return pool.register()
 
