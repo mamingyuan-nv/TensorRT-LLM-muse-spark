@@ -363,6 +363,12 @@ INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 
 #             demotion; I54: a check's quarantine; I55: C's; I56: ctx writes' valve; I60: moves only of what a load
 #             wrote)
 KEEP_INVARIANTS = ("I65", "I68", "I77", "I79")  # keep_on_gen's (the directory world's keep arm)
+#: An unreadable source's quarantine (load_done `unreadable`, TRTLLM_KV_POOL_LOAD_LIVENESS on the context ranks):
+#: I84 -- no lookup or bind names a quarantined source (ablated: the reports are taken, the sources stay bound).
+SOURCE_INVARIANTS = ("I84", )
+#: The kinds of source a context rank can find unreadable (load_done `unreadable` rows): a generation rank's HBM
+#: (gen_reads), a lender's lent pages (victim_reads), a rank's lent device arena (reads at a device location).
+SOURCE_KINDS = ("gen", "victim", "device")
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -556,6 +562,11 @@ DEFAULTS = {
     #                           inclusive: a run decides); TRTLLM_KV_POOL_HOLD_COMMITTED=1 on
     "hold_share": 0.10,  # ... the budget: min(this share of the rank's FA pool -- its hello's fa_pool_pages --,
     "hold_s": 2.0,  # ... its pull rate P x this many seconds)
+    "source_quarantine_s": 30.0,  # a source a context rank reported unreadable (load_done `unreadable`) is bound by
+    #                               nobody for this long, doubled at each report again up to source_quarantine_max_s;
+    #                               then the next bind may read it again (a probe): its clean load_done -- or, for a
+    #                               generation rank or a lender, a pull of it that landed -- ends the quarantine
+    "source_quarantine_max_s": 300.0,
     "hold_bind_per_rank": False,  # ... and a bind's chain is predicted inclusive -- the context rank writes its new
     #                               blocks itself (fa_write), the generation rank will own nothing of it -- when no
     #                               generation rank has room for its private bytes within its own budget (budget -
@@ -1069,10 +1080,11 @@ class Directory:
                  ablate: Iterable[str] = frozenset(), arenas: Optional[Dict[str, dict]] = None,
                  wall: Callable[[], float] = time.time, **options):
         self.ablate = frozenset(ablate)
-        bad = sorted(self.ablate - set(INVARIANTS) - set(VICTIM_INVARIANTS) - set(KEEP_INVARIANTS))  # (victim.py's,
-        if bad:  # keep_on_gen's)
+        bad = sorted(self.ablate - set(INVARIANTS) - set(VICTIM_INVARIANTS) - set(KEEP_INVARIANTS) -
+                     set(SOURCE_INVARIANTS))  # (victim.py's, keep_on_gen's, the source quarantine's)
+        if bad:
             raise ValueError(f"unknown invariants {bad}: one of "
-                             f"{INVARIANTS + tuple(VICTIM_INVARIANTS) + KEEP_INVARIANTS}")
+                             f"{INVARIANTS + tuple(VICTIM_INVARIANTS) + KEEP_INVARIANTS + SOURCE_INVARIANTS}")
         unknown = sorted(set(options) - set(DEFAULTS))
         if unknown:
             raise TypeError(f"unknown directory options {unknown}")
@@ -1160,6 +1172,7 @@ class Directory:
         self._valve_bind: Dict[str, float] = {}  # hold_bind_per_rank: rid -> its bind, made inclusive by the valve
         self._valve_tasks: Dict[int, Tuple[float, int]] = {}  # ... its context rank's FA writes: tid -> (made, pages)
         self._valve_write_s: deque = deque(maxlen=4096)  # ... their issue -> landed (the context rank's host write)
+        self._src_q: Dict[Tuple[str, str], dict] = {}  # (kind, source) -> its quarantine (`_source_unreadable`)
         self._held_total = 0  # ... all of them together (a bind's valve: it does not know its rank)
         self._hold_budget_total = 0.0  # ... against the sum of their budgets (`_hold_budget_sum`)
         self._backlog_pages = 0  # every gen rank's pages not landed (held or still decoding): `hold_committed`
@@ -3912,6 +3925,9 @@ class Directory:
         resume_unit = None
         resume_tail = ready_tail = None  # the own tails of the ends whose windows resume / ready read
         for s, k in walk:
+            if self._src_q and self._seg_quarantined(s):
+                self._count("lookup_source_quarantined")
+                break  # (its source is quarantined: what the pool has there is not offered, I84)
             owned = s.owner == HOST and s.state == OWNED
             vic = self.victims is not None and s.owner == VICTIM and self.victims.readable(s.key)
             gen = None if owned or vic else self._gen_readable(s)
@@ -4107,6 +4123,10 @@ class Directory:
                     break
                 if s.start + s.n <= frm:
                     continue
+                if self._src_q and self._seg_quarantined(s):
+                    self._count("bind_source_quarantined")
+                    hit = s.start  # (its source is quarantined: shorter, the load-failure path, I84)
+                    break
                 owned = s.owner == HOST and s.state == OWNED and s.host is not None
                 if not owned and self.victims is not None and s.owner == VICTIM and self.victims.readable(s.key):
                     self.victims.seg_read(s, vreads, g)  # the reader checks the slots' generations; g reads the row
@@ -4184,7 +4204,8 @@ class Directory:
                     win = [want, w.host.machine, w.host.arena.numa, w.pages, w.host.wire()]
                     sigs.append(w.sigs)
                     pages.append((w, w.pages))
-                elif self.victims is not None and w.state == OWNED and self.victims.readable(w.key):
+                elif self.victims is not None and w.state == OWNED and self.victims.readable(w.key) and \
+                        not (self._src_q and self._quarantined_src("victim", self._lender_of(w.key))):
                     vwin = self.victims.win_read(want, w, g)
                     vpages.append((w, w.pages))
                 elif "I5" not in self.ablate:
@@ -4433,6 +4454,8 @@ class Directory:
             self._count("late_load_done")
             return
         g.loaded = True
+        unreadable = self._unreadable_rows(msg.get("unreadable"))
+        read_from = self._grant_sources(g) if self._src_q else set()  # (before its reads go)
         used = self._ranges(msg.get("used"))
         if used is None:
             self._count("load_done_without_used")  # (its moves fall back to [from, hit) of its bind)
@@ -4453,6 +4476,127 @@ class Directory:
         if g.handed or g.dead or "I14" in self.ablate:
             self._unpin(g)
         self._close_grant(g)
+        for kind, source, why, blocks in unreadable:
+            self._source_unreadable(kind, source, why, blocks, g.rid)
+        for src in read_from - {(k, src) for k, src, _, _ in unreadable}:
+            self._source_readable(src, "read")  # a clean read of it: readable again
+
+    # ---- unreadable sources (load_done `unreadable`; the context ranks' TRTLLM_KV_POOL_LOAD_LIVENESS) ----
+
+    def _unreadable_rows(self, rows) -> List[Tuple[str, str, str, List[Tuple[int, int]]]]:
+        """load_done's `unreadable` [[kind, source, why, [[first, count], ...]], ...] as (kind, source, why, blocks);
+        a malformed row is dropped (counted)."""
+        out = []
+        for row in rows or ():
+            try:
+                kind, source, why = str(row[0]), str(row[1]), str(row[2] or "failed")
+                blocks = [(int(a), int(n)) for a, n in (row[3] if len(row) > 3 else ()) or ()]
+            except (TypeError, ValueError, IndexError):
+                self._count("unreadable_rows_bad")
+                continue
+            if kind not in SOURCE_KINDS or not source:
+                self._count("unreadable_rows_bad")
+                continue
+            out.append((kind, source, why, blocks))
+        return out
+
+    def _lender_of(self, key: bytes) -> str:
+        """The "instance/rank" of the lender holding victim row `key` ("" if none)."""
+        row = self.victims.held(key) if self.victims is not None else None
+        x = self.victims.lenders.get(row.peer) if row is not None else None
+        return f"{x['instance']}/{x['rank']}" if x is not None else ""
+
+    def _seg_source(self, s: _Seg) -> Optional[Tuple[str, str]]:
+        """Where a read of `s` goes, as a source a context rank can report unreadable: ("gen", "instance/rank") for
+        a gen-held segment, ("victim", lender) for a lent one, ("device", "machine/location") for one in a device
+        arena; None for a host copy (a host arena: the copy engine, never a reported source)."""
+        if s.owner == GEN and s.gencopy is not None:
+            return "gen", f"{s.gencopy.gen[0]}/{s.gencopy.gen[1]}"
+        if s.owner == VICTIM:
+            return "victim", self._lender_of(s.key)
+        if s.owner == HOST and s.host is not None and s.host.arena.owner is not None:
+            return "device", f"{s.host.arena.machine}/{s.host.arena.numa}"
+        return None
+
+    def _quarantined_src(self, kind: str, source: str) -> bool:
+        """(kind, source) is in its quarantine's hold now (I84 ablated: never)."""
+        q = self._src_q.get((kind, source))
+        return q is not None and self.clock() < q["until"] and "I84" not in self.ablate
+
+    def _seg_quarantined(self, s: _Seg) -> bool:
+        src = self._seg_source(s)
+        return src is not None and self._quarantined_src(*src)
+
+    def _grant_sources(self, g: _Grant) -> set:
+        """The quarantined sources (held, or probing past their hold) grant `g` read."""
+        out = set()
+        for cp in g.gen_reads:
+            out.add(("gen", f"{cp.gen[0]}/{cp.gen[1]}"))
+        for row in g.victim_rows:
+            x = self.victims.lenders.get(row.peer) if self.victims is not None else None
+            if x is not None:
+                out.add(("victim", f"{x['instance']}/{x['rank']}"))
+        for h in g.reads:
+            if h.arena.owner is not None:
+                out.add(("device", f"{h.arena.machine}/{h.arena.numa}"))
+        return {x for x in out if x in self._src_q}
+
+    def _source_unreadable(self, kind: str, source: str, why: str, blocks, rid: str) -> None:
+        """A context rank could not read `source` (load_done `unreadable`; it recomputed those blocks): the blocks
+        of `rid`'s chain it named that are at that source are lost -- unbound, never bound again (their units void,
+        the rank told to release them) -- and the source is quarantined: no lookup or bind names it (I84) for
+        source_quarantine_s, doubled at each report again (up to source_quarantine_max_s); after that a bind may read
+        it again, and a clean read -- or, for a generation rank or a lender, a pull of it that landed -- ends it."""
+        now = self.clock()
+        self._count("source_unreadable_reports")
+        known = why in ("timeout", "unsafe", "failed", "refused", "not_ready")
+        self._count(f"source_unreadable_{kind}_{why if known else 'other'}")
+        q = self._src_q.get((kind, source))
+        if q is None:
+            q = self._src_q[(kind, source)] = {"since": now, "hold": self.source_quarantine_s, "reports": 0}
+            self._count("quarantined_sources")
+        elif now >= q["until"]:  # its probe failed: a longer hold
+            q["hold"] = min(self.source_quarantine_max_s, 2.0 * q["hold"])
+            self._count("source_quarantine_extended")
+        q["until"] = max(q.get("until", now), now + q["hold"])
+        q["reports"] += 1
+        q["why"] = why
+        req = self.reqs.get(rid)
+        chain = req.chain if req is not None else b""
+        named = {}  # (each segment once: losing one voids its units, which may drop the next ones too)
+        for first, count in blocks:
+            for s, k in self._walk(chain, min(len(chain) // HB, first + count)):
+                if s.start + s.n > first and self._seg_source(s) == (kind, source):
+                    named[id(s)] = s
+        lost = sum(s.n for s in named.values())
+        for s in named.values():
+            if self.segs.get(s.key) is s:
+                self._lose(s, "source_unreadable")
+        if lost:
+            self._count("source_unreadable_lost_blocks", lost)
+            self._count("source_unreadable_lost_bytes", lost * self.fa_page_bytes)
+        self._event("source_unreadable", src_kind=kind, source=source, why=why, rid=rid, lost=lost, until=q["until"])
+
+    def _source_readable(self, src: Tuple[str, str], how: str) -> None:
+        """`src` was read cleanly (`how`: a grant's load, a pull that landed): its quarantine ends."""
+        if self._src_q.pop(src, None) is not None:
+            self._count(f"sources_unquarantined_{how}")
+            self._event("source_readable", src_kind=src[0], source=src[1], how=how)
+
+    def source_stats(self) -> dict:
+        """The stats line's unreadable sources: the reports (by kind and why), the blocks they lost, the sources
+        quarantined now (each: why, reports, its hold, the seconds to its end -- 0 or less: probing) and since."""
+        c, now = self.counts, self.clock()
+        return {"reports": c.get("source_unreadable_reports", 0),
+                "quarantined_sources": c.get("quarantined_sources", 0),
+                "lost_blocks": c.get("source_unreadable_lost_blocks", 0),
+                "lost_bytes": c.get("source_unreadable_lost_bytes", 0),
+                "unquarantined": {h: c.get(f"sources_unquarantined_{h}", 0) for h in ("read", "pull")},
+                "by_why": {k[len("source_unreadable_"):]: v for k, v in sorted(c.items())
+                           if k.startswith("source_unreadable_") and k[len("source_unreadable_"):].split("_")[0]
+                           in SOURCE_KINDS},
+                "now": [{"kind": k, "source": src, "why": q.get("why"), "reports": q["reports"], "hold_s": q["hold"],
+                         "left_s": round(q["until"] - now, 3)} for (k, src), q in sorted(self._src_q.items())]}
 
     # ---- victim pages (victim.py; off unless the option `victim` is set) ----
 
@@ -5845,6 +5989,8 @@ class Directory:
             by[0] += 1
             by[1] += t.count * self.fa_page_bytes
             gen = next((o.gen for o, _ in t.parts if o.gen is not None), None)
+            if self._src_q and gen is not None:
+                self._source_readable(("gen", f"{gen[0]}/{gen[1]}"), "pull")  # (the mover read that rank's HBM)
             self._apply(t)
             for cp in cps:
                 self._gen_unread(cp)
@@ -6392,6 +6538,8 @@ class Directory:
         read is checked against those signatures before use); 'unsigned': the same, a signature not in yet; None."""
         if s.owner != GEN or s.gencopy is None or not s.gencopy.live:
             return None
+        if self._src_q and self._seg_quarantined(s):
+            return None  # its rank's HBM was reported unreadable: not offered until it proves readable (I84)
         return "ready" if s.full() else "unsigned"
 
     def _hold(self, req: _Req) -> List[List[int]]:
@@ -6992,6 +7140,8 @@ class Directory:
                                           if k.startswith("pull_bad_")}, "recent": list(self._pull_bad)},
                 "pull_reserved_pages": sum(h.pages for h in self._resv.values()),
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
+                **({"sources": self.source_stats()} if self._src_q or self.counts.get("source_unreadable_reports")
+                   else {}),
                 **(self.load_move_stats() if self.load_is_move else {}),
                 **({"victims": self.victims.stats()} if self.victims is not None else {}),
                 "version": self._v, "precopy": self.precopy_stats(walks["oldest"]), "us_per_msg": per_msg,

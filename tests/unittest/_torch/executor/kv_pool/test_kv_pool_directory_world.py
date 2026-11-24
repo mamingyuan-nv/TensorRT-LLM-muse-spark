@@ -415,7 +415,7 @@ class World:
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
                  pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
                  pull=None, numas=None, chase: int = 0, long_prefill=(), local_reuse: float = 0.0,
-                 local_field: bool = True, forced_sig_drops: bool = False, orphans: int = 0):
+                 local_field: bool = True, forced_sig_drops: bool = False, orphans: int = 0, unreadable=None):
         """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
         (NUMAS by default); `chase`: sessions of their own whose next turn starts at its last one's decode end, on
         the other generation rank (`Session.probe` "chase"); `long_prefill`: per value a session of its own whose
@@ -426,7 +426,10 @@ class World:
         and a quarter of that share of the turns the pool would resume serve all of it so, binding nothing;
         `local_field`: hand-offs carry `local`, what their context rank served itself (False: as before the field);
         `forced_sig_drops`: FORCED_SIG_DROPS; `orphans`: that many "orphan" sessions, each forking a "sibling" at its
-        hand-off (`Session.probe`)."""
+        hand-off (`Session.probe`); `unreadable`: (rank, first step, last step) -- that generation rank's HBM cannot
+        be read in those steps (a dead NIC path): a load reading it recomputes and reports it in its load_done
+        (`unreadable`, TRTLLM_KV_POOL_LOAD_LIVENESS's rows), and no bind may name a quarantined source (I84)."""
+        self.unreadable = unreadable
         self.rng = random.Random(seed)
         self.local_reuse = float(local_reuse)
         self.local_rng = random.Random(seed * 7 + 1)  # (its own dice: the other faults fall as without it)
@@ -613,6 +616,8 @@ class World:
                   if uid in self.d.units] + [o.unit.key for o, _ in parts if isinstance(o, kd._Win) and o.unit]
         missed = self._missed() if op == "handoff" and r is not None and r.computed is not None else None
         out = self.d.handle(msg, payload)
+        if op == "bind" and self.d._src_q:
+            self._check_quarantine(rid, out)
         if missed is not None and self._missed() - missed > r.computed:
             self.fail("misses", f"{rid}'s hand-off counted {self._missed() - missed} blocks missed, its context rank "
                                 f"computed {r.computed} (loaded {r.hit}, local_k {r.local_k}, local "
@@ -672,6 +677,20 @@ class World:
         if op == "lost":
             self.lost_seen.add(rid)
         self._after(out)
+
+    def _check_quarantine(self, rid: str, out) -> None:
+        """I84: a bind answer names no source the directory holds quarantined (`_src_q`, its hold not over) -- the
+        directory's own table, so the check stands with I84 ablated (which only stops it being used)."""
+        now = self.d.clock()
+        for _, m, _ in out:
+            if m.get("op") != "bind" or m.get("rid") != rid:
+                continue
+            for row in m.get("gen_reads") or ():
+                q = self.d._src_q.get(("gen", f"{row[2]}/{row[3]}"))
+                if q is not None and now < q["until"]:
+                    self.fail("quarantine", f"{rid}'s bind reads blocks {row[0]}+{row[1]} on rank {row[2]}/{row[3]}, "
+                                            f"quarantined until {q['until']:.2f} (now {now:.2f})")
+            self.count("quarantine_checked")
 
     def _long_counts(self) -> dict:
         return {k: v for k, v in self.d.counts.items() if "timeout" in k or "expired" in k or "win_" in k}
@@ -1247,13 +1266,17 @@ class World:
                     self.fail("handout", f"{what} got grain {g} of {machine} while {self.ops.get((machine, g))} "
                                          "still read or write it")
 
-    def _oracle(self, chain: bytes, n: int, max_end: int):
+    def _oracle(self, chain: bytes, n: int, max_end: int, offered: bool = False):
+        """(fa, resume) of `chain` in the tables -- with `offered`, as a lookup offers it: not past a segment whose
+        source is quarantined (I84)."""
         d = self.d
         b = fa = resume = 0
         while b < n:
             s = d.segs.get(chain[b * H:(b + 1) * H])
             if s is None or s.start != b:
                 break
+            if offered and d._src_q and d._seg_quarantined(s):
+                break  # (its source quarantined: not offered, I84)
             k = 0
             while k < s.n and b + k < n and s.hashes[k * H:(k + 1) * H] == chain[(b + k) * H:(b + k + 1) * H]:
                 k += 1
@@ -1269,7 +1292,7 @@ class World:
     def _check_answer(self, r: Req, m: dict) -> None:
         if m["status"] != "ok":
             return
-        fa, resume = self._oracle(r.chain, r.n, r.n - 1)
+        fa, resume = self._oracle(r.chain, r.n, r.n - 1, offered=True)
         if (m["fa"], m["resume"]) != (fa, resume):
             self.fail("answer", f"lookup of {r.rid} answered fa {m['fa']} resume {m['resume']}, the tables have fa "
                                 f"{fa} resume {resume}")
@@ -1432,6 +1455,24 @@ class World:
 
     def _h2d(self, r: Req, gid: int) -> None:
         g = r.grants[gid]
+        if self.unreadable is not None:  # a dead NIC path to that rank: its reads never land, the load recomputes
+            rank, lo, hi = self.unreadable
+            step = int(round(self.t / STEP))
+            dead = sorted(what[1] for what, machine, _ in g["pages"]
+                          if isinstance(machine, tuple) and machine[1] == rank and lo <= step < hi)
+            if dead:
+                for what, machine, gr in g["pages"]:
+                    if not isinstance(machine, tuple):
+                        self._hold(machine, gr, -1, f"load {r.rid}")
+                r.loads_pending -= 1
+                r.fallback = True  # (the load-failure path: from block 0)
+                g["ok"] = True  # (nothing of it is used: no read-back)
+                self.count("unreadable_loads")
+                self.send(r.ctx, "dir", {"op": "load_done", "rid": r.rid, "grant": gid, "used": [],
+                                         "unreadable": [["gen", f"{GEN_INSTANCE}/{rank}", "timeout",
+                                                         block_ranges(set(dead))]]})
+                self._maybe_prefill(r)
+                return
         for i, (what, machine, gr) in enumerate(g["pages"]):
             if isinstance(machine, tuple):
                 data = bytearray(self._gen_read(r, g, what, machine[1], machine[2], gr))
@@ -2951,3 +2992,30 @@ def test_a_keep_world_fails_with_each_keep_invariant_ablated(invariant):
     pool held, real harm -- on every seed."""
     seen = _caught(invariant, **KEEP)
     assert set(seen.values()) == {KEEP_CAUGHT_BY[invariant]}, seen
+
+
+#: The unreadable-source world (I84): the chase world -- sessions turning at once on the other rank, reading the last
+#: turn's blocks on that rank's HBM -- with rank 1's HBM unreadable from step 400 to 1000 (a dead NIC path): each
+#: load reading it recomputes and reports it (load_done `unreadable`), the directory loses the blocks named and holds
+#: the rank 1 s (doubled per failed probe); after step 1000 a probe reads it again.
+UNREADABLE = dict(CHASE, unreadable=(1, 400, 1000), options=dict(CHASE["options"], source_quarantine_s=1.0))
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_an_unreadable_world_quarantines_the_source_and_reads_it_again_once_it_is_readable(seed):
+    """Every check holds -- no bind names a quarantined source (quarantine) --, and on every seed: loads found the
+    rank unreadable, their blocks were lost, the rank was quarantined and binds or lookups left it out, and once it
+    was readable again a probe ended the quarantine."""
+    w = World(seed, **UNREADABLE).run()
+    c = w.d.counts
+    assert w.stats.get("unreadable_loads") and c.get("quarantined_sources") and c.get("source_unreadable_lost_blocks")
+    assert c.get("bind_source_quarantined", 0) + c.get("lookup_source_quarantined", 0), c
+    assert c.get("sources_unquarantined_read", 0) + c.get("sources_unquarantined_pull", 0), c
+    assert w.stats.get("quarantine_checked") and not w.d._src_q
+
+
+def test_an_unreadable_world_fails_with_the_quarantine_ablated():
+    """I84 ablated -- the reports taken, the source still bound --: a bind reads the quarantined rank, on every
+    seed (quarantine)."""
+    seen = _caught("I84", **UNREADABLE)
+    assert set(seen.values()) == {"quarantine"}, seen

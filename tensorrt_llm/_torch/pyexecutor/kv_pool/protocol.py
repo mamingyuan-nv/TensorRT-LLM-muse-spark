@@ -311,7 +311,13 @@ FIELDS: Dict[str, Dict[str, str]] = {
                            "until the hand-off, I14; a gen_reads count -1 lets the gen's release go once landed); "
                            "used [[first_block, count], ...]: the FA blocks this pass's loads wrote from the pool "
                            "(host, gen and device reads; sorted, disjoint; [] nothing; never what it served from its "
-                           "own GPU tree or recomputed), the directory takes each grant's own part (I60)"},
+                           "own GPU tree or recomputed), the directory takes each grant's own part (I60); "
+                           "unreadable [[kind, source, why, [[first, count], ...]], ...] (TRTLLM_KV_POOL_LOAD_LIVENESS "
+                           "on the context rank; one row per source a grant could not read, merged): kind gen | victim "
+                           "| device, source \"instance/rank\" (a gen_reads / victim_reads row's) or "
+                           "\"machine/location\" (a device arena's), why timeout | unsafe | failed | refused | "
+                           "not_ready, the grant's blocks from it that it recomputed (never in used) -- the directory "
+                           "loses them there and quarantines the source (I84)"},
     "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants} (stage pad: a "
                           "gen_reads piece checked in the landing pad before any use -- a failure voids the SOURCE "
                           "unit's objects and counts gen_read_bad, never verify_bad on the reader's request), ok, "
