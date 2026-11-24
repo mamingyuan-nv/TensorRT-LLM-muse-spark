@@ -7771,6 +7771,23 @@ class _LineWriter:
             time.sleep(0.01)
 
 
+def effective_line(d: "Directory") -> str:
+    """The startup line of the modes this directory runs (its options and env merged), once before serving:
+    `[kv-pool directory] effective {json}` (sort_keys). The fields every component's effective line has (the mover's,
+    the generation and context ranks' too: the gates compare them with each other and the recipe): component,
+    writeback (d2h | pull | pull_lazy), keep_on_gen (TRTLLM_KV_POOL_KEEP_ON_GEN=1), pull_gibps_fixed (P per generation
+    GPU, GiB/s; null: not fixed), pool (TRTLLM_KV_POOL); then the directory's own: load_is_move, pull_source_rule,
+    gen_move, the hold valve (hold_valve, hold_committed, hold_bind_per_rank, hold_share, hold_s), keep_on (keep_on_gen
+    in effect: pull_lazy) and its marks (keep_low_water_gib, keep_early_band_gib)."""
+    eff = {"component": "directory", "writeback": d.gen_writeback, "keep_on_gen": bool(d.keep_on_gen),
+           "pull_gibps_fixed": float(d.pull_gibps_fixed) or None, "pool": os.environ.get("TRTLLM_KV_POOL", ""),
+           "keep_on": d._keep_on()}
+    for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
+              "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib"):
+        eff[k] = getattr(d, k, None)
+    return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
 
@@ -7873,6 +7890,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     import signal
     signal.signal(signal.SIGTERM, _term)
+    server.log(effective_line(directory))
     server.log(f"[kv-pool directory] serving at {server.address} (address file {args.address_file})")
     try:
         server.serve_forever()

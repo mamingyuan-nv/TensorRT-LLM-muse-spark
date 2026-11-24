@@ -280,6 +280,11 @@ __all__ = [
 
 #: Tunables, read once per process and only with the pool on (none of them is a switch).
 STEP_MS_ENV = "TRTLLM_KV_POOL_PRECOPY_STEP_MS"  # the nominal decode step of the per-step quota (50 ms)
+#: The attention-DP router's switch counting this rank's held pages (scheduler/adp_router.ROUTE_HELD_POOL_ENV; read
+#: here only for the startup line).
+ROUTE_HELD_POOL_ENV = "TLLM_ADP_ROUTE_HELD_POOL"
+#: The directory's fixed pull rate P (GiB/s per generation GPU; read here only for the startup line's effective JSON).
+PULL_GIBPS_FIXED_ENV = "TRTLLM_KV_POOL_PULL_GIBPS_FIXED"
 HOLD_ALARM_S_ENV = "TRTLLM_KV_POOL_GEN_HOLD_ALARM_S"  # a hold this old is an alarm (60 s); it is never released
 RELAY_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY"
 #: Gates only (off unless set; read in every PyExecutor, the pool on or off): this rank's pool layout document goes
@@ -4111,10 +4116,17 @@ def create_for_executor(executor) -> Optional[GenPool]:
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
          f"{described['kind'] if described else 'none'}, write-back {writeback}, close budget {budget}, fit need "
-         f"{'on' if fit_need else 'off'}, lost ack {'on' if lost_ack else 'off'}"
+         f"{'on' if fit_need else 'off'}, lost ack {'on' if lost_ack else 'off'}, keep "
+         f"{'on' if keep_on_gen else 'off'}, route held pool "
+         f"{'on' if os.environ.get(ROUTE_HELD_POOL_ENV, '').strip() == '1' else 'off'}"
          + ("" if groups is None else f" (pool groups: full attention {groups.fa}, window {list(groups.win)}; window "
                                       f"layer groups {list(groups.window_layers)} released at holds: "
                                       f"{'on' if release_window else 'off'})"))
+    _log("info", f"rank {rank}: effective " + json.dumps(
+        {"component": "gen", "rank": int(rank), "writeback": writeback, "keep_on_gen": bool(keep_on_gen),
+         "pull_gibps_fixed": _env_float(PULL_GIBPS_FIXED_ENV, 0.0) or None,
+         "pool": os.environ.get("TRTLLM_KV_POOL", ""),
+         "route_held_pool": os.environ.get(ROUTE_HELD_POOL_ENV, "").strip() == "1"}, sort_keys=True))
     if groups is not None and described is None:
         _log("warning", f"rank {rank}: write-back pull_lazy without a readable gen source: no mover can pull this "
              "rank's blocks, the directory has it pre-copy them")

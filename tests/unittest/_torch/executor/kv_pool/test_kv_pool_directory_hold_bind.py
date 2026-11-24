@@ -22,8 +22,10 @@ to landing), and a valve chain whose context write found no room (dropped_on_hol
 
 __extra_import_path__ = ["."]
 
+import json
+
 import pytest
-from directory_fakes import Pool, chain
+from directory_fakes import Pool, chain, kd
 
 pytestmark = pytest.mark.cpu_only
 
@@ -173,3 +175,18 @@ def test_without_the_switch_keep_on_gen_binds_are_as_before():
     room(p, 1, free=0, held_pages=30)
     _, b = bind_new(p, "r2", 3)
     assert not b.get("fa_write") and not p.d.counts.get("sel_hold_predicted_chains")
+
+
+def test_the_effective_startup_line_names_the_modes_in_effect(monkeypatch):
+    """`[kv-pool directory] effective {json}` (main() prints it once before serving): the fields every component's
+    line shares -- component, writeback, keep_on_gen, pull_gibps_fixed (null: not fixed), pool -- and the
+    directory's own."""
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    line = kd.effective_line(lazy(hold_bind_per_rank=True, pull_gibps_fixed=4.0).d)
+    assert line.startswith("[kv-pool directory] effective {")
+    eff = json.loads(line[len("[kv-pool directory] effective "):])
+    assert (eff["component"], eff["writeback"], eff["keep_on_gen"], eff["keep_on"], eff["pull_gibps_fixed"],
+            eff["pool"], eff["hold_bind_per_rank"]) == ("directory", "pull_lazy", True, True, 4.0, "unique", True)
+    eff = json.loads(kd.effective_line(pool().d)[len("[kv-pool directory] effective "):])
+    assert (eff["writeback"], eff["keep_on_gen"], eff["keep_on"], eff["pull_gibps_fixed"], eff["hold_bind_per_rank"]) \
+        == ("pull", False, False, None, False)
