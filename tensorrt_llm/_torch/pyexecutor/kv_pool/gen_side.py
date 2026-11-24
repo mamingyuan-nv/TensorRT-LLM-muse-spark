@@ -245,6 +245,8 @@ from . import check_pool_only
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
+from .keep_check import CHECKED_CPP, KEEP_ENV, keep_on
+from .keep_check import check as check_keep_semantics
 from .layout import PoolLayout
 from .protocol import GRAIN_BYTES, Grains, grains_for
 from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, check_slot, cuda_uuid, fabric_of, slot_numa
@@ -3887,6 +3889,9 @@ def create_for_executor(executor) -> Optional[GenPool]:
     why = engine.self_test(device_index)
     if why is not None:
         raise RuntimeError(f"TRTLLM_KV_POOL={s.mode}: the driver batch copy failed its self-test ({why})")
+    if keep_on():  # design 89: the KV cache manager v2 behaviour keeping chains on this rank relies on, or no start
+        check_keep_semantics(device=device_index, kv_cache_manager=kv_cache_manager)
+        _log("info", f"rank {rank}: {KEEP_ENV}=1: the KV cache manager v2 passed design 89's self-test ({CHECKED_CPP})")
     mover = MoverLink(socket_path, fingerprint=layout.fingerprint(), rank=rank, role="gen")
     machine = mover.machine
     slots = int(torch.cuda.device_count())
