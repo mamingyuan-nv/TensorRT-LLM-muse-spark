@@ -5331,6 +5331,12 @@ class Directory:
                     busy.add(key)
                     continue
                 s = q[0]
+                at = "/".join(map(str, s.gencopy.gen))
+                if at != key:  # a gen move gave it to another rank since it was queued: that rank's queue and P
+                    q.popleft()  # bucket (the pull reads that rank's HBM -- charged here, it would overrun the other's)
+                    self._pull_queue.setdefault(at, deque()).append(s)
+                    self._count("pull_queue_rank_moved")
+                    continue
                 k = max(1, self.pull_task_bytes // self.fa_page_bytes)
                 if s.n > k:
                     self._split(s, k)  # at most pull_task_bytes a task: the tail is queued behind
