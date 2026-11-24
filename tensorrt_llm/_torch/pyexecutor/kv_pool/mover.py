@@ -2552,6 +2552,18 @@ ARENA_WMARK_ENV = "TRTLLM_KV_POOL_ARENA_WMARK"
 #: MemFree plus reclaimable page cache less the floor (off by default; numa_plan "fit_pass_prefer" wins over it): the
 #: 11-node smoke 2201841's fix (its pass stopped at MemFree - 20 GiB, no boost woke kswapd, NUMA 0 kept 188 GiB).
 ARENA_FIT_PASS_PREFER_ENV = "TRTLLM_KV_POOL_ARENA_FIT_PASS_PREFER"
+#: With the fit, the reclaim pass's mode (arena.PASS_MODES; unset: ARENA_FIT_PASS_PREFER_ENV decides, as before;
+#: numa_plan "fit_pass_mode" wins over it): "prefer" (that switch's), "paced" (preferred, each chunk waiting for kswapd
+#: near the low watermark) or "bind" (MPOL_BIND chunks while MemFree + reclaimable stays at max(floor, high) above
+#: them: the fault reclaims the node itself, as Mooncake's donor and the colleague's pool do).
+ARENA_FIT_PASS_MODE_ENV = "TRTLLM_KV_POOL_ARENA_FIT_PASS_MODE"
+#: A file the plan's start and the arena's build are sampled to every BUILD_SERIES_S, a JSON line a sample: each NUMA
+#: node's MemFree, page cache (FilePages, Active / Inactive(file), Shmem, Mapped, Dirty, Writeback), free memory in
+#: blocks of 2 MiB and more, watermarks and boost, its kswapd's CPU seconds, and the kernel's reclaim counters; the
+#: kernel's settings said once ("kernel facts"), the samples summed up at the build's end ("build series"). Empty:
+#: nothing (the default). For the fit pass's benches (2203562's kswapd at 7-8 GiB/s against a bench's 25).
+BUILD_SERIES_ENV = "TRTLLM_KV_POOL_ARENA_BUILD_SERIES"
+BUILD_SERIES_S = 1.0
 #: A command run once and waited for before the plan, after the engines attached (the pool arms' slot of the off arm's
 #: premount drop helper, at the same moment): split as a shell would (shlex), with PREPLAN_PIN_GIB_ENV in its
 #: environment -- the plan's lend before the fit, GiB --; killed after PREPLAN_TIMEOUT_S_ENV (default 120 s); its return
@@ -2590,8 +2602,8 @@ def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
     if thp is None:
         thp = os.environ.get(ARENA_THP_COMPACT_ENV, "").strip().lower() in ("1", "true", "on", "yes")
     room = str(plan.get("fit_room") or os.environ.get(ARENA_FIT_ROOM_ENV, "").strip() or "contiguous")
-    if room not in ("contiguous", "available"):
-        raise MoverError(f"fit_room {room!r}: contiguous or available")
+    if room not in ("contiguous", "available", "memfree"):
+        raise MoverError(f"fit_room {room!r}: contiguous, available or memfree")
     margin = float(plan.get("wmark_margin_gib", os.environ.get(ARENA_WMARK_MARGIN_GIB_ENV, "").strip()
                             or ARENA_WMARK_MARGIN_GIB))
     wmark = str(plan.get("wmark") or os.environ.get(ARENA_WMARK_ENV, "").strip() or "high")
@@ -2600,9 +2612,15 @@ def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
     pass_prefer = plan.get("fit_pass_prefer")
     if pass_prefer is None:
         pass_prefer = os.environ.get(ARENA_FIT_PASS_PREFER_ENV, "").strip().lower() in ("1", "true", "on", "yes")
-    return {"floors": {int(n): int(given[int(n)] * (1 << 30)) for n in nodes},
-            "parity_ref_gib": None if ref is None else float(ref), "thp_compact": bool(thp), "fit_room": room,
-            "wmark_margin_bytes": int(margin * (1 << 30)), "wmark": wmark, "fit_pass_prefer": bool(pass_prefer)}
+    mode = str(plan.get("fit_pass_mode") or os.environ.get(ARENA_FIT_PASS_MODE_ENV, "").strip()) or None
+    if mode is not None and mode not in pool_arena.PASS_MODES:
+        raise MoverError(f"fit_pass_mode {mode!r}: one of {pool_arena.PASS_MODES}")
+    out = {"floors": {int(n): int(given[int(n)] * (1 << 30)) for n in nodes},
+           "parity_ref_gib": None if ref is None else float(ref), "thp_compact": bool(thp), "fit_room": room,
+           "wmark_margin_bytes": int(margin * (1 << 30)), "wmark": wmark, "fit_pass_prefer": bool(pass_prefer)}
+    if mode is not None:  # (absent unless asked: the settings and the lines that say them stay as they were)
+        out["fit_pass_mode"] = mode
+    return out
 
 
 def run_preplan(machine: str, cmd: str, pin_gib: float, timeout_s: float) -> dict:
@@ -2636,6 +2654,143 @@ def run_preplan(machine: str, cmd: str, pin_gib: float, timeout_s: float) -> dic
 #: reclaim, compaction and stalls the arena's build caused.
 BUILD_VMSTAT = ("allocstall", "compact_stall", "pgscan_direct", "pgsteal_direct", "pgsteal_kswapd", "pgmigrate_success",
                 "oom_kill")
+
+
+#: The kernel's counters a build series sample carries (/proc/vmstat): reclaim by kswapd and by the allocating task,
+#: its stalls, compaction, the refaults of the page cache reclaimed (an engine's weights read again), OOM kills.
+SERIES_VMSTAT = ("allocstall", "pgscan_kswapd", "pgsteal_kswapd", "pgscan_direct", "pgsteal_direct", "compact_stall",
+                 "workingset_refault_file", "pgmajfault", "oom_kill")
+#: A sample's per-node meminfo keys (/sys/devices/system/node/node<N>/meminfo).
+SERIES_MEMINFO = ("MemFree", "FilePages", "Active(file)", "Inactive(file)", "Shmem", "Mapped", "Dirty", "Writeback",
+                  "AnonPages")
+
+
+def kernel_facts() -> dict:
+    """What decides how the kernel reclaims for the arena's faults (BUILD_SERIES_ENV's "kernel facts"): the release,
+    page size, vm.zone_reclaim_mode (node_reclaim, mm/page_alloc.c get_page_from_freelist, only when not 0),
+    min_free_kbytes, watermark_boost_factor, MGLRU (lru_gen), transparent huge pages. Unreadable: None."""
+
+    def read(path):
+        with contextlib.suppress(OSError):
+            with open(path) as f:
+                return f.read().strip()
+        return None
+
+    return {"release": os.uname().release, "page_bytes": mmap.PAGESIZE,
+            "zone_reclaim_mode": read("/proc/sys/vm/zone_reclaim_mode"),
+            "min_free_kbytes": read("/proc/sys/vm/min_free_kbytes"),
+            "watermark_boost_factor": read("/proc/sys/vm/watermark_boost_factor"),
+            "lru_gen": read("/sys/kernel/mm/lru_gen/enabled"), "thp": pool_arena.thp_settings()}
+
+
+def kswapd_cpu_s() -> Dict[int, float]:
+    """{node: CPU seconds of its kswapd thread} (/proc/<pid>/stat utime + stime; a kernel thread's, readable)."""
+    out: Dict[int, float] = {}
+    tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            with open(f"/proc/{pid}/stat") as f:
+                text = f.read()
+            name = text[text.index("(") + 1:text.rindex(")")]
+            if name.startswith("kswapd") and name[6:].isdigit():
+                fields = text[text.rindex(")") + 2:].split()
+                out[int(name[6:])] = (int(fields[11]) + int(fields[12])) / float(tick)
+    return out
+
+
+class BuildSeries:
+    """BUILD_SERIES_ENV: the plan's start and the arena's build sampled every BUILD_SERIES_S to `path` (a JSON line a
+    sample: t, per node {meminfo SERIES_MEMINFO, free_2m, min / low / high / boost, kswapd_s}, vmstat
+    SERIES_VMSTAT) on a thread of its own; stop() says them in a line. Readers injectable for tests."""
+
+    def __init__(self, path: str, nodes: Sequence[int], *, every_s: float = BUILD_SERIES_S, meminfo=None, buddy=None,
+                 marks=None, kswapd=None, vmstat=None):
+        self.path, self.nodes, self.every_s = str(path), [int(n) for n in nodes], float(every_s)
+        self._meminfo = meminfo or pool_arena.node_meminfo
+        self._buddy = buddy or pool_arena.node_buddy
+        self._marks = marks or pool_arena.zone_watermarks
+        self._kswapd = kswapd or kswapd_cpu_s
+        self._vmstat = vmstat or (lambda: build_vmstat_keys(SERIES_VMSTAT))
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.samples: List[dict] = []
+        self.error: Optional[str] = None
+
+    def sample(self) -> dict:
+        ks = self._kswapd()
+        row = {"t": round(time.time(), 3), "vmstat": self._vmstat(), "nodes": {}}
+        for n in self.nodes:
+            info = self._meminfo(n) or {}
+            marks = self._marks(n) or {}
+            row["nodes"][str(n)] = dict({k: info.get(k) for k in SERIES_MEMINFO},
+                                        free_2m=(self._buddy(n) or {}).get("free_2m_bytes"),
+                                        **{k: sum(int(w.get(k, 0)) for w in marks.values())
+                                           for k in ("min", "low", "high", "boost")},
+                                        kswapd_s=ks.get(n))
+        return row
+
+    def _run(self) -> None:
+        try:
+            with open(self.path, "a") as f:
+                while True:
+                    row = self.sample()
+                    self.samples.append(row)
+                    f.write(json.dumps(row, sort_keys=True) + "\n")
+                    f.flush()
+                    if self._stop.wait(self.every_s):
+                        break
+        except Exception as exc:  # noqa: BLE001 - the series is evidence only: the build goes on without it
+            self.error = f"{type(exc).__name__}: {exc}"
+
+    def start(self) -> "BuildSeries":
+        self._thread = threading.Thread(target=self._run, name="kvpool-build-series", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self, floors: Optional[Mapping[int, int]] = None) -> str:
+        """End the sampling (one last sample) and say it: per node the least MemFree and when (against its floor),
+        the page cache it lost, its kswapd's CPU seconds; the counters' change."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(10.0 + 2 * self.every_s)
+        rows = list(self.samples)
+        gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+        if not rows:
+            return f"build series: no samples ({self.error or 'none taken'}) to {self.path}"
+        t0, first, last = rows[0]["t"], rows[0], rows[-1]
+        parts = []
+        for n in self.nodes:
+            k = str(n)
+            free = [(r["nodes"][k].get("MemFree"), r["t"]) for r in rows if r["nodes"][k].get("MemFree") is not None]
+            least, when = min(free) if free else (None, t0)
+            floor = (floors or {}).get(n)
+            below = sum(1 for f, _ in free if floor is not None and f < floor)
+            fp = [r["nodes"][k].get("FilePages") for r in (first, last)]
+            ks = [r["nodes"][k].get("kswapd_s") for r in (first, last)]
+            parts.append(f"NUMA {n} MemFree least {gib(least)} GiB at +{when - t0:.0f} s"
+                         + (f" ({below} of {len(free)} samples below the floor {gib(floor)} GiB)" if floor else "")
+                         + f", page cache {gib(fp[0])} -> {gib(fp[1])} GiB, kswapd "
+                         + (f"{ks[1] - ks[0]:.1f} s" if None not in ks else "?") + " CPU")
+        vm = {key: last["vmstat"].get(key, 0) - first["vmstat"].get(key, 0) for key in SERIES_VMSTAT}
+        return (f"build series: {len(rows)} samples over {last['t'] - t0:.0f} s to {self.path}; " + "; ".join(parts)
+                + f"; vmstat change {json.dumps(vm, sort_keys=True)}" + (f"; error {self.error}" if self.error else ""))
+
+
+def build_vmstat_keys(keys: Sequence[str], path: str = "/proc/vmstat") -> Dict[str, int]:
+    """/proc/vmstat's `keys` now ({} if unreadable); a key naming a prefix sums every counter it starts."""
+    out: Dict[str, int] = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                name, _, value = line.partition(" ")
+                for k in keys:
+                    if name == k or name.startswith(k + "_"):
+                        out[k] = out.get(k, 0) + int(value)
+    except (OSError, ValueError):
+        return {}
+    return out
 
 
 def build_vmstat(path: str = "/proc/vmstat") -> Dict[str, int]:
@@ -2679,7 +2834,9 @@ def plan_start_text(nodes: Sequence[int], fit: Optional[Mapping] = None) -> str:
         floors = ", ".join(f"{n}: {b / (1 << 30):g}" for n, b in sorted(fit["floors"].items()))
         rule = (f"; fit room {fit.get('fit_room')}, floor {{{floors}}} GiB, dynamic floor max(floor, zoneinfo "
                 f"{fit.get('wmark')} (boost included) + {fit.get('wmark_margin_bytes', 0) / (1 << 30):g} GiB)"
-                + (", reclaim pass preferred (page cache counted)" if fit.get("fit_pass_prefer") else ""))
+                + (", reclaim pass preferred (page cache counted)" if fit.get("fit_pass_prefer")
+                   and not fit.get("fit_pass_mode") else "")
+                + (f", reclaim pass {fit['fit_pass_mode']}" if fit.get("fit_pass_mode") else ""))
     return (f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; watermark_boost_factor {factor}; "
             + "; ".join(parts) + rule
             + f"; vmstat {json.dumps(build_vmstat(), sort_keys=True)}")
@@ -3082,7 +3239,7 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
     `engine_slices` (off by default) and the server holding the engines, the engines make it, a slice each
     (_arena_of_slices)."""
     segment_bytes = int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))
-    plan_report, fit = None, None
+    plan_report, fit, series = None, None, None
     if cfg.get("numa_plan"):  # sized like a mainline donor from this node's free memory now
         nodes = sorted(int(k) for k in (cfg.get("devices_by_numa") or {0: 0}))
         fit = arena_fit_settings(cfg["numa_plan"], nodes)
@@ -3092,6 +3249,10 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
             ran = run_preplan(machine, preplan, first["lend_gib"],
                               float(os.environ.get(PREPLAN_TIMEOUT_S_ENV, "").strip() or PREPLAN_TIMEOUT_S))
         vm0, t0 = build_vmstat(), time.monotonic()  # the build's counters from the plan's start
+        series_path = os.environ.get(BUILD_SERIES_ENV, "").strip()
+        series = BuildSeries(series_path, nodes).start() if series_path else None
+        if series is not None:
+            _log(machine, f"kernel facts: {json.dumps(kernel_facts(), sort_keys=True)}")
         _log(machine, plan_start_text(nodes, fit))
         numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], segment_bytes)
         if preplan:
@@ -3107,7 +3268,11 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
         _log(machine, note)
         if plan_report is not None:
             plan_report["checkpoint_drop"] = note
-    arena = _make_arena(cfg, machine, numa_bytes, server, pids, fit=fit)
+    try:
+        arena = _make_arena(cfg, machine, numa_bytes, server, pids, fit=fit)
+    finally:
+        if plan_report is not None and series is not None:
+            _log(machine, series.stop(floors=(fit or {}).get("floors")))
     if plan_report is not None:  # what the build cost the kernel, since the plan's start (always said)
         vm1 = build_vmstat()
         delta = {k: vm1.get(k, 0) - vm0.get(k, 0) for k in BUILD_VMSTAT if k in vm1 or k in vm0}
@@ -3157,6 +3322,8 @@ def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], serve
                            wmark_margin=int(fit.get("wmark_margin_bytes", 4 << 30)),
                            wmark=str(fit.get("wmark") or "high"),
                            pass_prefer=bool(fit.get("fit_pass_prefer")))
+            if fit.get("fit_pass_mode"):
+                options["pass_mode"] = str(fit["fit_pass_mode"])
     elif fit is not None:
         raise MoverError(f"{ARENA_FIT_ENV}: the fit is a cumem arena's, not {kind!r}'s")
     elif kind == "mooncake":
