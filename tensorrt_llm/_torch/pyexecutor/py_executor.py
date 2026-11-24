@@ -503,6 +503,24 @@ def _freeze_gc_after_warmup(environ=os.environ, gc_module=None) -> Optional[Tupl
     return gen0, gen1, gen2
 
 
+def _join_async_saves(executor, worker=None) -> None:
+    """TRTLLM_KV_POOL_SAVE_ASYNC: before `executor`'s thread frees, slides or allocates pages, the save passes the
+    pool's planner thread still has queued run and the KV cache manager's and the execution streams wait for their
+    copies (MooncakeStoreConnectorWorker.join_async_saves), timed as the host timer's `save_join` sub (the planner's
+    time the executor waits for). Nothing without the switch."""
+    if worker is None:
+        worker = getattr(getattr(executor, "kv_connector_manager", None), "worker", None)
+    join = getattr(worker, "join_async_saves", None)
+    if join is None or not getattr(getattr(worker, "kv_pool", None), "save_async", False):
+        return
+    streams = [getattr(getattr(executor, "kv_cache_manager", None), "_stream", None),
+               getattr(executor, "execution_stream", None)]
+    unique = [x for i, x in enumerate(streams) if x is not None and all(x is not y for y in streams[:i])]
+    if unique:
+        with _host_sub(executor, "save_join"):  # the host timer's sub: what the executor waits for the planner
+            join(unique)
+
+
 def _join_pending_page_reads(executor, requests) -> None:
     """The unified KV pool's landed-after-H2D mode: before `executor`'s thread frees or slides pages of `requests`,
     the KV cache manager's stream waits for their page reads still running on a pool loader stream (a load's
@@ -510,6 +528,7 @@ def _join_pending_page_reads(executor, requests) -> None:
     them. Nothing without such reads (the worker's O(1) check); a module function, so the executor stand-ins of the
     tests that bind PyExecutor methods need nothing for it."""
     worker = getattr(getattr(executor, "kv_connector_manager", None), "worker", None)
+    _join_async_saves(executor, worker)
     join = getattr(worker, "join_pending_page_reads", None)
     if join is None or not requests:
         return
@@ -8573,6 +8592,7 @@ class PyExecutor:
     def _schedule(self):
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
+        _join_async_saves(self)  # the scheduler allocates pages: the last passes' save copies first
         if hasattr(self.kv_cache_manager, "prepare_expect_snapshot_points"):
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)

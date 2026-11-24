@@ -1634,6 +1634,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: page reads still running on a loader stream (the load's read-back, `after_readback`), which the executor
         #: joins into its stream before it frees or slides any of the request's pages (`join_pending_page_reads`).
         self._pending_page_reads: Dict[int, List[object]] = {}
+        #: SAVE_ASYNC_ENV: the copy events of the save passes the pool's planner ran since the executor's last join
+        self._async_save_lock = threading.Lock()
+        self._async_save_events: List[object] = []
         #: Saves dropped because their request's in-pass load failed: [items, pages, requests] (under `_save_lock`).
         self._landing_dropped = [0, 0, 0]
         #: MEM_DIAG_ENV: the allocator diagnostics of the load path, or None.
@@ -2478,6 +2481,23 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         event.record(stream)
         with self._load_lock:
             self._pending_page_reads.setdefault(request_id, []).append(event)
+
+    def join_async_saves(self, streams) -> int:
+        """SAVE_ASYNC_ENV, executor thread, before it frees, slides or allocates pages (the scheduler's pass, a context
+        update, a release): every queued save pass has run (the pool's `drain_saves`), and each of `streams` waits
+        for their copy events, so nothing later on them -- a page's release, a new owner's forward or load -- comes
+        before a copy read its page. Returns the copy events joined; 0 without the switch."""
+        pool = getattr(self, "kv_pool", None)
+        if pool is None or not getattr(pool, "save_async", False):
+            return 0
+        pool.drain_saves()
+        with self._async_save_lock:
+            events, self._async_save_events = self._async_save_events, []
+        for event in events:
+            for stream in streams:
+                if stream is not None:
+                    stream.wait_event(event)
+        return len(events)
 
     def join_pending_page_reads(self, request_ids: Sequence[int], stream) -> int:
         """Executor thread, right before it may free or slide pages of `request_ids` (the pass's context update, a
@@ -4256,14 +4276,31 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         its lock, and it never blocks) and keeps their saves invisible until it is True and their read-back verdict is
         good, and drops them otherwise."""
         copy_stream = self._snapshot_stream
+        if getattr(self.kv_pool, "save_async", False):
+            # SAVE_ASYNC_ENV: the pool runs the pass on its planner thread, later. The copies read the pages as this
+            # pass left them: after the event recorded on `stream` now (not after whatever `stream` holds by then);
+            # their own event is kept for the executor's join (`join_async_saves`) before it frees, slides or
+            # allocates pages again.
+            pass_event = torch.cuda.Event()
+            pass_event.record(stream)
 
-        def order_after():
-            copy_stream.wait_stream(stream)
+            def order_after():
+                copy_stream.wait_event(pass_event)
 
-        def order_before():
-            event = torch.cuda.Event()
-            event.record(copy_stream)
-            stream.wait_event(event)
+            def order_before():
+                event = torch.cuda.Event()
+                event.record(copy_stream)
+                with self._async_save_lock:
+                    self._async_save_events.append(event)
+        else:
+
+            def order_after():
+                copy_stream.wait_stream(stream)
+
+            def order_before():
+                event = torch.cuda.Event()
+                event.record(copy_stream)
+                stream.wait_event(event)
 
         kwargs = {}
         gate = self._landing_gate
