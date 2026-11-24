@@ -203,6 +203,12 @@ SAVE_ASYNC_ENV = "TRTLLM_KV_POOL_SAVE_ASYNC"
 #: page (a V2 page has a region per layer and buffer: ~1,000 per block, all of it under the GIL). The copies are the
 #: same, in the same order; a page whose host bytes are split over several pieces is planned as before.
 LOAD_PLAN_NUMPY_ENV = "TRTLLM_KV_POOL_LOAD_PLAN_NUMPY"
+#: "1" (default off; a measurement): a generation-sourced load's loader-thread time split by part -- pieces (grouping
+#: the pages by source into pad-slice pieces), post (each pull's header and its post to the mover), answer (waiting for
+#: the mover's answer), check (reading it), plan (the H2D copy plan), submit (issuing the copies), slice_wait (waiting
+#: on an earlier piece's copies for a free slice) -- as [thread CPU s, wall s, calls] in `gen_load_cpu` (and on the
+#: stats line), so a bed (pad_bench) can say where the loader's GIL time goes.
+GEN_LOAD_CPU_ENV = "TRTLLM_KV_POOL_GEN_LOAD_CPU"
 #: PAD_INFLIGHT_ENV's largest value (a load of 4 GiB in 32 MiB pieces waited on two at a time took about 0.27 s)
 PAD_INFLIGHT_MAX = 64
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
@@ -1422,6 +1428,10 @@ class CtxPool:
         self.save_async = bool(save_async)
         #: LOAD_PLAN_NUMPY_ENV: each pool group's region table (and a page's device bytes), or None (per-page plans)
         self.region_tables: Optional[Dict[int, Any]] = None
+        #: GEN_LOAD_CPU_ENV: part -> [thread CPU s, wall s, calls], or None (off)
+        self.gen_load_cpu: Optional[Dict[str, List[float]]] = (
+            {} if (os.environ.get(GEN_LOAD_CPU_ENV, "0") or "0").strip() == "1" else None)
+        self._gen_cpu_lock = threading.Lock()
         if plan_numpy:
             tables = {g: region_table(device_regions, g) for g in (self.fa_group, self.win_group)}
             bad = [g for g, t in tables.items() if t is None]
@@ -2349,6 +2359,20 @@ class CtxPool:
             if tl.loads:
                 tl.loads[-1] = dict(tl.loads[-1], schedulable=now - tl.t0)
 
+    def _gen_cpu_snapshot(self) -> Dict[str, List[float]]:
+        """GEN_LOAD_CPU_ENV's parts so far: {part: [thread CPU ms, wall ms, calls]}."""
+        with self._gen_cpu_lock:
+            return {k: [round(v[0] * 1e3, 3), round(v[1] * 1e3, 3), int(v[2])] for k, v in sorted(self.gen_load_cpu.items())}
+
+    def _gen_cpu_add(self, part: str, cpu0: float, wall0: float) -> None:
+        """GEN_LOAD_CPU_ENV: the time since (cpu0, wall0) -- time.thread_time(), time.perf_counter() -- into `part`."""
+        cpu, wall = time.thread_time() - cpu0, time.perf_counter() - wall0
+        with self._gen_cpu_lock:
+            rec = self.gen_load_cpu.setdefault(part, [0.0, 0.0, 0])
+            rec[0] += cpu
+            rec[1] += wall
+            rec[2] += 1
+
     def _gen_load(self, st: _Req, items: List[Tuple[GenRead, int, List[Tuple[int, int]]]], copier):
         """A load's pages held in generation ranks' HBM: pulled by this machine's mover into slices of the landing pad,
         one `pull` task a piece of at most gen_piece_bytes (the mover reads it over the NIC, then checks it against
@@ -2367,6 +2391,9 @@ class CtxPool:
             self.counts["gen_reads_unreadable"] += 1
             return [], ("no landing pad on this rank for pulls of generation HBM", False)
         wait_s = float(self.tun.gen_read_timeout_s) + float(self.tun.verify_timeout_s)
+        prof = self.gen_load_cpu is not None
+        if prof:
+            c0, w0 = time.thread_time(), time.perf_counter()
         pieces: List[Tuple[tuple, list]] = []
         for item in items:  # one source per piece (a generation rank, or a lender's layer group), at most a slice's pages
             row = item[0]
@@ -2381,6 +2408,8 @@ class CtxPool:
                 pieces[-1][1].append(item)
             else:
                 pieces.append((key, [item]))
+        if prof:
+            self._gen_cpu_add("pieces", c0, w0)
         tickets: List[Any] = []
         unseen: Deque[Any] = deque()  # H2D tickets nobody waited for yet: their slices come back once seen done
         pending: Deque[dict] = deque()
@@ -2418,8 +2447,13 @@ class CtxPool:
 
         def finish(p: dict) -> Optional[tuple]:
             started = self._clock()
+            if prof:
+                c1, w1 = time.thread_time(), time.perf_counter()
             answered = p["done"].wait(wait_s)
             self.wait_s["gen_pull"] += self._clock() - started
+            if prof:
+                self._gen_cpu_add("answer", c1, w1)
+                c1, w1 = time.thread_time(), time.perf_counter()
             source, group = p["source"], p["group"]
             gpp, page_bytes = self._gpp[group], self._page_bytes[group]
             victim = p["key"][0] == "victim"
@@ -2452,6 +2486,9 @@ class CtxPool:
                        "gen_read_nonfinite" if fields.get("bad_pages") else "gen read check refused")
                 return f"{why}: {fields.get('first') or fields.get('error') or fields}", False
             region = p["region"]
+            if prof:
+                self._gen_cpu_add("check", c1, w1)
+                c1, w1 = time.thread_time(), time.perf_counter()
             if all(isinstance(target, int) for _row, _k, target in p["piece"]):  # LOAD_PLAN_NUMPY_ENV: page indices
                 plan = plan_rows_table(self.region_tables,
                                        [(group, target, [(region.address + j * gpp * GRAIN_BYTES, page_bytes)])
@@ -2459,6 +2496,9 @@ class CtxPool:
             else:
                 plan = plan_copies([(regions, [(region.address + j * gpp * GRAIN_BYTES, page_bytes)])
                                     for j, (_row, _k, regions) in enumerate(p["piece"])], to_host=False)
+            if prof:
+                self._gen_cpu_add("plan", c1, w1)
+                c1, w1 = time.thread_time(), time.perf_counter()
             with p["lock"]:
                 p["freed"] = True  # by the H2D copies' end, below
             try:
@@ -2466,6 +2506,8 @@ class CtxPool:
             except BaseException:  # its `then` is dropped: the slice back here (load() fails the load)
                 self._pad_back_after_failed_h2d(region)
                 raise
+            if prof:
+                self._gen_cpu_add("submit", c1, w1)
             tickets.append(ticket)
             unseen.append(ticket)
             return None
@@ -2481,7 +2523,11 @@ class CtxPool:
                 if pending:
                     failure = finish(pending.popleft())
                 elif unseen:
+                    if prof:
+                        c2, w2 = time.thread_time(), time.perf_counter()
                     copier.wait(unseen.popleft())
+                    if prof:
+                        self._gen_cpu_add("slice_wait", c2, w2)
                 else:
                     return self.pad.take(timeout=self.tun.check_take_s)
 
@@ -2495,6 +2541,8 @@ class CtxPool:
                 if region is None:
                     failure = ("no free landing pad slice", True)
                     break
+                if prof:
+                    c3, w3 = time.thread_time(), time.perf_counter()
                 numa, seg, first = self._pad_rows[region.index]
                 victim = key[0] == "victim"
                 group = key[3] if victim else self.fa_group
@@ -2531,6 +2579,8 @@ class CtxPool:
                     self.pad.release(region)
                     failure = (f"a pull of {source}'s HBM could not be posted: {exc}", True)
                     break
+                if prof:
+                    self._gen_cpu_add("post", c3, w3)
                 pending.append(p)
                 if len(pending) >= self.tun.pad_inflight:  # the oldest checked while the later ones are read
                     failure = finish(pending.popleft())
@@ -4175,6 +4225,7 @@ class CtxPool:
                 "rollback_window_blocks": self.rewind_window, "rollback_depth": dict(self._rollback_depth),
                 **self._dup_fields(),
                 **({"ctx_copy": self.copy_state, "copies_open": len(self._copies)} if self.ctx_copy else {}),
+                **({"gen_load_cpu": self._gen_cpu_snapshot()} if self.gen_load_cpu is not None else {}),
                 **({"victim_lender": self.lender.stats()} if self.lender is not None else {})}
 
     def _event_counts(self) -> dict:

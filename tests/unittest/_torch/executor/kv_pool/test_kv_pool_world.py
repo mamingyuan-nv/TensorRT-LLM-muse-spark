@@ -3471,6 +3471,24 @@ def test_the_numpy_load_plan_world_keeps_every_invariant(seed, arm):
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done")), w.stats
 
 
+@pytest.mark.parametrize("plan_numpy", (False, True), ids=("per_page", "numpy"))
+def test_the_gen_load_cpu_split_measures_every_part(monkeypatch, plan_numpy):
+    """GEN_LOAD_CPU_ENV (a measurement): the pull arm's generation-sourced loads split their loader time by part --
+    pieces, post, answer, check, plan, submit -- and every check holds with it on."""
+    monkeypatch.setenv(kc.GEN_LOAD_CPU_ENV, "1")
+    w = World(0, gen_writeback="pull", load_plan_numpy=plan_numpy)
+    pools = [c.pool for c in w.ctx]
+    w.run()
+    parts = {}
+    for pool in pools:
+        for k, v in (pool.gen_load_cpu or {}).items():
+            parts[k] = parts.get(k, 0) + v[2]
+    if w.stats.get("ctx_gen_read_pieces"):  # (the seed's generation-sourced loads: every part of them measured)
+        assert all(parts.get(k) for k in ("pieces", "post", "answer", "check", "plan", "submit")), (parts, w.stats)
+    else:
+        assert not parts, parts
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_numpy_plans_from_reversed_region_tables_are_caught(seed):
     """The numpy load plans' ablation: the region tables' regions in reverse order -- every loaded page's bytes land
