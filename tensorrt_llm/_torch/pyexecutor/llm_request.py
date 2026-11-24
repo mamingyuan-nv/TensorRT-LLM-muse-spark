@@ -53,6 +53,26 @@ REQUEST_TYPE_MAPPING = {
 # Internal request id for the attention-DP padding dummy. Generated real
 # request ids do not use 0; disaggregated global ids use a separate high range.
 ATTENTION_DP_DUMMY_REQUEST_ID = 0
+# The request id of each attention-DP rank's padding reserve (F2): the KV cache
+# of a generation dummy, held for the executor's lifetime, under which every
+# reserve use (``py_from_adp_pad_reserve``) pads an empty batch
+# (``PyExecutor._acquire_adp_pad_reserve``). Below the KV manager's guard page id
+# (``CUDA_GRAPH_DUMMY_REQUEST_ID - (1 << 20)``), outside the CUDA-graph dummy
+# window.
+ADP_PAD_RESERVE_REQUEST_ID = (1 << 64) - 1 - (1 << 21)
+
+
+def is_adp_pad_request_id(request_id: int) -> bool:
+    """Whether a batch row with this id is an attention-DP padding row.
+
+    The pad builds every such row under one of two ids: the empty-batch dummy
+    (``is_attention_dp_dummy``) under ``ATTENTION_DP_DUMMY_REQUEST_ID`` and each
+    use of the padding reserve (``py_from_adp_pad_reserve``) under
+    ``ADP_PAD_RESERVE_REQUEST_ID``; no real request is given either. For code
+    that sees request ids but not requests (speculative metadata). Warmup
+    context dummies also use id 0.
+    """
+    return request_id == ATTENTION_DP_DUMMY_REQUEST_ID or request_id == ADP_PAD_RESERVE_REQUEST_ID
 
 
 class MultimodalEncoderRequestError(ValueError):

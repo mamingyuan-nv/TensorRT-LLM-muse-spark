@@ -31,7 +31,7 @@ from tensorrt_llm.mapping import Mapping
 from ..attention.backends import AttentionMetadata
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
-from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
+from ..pyexecutor.llm_request import ADP_PAD_RESERVE_REQUEST_ID, is_adp_pad_request_id
 from ..pyexecutor.resource_manager import BaseResourceManager
 from .accept_stats import maybe_create_recorder
 from .dflash_attention import (
@@ -1313,7 +1313,7 @@ class DFlashSpecMetadata(SpecMetadata):
             assigned = {}
             for request_idx, rid in enumerate(self.request_ids[num_contexts:], num_contexts):
                 if (
-                    rid != ATTENTION_DP_DUMMY_REQUEST_ID
+                    not is_adp_pad_request_id(rid)
                     and rid < worker._graph_dummy_id_floor
                     and rid not in worker._req_to_slot
                 ):
@@ -1351,10 +1351,13 @@ class DFlashSpecMetadata(SpecMetadata):
             # to dummy slot to avoid corrupting real request's context. A
             # generation row with the idle id is a dummy even when a context
             # warmup stored a prompt under that id: its length is not this row's.
+            # So is every attention-DP padding row, the pad reserve's included:
+            # the dummy slot is emptied after every step, so a pad's context
+            # stays inside its one page however many steps in a row it pads.
             mapping = torch.tensor(
                 [
                     worker._dummy_slot
-                    if i >= num_contexts and rid == ATTENTION_DP_DUMMY_REQUEST_ID
+                    if i >= num_contexts and is_adp_pad_request_id(rid)
                     else worker._req_to_slot.get(rid, worker._dummy_slot)
                     for i, rid in enumerate(self.request_ids)
                 ],
@@ -2414,7 +2417,15 @@ class DFlashWorker(SpecWorkerBase):
         told apart from a continuation. Pass ``updates`` to defer the length
         resets into a caller's batch instead of writing _ctx_len per request;
         either way the host mirror stays in step with the device tensor.
+
+        The attention-DP pad reserve never gets one (None): every use pads under
+        the same id, so a slot of its own would keep growing across consecutive
+        pads past the reserve's single page (job 2203562). Its rows read the
+        dummy slot, as the empty-batch dummy's do; that one (id 0) is routed in
+        ``prepare`` rather than here, since warmup context dummies share id 0.
         """
+        if req_id == ADP_PAD_RESERVE_REQUEST_ID:
+            return None
 
         def clear(slot: int) -> None:
             if updates is None:
@@ -2548,7 +2559,7 @@ class DFlashWorker(SpecWorkerBase):
         updates = {}
         for rid, seq_len in zip(request_ids[num_contexts:], seq_lens[num_contexts:]):
             slot = self._req_to_slot.get(rid)
-            if slot is not None and rid != ATTENTION_DP_DUMMY_REQUEST_ID:
+            if slot is not None and not is_adp_pad_request_id(rid):
                 position = int(spec_metadata.host_position_ids[token_offset])
                 updates[slot] = min(position, self._max_ctx)
             token_offset += seq_len
@@ -3015,7 +3026,7 @@ class DFlashWorker(SpecWorkerBase):
                 slot = self._req_to_slot.get(req_id)
                 if (
                     slot is not None
-                    and req_id != ATTENTION_DP_DUMMY_REQUEST_ID
+                    and not is_adp_pad_request_id(req_id)
                     and req_id < self._graph_dummy_id_floor
                 ):
                     st.capture(self, req_id, slot)

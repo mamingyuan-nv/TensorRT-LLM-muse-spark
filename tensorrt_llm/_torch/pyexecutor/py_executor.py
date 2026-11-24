@@ -110,7 +110,8 @@ from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
 from .kv_cache_stats import append_kv_cache_iteration_stats
-from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
+from .llm_request import (ADP_PAD_RESERVE_REQUEST_ID,
+                          ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
                           LlmRequest, LlmRequestState, LlmResponse,
                           MultimodalEncoderRequestError, get_draft_token_length,
                           initialize_multimodal_encoder_request,
@@ -676,11 +677,8 @@ class PendingEncoderStep:
     result: Optional[EncoderStepResult] = None
 
 
-#: F2: the request id of each attention-DP rank's padding reserve -- the KV cache of a generation dummy, the exact
-#: allocation the empty-batch pad makes, held for the executor's lifetime and used by the pad whenever it cannot allocate
-#: its own (``PyExecutor._acquire_adp_pad_reserve``).
-#: Below the KV manager's guard page id (``CUDA_GRAPH_DUMMY_REQUEST_ID - (1 << 20)``), outside the CUDA-graph dummy window.
-ADP_PAD_RESERVE_REQUEST_ID = (1 << 64) - 1 - (1 << 21)
+#: F2: the padding reserve's request id is ``llm_request.ADP_PAD_RESERVE_REQUEST_ID`` (imported above), next to
+#: ``ATTENTION_DP_DUMMY_REQUEST_ID``: DFlash's slot map routes both to its dummy slot (``is_adp_pad_request_id``).
 #: ``TRTLLM_ADP_PAD_RESERVE=1`` turns the reserve on (attention DP; default off: b690's pad). The Muse Spark DEP
 #: recipes set it. Unset, it is on where the KV pool's generation side holds pages (write-back pull or pull_lazy): held
 #: pages may fill a rank's pool, and a pad dummy short of its drafter block trips DFlash's device check (P1 2097654);
