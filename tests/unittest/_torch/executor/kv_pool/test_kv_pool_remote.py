@@ -1000,3 +1000,65 @@ def test_with_an_event_made_per_record_put_back_the_reuse_check_fails(monkeypatc
     cycle(events, 1000, in_flight=4)
     with pytest.raises(AssertionError):
         check_event_reuse(events, rt, 1000, in_flight=4)
+
+
+# ---- ctx_side.LOAD_YIELD_MS_ENV / LOAD_DRIVER_COPY_ENV: the loader thread's hold on the GIL
+
+
+def test_a_submit_yields_the_gil_between_batches_once_it_held_it_long_enough():
+    """yield_after_s: a zero sleep between two batches once the submit has run that long since its start or its last
+    yield (the fake clock moves 1 ms a read and the submit reads it once a batch after the first and once after a yield;
+    the bound is 2.5 ms: yields before the 4th and the 7th of 8 batches); never before the first batch, never with the
+    bound off; the copies are the same either way."""
+    clock = FakeClock()
+    ticks = iter(range(10**6))
+
+    def now():
+        return next(ticks) * 1e-3  # 1 ms a read
+
+    for bound, want in ((0.0, 0), (0.0025, 2)):
+        st = StreamOrderedCopies()
+        c = kr.BatchCopier(7, engine=st, events=st, batch_pages=BATCH, max_inflight=100, sleep=clock.sleep,
+                           yield_after_s=bound, clock=now)
+        src, dst = Buf(8 * BATCH * PAGE), Buf(8 * BATCH * PAGE)
+        ctypes.memmove(src.base, bytes(range(256)) * (8 * BATCH * PAGE // 256), 8 * BATCH * PAGE)
+        n = 8 * BATCH
+        t = c.submit([dst.page(k) for k in range(n)], [src.page(k) for k in range(n)], [PAGE] * n)
+        c.wait(t)
+        assert dst.read(0, n * PAGE, st) == src.read(0, n * PAGE)
+        assert c.stats.get("yields", 0) == len([s for s in clock.slept if s == 0]) == want
+        assert t.batches == 8
+        clock.slept.clear()
+
+
+@pytest.mark.parametrize("value,ok", [("", True), ("0", True), ("2.5", True), ("x", False), ("-1", False)])
+def test_load_yield_env(value, ok):
+    env = {kc.LOAD_YIELD_MS_ENV: value}
+    if ok:
+        assert kc.load_yield_s(env) == (float(value) / 1e3 if value else 0.0)
+    else:
+        with pytest.raises(ValueError, match=kc.LOAD_YIELD_MS_ENV):
+            kc.load_yield_s(env)
+
+
+def test_load_driver_copy_env_picks_the_engine_and_refuses_a_failed_self_test(monkeypatch):
+    """Off (unset / 0): None, BatchCopier's default engine. On: gen_side.DriverBatchCopy (takes numpy arrays, a CDLL
+    call) after its host-to-device self-test on the rank's GPU; a failed self-test stops the start."""
+    assert kc.load_copy_engine(0, {}) is None and kc.load_copy_engine(0, {kc.LOAD_DRIVER_COPY_ENV: "0"}) is None
+    with pytest.raises(ValueError, match=kc.LOAD_DRIVER_COPY_ENV):
+        kc.load_copy_engine(0, {kc.LOAD_DRIVER_COPY_ENV: "yes"})
+    made, tested = [], []
+
+    class Engine:
+        takes_arrays = True
+
+        def __init__(self):
+            made.append(self)
+
+    monkeypatch.setattr(kg, "DriverBatchCopy", Engine)
+    monkeypatch.setattr(kc, "_driver_copy_h2d_self_test", lambda engine, dev: tested.append(dev))
+    engine = kc.load_copy_engine(3, {kc.LOAD_DRIVER_COPY_ENV: "1"})
+    assert engine is made[0] and engine.takes_arrays and tested == [3]
+    monkeypatch.setattr(kc, "_driver_copy_h2d_self_test", lambda engine, dev: "bytes differ after the copy")
+    with pytest.raises(RuntimeError, match="self-test: bytes differ"):
+        kc.load_copy_engine(3, {kc.LOAD_DRIVER_COPY_ENV: "1"})

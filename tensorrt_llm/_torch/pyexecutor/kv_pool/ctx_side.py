@@ -176,6 +176,16 @@ WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write 
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
 MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
 GEN_PIECE_MIB_ENV = "TRTLLM_KV_POOL_GEN_PIECE_MIB"  # one pull of a gen rank's HBM into the landing pad (32 MiB)
+#: "1" (default off; set it alike on every ctx rank): the loader threads' copies go through the driver's batch copy
+#: (gen_side.DriverBatchCopy: cuMemcpyBatchAsync through ctypes.CDLL, the copy plan three numpy arrays, the call
+#: without the GIL) instead of the CUDA runtime's list API (l1_peer CopyEngine, whose call also runs without the GIL
+#: but which builds three Python lists and converts them element by element on the loader thread, holding the GIL, for
+#: every batch). Its host-to-device self-test runs on the rank's GPU at start-up; a failed one stops the pool's start.
+LOAD_DRIVER_COPY_ENV = "TRTLLM_KV_POOL_LOAD_DRIVER_COPY"
+#: Milliseconds (default 0: off): a loader thread's submit gives the GIL away (a zero sleep) between two of its batches
+#: once it has held the submit that long since the last time, so a long load's issue loop does not keep the executor
+#: thread from the interpreter for the whole load.
+LOAD_YIELD_MS_ENV = "TRTLLM_KV_POOL_LOAD_YIELD_MS"
 #: PAD_INFLIGHT_ENV's largest value (a load of 4 GiB in 32 MiB pieces waited on two at a time took about 0.27 s)
 PAD_INFLIGHT_MAX = 64
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
@@ -4202,6 +4212,57 @@ class SendGate:
 # production wiring (the worker calls this at layout registration; GPU and the real links)
 
 
+def _driver_copy_h2d_self_test(engine, device_index: int) -> Optional[str]:
+    """Pinned host pieces -> scattered device pieces through `engine` (the loads' direction), compared byte for byte
+    on the rank's GPU; None = ok, else why."""
+    import torch
+
+    try:
+        host = torch.randint(0, 256, (1 << 20, ), dtype=torch.uint8).pin_memory()
+        dev = torch.zeros(1 << 20, dtype=torch.uint8, device=f"cuda:{device_index}")
+        stream = torch.cuda.Stream(device=device_index)
+        torch.cuda.synchronize(device_index)
+        piece = 32 << 10
+        order = np.arange(0, 1 << 20, piece, dtype=np.int64)[::-1].copy()  # reversed: a real scatter
+        engine.copy(int(dev.data_ptr()) + order, int(host.data_ptr()) + np.arange(len(order), dtype=np.int64) * piece,
+                    np.full(len(order), piece, dtype=np.int64), int(stream.cuda_stream))
+        stream.synchronize()
+        if not torch.equal(dev.cpu(), host.view(-1, piece).flip(0).reshape(-1)):
+            return "bytes differ after the copy"
+        return None
+    except Exception as exc:  # noqa: BLE001 - reported, the caller refuses to start
+        return f"{type(exc).__name__}: {exc}"
+
+
+def load_copy_engine(device_index: Optional[int], environ=os.environ):
+    """The loader copiers' engine: gen_side.DriverBatchCopy with LOAD_DRIVER_COPY_ENV=1 (its host-to-device self-test
+    passed on `device_index`; raises otherwise), else None (BatchCopier's default engine)."""
+    raw = (environ.get(LOAD_DRIVER_COPY_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{LOAD_DRIVER_COPY_ENV} must be 0 or 1, got {raw!r}")
+    if raw == "0":
+        return None
+    from .gen_side import DriverBatchCopy  # (gen_side imports this module: not at the top)
+
+    engine = DriverBatchCopy()
+    why = _driver_copy_h2d_self_test(engine, 0 if device_index is None else int(device_index))
+    if why is not None:
+        raise RuntimeError(f"{LOAD_DRIVER_COPY_ENV}=1: the driver batch copy failed its host-to-device self-test: {why}")
+    return engine
+
+
+def load_yield_s(environ=os.environ) -> float:
+    """LOAD_YIELD_MS_ENV in seconds (0: off)."""
+    raw = (environ.get(LOAD_YIELD_MS_ENV, "") or "").strip()
+    try:
+        ms = float(raw) if raw else 0.0
+    except ValueError as exc:
+        raise ValueError(f"{LOAD_YIELD_MS_ENV} must be a number of milliseconds, got {raw!r}") from exc
+    if ms < 0:
+        raise ValueError(f"{LOAD_YIELD_MS_ENV} must not be negative, got {raw!r}")
+    return ms / 1e3
+
+
 def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]], rank: int,
                    device_index: Optional[int], load_streams: Sequence[Any], save_stream: Any) -> CtxPool:
     """Attach to this machine's mover, check this rank's GPU against its machine's export (remote.check_slot: the
@@ -4247,7 +4308,9 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     ring, check = rank_areas(export, slot)
     pad = rank_pad(export, slot)
     limits = ReaderLimits(machine, share=1.0 / slots)
-    load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits) for st in load_streams]
+    yield_s = load_yield_s()
+    load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits, engine=load_copy_engine(device_index),
+                                yield_after_s=yield_s) for st in load_streams]
     save_copier = BatchCopier(int(save_stream.cuda_stream), max_inflight=64)
     lender = _make_lender(directory, layout, machine, rank, slot, slots, device_regions) if victim_lender.enabled() \
         else None
