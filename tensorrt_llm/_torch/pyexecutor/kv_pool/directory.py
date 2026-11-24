@@ -162,8 +162,22 @@ the chains held on the ranks are the pool's like its ends. Each held chain is ma
 (`keep_mark`: held -- its rank keeps it, readable there --, demoting -- selected, its pulls on their way), and takes
 its place in the pool's one LRU by its end's (`_chain_order`; a chain whose end went: when its decode ended): a short
 rank's held chains are taken oldest first by that order, not by when their decodes ended. No output length is used.
-The stats line: keep_on_gen (held / demoting chains, how many are older than the host LRU's oldest end, the oldest
-held chain's place and the host's).
+The watermark (design 89 step 3): a rank's FA marks are in bytes, not shares -- its low water `keep_low_water_gib`
+(at least what its refused admissions need) and an early band `keep_early_band_gib` above it. Under the low water,
+as many whole chains are taken as bring it back above (counted at the rank's pages per held chain, as pull_lazy
+does); in the band, one chain a step (the instance's step, since the band last took one) up to the band's top. The
+window group keeps pull_lazy's shares. A chain taken is demoted -- pulled, as pull_lazy does -- if it is younger than
+the host LRU's oldest end (`_host_tail`) or some puller's host arena has free room for it whole; else it is dropped:
+its segments are lost (its end void, I13), its rank told to release them (cause lost), nothing pulled (I68, I77) --
+but a segment a younger end other than its own uses is pulled instead, or -- no host end could give way, the
+"younger" than the chain itself -- left on the rank, the chain out of the candidates for plan_due_s, the next one
+taken (I79: that end's next turn resumes it). Only with every candidate tried and an admission still short is the
+oldest chain so left dropped whole (keep_sibling_forced_drop). A demote's landing keeps its ends' age (a pull is no
+use of them). The stats line: keep_on_gen (held / demoting chains,
+how many are older than the host LRU's oldest end, the oldest held chain's place and the host's; demoted, dropped,
+band and low-water chains, segments pulled or left on the rank for younger ends, demotes decided again after
+waiting plan_due_s for room (still waiting, or dropped), forced drops (sibling_forced_drop: chains, blocks), shortness
+episodes and those that met a refused admission -- the hard floor).
 
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
@@ -284,6 +298,16 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
       those the context rank served from its own GPU tree (or recomputed) instead of loading them from the pool: the
       host copy goes, and the request's copy -- other bytes -- becomes the one copy under the pool's signatures
       (GL 2175988: 869 pages that matched no signature)
+
+Keep on gen's (KEEP_INVARIANTS; `keep_on_gen`, design 89 section 2.8 -- the directory world's keep arm):
+  I65 a demoted chain's landing tells its rank to release it (task-0 rows, cause pull): the host is its one home,
+      never the rank as well
+  I68 a chain the watermark takes is dropped only when it is older than the host LRU's oldest end and no puller's
+      host arena has free room for it: younger ones are demoted
+  I77 a dropped chain leaves no block with two homes or none: its segments are lost (its end void) as its rank is
+      told to release them -- no row, read or pull on its released pages
+  I79 a dropped chain's segment a younger end other than its own uses is pulled, or left on its rank, not dropped
+      (but by keep_sibling_forced_drop): that end's next turn resumes it
 """
 
 import atexit
@@ -338,6 +362,7 @@ INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 
 #             lever D's; I40-I41: the pool's one LRU; I43: gen moves; I51: supersede; I52: long prefills; I53: early
 #             demotion; I54: a check's quarantine; I55: C's; I56: ctx writes' valve; I60: moves only of what a load
 #             wrote)
+KEEP_INVARIANTS = ("I65", "I68", "I77", "I79")  # keep_on_gen's (the directory world's keep arm)
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -495,6 +520,9 @@ DEFAULTS = {
     "keep_on_gen": False,  # pull_lazy: held chains in the pool's one LRU, marked reclaimable / demotable, a short
     #                        rank's taken oldest first by their ends' order (design 89 section 2.8;
     #                        TRTLLM_KV_POOL_KEEP_ON_GEN=1)
+    "keep_low_water_gib": 19.0,  # keep_on_gen: a rank's FA low water (the coordinator 11-23; perf worker's
+    #                              gen_release.py on GL19-11b; TRTLLM_KV_POOL_GEN_LOW_WATER_GIB) ...
+    "keep_early_band_gib": 7.8,  # ... and the early band above it: one chain a step (TRTLLM_KV_POOL_GEN_EARLY_BAND_GIB)
     "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
     #                              among the machines with free room for its chain, ahead of any eviction; when none
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
@@ -1030,9 +1058,10 @@ class Directory:
                  ablate: Iterable[str] = frozenset(), arenas: Optional[Dict[str, dict]] = None,
                  wall: Callable[[], float] = time.time, **options):
         self.ablate = frozenset(ablate)
-        bad = sorted(self.ablate - set(INVARIANTS) - set(VICTIM_INVARIANTS))  # victim pages' own: victim.py
-        if bad:
-            raise ValueError(f"unknown invariants {bad}: one of {INVARIANTS + tuple(VICTIM_INVARIANTS)}")
+        bad = sorted(self.ablate - set(INVARIANTS) - set(VICTIM_INVARIANTS) - set(KEEP_INVARIANTS))  # (victim.py's,
+        if bad:  # keep_on_gen's)
+            raise ValueError(f"unknown invariants {bad}: one of "
+                             f"{INVARIANTS + tuple(VICTIM_INVARIANTS) + KEEP_INVARIANTS}")
         unknown = sorted(set(options) - set(DEFAULTS))
         if unknown:
             raise TypeError(f"unknown directory options {unknown}")
@@ -1157,6 +1186,11 @@ class Directory:
         self._lazy_sel: Dict[str, Dict[str, float]] = {}  # gen -> selected rid -> when the shortness taking it began
         self._lazy_short: Dict[str, float] = {}  # gen -> when its current shortness began
         self._lazy_freed: Dict[str, Dict[str, float]] = {}  # gen -> rid -> when its held chain left (landed, lost)
+        self._keep_band_at: Dict[str, float] = {}  # keep_on_gen: gen -> when its band (or low water) last took a chain
+        self._keep_ep: Dict[str, bool] = {}  # keep_on_gen: gen -> its shortness episode met a refused admission
+        self._keep_at: Dict[str, float] = {}  # keep_on_gen: a demoted chain -> when it was (last) decided
+        self._keep_left: Dict[str, Dict[str, float]] = {}  # keep_on_gen: gen -> a dropped chain whose segments a
+        #                                                    younger end uses stay on it -> since when (no host tail)
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
@@ -3363,6 +3397,7 @@ class Directory:
         now = self.clock()
         off = 0
         touched = set()
+        keep_pull = t.kind == "pull" and self._keep_on() and self.keep_mark(t.rid) is not None  # a demote's
         for o, h in t.parts:
             n = h.pages
             if only is not None and id(o) not in only:
@@ -3394,11 +3429,16 @@ class Directory:
             h.inflight = 0
             self._code(h)
             self._bump(o)
-            if t.kind == "pull":  # not the rank's task: a task-0 row lets it release them
+            if t.kind == "pull" and keep_pull and "I65" in self.ablate:
+                o.gencopy = None  # (ablated: the rank never told -- it keeps its copy, a second home)
+            elif t.kind == "pull":  # not the rank's task: a task-0 row lets it release them
                 self._release(o, 0, False, "pull")
             else:
                 self._release(o, t.tid, True)
             self._set_owned(o)
+        if keep_pull:  # keep_on_gen: a demote's landing is no use of its ends -- they keep their age (the one LRU)
+            self._count("keep_landed_kept_age", len(touched))
+            touched.clear()
         for uid in touched:  # landed: not old
             if uid in self.units:
                 self._touch(self.units[uid], now)
@@ -5928,6 +5968,8 @@ class Directory:
         freed = self._lazy_freed.setdefault(key, {})
         for rid in [x for x in held if not self._lazy_holds(x)]:  # landed or voided meanwhile
             held.pop(rid, None)
+            self._keep_at.pop(rid, None)
+            self._keep_left.get(key, {}).pop(rid, None)
             freed.setdefault(rid, now)
         for rid in [x for x in sel if x not in held]:
             sel.pop(rid, None)
@@ -5943,26 +5985,48 @@ class Directory:
         for rid in [x for x, at in freed.items() if r["at"] >= at + self.lazy_release_s or "I30" in self.ablate]:
             del freed[rid]  # the report came after its rank released it: its pages are in the report's free
         n = r["held_finished"]
-        short, chains = [], 0
+        keep = self._keep_on()
+        marks = self._keep_marks(r) if keep else None
+        short, chains, band = [], 0, False
         for g, name in (("", "fa"), ("win_", "win")):
             total = r[f"{g}total_pages"]
             if total <= 0:
                 continue
+            free = r[f"{g}free_pages"]
+            per = r[f"{g}held_finished_pages"] / n if n else 0.0
+            if marks is not None and not g:  # keep_on_gen's FA marks, in pages: the low water and its band's top
+                low_p, top_p = marks
+                if free >= top_p:
+                    continue
+                short.append(name)
+                if free < low_p:  # under the low water: as many whole chains as bring it back above
+                    chains = max(chains, math.ceil((low_p - free) / per) if per > 0 else len(held))
+                else:  # in the band: one chain a step, up to its top
+                    band = True
+                    chains = max(chains, self._keep_band(key, now, len(sel) + len(freed),
+                                                         math.ceil((top_p - free) / per) if per > 0 else len(held)))
+                continue
             low = max(self.lazy_low, r[f"{g}need_pages"] / total)
             high = min(1.0, low + self.lazy_band)
-            free = r[f"{g}free_pages"]
             if free >= low * total:
                 continue
             short.append(name)
-            per = r[f"{g}held_finished_pages"] / n if n else 0.0
             chains = max(chains, math.ceil((high * total - free) / per) if per > 0 else len(held))
         if not short:
             self._lazy_short.pop(key, None)
+            self._keep_band_at.pop(key, None)
+            self._keep_ep.pop(key, None)
             freed.clear()
             return
         if key not in self._lazy_short:
             self._lazy_short[key] = now
             self._count("lazy_short_episodes")
+            if keep:
+                self._keep_ep[key] = False
+                self._count("keep_episodes")
+        if keep and not self._keep_ep.get(key) and r["need_pages"] > r["free_pages"]:
+            self._keep_ep[key] = True  # an admission refused while this shortness lasts: the hard floor
+            self._count("keep_episodes_hard_floor")
         start = self._lazy_short[key]
         binding = short[0] if len(short) == 1 else "both"
         if "I25" in self.ablate and held and now - start > self.plan_due_s:  # dropped instead of waiting for pulls
@@ -5973,23 +6037,162 @@ class Directory:
             sel.pop(rid, None)
             self._lazy_short[key] = now
         q = None
-        order = (lambda x: (self._chain_order(x, held), held[x])) if self._keep_on() else held.get
-        for rid in sorted(held, key=order, reverse="I26" in self.ablate):  # (ties: in the order they ended)
+        order = (lambda x: (self._chain_order(x, held), held[x])) if keep else held.get
+        tail = self._host_tail() if keep else None
+        left = self._keep_left.setdefault(key, {}) if keep else {}
+        if keep:
+            self._keep_stuck(key, held, sel, freed, left, now)
+        cands = deque(sorted(held, key=order, reverse="I26" in self.ablate))  # (ties: in the order they ended)
+        while cands:
+            rid = cands.popleft()
             if len(sel) + len(freed) >= chains:
                 break
-            if rid in sel:
+            if rid in sel or rid not in held or rid in left:
                 continue
             sel[rid] = start
             self._count("lazy_pull_chains")
             self._count(f"lazy_pull_binding_{binding}")
             self._event("lazy_select", gen=key, rid=rid, ended_at=held[rid], binding=binding)
+            if keep:
+                self._keep_band_at[key] = now
+                self._count("keep_band_chains" if band and "fa" in short and len(short) == 1 else "keep_low_chains")
+                if not self._keep_take(key, rid, held, sel, freed, tail, now):  # dropped (its segments a younger
+                    cands = deque(sorted((x for x in cands if x in held), key=order))  # end uses: queued here, or
+                    #                                     left on the rank) -- the ends its drop voided place their
+                    continue  # chains anew
             q = q if q is not None else self._pull_queue.setdefault(key, deque())
             for x in sorted(self._gen_owned(self.reqs[rid]), key=lambda y: y.start):
                 if self._pullable(x) and self._pull_only(x):
                     q.append(x)
+        if keep and left and len(sel) + len(freed) < chains and r["need_pages"] > r["free_pages"]:
+            self._keep_forced(key, held, sel, freed, left, now)  # every candidate tried, an admission still short
 
     def _keep_on(self) -> bool:
         return self.keep_on_gen and self.gen_writeback == "pull_lazy"
+
+    def _keep_marks(self, r: dict) -> Optional[Tuple[float, float]]:
+        """`keep_on_gen`: a rank's FA low water -- keep_low_water_gib at the pool's FA page bytes, at least what its
+        refused admissions need -- and its early band's top (keep_early_band_gib above), in pages; None before the
+        FA page size is known."""
+        if self.fa_page_bytes <= 0:
+            return None
+        low = max(self.keep_low_water_gib * (1 << 30) / self.fa_page_bytes, float(r["need_pages"]))
+        return low, low + self.keep_early_band_gib * (1 << 30) / self.fa_page_bytes
+
+    def _keep_band(self, key: str, now: float, inflight: int, cap: int) -> int:
+        """The chains a rank in its early band may have taken now: those still counted (`inflight`: selected, or
+        freed and not yet in a report) and one a step -- its instance's -- since the band last took one (one at
+        once when it has not in this shortness), at most `cap` (enough for its top)."""
+        at = self._keep_band_at.get(key)
+        step = self._inst_step(key.rsplit("/", 1)[0])
+        k = 1 if at is None or step <= 0 else int((now - at) / step + 1e-9)
+        return min(cap, inflight + k)
+
+    def _keep_stuck(self, key: str, held: Dict[str, float], sel: Dict[str, float], freed: Dict[str, float],
+                    left: Dict[str, float], now: float) -> None:
+        """`keep_on_gen`: a demoted chain whose pulls wait for room -- none in flight plan_due_s after it was taken
+        -- is decided again (`_keep_take`): still younger than the host LRU's oldest end, or room freed, it waits;
+        else what is left of it is dropped (no host end can give way to it: its rank would hold it for good). A
+        chain left on its rank for younger ends is a candidate again plan_due_s after."""
+        tail = None
+        for rid in [x for x in sel if x in held and now - self._keep_at.get(x, now) >= self.plan_due_s]:
+            req = self.reqs.get(rid)
+            if req is None or any(x.task is not None for x in self._gen_owned(req)):
+                continue
+            self._keep_at[rid] = now
+            tail = self._host_tail() if tail is None else tail
+            if not self._keep_take(key, rid, held, sel, freed, tail, now, again=True):
+                self._count("keep_redropped_chains")
+        for rid in [x for x, at in left.items() if now - at >= self.plan_due_s]:
+            del left[rid]
+
+    def _keep_room(self, rid: str) -> bool:
+        """Some puller's host arena has free room (no eviction) for what is left of `rid`'s chain, whole."""
+        need = self._chain_rest(rid) * self.fa_grains
+        return any(a.owner is None and a.free >= need for m in self._pullers() for a in self._arenas_of(m))
+
+    def _keep_take(self, key: str, rid: str, held: Dict[str, float], sel: Dict[str, float],
+                   freed: Dict[str, float], tail: Optional[float], now: float, again: bool = False) -> bool:
+        """`keep_on_gen`: a chain the watermark took -- demoted (True: pulled, as pull_lazy does) if it is younger
+        than the host LRU's oldest end (`tail`; None: no host end could give way) or a puller's host arena has free
+        room for it, else dropped (False): its segments lost, its end void, its rank told to release them (cause
+        lost; I68, I77) -- but the segments a live end younger than `tail` uses besides its own are queued for a pull,
+        and with no tail those of one younger than the chain stay on the rank, the chain out of the candidates (I79:
+        that end's next turn resumes them; `_keep_forced`). A chain dropped whole leaves `held` and `sel` for
+        `freed` (counted until a report shows its pages). A demote whose pulls have waited plan_due_s for room, none
+        in flight, is decided again (`_keep_stuck`)."""
+        order = self._chain_order(rid, held)
+        demote = "I68" not in self.ablate and (tail is not None and order > tail or self._keep_room(rid))
+        if self.record_events:  # (with the free grains of the pullers' host arenas it decided on, for the tests)
+            free = {str(a.key): a.free for m in self._pullers() for a in self._arenas_of(m) if a.owner is None}
+            self._event("keep_take", gen=key, rid=rid, demote=demote, order=order, tail=tail, free=free,
+                        need=self._chain_rest(rid) * self.fa_grains, again=again)
+        if demote:
+            self._keep_at.setdefault(rid, now)
+            self._count("keep_waiting_chains" if again else "keep_demoted_chains")
+            return True
+        req = self.reqs[rid]
+        own = req.unit.uid if req.unit is not None else None
+        kept = stay = 0
+        q = None
+        for x in sorted(self._gen_owned(req), key=lambda y: y.start):
+            if x.task is not None or x.move_by is not None:  # a pull or a next turn's move takes it: left to them
+                kept += 1
+                self._count("keep_busy_segments")
+                continue
+            if "I79" not in self.ablate and self._keep_young(x, own, order if tail is None else tail):
+                if tail is None:  # a younger end uses it, the host takes nothing: it stays on the rank
+                    stay += 1
+                    self._count("keep_left_segments")
+                    continue
+                kept += 1  # a younger end uses it: pulled, not dropped
+                self._count("keep_kept_segments")
+                if self._pullable(x) and self._pull_only(x):
+                    q = q if q is not None else self._pull_queue.setdefault(key, deque())
+                    q.append(x)
+                continue
+            self._count("keep_dropped_blocks", x.n)
+            if "I77" in self.ablate:  # its rank told to release it, the segment left standing (its end too)
+                self._release(x, 0, False, "lost")
+                continue
+            self._lose(x, "keep_drop")
+        self._count("keep_dropped_chains")
+        if kept:
+            self._keep_at[rid] = now  # (what it kept for younger ends: decided again if it waits)
+        elif stay:
+            sel.pop(rid, None)  # (its own parts gone, the rest is younger ends': the next candidate is taken)
+            self._keep_left.setdefault(key, {})[rid] = now
+            self._event("keep_left", gen=key, rid=rid, segments=stay)
+        else:
+            held.pop(rid, None)
+            sel.pop(rid, None)
+            freed.setdefault(rid, now)
+        return False
+
+    def _keep_young(self, x: _Seg, own: Optional[int], than: float) -> bool:
+        """A live end other than `own` uses `x` and is younger than `than` (its place in the pool's one LRU)."""
+        return any(u is not None and u.live and self._order(u) > than
+                   for u in (self.units.get(uid) for uid in x.units if uid != own))
+
+    def _keep_forced(self, key: str, held: Dict[str, float], sel: Dict[str, float], freed: Dict[str, float],
+                     left: Dict[str, float], now: float) -> None:
+        """`keep_on_gen`: every candidate tried and the rank's admission still short of pages -- the oldest chain
+        left on it for younger ends is dropped whole now, those ends' segments too (keep_sibling_forced_drop)."""
+        rid = min(left, key=lambda x: (self._chain_order(x, held), x))
+        del left[rid]
+        req = self.reqs.get(rid)
+        if req is None:
+            return
+        segs = [x for x in self._gen_owned(req) if x.task is None and x.move_by is None]
+        self._event("keep_forced", gen=key, rid=rid, blocks=sum(x.n for x in segs))
+        self._count("keep_sibling_forced_drop")
+        for x in segs:
+            self._count("keep_sibling_forced_drop_blocks", x.n)
+            self._lose(x, "keep_forced")
+        if not self._lazy_holds(rid):
+            held.pop(rid, None)
+            sel.pop(rid, None)
+            freed.setdefault(rid, now)
 
     def _chain_order(self, rid: str, held: Dict[str, float]) -> float:
         """A held chain's place in the pool's one LRU (`keep_on_gen`): its end's (`_order`), else -- its end went --
@@ -6007,8 +6210,10 @@ class Directory:
         return None
 
     def _host_tail(self) -> Optional[float]:
-        """The host LRU's oldest end's place (`_order`) among the host arenas (no device arena), or None."""
-        tops = [u for u in (self._heap_top(a) for a in self.arenas.values() if a.owner is None) if u is not None]
+        """The host LRU's oldest end's place (`_order`) among the host arenas a pull may land in (the pullers'; no
+        device arena) -- the next one an eviction there would take --, or None (no end there can give way)."""
+        tops = [u for u in (self._heap_top(a) for m in self._pullers() for a in self._arenas_of(m)
+                            if a.owner is None) if u is not None]
         return min((u.order for u in tops), default=None)
 
     def keep_stats(self) -> dict:
@@ -6026,9 +6231,17 @@ class Directory:
                 order = self._chain_order(rid, held)
                 oldest = order if oldest is None else min(oldest, order)
                 older += int(mark == "held" and tail is not None and order < tail)
+        c = self.counts
         return {"on": self._keep_on(), **marks, "older_than_host_tail": older,
                 "oldest_held_age_s": round(now - oldest, 3) if oldest is not None else None,
-                "host_tail_age_s": round(now - tail, 3) if tail is not None else None}
+                "host_tail_age_s": round(now - tail, 3) if tail is not None else None,
+                "low_water_gib": self.keep_low_water_gib, "early_band_gib": self.keep_early_band_gib,
+                **{k: c.get(f"keep_{k}", 0) for k in ("demoted_chains", "dropped_chains", "dropped_blocks",
+                                                      "kept_segments", "busy_segments", "band_chains", "low_chains",
+                                                      "waiting_chains", "redropped_chains", "landed_kept_age",
+                                                      "left_segments", "sibling_forced_drop",
+                                                      "sibling_forced_drop_blocks", "episodes",
+                                                      "episodes_hard_floor")}}
 
     def _lazy_landed(self, rid: str, key: str) -> None:
         """A pull of a chain held on rank `key` landed: once nothing of it is held any more (its request may be done
@@ -7532,6 +7745,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["move_used_only"] = False  # A/B only: moves take the whole grant again (I60's hole)
     if os.environ.get("TRTLLM_KV_POOL_KEEP_ON_GEN", "").strip() == "1" and "keep_on_gen" not in options:
         options["keep_on_gen"] = True  # pull_lazy: held chains in the pool's one LRU (design 89 section 2.8)
+    for env, key in (("TRTLLM_KV_POOL_GEN_LOW_WATER_GIB", "keep_low_water_gib"),
+                     ("TRTLLM_KV_POOL_GEN_EARLY_BAND_GIB", "keep_early_band_gib")):
+        v = os.environ.get(env, "").strip()
+        if v and key not in options:
+            options[key] = float(v)  # keep_on_gen's watermark (the coordinator 11-23: 19.0 and 7.8; a variant 19.0)
     if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
     if os.environ.get("TRTLLM_KV_POOL_ALLOC_EXTENTS", "").strip() == "1" and "alloc_extents" not in options:

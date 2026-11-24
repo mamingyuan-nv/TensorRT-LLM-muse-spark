@@ -281,8 +281,8 @@ def test_keep_on_gen_takes_a_short_rank_s_held_chains_oldest_first_by_the_pool_s
     """Design 89 section 2.8 (`keep_on_gen`): a held chain is the pool's like its ends -- marked held, then demoting
     once selected -- and its age is its end's place in the pool's one LRU. "old" ended first but a lookup read its
     end since: by the LRU it is the youngest, so a short rank's two chains to free are "mid" and "new". Without the
-    option: by when the decodes ended, "old" and "mid"."""
-    p = pool(keep_on_gen=keep)
+    option: by when the decodes ended, "old" and "mid". (Its FA low water at 20 pages, no band: two chains of 8.)"""
+    p = pool(keep_on_gen=keep, **(keep_marks(20, 0) if keep else {}))
     for i, rid in enumerate(("old", "mid", "new")):
         finished(p, rid, first_page=10 * i)
         p.t += 1.0
@@ -298,3 +298,36 @@ def test_keep_on_gen_takes_a_short_rank_s_held_chains_oldest_first_by_the_pool_s
     assert ("keep_on_gen" in st) == keep
     if keep:
         assert (st["keep_on_gen"]["held"], st["keep_on_gen"]["demoting"]) == (1, 2)
+
+
+def keep_marks(low_pages: float, band_pages: float) -> dict:
+    """keep_on_gen's watermark options at `low_pages` and a band of `band_pages` FA pages here."""
+    return {"keep_low_water_gib": low_pages * PAGE / (1 << 30), "keep_early_band_gib": band_pages * PAGE / (1 << 30)}
+
+
+def test_keep_on_gen_s_band_takes_one_chain_a_step_and_its_low_water_as_many_as_it_takes():
+    """Design 89 step 3: the FA marks are bytes -- 10 pages of low water, a 20-page band above. A report in the band
+    (15 free) takes one chain at once and one more a step later (the instance's step), up to the band's top (two
+    chains of 8 pages: 31 free); a report under the low water (2 free, of a rank with three held) takes as many as
+    bring it back above it at once: one -- the band's two count, not yet in a report."""
+    p = pool(keep_on_gen=True, **keep_marks(10, 20))
+    for i, rid in enumerate(("a", "b", "c", "d")):
+        finished(p, rid, first_page=10 * i)
+        p.t += 1.0
+    room(p, free=15, held=4, held_pages=32)
+    assert sorted({m["rid"] for m in pulls(p)}) == ["a"] and p.d.counts.get("keep_band_chains") == 1
+    p.tick(0.0)
+    assert p.d.counts.get("keep_band_chains") == 1  # (the same step: nothing more)
+    p.tick(p.d.precopy_step_s)
+    assert p.d.counts.get("keep_band_chains") == 2 and sorted({m["rid"] for m in pulls(p)}) == ["a", "b"]
+    p.tick(10 * p.d.precopy_step_s)
+    assert p.d.counts.get("keep_band_chains") == 2  # (the band's top: two chains)
+    room(p, free=2, held=4, held_pages=32)
+    assert p.d.counts.get("keep_low_chains") is None  # (a, b still count: 2 + 16 >= 10)
+    st = p.d.keep_stats()
+    assert (st["episodes"], st["band_chains"], st["demoted_chains"], st["dropped_chains"]) == (1, 2, 2, 0), st
+    p2 = pool(keep_on_gen=True, **keep_marks(10, 20))
+    for i, rid in enumerate(("a", "b", "c", "d")):
+        finished(p2, rid, first_page=10 * i)
+    room(p2, free=2, held=4, held_pages=32, need=0)
+    assert p2.d.counts.get("keep_low_chains") == 1 and not p2.d.counts.get("keep_band_chains")
