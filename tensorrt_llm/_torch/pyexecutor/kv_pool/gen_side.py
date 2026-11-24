@@ -361,6 +361,16 @@ FIT_NEED_ENV = "TRTLLM_KV_POOL_GEN_FIT_NEED"
 #: gen_lost_held_timeout). Freed before, a page the directory still counts as this rank's may be another request's by
 #: the time it orders a pull, a gen move or a gen read of it.
 LOST_ACK_ENV = "TRTLLM_KV_POOL_GEN_LOST_ACK"
+#: Off unless 1 (design 89 section 2.8, step 4; the directory's keep_on_gen, the same switch): pull / pull_lazy keep
+#: finished chains on this rank until the directory's release rows (task-0 [rid, first block, count]: pull, lost, moved
+#: -- the cause does not matter here) say the pool no longer needs them, and then every due row goes at the next step
+#: boundary, on the executor thread (KV2's one exclusive API lock): a chain whose full-attention blocks all have rows is
+#: handed back whole (one close), else each contiguous range with rows goes through release_block_pages, the chain
+#: closed once its last row came -- outside MAX_RELEASES and the close budget, which keep pacing the window releases.
+#: The stats line's keep_release says, a step, the chains closed, the ranges released, their ms (p50 / p99) and how
+#: many steps a row waited, and whether an admission waited on pages a release left undone.
+KEEP_ON_GEN_ENV = "TRTLLM_KV_POOL_KEEP_ON_GEN"
+KEEP_SAMPLES = 4096
 LOST_HOLD_S_ENV = "TRTLLM_KV_POOL_GEN_LOST_HOLD_S"  # (5 s) the longest such a request's pages wait for that answer
 #: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
 #: 21:51-22:52: ~0.65 us a block at the start, ~0.85 after 20-30 min; 3.5 ms for a 4,100-block request). A rank's
@@ -509,6 +519,11 @@ def release_window_on(writeback: str) -> bool:
     (which never releases a window at a hold anyway)."""
     default = "1" if writeback in HOLDING_WRITEBACKS else "0"
     return os.environ.get(RELEASE_WINDOW_ENV, default).strip() == "1"
+
+
+def keep_on_gen_on() -> bool:
+    """KEEP_ON_GEN_ENV: on iff 1."""
+    return os.environ.get(KEEP_ON_GEN_ENV, "0").strip() == "1"
 
 
 def fit_need_on(writeback: str) -> bool:
@@ -1474,6 +1489,7 @@ class _Req:
     extra: Optional[Dict[int, int]] = None
     windows: Optional[List[Tuple[int, int, int]]] = None  # pull_lazy: its window groups to give back (post hold)
     slot_released: bool = False  # its IndexMapper slot went back (post hold: `_post_hold_slots`, once)
+    row_tick: Optional[int] = None  # KEEP_ON_GEN_ENV: the tick its oldest release row not acted on yet came
     budget_deferred: bool = False  # its hold ended and the close budget left it for a later step at least once
     #: the copy path broke while it was held with named (readable) pages: given up (`lost` sent) but kept until the
     #: directory's release rows come (they wait for its gen readers, I16) -- when, by this rank's clock
@@ -1525,7 +1541,7 @@ class GenPool:
                  copy_sync: Optional[Callable[[], None]] = None, release_budget_s: float = 0.0,
                  close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = (), fit_need: bool = False,
                  lost_ack: bool = False, idle_reserve_tokens: int = IDLE_RESERVE_TOKENS,
-                 pad_takeovers: Optional[Callable[[], int]] = None):
+                 pad_takeovers: Optional[Callable[[], int]] = None, keep_on_gen: bool = False):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1632,6 +1648,14 @@ class GenPool:
         self.ablate = frozenset(ablate)
         self.fit_need = bool(fit_need) and writeback == "pull_lazy"  # FIT_NEED_ENV: py_executor's `_kv_pool_fit_need`
         self.lost_ack = bool(lost_ack)  # LOST_ACK_ENV
+        #: KEEP_ON_GEN_ENV (pull / pull_lazy): every due release row at the next step, whole chains closed at once;
+        #: what each step released (chains, ranges, ms), each row's wait in steps, the steps an admission waited
+        self.keep_on_gen = bool(keep_on_gen) and writeback in HOLDING_WRITEBACKS
+        self._keep_steps: Deque[Tuple[int, int, float]] = deque(maxlen=KEEP_SAMPLES)
+        self._keep_delays: Deque[int] = deque(maxlen=KEEP_SAMPLES)
+        self._keep_pending: Optional[List[float]] = None  # this step's [chains, ranges, seconds], its closes to come
+        self._keep_ranges = 0  # ... this step's so far
+        self._keep_s = 0.0
         #: the idle reserve's readout: the pad dummy's pages per pool group (pull and pull_lazy: none without groups),
         #: and the executor's count of pads its pad reserve carried
         self.idle_reserve: Dict[int, int] = {} if groups is None else idle_reserve(
@@ -2127,6 +2151,8 @@ class GenPool:
         now = self._clock()
         self._tick(now)
         self._end_step()
+        if self.keep_on_gen:
+            self._keep_flush()
         if self._release_q:
             self._partial_releases()
         if self._post_hold or self._slot_q:
@@ -2147,8 +2173,10 @@ class GenPool:
                 pieces = self._take_pieces_locked()
                 if pieces:
                     self._batch_open = True
-            budget, spent, handed = self.release_budget_s, self._step_spent_s, 0
+            budget, spent, handed = (0.0 if self.keep_on_gen else self.release_budget_s), self._step_spent_s, 0
+            chains = 0
             need = {pg: n for pg, n in self._step_deficit.items() if n > 0}  # this step's refusals, not covered yet
+            refused = bool(need)
             short: Optional[Dict[int, int]] = None  # the recent admission need not free now (when a deferral looms)
             given: Dict[int, int] = {}  # what this step handed back so far, per pool group
             while self._ready:
@@ -2184,9 +2212,24 @@ class GenPool:
                         elif pg == -1:
                             for k in left:
                                 left[k] -= n
+                if self.keep_on_gen:
+                    chains += 1
+                    if st.row_tick is not None:
+                        self._keep_delays.append(self._ticks - st.row_tick)
+                        st.row_tick = None
                 self._forget_locked(st)
                 self._count("released")
                 out.append(st.request)
+            if self.keep_on_gen:
+                if chains or self._keep_ranges:
+                    self._keep_pending = [chains, self._keep_ranges, self._keep_s]
+                if refused:
+                    self._count("keep_need_steps")  # an admission was refused this step
+                    if any(n > 0 for n in need.values()) and (
+                            self._ready or any(self._ticks - q.ended_tick >= RELEASE_AFTER_TICKS and not q.inflight
+                                               for q in self._release_q)):
+                        self._count("keep_need_deferred_steps")  # ... uncovered, a due release waiting: never so
+                self._keep_ranges, self._keep_s = 0, 0.0
             self._handed_blocks = handed
             self._blocks_closed += handed
             self._blocks_closed_step_max = max(self._blocks_closed_step_max, handed)
@@ -2328,6 +2371,8 @@ class GenPool:
         prediction (the median of the last CLOSE_SAMPLES); a deferred one only counts (release_close_deferred_steps):
         its closes are not in its time."""
         blocks, self._handed_blocks = self._handed_blocks, 0
+        if self._keep_pending is not None and not deferred:
+            self._keep_pending[2] += max(0.0, float(seconds))  # (KEEP_ON_GEN_ENV: the step's closes)
         if blocks <= 0:
             return
         if deferred:
@@ -2624,6 +2669,8 @@ class GenPool:
             return
         if st.taken and self._releasable_locked(st):
             st.queued_release = True
+            if self.keep_on_gen and st.row_tick is None:
+                st.row_tick = self._ticks
             self._ready.append(st)
         elif st.state == "lost" and not st.taken and st.inflight == 0:
             self._forget_locked(st)
@@ -2771,7 +2818,39 @@ class GenPool:
         if (self._partial_ok and st.state == "held" and not st.queued_release and not st.release_queued
                 and not st.release_failed):
             st.release_queued = True
+            if self.keep_on_gen and st.row_tick is None:
+                st.row_tick = self._ticks
             self._release_q.append(st)
+
+    def _keep_flush(self) -> None:
+        """KEEP_ON_GEN_ENV, at a step's start: the last step's releases -- chains closed, ranges released, the seconds
+        of both (its closes as py_executor timed them) -- into the samples."""
+        if self._keep_pending is not None:
+            chains, ranges, secs = self._keep_pending
+            self._keep_pending = None
+            self._keep_steps.append((int(chains), int(ranges), float(secs)))
+            self._count("keep_release_steps")
+            self._count("keep_release_chains", int(chains))
+            self._count("keep_release_ranges", int(ranges))
+
+    def keep_release_stats(self) -> dict:
+        """KEEP_ON_GEN_ENV's readout: per step with a release, the chains closed and ranges released (max), their ms
+        (p50 / p99 / max), each row's wait until its release in steps (p50 / p99 / max), and the steps an admission was
+        refused (need) and of those any with a due release left waiting (need_deferred: 0 with the switch)."""
+        steps = list(self._keep_steps)
+        delays = sorted(self._keep_delays)
+        ms = sorted(x[2] * 1e3 for x in steps)
+
+        def q(v, f):
+            return v[min(len(v) - 1, int(f * len(v)))] if v else 0
+
+        return {"on": self.keep_on_gen, "steps": len(steps), "chains_max": max((x[0] for x in steps), default=0),
+                "ranges_max": max((x[1] for x in steps), default=0), "ms_p50": round(q(ms, 0.5), 3),
+                "ms_p99": round(q(ms, 0.99), 3), "ms_max": round(ms[-1], 3) if ms else 0.0,
+                "delay_steps_p50": q(delays, 0.5), "delay_steps_p99": q(delays, 0.99),
+                "delay_steps_max": delays[-1] if delays else 0,
+                "need_steps": self.counts.get("keep_need_steps", 0),
+                "need_deferred_steps": self.counts.get("keep_need_deferred_steps", 0)}
 
     def _partial_releases(self) -> None:
         """Release the full-attention pages of held requests' blocks the pool no longer needs (see the module doc):
@@ -2780,8 +2859,10 @@ class GenPool:
         is the step's), the rest at the next steps; a request with copies in flight waits for the next step."""
         calls, later, spent_out, step_pages = 0, [], False, 0
         busy = self._busy_rids()
-        budget = self.release_budget_s
-        while calls < MAX_RELEASES and not spent_out:
+        keep = self.keep_on_gen  # KEEP_ON_GEN_ENV: every due range this step, no cap, no budget (counted)
+        budget = 0.0 if keep else self.release_budget_s
+        cap = None if keep else MAX_RELEASES
+        while (cap is None or calls < cap) and not spent_out:
             with self._lock:
                 if self._closed or not self._release_q:
                     break
@@ -2798,7 +2879,9 @@ class GenPool:
                 if not todo.any():
                     continue
                 edges = np.flatnonzero(np.diff(np.concatenate(([0], todo.astype(np.int8), [0]))))
-                ranges = list(zip(edges[0::2].tolist(), edges[1::2].tolist()))[:MAX_RELEASES - calls]
+                ranges = list(zip(edges[0::2].tolist(), edges[1::2].tolist()))
+                if cap is not None:
+                    ranges = ranges[:cap - calls]
                 if len(ranges) < len(edges) // 2:
                     later.append(st)  # the rest next step
             release = getattr(st.cache, "release_block_pages", None)
@@ -2840,8 +2923,14 @@ class GenPool:
                 self._count("partial_release_pages", pages)
                 self._partial_pages += pages
                 step_pages += pages
+                if keep:
+                    self._keep_ranges += 1
+                    self._keep_s += took
                 with self._lock:
                     self._released_rids.add(st.rid)
+                    if keep and st.row_tick is not None:  # its rows waited this many steps
+                        self._keep_delays.append(self._ticks - st.row_tick)
+                        st.row_tick = None
                     if not st.partial:
                         st.partial = True
                         self._count("partial_release_requests")
@@ -3716,6 +3805,7 @@ class GenPool:
                 "step_log": None if self.step_log is None else {"path": self.step_log.path,
                                                                 "lines": self.step_log.lines,
                                                                 "dropped": self.step_log.dropped},
+                "keep_release": self.keep_release_stats(),
                 "model": {"step_s": round(self.model.step_s, 6), "tok_per_step": round(self.model.tok_per_step, 4),
                           "measured": self.model.measured},
                 "path": getattr(self.path, "kind", "?"), "cumem_serving": self.cumem_serving(),
@@ -3902,6 +3992,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     budget_s = release_budget_s()
     fit_need = fit_need_on(writeback)
     lost_ack = lost_ack_on()
+    keep_on_gen = keep_on_gen_on()
     idle_tokens = 1 + int(getattr(executor, "max_total_draft_tokens", 0) or 0)  # the pad dummy's (idle reserve)
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
@@ -3990,7 +4081,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
                    in_flight=in_flight, copy_thread_init=lambda: bind_thread_device(device_index),
                    copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s,
-                   fit_need=fit_need, lost_ack=lost_ack, idle_reserve_tokens=idle_tokens,
+                   fit_need=fit_need, lost_ack=lost_ack, idle_reserve_tokens=idle_tokens, keep_on_gen=keep_on_gen,
                    pad_takeovers=lambda: int(getattr(executor, "_adp_pad_reserve_takeovers", 0) or 0))
     directory.on_landed = pool.on_directory_message
     budget = f"{budget_s * 1e3:g} ms a step" if budget_s else "off"
