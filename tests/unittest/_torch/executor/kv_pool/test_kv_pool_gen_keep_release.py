@@ -220,10 +220,10 @@ def test_with_the_cap_and_the_budget_back_admissions_wait_on_releases_left_undon
 def test_the_switch_is_off_unless_1_and_only_in_the_holding_write_backs(monkeypatch):
     for value, on in ((None, False), ("0", False), ("1", True)):
         if value is None:
-            monkeypatch.delenv(gs.KEEP_ON_GEN_ENV, raising=False)
+            monkeypatch.delenv(gs.KEEP_ENV, raising=False)
         else:
-            monkeypatch.setenv(gs.KEEP_ON_GEN_ENV, value)
-        assert gs.keep_on_gen_on() is on
+            monkeypatch.setenv(gs.KEEP_ENV, value)
+        assert gs.keep_on() is on
     w = GenWorld(writeback="d2h", keep_on_gen=True)
     try:
         assert not w.pool.keep_on_gen  # d2h holds nothing for the directory's rows

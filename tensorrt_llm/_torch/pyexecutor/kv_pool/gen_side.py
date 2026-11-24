@@ -361,7 +361,8 @@ FIT_NEED_ENV = "TRTLLM_KV_POOL_GEN_FIT_NEED"
 #: gen_lost_held_timeout). Freed before, a page the directory still counts as this rank's may be another request's by
 #: the time it orders a pull, a gen move or a gen read of it.
 LOST_ACK_ENV = "TRTLLM_KV_POOL_GEN_LOST_ACK"
-#: Off unless 1 (design 89 section 2.8, step 4; the directory's keep_on_gen, the same switch): pull / pull_lazy keep
+#: KEEP_ENV (keep_check's TRTLLM_KV_POOL_KEEP_ON_GEN), off unless 1 (design 89 section 2.8, step 4; the directory's
+#: keep_on_gen, the same switch): pull / pull_lazy keep
 #: finished chains on this rank until the directory's release rows (task-0 [rid, first block, count]: pull, lost, moved
 #: -- the cause does not matter here) say the pool no longer needs them, and then every due row goes at the next step
 #: boundary, on the executor thread (KV2's one exclusive API lock): a chain whose full-attention blocks all have rows is
@@ -369,7 +370,6 @@ LOST_ACK_ENV = "TRTLLM_KV_POOL_GEN_LOST_ACK"
 #: closed once its last row came -- outside MAX_RELEASES and the close budget, which keep pacing the window releases.
 #: The stats line's keep_release says, a step, the chains closed, the ranges released, their ms (p50 / p99) and how
 #: many steps a row waited, and whether an admission waited on pages a release left undone.
-KEEP_ON_GEN_ENV = "TRTLLM_KV_POOL_KEEP_ON_GEN"
 KEEP_SAMPLES = 4096
 LOST_HOLD_S_ENV = "TRTLLM_KV_POOL_GEN_LOST_HOLD_S"  # (5 s) the longest such a request's pages wait for that answer
 #: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
@@ -521,9 +521,6 @@ def release_window_on(writeback: str) -> bool:
     return os.environ.get(RELEASE_WINDOW_ENV, default).strip() == "1"
 
 
-def keep_on_gen_on() -> bool:
-    """KEEP_ON_GEN_ENV: on iff 1."""
-    return os.environ.get(KEEP_ON_GEN_ENV, "0").strip() == "1"
 
 
 def fit_need_on(writeback: str) -> bool:
@@ -1489,7 +1486,7 @@ class _Req:
     extra: Optional[Dict[int, int]] = None
     windows: Optional[List[Tuple[int, int, int]]] = None  # pull_lazy: its window groups to give back (post hold)
     slot_released: bool = False  # its IndexMapper slot went back (post hold: `_post_hold_slots`, once)
-    row_tick: Optional[int] = None  # KEEP_ON_GEN_ENV: the tick its oldest release row not acted on yet came
+    row_tick: Optional[int] = None  # KEEP_ENV: the tick its oldest release row not acted on yet came
     budget_deferred: bool = False  # its hold ended and the close budget left it for a later step at least once
     #: the copy path broke while it was held with named (readable) pages: given up (`lost` sent) but kept until the
     #: directory's release rows come (they wait for its gen readers, I16) -- when, by this rank's clock
@@ -1648,7 +1645,7 @@ class GenPool:
         self.ablate = frozenset(ablate)
         self.fit_need = bool(fit_need) and writeback == "pull_lazy"  # FIT_NEED_ENV: py_executor's `_kv_pool_fit_need`
         self.lost_ack = bool(lost_ack)  # LOST_ACK_ENV
-        #: KEEP_ON_GEN_ENV (pull / pull_lazy): every due release row at the next step, whole chains closed at once;
+        #: KEEP_ENV (pull / pull_lazy): every due release row at the next step, whole chains closed at once;
         #: what each step released (chains, ranges, ms), each row's wait in steps, the steps an admission waited
         self.keep_on_gen = bool(keep_on_gen) and writeback in HOLDING_WRITEBACKS
         self._keep_steps: Deque[Tuple[int, int, float]] = deque(maxlen=KEEP_SAMPLES)
@@ -2372,7 +2369,7 @@ class GenPool:
         its closes are not in its time."""
         blocks, self._handed_blocks = self._handed_blocks, 0
         if self._keep_pending is not None and not deferred:
-            self._keep_pending[2] += max(0.0, float(seconds))  # (KEEP_ON_GEN_ENV: the step's closes)
+            self._keep_pending[2] += max(0.0, float(seconds))  # (KEEP_ENV: the step's closes)
         if blocks <= 0:
             return
         if deferred:
@@ -2823,7 +2820,7 @@ class GenPool:
             self._release_q.append(st)
 
     def _keep_flush(self) -> None:
-        """KEEP_ON_GEN_ENV, at a step's start: the last step's releases -- chains closed, ranges released, the seconds
+        """KEEP_ENV, at a step's start: the last step's releases -- chains closed, ranges released, the seconds
         of both (its closes as py_executor timed them) -- into the samples."""
         if self._keep_pending is not None:
             chains, ranges, secs = self._keep_pending
@@ -2834,7 +2831,7 @@ class GenPool:
             self._count("keep_release_ranges", int(ranges))
 
     def keep_release_stats(self) -> dict:
-        """KEEP_ON_GEN_ENV's readout: per step with a release, the chains closed and ranges released (max), their ms
+        """KEEP_ENV's readout: per step with a release, the chains closed and ranges released (max), their ms
         (p50 / p99 / max), each row's wait until its release in steps (p50 / p99 / max), and the steps an admission was
         refused (need) and of those any with a due release left waiting (need_deferred: 0 with the switch)."""
         steps = list(self._keep_steps)
@@ -2859,7 +2856,7 @@ class GenPool:
         is the step's), the rest at the next steps; a request with copies in flight waits for the next step."""
         calls, later, spent_out, step_pages = 0, [], False, 0
         busy = self._busy_rids()
-        keep = self.keep_on_gen  # KEEP_ON_GEN_ENV: every due range this step, no cap, no budget (counted)
+        keep = self.keep_on_gen  # KEEP_ENV: every due range this step, no cap, no budget (counted)
         budget = 0.0 if keep else self.release_budget_s
         cap = None if keep else MAX_RELEASES
         while (cap is None or calls < cap) and not spent_out:
@@ -3992,7 +3989,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     budget_s = release_budget_s()
     fit_need = fit_need_on(writeback)
     lost_ack = lost_ack_on()
-    keep_on_gen = keep_on_gen_on()
+    keep_on_gen = keep_on()
     idle_tokens = 1 + int(getattr(executor, "max_total_draft_tokens", 0) or 0)  # the pad dummy's (idle reserve)
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "

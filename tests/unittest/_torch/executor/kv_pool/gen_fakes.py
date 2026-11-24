@@ -406,7 +406,7 @@ class GenWorld:
     prompt (`step` hands each step's, those blocks x it, to `note_close_work`, as py_executor times its closes) and,
     unless `close_prediction` says otherwise, what the pools predict a block until they measured; `pool_ablate`: the
     pools' gen_side.GEN_ABLATIONS; `fit_need`: their FIT_NEED_ENV (test_kv_pool_gen_fit_need.py); `lost_ack`: their
-    LOST_ACK_ENV, `lost_hold_s` its bound (test_kv_pool_gen_lost_ack.py); `keep_on_gen`: their KEEP_ON_GEN_ENV
+    LOST_ACK_ENV, `lost_hold_s` its bound (test_kv_pool_gen_lost_ack.py); `keep_on_gen`: their KEEP_ENV
     (test_kv_pool_gen_keep_release.py)."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
