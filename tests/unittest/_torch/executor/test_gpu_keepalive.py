@@ -21,6 +21,7 @@ is covered by the existing gate tests in test_benchmark_disagg.py.
 
 import ast
 import collections
+import contextlib
 import inspect
 import threading
 from unittest.mock import Mock, patch
@@ -376,7 +377,7 @@ def test_warm_launches_the_spin_kernel_on_its_own_device_not_the_threads_current
     monkeypatch.setattr(ka, "_spin_kernel", _Kernel(), raising=False)
     monkeypatch.setattr(ka.torch.cuda, "device", _Device)
     monkeypatch.setattr(ka.torch.cuda, "Stream", Mock())
-    monkeypatch.setattr(ka.torch.cuda, "stream", lambda stream: _Device(None))
+    monkeypatch.setattr(ka.torch.cuda, "stream", lambda stream: contextlib.nullcontext())  # (a stream, no device)
     monkeypatch.setattr(ka.torch, "zeros", Mock())
     ka.GpuKeepalive(3).warm()
     assert launched == [ka.torch.device("cuda:3")]  # (before the fix: [None] -- the thread's current device)
