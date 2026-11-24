@@ -2548,6 +2548,10 @@ ARENA_WMARK_MARGIN_GIB_ENV = "TRTLLM_KV_POOL_ARENA_WMARK_MARGIN_GIB"
 ARENA_WMARK_MARGIN_GIB = 4.0
 #: The watermark the dynamic floor takes (high by default; "low" or "min"; numa_plan "wmark" wins over it).
 ARENA_WMARK_ENV = "TRTLLM_KV_POOL_ARENA_WMARK"
+#: With the fit, the floored reclaim pass's chunks preferred to the node (never MPOL_BIND) and its room the node's
+#: MemFree plus reclaimable page cache less the floor (off by default; numa_plan "fit_pass_prefer" wins over it): the
+#: 11-node smoke 2201841's fix (its pass stopped at MemFree - 20 GiB, no boost woke kswapd, NUMA 0 kept 188 GiB).
+ARENA_FIT_PASS_PREFER_ENV = "TRTLLM_KV_POOL_ARENA_FIT_PASS_PREFER"
 #: A command run once and waited for before the plan, after the engines attached (the pool arms' slot of the off arm's
 #: premount drop helper, at the same moment): split as a shell would (shlex), with PREPLAN_PIN_GIB_ENV in its
 #: environment -- the plan's lend before the fit, GiB --; killed after PREPLAN_TIMEOUT_S_ENV (default 120 s); its return
@@ -2593,9 +2597,12 @@ def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
     wmark = str(plan.get("wmark") or os.environ.get(ARENA_WMARK_ENV, "").strip() or "high")
     if wmark not in ("min", "low", "high"):
         raise MoverError(f"wmark {wmark!r}: min, low or high")
+    pass_prefer = plan.get("fit_pass_prefer")
+    if pass_prefer is None:
+        pass_prefer = os.environ.get(ARENA_FIT_PASS_PREFER_ENV, "").strip().lower() in ("1", "true", "on", "yes")
     return {"floors": {int(n): int(given[int(n)] * (1 << 30)) for n in nodes},
             "parity_ref_gib": None if ref is None else float(ref), "thp_compact": bool(thp), "fit_room": room,
-            "wmark_margin_bytes": int(margin * (1 << 30)), "wmark": wmark}
+            "wmark_margin_bytes": int(margin * (1 << 30)), "wmark": wmark, "fit_pass_prefer": bool(pass_prefer)}
 
 
 def run_preplan(machine: str, cmd: str, pin_gib: float, timeout_s: float) -> dict:
@@ -2671,7 +2678,8 @@ def plan_start_text(nodes: Sequence[int], fit: Optional[Mapping] = None) -> str:
     if fit is not None:  # the dynamic floor's terms, as the arena takes them (zoneinfo's watermarks include the boost)
         floors = ", ".join(f"{n}: {b / (1 << 30):g}" for n, b in sorted(fit["floors"].items()))
         rule = (f"; fit room {fit.get('fit_room')}, floor {{{floors}}} GiB, dynamic floor max(floor, zoneinfo "
-                f"{fit.get('wmark')} (boost included) + {fit.get('wmark_margin_bytes', 0) / (1 << 30):g} GiB)")
+                f"{fit.get('wmark')} (boost included) + {fit.get('wmark_margin_bytes', 0) / (1 << 30):g} GiB)"
+                + (", reclaim pass preferred (page cache counted)" if fit.get("fit_pass_prefer") else ""))
     return (f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; watermark_boost_factor {factor}; "
             + "; ".join(parts) + rule
             + f"; vmstat {json.dumps(build_vmstat(), sort_keys=True)}")
@@ -3147,7 +3155,8 @@ def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], serve
             options.update(fit=True, floor_bytes={int(n): int(b) for n, b in fit["floors"].items()},
                            thp_compact=bool(fit.get("thp_compact")), fit_room=str(fit.get("fit_room") or "contiguous"),
                            wmark_margin=int(fit.get("wmark_margin_bytes", 4 << 30)),
-                           wmark=str(fit.get("wmark") or "high"))
+                           wmark=str(fit.get("wmark") or "high"),
+                           pass_prefer=bool(fit.get("fit_pass_prefer")))
     elif fit is not None:
         raise MoverError(f"{ARENA_FIT_ENV}: the fit is a cumem arena's, not {kind!r}'s")
     elif kind == "mooncake":

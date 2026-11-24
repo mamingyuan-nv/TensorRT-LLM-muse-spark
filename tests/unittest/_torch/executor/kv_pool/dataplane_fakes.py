@@ -99,6 +99,7 @@ class FakeCuMemDriver:
         self.reclaims: List[Tuple[int, int]] = []
         self.reclaim_contiguous: List[bool] = []
         self.reclaim_floors: List[Optional[int]] = []
+        self.reclaim_prefer: List[bool] = []
         self.node_free_bytes: Optional[Dict[int, int]] = None
         self.create_extra = 0
         self.min_node_free: Dict[int, int] = {}
@@ -195,12 +196,13 @@ class FakeCuMemDriver:
     def node_reclaimable(self, numa):
         return (self.reclaimable_bytes or {}).get(int(numa))
 
-    def reclaim(self, numa, nbytes, by_contiguous=False, floor=None):
+    def reclaim(self, numa, nbytes, by_contiguous=False, floor=None, prefer=False):
         """arena.reclaim_node's stand-in: recorded; frees what `reclaim_frees` says next (host creates)."""
         self.calls.append(("reclaim", int(numa), int(nbytes)))
         self.reclaims.append((int(numa), int(nbytes)))
         self.reclaim_contiguous.append(bool(by_contiguous))
         self.reclaim_floors.append(None if floor is None else int(floor))
+        self.reclaim_prefer.append(bool(prefer))
         freed = self.reclaim_frees.pop(0) if self.reclaim_frees else 0
         if self.host_room is not None:
             self.host_room += freed

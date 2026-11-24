@@ -95,6 +95,7 @@ __all__ = [
     "device_location",
     "import_export",
     "is_device_location",
+    "numa_prefer_range",
     "location_device",
     "node_cpus",
     "pair_pieces",
@@ -441,10 +442,11 @@ class CuMemDriver:
             return None
         return values[0] if len(values) == 1 else values
 
-    def reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False, floor: Optional[int] = None) -> dict:
+    def reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False, floor: Optional[int] = None,
+                prefer: bool = False) -> dict:
         """Before cuMemCreate(HOST_NUMA) asks node `numa` for `nbytes`: reclaim_node (the stand-ins record it).
         `floor`: numa_reclaim's (the node's MemFree its faults never go below)."""
-        return reclaim_node(numa, nbytes, by_contiguous=by_contiguous, floor=floor)
+        return reclaim_node(numa, nbytes, by_contiguous=by_contiguous, floor=floor, prefer=prefer)
 
     def node_free(self, numa: int) -> Optional[int]:
         """NUMA node `numa`'s MemFree now, bytes (None if unreadable): a floored create's check (CuMemArena.create)."""
@@ -659,7 +661,7 @@ class CuMemArena(HostArena):
                device_access: bool = False, shrink_floor: float = SHRINK_FLOOR,
                on_event: Optional[Callable[..., None]] = None, floor_bytes: Optional[Mapping[int, int]] = None,
                fit: bool = False, thp_compact: bool = False, fit_room: str = "contiguous",
-               wmark_margin: int = 4 << 30, wmark: str = "high") -> "CuMemArena":
+               wmark_margin: int = 4 << 30, wmark: str = "high", pass_prefer: bool = False) -> "CuMemArena":
         """Allocate `numa_bytes[n] // segment_bytes` segments on each node n and map them for this CPU (`cpu_access`)
         and, with `device_access`, for every GPU of `devices_by_numa`. A node's GPUs (`devices_by_numa[n]`) alternate
         as its segments' forwarding cards, the token buckets' keys.
@@ -729,6 +731,7 @@ class CuMemArena(HostArena):
         if wmark not in ("min", "low", "high"):
             raise ArenaError(f"wmark {wmark!r}: min, low or high")
         arena._room, arena._wmark_margin, arena._wmark = (fit_room if fit else "contiguous"), int(wmark_margin), wmark
+        arena._pass_prefer = bool(pass_prefer)  # the floored passes' chunks preferred, the page cache counted
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
         try:
             nodes = sorted((int(k), int(v)) for k, v in numa_bytes.items())
@@ -1012,6 +1015,8 @@ class CuMemArena(HostArena):
             return {"node": int(numa), "skipped": "no reclaim here"}
         if floor is None:  # (a driver stand-in may take no floor)
             return reclaim(numa, nbytes, by_contiguous=by_contiguous)
+        if getattr(self, "_pass_prefer", False):  # (only then: a stand-in may take no `prefer`)
+            return reclaim(numa, nbytes, by_contiguous=by_contiguous, floor=int(floor), prefer=True)
         return reclaim(numa, nbytes, by_contiguous=by_contiguous, floor=int(floor))
 
     def _node_free(self, numa: int) -> Optional[int]:
@@ -1594,6 +1599,7 @@ MADV_POPULATE_WRITE = 23
 PR_SET_PTRACER = 0x59616D61
 PR_SET_PTRACER_ANY = (1 << 64) - 1
 MPOL_DEFAULT, MPOL_PREFERRED, MPOL_BIND = 0, 1, 2
+MPOL_PREFERRED_MANY = 5  # Linux 5.15+: prefer the nodes of the mask, fall back to any other
 _SYSCALLS = {"aarch64": {"mbind": 235, "set_mempolicy": 237, "move_pages": 239},
              "x86_64": {"mbind": 237, "set_mempolicy": 238, "move_pages": 279}}
 
@@ -1624,6 +1630,17 @@ def numa_bind(address: int, length: int, node: int) -> bool:
     (numa_reclaim uses it to make the kernel reclaim that node's page cache)."""
     return _syscall("mbind", ctypes.c_void_p(int(address)), ctypes.c_ulong(int(length)), ctypes.c_int(MPOL_BIND),
                     _nodemask(node), ctypes.c_ulong(256 + 1), ctypes.c_uint(0)) == 0
+
+
+def numa_prefer_range(address: int, length: int, node: int) -> str:
+    """Prefer NUMA node `node` for the range's pages before they are first touched -- MPOL_PREFERRED_MANY, else
+    MPOL_PREFERRED (older kernels) --: a fault that finds the node short takes another node's page, never wakes the
+    OOM killer as an MPOL_BIND fault would. Returns the mode set ("preferred_many" / "preferred"), "" if refused."""
+    for mode, name in ((MPOL_PREFERRED_MANY, "preferred_many"), (MPOL_PREFERRED, "preferred")):
+        if _syscall("mbind", ctypes.c_void_p(int(address)), ctypes.c_ulong(int(length)), ctypes.c_int(mode),
+                    _nodemask(node), ctypes.c_ulong(256 + 1), ctypes.c_uint(0)) == 0:
+            return name
+    return ""
 
 
 def node_meminfo(node: int) -> Dict[str, int]:
@@ -1666,7 +1683,7 @@ def _populate(view: np.ndarray, address: int, length: int) -> None:
 
 
 def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bind, populate, hugepage: bool,
-                floor: Optional[int] = None) -> dict:
+                floor: Optional[int] = None, prefer: bool = False, landed=None) -> dict:
     """Fault up to `target` bytes of anonymous memory bound (MPOL_BIND) to node `node` in `chunk` mappings, held until
     all are in, then unmap them all. `hugepage`: each mapping MADV_HUGEPAGE first, so its faults take huge pages and,
     as THP's defrag allows, compact the node for them. Never more than the node's free + clean page cache less
@@ -1674,7 +1691,13 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
     `floor`, never more than the node's MemFree less `floor`: the page cache not counted (M1x3 move900 2194607: its
     pass held the node's MemFree at 11-12 GiB for 10-70 s, the engines on it; the kernel reclaims page cache for
     such faults only near its watermarks, so a floored pass may reclaim little -- the fit after it plans with what
-    the node has). Returns touched_bytes, huge_bytes (the node's AnonHugePages the pass raised), s, and short_bytes
+    the node has). `prefer` (the fit's TRTLLM_KV_POOL_ARENA_FIT_PASS_PREFER, off by default; after the 11-node smoke
+    2201841, whose floored pass stopped at MemFree - 20 GiB with no boost and left 188 GiB of reclaimable cache on
+    NUMA 0): every chunk preferred to the node (`bind` is then numa_prefer_range, never MPOL_BIND), and with a floor
+    the room is the node's MemFree plus its reclaimable page cache (node_reclaimable) less the floor -- the faults go
+    below the kernel's low watermark so that it reclaims, and a node that cannot lends another node's page instead of
+    waking the OOM killer; where each chunk's pages landed is sampled (`landed`, page_nodes: {node: pages}). Returns
+    touched_bytes, huge_bytes (the node's AnonHugePages the pass raised), s, landed (with `prefer`), and short_bytes
     (floor_stop with a floor) / skipped if it stopped."""
     t0 = time.monotonic()
     page = mmap.PAGESIZE
@@ -1688,6 +1711,8 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
         while touched < target:
             if floor is None:
                 room = info.get("MemFree", 0) + node_clean_cache(info) - int(safety)
+            elif prefer:  # the page cache counted: the faults make the kernel reclaim it
+                room = info.get("MemFree", 0) + int(node_reclaimable(info) or 0) - int(floor)
             else:  # a floored node: its MemFree never below the floor, its page cache not counted
                 room = info.get("MemFree", 0) - int(floor)
             size = -(-min(int(chunk), target - touched) // page) * page
@@ -1701,7 +1726,8 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
             view = np.frombuffer(m, dtype=np.uint8)
             base = int(view.ctypes.data)
             if not bind(base, size, node):
-                out["skipped"] = f"mbind MPOL_BIND to node {node} refused: {os.strerror(ctypes.get_errno() or 0)}"
+                out["skipped"] = (f"mbind {'MPOL_PREFERRED' if prefer else 'MPOL_BIND'} to node {node} refused: "
+                                  f"{os.strerror(ctypes.get_errno() or 0)}")
                 break
             if hugepage:
                 _libc.madvise(ctypes.c_void_p(base), size, MADV_HUGEPAGE)
@@ -1711,6 +1737,11 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
                 out["skipped"] = f"faulting in on node {node} failed: {exc}"
                 break
             touched += size
+            if prefer:
+                where = (landed or page_nodes)(base, size)
+                acc = out.setdefault("landed", {})
+                for k, v in (where or {}).items():
+                    acc[int(k)] = acc.get(int(k), 0) + int(v)
             info = meminfo(node) or info
         out["huge_bytes"] = max(0, info.get("AnonHugePages", 0) - huge0)
     finally:
@@ -1795,7 +1826,7 @@ def compact_node(node: int) -> dict:
 def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, chunk: int = RECLAIM_CHUNK_BYTES,
                  safety: int = RECLAIM_SAFETY_BYTES, meminfo=node_meminfo, buddy=None, bind=numa_bind,
                  populate=_populate, compact=compact_node, thp=thp_settings, by_contiguous: bool = False,
-                 floor: Optional[int] = None) -> dict:
+                 floor: Optional[int] = None, prefer: bool = False, landed=None) -> dict:
     """Make NUMA node `node` able to give cuMemCreate(HOST_NUMA) `nbytes` (+ `margin`): free memory, in blocks of
     2 MiB and more. cuMemCreate reclaims no page cache and compacts nothing (2138206 / 2138207 ran out with the page
     cache there; 2139929's ctx node ran out with 85 GiB free but 4.2 GiB of it in blocks of 2 MiB and more). The
@@ -1827,6 +1858,8 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
            "reclaim": None, "compaction": None, "touched_bytes": 0, "s": 0.0}
     if floor is not None:
         out["floor_bytes"] = int(floor)
+    if prefer:
+        out["prefer"] = True
     if "MemFree" not in info:
         out["skipped"] = "no meminfo for the node"
         return out
@@ -1835,7 +1868,10 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
     out["needed_bytes"] = max(0, target - have)
     if not out["needed_bytes"]:
         return out
-    pass_args = dict(chunk=chunk, safety=safety, meminfo=meminfo, bind=bind, populate=populate, floor=floor)
+    if prefer and bind is numa_bind:  # the chunks preferred to the node, never bound
+        bind = lambda address, length, n: bool(numa_prefer_range(address, length, n))  # noqa: E731
+    pass_args = dict(chunk=chunk, safety=safety, meminfo=meminfo, bind=bind, populate=populate, floor=floor,
+                     prefer=prefer, landed=landed)
     fault = max(target, info["MemFree"] + out["needed_bytes"]) if by_contiguous else target
     if by_contiguous:
         out["by_contiguous"] = True
@@ -2088,7 +2124,7 @@ def fit_to_contiguous(counts: Mapping[int, int], segment_bytes: int, floors: Map
 
 
 def reclaim_node(node: int, nbytes: int, *, reclaim=None, by_contiguous: bool = False,
-                 floor: Optional[int] = None) -> dict:
+                 floor: Optional[int] = None, prefer: bool = False) -> dict:
     """Before cuMemCreate(HOST_NUMA) asks node `node` for `nbytes`: numa_reclaim (reclaim, then compaction, each only
     when needed), with memory_facts of the node before and after. No page-cache drop of the checkpoint: it does nothing
     while the engines map its files (2139929: 140 files advised, MemFree unchanged) -- mover.checkpoint_drop_note says
@@ -2096,7 +2132,7 @@ def reclaim_node(node: int, nbytes: int, *, reclaim=None, by_contiguous: bool = 
     pass with `facts` {before, after}."""
     before = memory_facts([node])
     p = reclaim(node, nbytes) if reclaim is not None else numa_reclaim(node, nbytes, by_contiguous=by_contiguous,
-                                                                       floor=floor)
+                                                                       floor=floor, prefer=prefer)
     return dict(p, facts={"before": before, "after": memory_facts([node])})
 
 
@@ -2110,6 +2146,7 @@ def passes_text(passes: Sequence[Mapping]) -> str:
                    f"{gib(p.get('contiguous_before'))} -> {gib(p.get('contiguous_after'))} GiB, reclaim "
                    f"{gib(r.get('touched_bytes', 0))} GiB {r.get('s', 0):.1f} s, compaction "
                    f"{gib(c.get('touched_bytes', 0))} GiB {c.get('s', 0):.1f} s"
+                   + (f", the reclaim's pages landed on {r['landed']} (pages)" if r.get("landed") else "")
                    + (f" ({c['compact_note']})" if c.get("compact_note") else ""))
     return "; ".join(out)
 

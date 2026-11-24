@@ -461,6 +461,76 @@ def test_the_boost_ceiling_is_the_unboosted_high_times_the_factor(tmp_path):
     assert ka.watermark_boost_factor(str(tmp_path / "missing")) is None
 
 
+class CacheNode:
+    """A node whose page cache the kernel reclaims for a fault only below its low watermark (no boost: 2201841's
+    NUMA 0), its file pages in FilePages as node_reclaimable reads them."""
+
+    def __init__(self, free, cache, low):
+        self.free, self.cache, self.low = free, cache, low
+        self.lowest = free
+
+    def meminfo(self, node):
+        return {"MemFree": self.free, "FilePages": self.cache, "Mapped": 0, "Shmem": 0, "Dirty": 0, "Writeback": 0,
+                "Active(file)": self.cache, "Inactive(file)": 0}
+
+    def populate(self, view, address, length):
+        self.free -= length
+        while self.free < self.low and self.cache:  # kswapd / direct reclaim refill to the low watermark
+            give = min(self.cache, self.low - self.free)
+            self.free += give
+            self.cache -= give
+        self.lowest = min(self.lowest, self.free)
+
+
+def run_pass(node, nbytes, floor, prefer):
+    binds = []
+
+    def bind(address, length, n):
+        binds.append(n)
+        return True
+
+    p = ka.numa_reclaim(0, nbytes, margin=0, chunk=U, safety=U, meminfo=node.meminfo, buddy=lambda n: {},
+                        bind=bind, populate=node.populate, compact=lambda n: {"skipped": "test"},
+                        thp=lambda: {"compacts": False}, floor=floor, prefer=prefer,
+                        landed=lambda address, length: {0: length // ka.mmap.PAGESIZE})
+    return p, binds
+
+
+def test_a_preferred_pass_counts_the_page_cache_and_gets_the_kernel_to_reclaim_it():
+    """2201841's NUMA 0 in small: MemFree 158, reclaimable cache 212, floor 20, low watermark 10.4 (units of U). The
+    floored pass stops at MemFree - floor and the kernel, above its watermark, reclaims nothing; the preferred one
+    counts the cache, goes under the watermark, and the cache comes back as free memory."""
+    node = CacheNode(free=158 * U, cache=212 * U, low=10 * U)
+    p, _ = run_pass(node, 350 * U, 20 * U, prefer=False)
+    assert p["reclaim"]["touched_bytes"] == 138 * U and node.cache == 212 * U  # 2201841's shape: nothing reclaimed
+    node = CacheNode(free=158 * U, cache=212 * U, low=10 * U)
+    p, binds = run_pass(node, 350 * U, 20 * U, prefer=True)
+    touched = p["reclaim"]["touched_bytes"]
+    assert touched == 350 * U and node.cache == 212 * U - (350 - 148) * U  # the cache paid for what free could not
+    assert p["prefer"] and p["reclaim"]["landed"] == {0: touched // ka.mmap.PAGESIZE} and node.lowest >= 10 * U
+    assert len(binds) == 350  # every chunk preferred to the node (the stand-in's bind is the preference here)
+
+
+def test_the_fit_hands_its_passes_the_preference_only_with_the_switch(monkeypatch):
+    drv = FakeCuMemDriver()
+    a = fitted(drv, {0: 2 * SEG, 1: 2 * SEG}, fit=True, pass_prefer=True)
+    try:
+        assert drv.reclaim_prefer == [True, True]
+    finally:
+        a.close()
+    drv = FakeCuMemDriver()
+    a = fitted(drv, {0: 2 * SEG}, fit=True)
+    try:
+        assert drv.reclaim_prefer == [False]
+    finally:
+        a.close()
+    monkeypatch.delenv(km.ARENA_FIT_PASS_PREFER_ENV, raising=False)
+    assert km.arena_fit_settings({"fit": True}, [0])["fit_pass_prefer"] is False
+    monkeypatch.setenv(km.ARENA_FIT_PASS_PREFER_ENV, "1")
+    assert km.arena_fit_settings({"fit": True}, [0])["fit_pass_prefer"] is True
+    assert km.arena_fit_settings({"fit": True, "fit_pass_prefer": False}, [0])["fit_pass_prefer"] is False
+
+
 def test_zone_watermarks_are_read_per_node(tmp_path):
     page = ka.mmap.PAGESIZE
     path = tmp_path / "zoneinfo"
@@ -481,18 +551,21 @@ def test_zone_watermarks_are_read_per_node(tmp_path):
 
 def test_the_fit_switches_are_off_by_default_and_read_from_the_plan_or_the_environment(monkeypatch):
     for k in (km.ARENA_FIT_ENV, km.ARENA_FLOOR_GIB_ENV, km.ARENA_PARITY_REF_GIB_ENV, km.ARENA_THP_COMPACT_ENV,
-              km.ARENA_FIT_ROOM_ENV, km.ARENA_WMARK_MARGIN_GIB_ENV, km.PREPLAN_CMD_ENV):
+              km.ARENA_FIT_ROOM_ENV, km.ARENA_WMARK_MARGIN_GIB_ENV, km.PREPLAN_CMD_ENV,
+              km.ARENA_FIT_PASS_PREFER_ENV):
         monkeypatch.delenv(k, raising=False)
     assert km.arena_fit_settings({}, [0, 1]) is None
     on = km.arena_fit_settings({"fit": True}, [0, 1])
     assert on == {"floors": {0: 20 * GIB, 1: 20 * GIB}, "parity_ref_gib": None, "thp_compact": False,
-                  "fit_room": "contiguous", "wmark_margin_bytes": 4 * GIB, "wmark": "high"}
+                  "fit_room": "contiguous", "wmark_margin_bytes": 4 * GIB, "wmark": "high",
+                  "fit_pass_prefer": False}
     monkeypatch.setenv(km.ARENA_FIT_ENV, "1")
     monkeypatch.setenv(km.ARENA_FLOOR_GIB_ENV, "0:24,1:32")
     monkeypatch.setenv(km.ARENA_PARITY_REF_GIB_ENV, "646")
     assert km.arena_fit_settings({}, [0, 1]) == {"floors": {0: 24 * GIB, 1: 32 * GIB}, "parity_ref_gib": 646.0,
                                                  "thp_compact": False, "fit_room": "contiguous",
-                                                 "wmark_margin_bytes": 4 * GIB, "wmark": "high"}
+                                                 "wmark_margin_bytes": 4 * GIB, "wmark": "high",
+                                                 "fit_pass_prefer": False}
     monkeypatch.setenv(km.ARENA_FIT_ROOM_ENV, "available")
     monkeypatch.setenv(km.ARENA_WMARK_MARGIN_GIB_ENV, "2")
     got = km.arena_fit_settings({}, [0])
