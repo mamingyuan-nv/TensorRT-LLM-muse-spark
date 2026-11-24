@@ -131,6 +131,19 @@ PACE_STALL_S = 1.0
 PACE_MAX_S = 30.0
 #: bind: a chunk slower than this (the node's direct reclaim struggling) ends the binding: the rest is preferred.
 BIND_SLOW_S = 2.0
+#: The paced pass's bind top-up (CuMemArena.create `bind_topup`, with `fit` and pass mode "paced"; the mover's
+#: TRTLLM_KV_POOL_ARENA_FIT_TOPUP, on with paced unless switched off). 2216765's S1 (11 nodes): NUMA 1 of T12 / T14 /
+#: T15 came to the plan with ~150 GiB of stale page cache and paced reclaimed none of it -- under MPOL_PREFERRED_MANY a
+#: fault the node is short for takes NUMA 0's page instead of reclaiming, NUMA 1 never reached its watermarks and its
+#: kswapd was never woken -- so the fit asked 78-81% of the plan there. After paced, a side (NUMA node) whose room (the
+#: fit's rule) is short of its plan and that still has TOPUP_MIN_RECLAIMABLE_BYTES of reclaimable page cache is
+#: faulted with MPOL_BIND -- the fault reclaims the node itself, as Mooncake's donor and the colleague's pool do -- in
+#: TOPUP_CHUNK_BYTES chunks (numa_bind_topup), until it gained the shortfall (+ RECLAIM_MARGIN_BYTES), each chunk only
+#: while MemFree + reclaimable - the chunk stays at max(floor, high watermark, boost included) or above, both re-read
+#: before it; a chunk over TOPUP_SLOW_S gives the side up (nothing preferred after it).
+TOPUP_CHUNK_BYTES = 1 << 30
+TOPUP_MIN_RECLAIMABLE_BYTES = 8 << 30
+TOPUP_SLOW_S = 2.0
 #: Byte offsets of every node's arena the start-up selftest probes (a window around each).
 SELFTEST_OFFSETS = (1 << 32, 1 << 33, 1 << 34)
 SELFTEST_WINDOW = 64 << 10
@@ -466,6 +479,10 @@ class CuMemDriver:
         `floor`: numa_reclaim's (the node's MemFree its faults never go below); `mode`: its PASS_MODES."""
         return reclaim_node(numa, nbytes, by_contiguous=by_contiguous, floor=floor, prefer=prefer, mode=mode)
 
+    def bind_topup(self, numa: int, need: int, floor: int) -> dict:
+        """The paced pass's bind top-up on node `numa` (create's `bind_topup`): numa_bind_topup."""
+        return numa_bind_topup(numa, need, floor=floor)
+
     def node_free(self, numa: int) -> Optional[int]:
         """NUMA node `numa`'s MemFree now, bytes (None if unreadable): a floored create's check (CuMemArena.create)."""
         return node_meminfo(numa).get("MemFree")
@@ -672,6 +689,8 @@ class CuMemArena(HostArena):
         self.context_device: Optional[int] = None  # owner: the GPU whose context a driver wanted, if any
         #: per NUMA node: planned_bytes, created_bytes, created_share, shrunk, reclaim (its numa_reclaim passes)
         self.made: Dict[int, dict] = {}
+        #: per NUMA node, with create's `bind_topup`: what its top-up did or why it did not run (_bind_topup)
+        self.bind_topup: Dict[int, dict] = {}
 
     @classmethod
     def create(cls, machine: str, numa_bytes: Mapping[int, int], *, devices_by_numa: Mapping[int, Sequence[int]],
@@ -680,7 +699,7 @@ class CuMemArena(HostArena):
                on_event: Optional[Callable[..., None]] = None, floor_bytes: Optional[Mapping[int, int]] = None,
                fit: bool = False, thp_compact: bool = False, fit_room: str = "contiguous",
                wmark_margin: int = 4 << 30, wmark: str = "high", pass_prefer: bool = False,
-               pass_mode: Optional[str] = None) -> "CuMemArena":
+               pass_mode: Optional[str] = None, bind_topup: bool = False) -> "CuMemArena":
         """Allocate `numa_bytes[n] // segment_bytes` segments on each node n and map them for this CPU (`cpu_access`)
         and, with `device_access`, for every GPU of `devices_by_numa`. A node's GPUs (`devices_by_numa[n]`) alternate
         as its segments' forwarding cards, the token buckets' keys.
@@ -735,6 +754,12 @@ class CuMemArena(HostArena):
         serve cuMemCreate is what a bench decides (2203562: 23-69 GiB of a short node's free memory was in smaller
         blocks after its pass).
         `pass_mode` (PASS_MODES, with `fit`; None: `pass_prefer` decides): the reclaim passes' (_fault_pass).
+        `bind_topup` (with `fit`, pass mode "paced" and a pass -- not fit_room "available"; off by default): after
+        every node's pass, each node still short of its plan by the fit's rule (fit_room_bytes) and with
+        TOPUP_MIN_RECLAIMABLE_BYTES of reclaimable page cache gets an MPOL_BIND top-up for the shortfall
+        (`driver.bind_topup`, numa_bind_topup), before the compaction and the fit; `bind_topup[n]` (and the fit's
+        node rows) say what each node made / planned before and after it, what it faulted in how many chunks, and why
+        it stopped or was not run.
         Without `fit`, `floor_bytes` alone floors the creates (checked before and after every segment, never refused
         there) and the passes (numa_reclaim `floor`) of the nodes it names; each node is made as ever, one by one.
         `made[n]` gets floor_bytes / floor_stop (where it stopped, MemFree, floor, short_bytes) for a floored node,
@@ -759,6 +784,7 @@ class CuMemArena(HostArena):
         arena._room, arena._wmark_margin, arena._wmark = (fit_room if fit else "contiguous"), int(wmark_margin), wmark
         arena._pass_prefer = bool(pass_prefer)  # the floored passes' chunks preferred, the page cache counted
         arena._pass_mode = pass_mode  # PASS_MODES (None: `pass_prefer` decides)
+        topup = bool(bind_topup) and fit and pass_mode == "paced" and fit_room != "available"
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
         try:
             nodes = sorted((int(k), int(v)) for k, v in numa_bytes.items())
@@ -780,6 +806,9 @@ class CuMemArena(HostArena):
                 for numa in counts:  # ("available": none -- the creates make the kernel reclaim)
                     passes[numa] = [] if fit_room == "available" else [
                         arena._reclaim(numa, counts[numa] * segment_bytes, floor=floors[numa])]
+                if topup:  # what paced left short, bound: the node's own page cache reclaimed (2216765)
+                    for numa in counts:
+                        arena.bind_topup[numa] = arena._bind_topup(numa, counts[numa] * segment_bytes, floors[numa])
                 compacted = {numa: arena._compact(numa) for numa in counts}
                 if thp_compact:
                     for numa in counts:
@@ -795,6 +824,9 @@ class CuMemArena(HostArena):
                 arena.fit = fit_to_contiguous(counts, segment_bytes, fit_floors, rooms, passes=passes,
                                               compacted=compacted, before=before)
                 arena.fit["room"] = fit_room
+                arena.fit["bind_topup"] = "bind" if topup else "off"
+                for n, t in arena.bind_topup.items():
+                    arena.fit["nodes"][n]["bind_topup"] = t
                 if fit_room == "available":
                     for n in counts:
                         arena.fit["nodes"][n]["dyn_floor_bytes"] = fit_floors[n]
@@ -1049,6 +1081,35 @@ class CuMemArena(HostArena):
         if getattr(self, "_pass_prefer", False):  # (only then: a stand-in may take no `prefer`)
             return reclaim(numa, nbytes, by_contiguous=by_contiguous, floor=int(floor), prefer=True)
         return reclaim(numa, nbytes, by_contiguous=by_contiguous, floor=int(floor))
+
+    def _bind_topup(self, numa: int, plan: int, floor: int) -> dict:
+        """create's `bind_topup` on one node: its room by the fit's rule (fit_room_bytes) against its plan; short, with
+        TOPUP_MIN_RECLAIMABLE_BYTES of reclaimable page cache left, `driver.bind_topup(numa, plan - room, floor)`.
+        Returns {plan_bytes, made_before_bytes, made_after_bytes, reclaimable_before_bytes, run (numa_bind_topup's)}
+        or with `skipped` (why it did not run); said in one line."""
+        room = self._node_room(numa)
+        contig = None if getattr(self, "_room", "contiguous") == "memfree" else room.get("contiguous")
+        made = fit_room_bytes(room.get("memfree"), contig, floor)
+        out = {"plan_bytes": int(plan), "made_before_bytes": made, "made_after_bytes": made,
+               "reclaimable_before_bytes": room.get("reclaimable")}
+        run = getattr(self._driver, "bind_topup", None)
+        if made is None:
+            out["skipped"] = "the node's room is unknown"
+        elif made >= plan:
+            out["skipped"] = "paced made the plan"
+        elif int(room.get("reclaimable") or 0) < TOPUP_MIN_RECLAIMABLE_BYTES:
+            out["skipped"] = (f"reclaimable page cache {_gib(room.get('reclaimable'))} GiB, under "
+                              f"{_gib(TOPUP_MIN_RECLAIMABLE_BYTES)}")
+        elif run is None:
+            out["skipped"] = "no bind top-up here"
+        else:
+            out["run"] = run(int(numa), int(plan) - int(made), int(floor))
+            after = self._node_room(numa)
+            out["made_after_bytes"] = fit_room_bytes(after.get("memfree"), None if contig is None else
+                                                     after.get("contiguous"), floor)
+        print(f"[kv-pool arena] {self.machine}: bind top-up on NUMA {numa}: {bind_topup_text(out)}", file=sys.stderr,
+              flush=True)
+        return out
 
     def _node_free(self, numa: int) -> Optional[int]:
         read = getattr(self._driver, "node_free", None)
@@ -1851,6 +1912,149 @@ def _pace(node: int, size: int, info: Mapping[str, int], meminfo, marks, waits: 
     return info
 
 
+def _gib(b: Optional[int]) -> str:
+    return "?" if b is None else f"{b / (1 << 30):.1f}"
+
+
+@contextlib.contextmanager
+def bound_thread(node: int):
+    """The calling thread's allocations bound to `node` inside the block (set_mempolicy(MPOL_BIND); MPOL_DEFAULT again
+    after): numa_bind_topup's way where mbind on the range is refused. Yields whether the kernel took it."""
+    ok = _syscall("set_mempolicy", ctypes.c_int(MPOL_BIND), _nodemask(node), ctypes.c_ulong(256 + 1)) == 0
+    try:
+        yield ok
+    finally:
+        if ok:
+            _syscall("set_mempolicy", ctypes.c_int(MPOL_DEFAULT), None, ctypes.c_ulong(0))
+
+
+def oom_kills(path: str = "/proc/vmstat") -> Optional[int]:
+    """The kernel's oom_kill count (/proc/vmstat; None if unreadable)."""
+    try:
+        with open(path) as f:
+            return next((int(line.split()[1]) for line in f if line.startswith("oom_kill ")), None)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def numa_bind_topup(node: int, need: int, *, floor: int, chunk: int = TOPUP_CHUNK_BYTES,
+                    margin: int = RECLAIM_MARGIN_BYTES, meminfo=node_meminfo, marks=None, bind=numa_bind,
+                    thread_bind=bound_thread, populate=_populate, kills=oom_kills, clock=time.monotonic) -> dict:
+    """The paced pass's top-up on node `node` (TOPUP_CHUNK_BYTES): anonymous chunks bound to the node -- mbind
+    (MPOL_BIND) on the chunk (`bind`), else the thread's set_mempolicy(MPOL_BIND) while it faults (`thread_bind`; both
+    refused: the side is given up, said) -- faulted in and held until the node gained `need` + `margin` of free memory
+    for when they are unmapped (the chunks touched plus its MemFree now, less its MemFree at the start; never more than
+    MemFree at the start + need + margin touched), then all unmapped. Before each chunk the node's meminfo is read
+    again and the chunk goes only while MemFree + reclaimable page cache (node_reclaimable) - the chunk stays at
+    max(floor, the node's high watermark, boost included) or above; a chunk over TOPUP_SLOW_S, or one that fails,
+    gives the side up. Returns {node, need_bytes, touched_bytes, chunks, paths {mbind, set_mempolicy}, stop ("done",
+    "cap", "line", "slow", "refused", "failed", "skipped"), gave_up, why, line (at a line stop), memfree_before / _min /
+    _after, min_mark_bytes (the node's min watermark: direct reclaim runs below it, so MemFree may touch it while the
+    chunks are held), reclaimable_before / _after, gained_bytes (MemFree after less before), floor_ok (MemFree after at
+    the floor or above), oom_kills (the kernel's count over the top-up; None unknown), s}. `marks`: zone_watermarks."""
+    marks = marks or zone_watermarks
+    t0 = clock()
+    info = meminfo(node)
+    free0 = info.get("MemFree")
+    out = {"node": int(node), "need_bytes": int(need), "floor_bytes": int(floor), "chunk_bytes": int(chunk),
+           "touched_bytes": 0, "chunks": 0, "paths": {"mbind": 0, "set_mempolicy": 0}, "gave_up": False,
+           "memfree_before": free0, "memfree_min": free0, "reclaimable_before": node_reclaimable(info)}
+    if free0 is None:
+        out.update(stop="skipped", why="no meminfo for the node", s=0.0)
+        return out
+    k0 = kills()
+    page = mmap.PAGESIZE
+    goal = int(need) + int(margin)
+    size = -(-int(chunk) // page) * page
+    maps: List[mmap.mmap] = []
+    view = None
+    touched = 0
+    try:
+        while True:
+            if touched + info.get("MemFree", 0) - free0 >= goal:
+                out["stop"] = "done"
+                break
+            if touched + size > free0 + goal:  # all a reclaim of `goal` could have needed, faulted
+                out["stop"] = "cap"
+                break
+            line = max(int(floor), _node_mark(marks(node), "high"))
+            reclaimable = int(node_reclaimable(info) or 0)
+            if info.get("MemFree", 0) + reclaimable - size < line:
+                out.update(stop="line", line={"memfree": info.get("MemFree", 0), "line": line,
+                                              "reclaimable": reclaimable})
+                break
+            c0 = clock()
+            try:
+                m = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                              prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                maps.append(m)
+                view = np.frombuffer(m, dtype=np.uint8)
+                base = int(view.ctypes.data)
+                if bind(base, size, node):
+                    out["paths"]["mbind"] += 1
+                    populate(view, base, size)
+                else:
+                    why = f"mbind MPOL_BIND refused: {os.strerror(ctypes.get_errno() or 0)}"
+                    with thread_bind(node) as ok:
+                        if not ok:
+                            out.update(stop="refused", gave_up=True,
+                                       why=f"{why}; set_mempolicy MPOL_BIND refused too: "
+                                           f"{os.strerror(ctypes.get_errno() or 0)}")
+                            break
+                        out["paths"]["set_mempolicy"] += 1
+                        populate(view, base, size)
+            except OSError as exc:
+                out.update(stop="failed", gave_up=True, why=f"faulting a chunk in on node {node} failed: {exc}")
+                break
+            took = clock() - c0
+            touched += size
+            out["chunks"] += 1
+            info = meminfo(node) or info
+            out["memfree_min"] = min(out["memfree_min"], info.get("MemFree", out["memfree_min"]))
+            if took > TOPUP_SLOW_S:  # the node's direct reclaim struggling: the side given up
+                out.update(stop="slow", gave_up=True, why=f"chunk {out['chunks']} took {took:.2f} s, over "
+                                                          f"{TOPUP_SLOW_S:g} s")
+                break
+    finally:
+        view = None  # (the last chunk's view first: an mmap a view holds refuses to close)
+        for m in maps:
+            with contextlib.suppress(BufferError, ValueError):
+                m.close()
+        maps.clear()
+    after = meminfo(node) or info
+    k1 = kills()
+    out.update(touched_bytes=touched, memfree_after=after.get("MemFree"), reclaimable_after=node_reclaimable(after),
+               min_mark_bytes=_node_mark(marks(node), "min"),
+               gained_bytes=None if after.get("MemFree") is None else after["MemFree"] - free0,
+               floor_ok=after.get("MemFree") is not None and after["MemFree"] >= int(floor),
+               oom_kills=None if k0 is None or k1 is None else k1 - k0, s=round(clock() - t0, 3))
+    return out
+
+
+def bind_topup_text(t: Mapping) -> str:
+    """A node's bind top-up in a few words (CuMemArena._bind_topup's line, the plan parity line)."""
+    plan = t.get("plan_bytes")
+    head = (f"made {_gib(t.get('made_before_bytes'))} of the plan's {_gib(plan)} GiB after paced"
+            + (f", {_gib(t.get('made_after_bytes'))} after the top-up" if t.get("run") else ""))
+    if t.get("skipped"):
+        return f"{head}; not run ({t['skipped']})"
+    r = t.get("run") or {}
+    text = (f"{head}; topped up {_gib(r.get('gained_bytes'))} GiB (asked {_gib(r.get('need_bytes'))}) in "
+            f"{r.get('chunks', 0)} chunks of {_gib(r.get('chunk_bytes'))} GiB, {_gib(r.get('touched_bytes'))} GiB "
+            f"faulted bound (mbind {(r.get('paths') or {}).get('mbind', 0)}, set_mempolicy "
+            f"{(r.get('paths') or {}).get('set_mempolicy', 0)}) in {r.get('s', 0.0):.1f} s, stop {r.get('stop')}"
+            + (" (given up: " + str(r.get("why")) + ")" if r.get("gave_up") else ""))
+    line = r.get("line")
+    if line:
+        text += (f" (MemFree {_gib(line['memfree'])} + reclaimable {_gib(line['reclaimable'])} GiB against the line "
+                 f"{_gib(line['line'])} GiB)")
+    return (text + f"; MemFree {_gib(r.get('memfree_before'))} -> least {_gib(r.get('memfree_min'))} (min watermark "
+            f"{_gib(r.get('min_mark_bytes'))}) -> {_gib(r.get('memfree_after'))} GiB, "
+            f"{'at' if r.get('floor_ok') else 'BELOW'} the floor {_gib(r.get('floor_bytes'))}; reclaimable "
+            f"{_gib(r.get('reclaimable_before'))} -> {_gib(r.get('reclaimable_after'))} GiB; oom_kill "
+            f"{'?' if r.get('oom_kills') is None else r['oom_kills']}")
+
+
 def thp_settings() -> dict:
     """Transparent huge pages as the kernel has them (/sys/kernel/mm/transparent_hugepage): `enabled` and `defrag`
     (the bracketed choice), each size's `enabled` (multi-size THP, `sizes`), the PMD size, and `compacts`: whether a
@@ -2184,6 +2388,17 @@ def oom_facts(node: int) -> str:
 FIT_SLACK_BYTES = 2 << 30
 
 
+def fit_room_bytes(free: Optional[int], contig: Optional[int], floor: Optional[int]) -> Optional[int]:
+    """A node's room by fit_to_contiguous's rule, bytes: min(its MemFree less its floor, its free memory in blocks of
+    2 MiB and more less FIT_SLACK_BYTES), each limit only where known (None: neither)."""
+    limits = []
+    if free is not None and floor is not None:
+        limits.append(int(free) - int(floor))
+    if contig is not None:
+        limits.append(int(contig) - FIT_SLACK_BYTES)
+    return min(limits) if limits else None
+
+
 def fit_to_contiguous(counts: Mapping[int, int], segment_bytes: int, floors: Mapping[int, Optional[int]],
                       rooms: Mapping[int, Mapping], *, passes: Optional[Mapping[int, Sequence[Mapping]]] = None,
                       compacted: Optional[Mapping[int, Mapping]] = None,
@@ -2200,12 +2415,8 @@ def fit_to_contiguous(counts: Mapping[int, int], segment_bytes: int, floors: Map
     nodes: Dict[int, dict] = {}
     for n, c in counts.items():
         free, contig = rooms[n].get("memfree"), rooms[n].get("contiguous")
-        limits = []
-        if free is not None and floors.get(n) is not None:
-            limits.append(int(free) - int(floors[n]))
-        if contig is not None:
-            limits.append(int(contig) - FIT_SLACK_BYTES)
-        room = int(c) if not limits else max(0, min(limits) // seg)
+        limit = fit_room_bytes(free, contig, floors.get(n))
+        room = int(c) if limit is None else max(0, limit // seg)
         first = (passes or {}).get(n) or [{}]
         nodes[n] = {"plan_segments": int(c), "memfree_bytes": free, "contiguous_bytes": contig,
                     "floor_bytes": floors.get(n), "room_segments": room, "ask_segments": min(int(c), room),

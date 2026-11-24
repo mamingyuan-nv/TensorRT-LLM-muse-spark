@@ -222,17 +222,20 @@ PULL_GIBPS_FIXED_ENV = "TRTLLM_KV_POOL_PULL_GIBPS_FIXED"
 POOL_ENV = "TRTLLM_KV_POOL"
 
 
-def effective_text() -> str:
+def effective_text(plan: Optional[Mapping] = None) -> str:
     """The mover's "effective" line: the pool's mode switches as this process reads them, a JSON object (sorted keys)
     -- writeback (GEN_WRITEBACK_ENV: d2h | pull | pull_lazy), pull_gibps_fixed (PULL_GIBPS_FIXED_ENV as the directory
-    parses it, None unset or 0; the mover does not use it), keep_on_gen (keep_check.keep_on), pool (POOL_ENV, raw)."""
+    parses it, None unset or 0; the mover does not use it), keep_on_gen (keep_check.keep_on), pool (POOL_ENV, raw),
+    arena_fit_topup (arena_fit_topup of the config's numa_plan `plan`, "off" without one: "bind" or "off"; printed once,
+    at the start -- what each node's top-up did is the plan parity line's)."""
     fixed = os.environ.get(PULL_GIBPS_FIXED_ENV, "").strip()
     try:
         p = (float(fixed) or None) if fixed else None  # 0: not fixed (the directory's reading)
     except ValueError:
         p = fixed  # (said as it is: the directory refuses it)
     doc = {"component": "mover", "writeback": gen_writeback_mode(), "pull_gibps_fixed": p, "keep_on_gen": keep_on(),
-           "pool": os.environ.get(POOL_ENV, "").strip()}
+           "pool": os.environ.get(POOL_ENV, "").strip(),
+           "arena_fit_topup": arena_fit_topup(plan) if plan else "off"}  # (no numa_plan: no fit)
     return "effective " + json.dumps(doc, sort_keys=True)
 
 
@@ -2796,6 +2799,13 @@ ARENA_FIT_PASS_PREFER_ENV = "TRTLLM_KV_POOL_ARENA_FIT_PASS_PREFER"
 #: near the low watermark) or "bind" (MPOL_BIND chunks while MemFree + reclaimable stays at max(floor, high) above
 #: them: the fault reclaims the node itself, as Mooncake's donor and the colleague's pool do).
 ARENA_FIT_PASS_MODE_ENV = "TRTLLM_KV_POOL_ARENA_FIT_PASS_MODE"
+#: With the fit and the paced pass, the bind top-up after it (CuMemArena.create `bind_topup`, arena.numa_bind_topup):
+#: a NUMA node paced left short of its plan, with 8 GiB or more of reclaimable page cache, is faulted MPOL_BIND in
+#: 1 GiB chunks for the shortfall above max(floor, high watermark), a chunk over 2 s giving it up (2216765's S1: paced
+#: reclaimed none of NUMA 1's ~150 GiB of stale cache on T12 / T14 / T15, 78-81% of their plan made). On with paced
+#: unless this is 0 / off / false (numa_plan "fit_topup" wins over it); the mover's effective line says it
+#: ("arena_fit_topup": "bind" or "off"), the plan parity line what it did on each node.
+ARENA_FIT_TOPUP_ENV = "TRTLLM_KV_POOL_ARENA_FIT_TOPUP"
 #: A file the plan's start and the arena's build are sampled to every BUILD_SERIES_S, a JSON line a sample: each NUMA
 #: node's MemFree, page cache (FilePages, Active / Inactive(file), Shmem, Mapped, Dirty, Writeback), free memory in
 #: blocks of 2 MiB and more, watermarks and boost, its kswapd's CPU seconds, and the kernel's reclaim counters; the
@@ -2818,6 +2828,25 @@ PREPLAN_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_PREPLAN_TIMEOUT_S"
 PREPLAN_PIN_GIB_ENV = "TRTLLM_KV_POOL_PREPLAN_PIN_GIB"
 PREPLAN_TIMEOUT_S = 120.0
 PREPLAN_TAIL = 20
+
+
+def _plan_or_env(plan: Mapping, key: str, env: str) -> Optional[bool]:
+    """A numa_plan switch `key`, else the environment's `env` (1 / true / on / yes; 0 / false / off / no), else None."""
+    value = plan.get(key)
+    if value is not None:
+        return bool(value)
+    raw = os.environ.get(env, "").strip().lower()
+    return None if not raw else raw in ("1", "true", "on", "yes")
+
+
+def arena_fit_topup(plan: Mapping) -> str:
+    """The bind top-up of a numa_plan as the mover will run it: "bind" with the fit (`fit`, else ARENA_FIT_ENV) and the
+    paced pass (`fit_pass_mode`, else ARENA_FIT_PASS_MODE_ENV) unless switched off (`fit_topup`, else
+    ARENA_FIT_TOPUP_ENV); else "off"."""
+    fit = _plan_or_env(plan, "fit", ARENA_FIT_ENV)
+    mode = str(plan.get("fit_pass_mode") or os.environ.get(ARENA_FIT_PASS_MODE_ENV, "").strip()) or None
+    on = _plan_or_env(plan, "fit_topup", ARENA_FIT_TOPUP_ENV)
+    return "bind" if fit and mode == "paced" and on is not False else "off"
 
 
 def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
@@ -2864,6 +2893,8 @@ def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
            "wmark_margin_bytes": int(margin * (1 << 30)), "wmark": wmark, "fit_pass_prefer": bool(pass_prefer)}
     if mode is not None:  # (absent unless asked: the settings and the lines that say them stay as they were)
         out["fit_pass_mode"] = mode
+    if mode == "paced":
+        out["bind_topup"] = arena_fit_topup(dict(plan, fit=True)) == "bind"
     return out
 
 
@@ -3080,7 +3111,9 @@ def plan_start_text(nodes: Sequence[int], fit: Optional[Mapping] = None) -> str:
                 f"{fit.get('wmark')} (boost included) + {fit.get('wmark_margin_bytes', 0) / (1 << 30):g} GiB)"
                 + (", reclaim pass preferred (page cache counted)" if fit.get("fit_pass_prefer")
                    and not fit.get("fit_pass_mode") else "")
-                + (f", reclaim pass {fit['fit_pass_mode']}" if fit.get("fit_pass_mode") else ""))
+                + (f", reclaim pass {fit['fit_pass_mode']}" if fit.get("fit_pass_mode") else "")
+                + ((", bind top-up after it" if fit["bind_topup"] else ", no bind top-up after it")
+                   if "bind_topup" in fit else ""))
     return (f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; watermark_boost_factor {factor}; "
             + "; ".join(parts) + rule
             + f"; vmstat {json.dumps(build_vmstat(), sort_keys=True)}")
@@ -3097,6 +3130,12 @@ def plan_parity_text(fit: Mapping, segment_bytes: int, lend_gib: float, ref_gib:
     if ref_gib:
         out += (f"; off reference {ref_gib:.0f} GiB: {100.0 * asked / ref_gib:.1f}% planned, "
                 f"{100.0 * made / ref_gib:.1f}% made")
+    if fit.get("bind_topup", "off") != "off":  # each node: made / plan, and its top-up (2216765)
+        by = fit.get("made_segments") or {}
+        out += "; bind top-up: " + "; ".join(
+            f"NUMA {n} made {by.get(n, 0) * seg:.0f} / plan {r['plan_segments'] * seg:.0f} GiB, "
+            + pool_arena.bind_topup_text(r.get("bind_topup") or {"skipped": "no row"})
+            for n, r in sorted(fit["nodes"].items()))
     gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
     out += "; at the arena: " + "; ".join(  # the node as it was then: its history apart from the pool's design
         f"NUMA {n} MemFree {gib(r.get('memfree_raw_bytes', r.get('memfree_bytes')))} GiB, reclaimable page cache "
@@ -3579,6 +3618,8 @@ def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], serve
                            pass_prefer=bool(fit.get("fit_pass_prefer")))
             if fit.get("fit_pass_mode"):
                 options["pass_mode"] = str(fit["fit_pass_mode"])
+            if fit.get("bind_topup"):
+                options["bind_topup"] = True
     elif fit is not None:
         raise MoverError(f"{ARENA_FIT_ENV}: the fit is a cumem arena's, not {kind!r}'s")
     elif kind == "mooncake":
@@ -3953,7 +3994,8 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
     engines = int(cfg.get("engines", 0))
     timeout_s = float(cfg.get("attach_timeout_s", ATTACH_TIMEOUT_S))
     gen_writeback()  # an unknown write-back switch fails before anything waits on this mover
-    _log(machine, effective_text())  # the mode as read here, before anything else (the gates compare components)
+    _log(machine, effective_text(cfg.get("numa_plan")))  # the mode as read here, before anything else (the gates
+    # compare components)
     checks, refusal = required_pass(cfg, machine)  # the C pass built and verified at the start, once
     if refusal:  # said at once, before it listens (a gate stops here); its engines are refused with it below
         _log(machine, f"ERROR: {refusal}")

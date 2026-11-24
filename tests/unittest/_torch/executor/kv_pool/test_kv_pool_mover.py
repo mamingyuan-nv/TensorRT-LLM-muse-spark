@@ -861,17 +861,19 @@ def test_the_mover_says_its_effective_mode_at_once_as_it_reads_it(monkeypatch, t
     """The gates compare each component's "effective" line and stop a run whose components disagree (11-24: a
     pool-full arm had pull_lazy on its movers only): the write-back mode itself (not a bool), P as the directory
     parses it, keep-on-gen, the pool switch -- printed before the mover waits for anything."""
-    for k in (km.GEN_WRITEBACK_ENV, km.PULL_GIBPS_FIXED_ENV, "TRTLLM_KV_POOL_KEEP_ON_GEN", km.POOL_ENV):
+    for k in (km.GEN_WRITEBACK_ENV, km.PULL_GIBPS_FIXED_ENV, "TRTLLM_KV_POOL_KEEP_ON_GEN", km.POOL_ENV,
+              km.ARENA_FIT_ENV, km.ARENA_FIT_PASS_MODE_ENV, km.ARENA_FIT_TOPUP_ENV):
         monkeypatch.delenv(k, raising=False)
     doc = json.loads(km.effective_text().split(" ", 1)[1])
-    assert doc == {"component": "mover", "keep_on_gen": False, "pool": "", "pull_gibps_fixed": None, "writeback": "d2h"}
+    assert doc == {"component": "mover", "keep_on_gen": False, "pool": "", "pull_gibps_fixed": None, "writeback": "d2h",
+                   "arena_fit_topup": "off"}
     monkeypatch.setenv(km.GEN_WRITEBACK_ENV, "pull_lazy")
     monkeypatch.setenv(km.PULL_GIBPS_FIXED_ENV, "4")
     monkeypatch.setenv("TRTLLM_KV_POOL_KEEP_ON_GEN", "1")
     monkeypatch.setenv(km.POOL_ENV, "unique")
     text = km.effective_text()
-    assert text == ('effective {"component": "mover", "keep_on_gen": true, "pool": "unique", "pull_gibps_fixed": 4.0, '
-                    '"writeback": "pull_lazy"}')
+    assert text == ('effective {"arena_fit_topup": "off", "component": "mover", "keep_on_gen": true, "pool": "unique", '
+                    '"pull_gibps_fixed": 4.0, "writeback": "pull_lazy"}')
     assert km.gen_writeback() is True and km.gen_writeback_mode() == "pull_lazy"
     monkeypatch.setenv(km.PULL_GIBPS_FIXED_ENV, "0")  # not fixed, as the directory reads it
     assert json.loads(km.effective_text().split(" ", 1)[1])["pull_gibps_fixed"] is None
