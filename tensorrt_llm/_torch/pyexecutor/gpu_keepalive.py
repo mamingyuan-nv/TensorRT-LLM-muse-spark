@@ -254,15 +254,22 @@ class GpuKeepalive:
     def warm(self) -> None:
         """TLLM_MUSESPARK_ROUTER_WARMUP=1 (the serving-kernel warm-up, serving_jit.py; PyExecutor at ready): one launch
         of the spin kernel on a private stream, so its module is loaded now and not at the first idle chunk while
-        serving (RW 2146340: every rank loaded it about a minute after ready). Never raises."""
+        serving (RW 2146340: every rank loaded it about a minute after ready). Never raises.
+
+        On this rank's device: it runs at the top of the event-loop thread, before the loop selects its device, and a
+        Triton launch goes to the current device -- device 0 on a fresh thread. Without the device scope every rank
+        but the first made a primary context on GPU 0 (2,932 MiB each: G1a 2189046's ctx nodes and the GB300 ctx smoke
+        2197864 -- GPU 0 had 5.9 GiB less free at ready, and the third rank's warm-up failed out of memory) and loaded
+        the module on the wrong GPU."""
         if not _HAVE_TRITON or self._disabled:
             return
         try:
-            stream = torch.cuda.Stream(device=self.device)
-            with torch.cuda.stream(stream):
-                sink = torch.zeros(32, dtype=torch.float32, device=self.device)
-                _spin_kernel[(1,)](1, sink, num_warps=1)
-            stream.synchronize()
+            with torch.cuda.device(self.device):
+                stream = torch.cuda.Stream(device=self.device)
+                with torch.cuda.stream(stream):
+                    sink = torch.zeros(32, dtype=torch.float32, device=self.device)
+                    _spin_kernel[(1,)](1, sink, num_warps=1)
+                stream.synchronize()
         except Exception as exc:  # noqa: BLE001 - best-effort: never fail the executor
             _log().warning(f"[gpu-keepalive] warm-up launch failed: {exc!r}")
 

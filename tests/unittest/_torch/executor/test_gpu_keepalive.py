@@ -340,3 +340,35 @@ def test_fill_gate_wiring():
     plain = CleanupStub(None)
     plain._executor_loop_cleanup()  # without a keepalive: unchanged
     assert plain.events == ["notify_all", "wait_pp", "wait_pp", "wait_pp"]
+
+
+def test_warm_launches_the_spin_kernel_on_its_own_device_not_the_threads_current_one(monkeypatch):
+    """TLLM_MUSESPARK_ROUTER_WARMUP's warm() runs at the top of the event-loop thread, whose current device is still 0:
+    the spin kernel (a Triton launch: the current device's) must go out inside this keepalive's device scope, or every
+    rank but the first makes a primary context on GPU 0 (G1a 2189046 / GB300 smoke 2197864: 2,932 MiB each)."""
+    scope = []
+
+    class _Device:
+        def __init__(self, device):
+            self.device = device
+
+        def __enter__(self):
+            scope.append(self.device)
+
+        def __exit__(self, *exc):
+            scope.pop()
+
+    launched = []
+
+    class _Kernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launched.append(scope[-1] if scope else None)
+
+    monkeypatch.setattr(ka, "_HAVE_TRITON", True)
+    monkeypatch.setattr(ka, "_spin_kernel", _Kernel(), raising=False)
+    monkeypatch.setattr(ka.torch.cuda, "device", _Device)
+    monkeypatch.setattr(ka.torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(ka.torch.cuda, "stream", lambda stream: _Device(None))
+    monkeypatch.setattr(ka.torch, "zeros", Mock())
+    ka.GpuKeepalive(3).warm()
+    assert launched == [ka.torch.device("cuda:3")]  # (before the fix: [None] -- the thread's current device)
