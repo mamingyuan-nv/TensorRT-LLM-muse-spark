@@ -1210,11 +1210,11 @@ def dflash_allocated_ctx_limit(
 
     ``block_counts`` is the extent of each request's allocation (last valid
     table entry + 1), not the number of valid entries: a sliding window's
-    evicted pages precede its live tail. Per-request only on the ``python`` V2
-    backend, which propagates ``BAD_PAGE_INDEX``. The default ``cpp`` one maps
-    it to 0 (kvCacheManagerV2Utils.cu), every row spans its full width, and this
-    degenerates to the block-table-width bound upstream already applied. Do not
-    read a per-request guarantee into it there.
+    evicted pages precede its live tail. The attention-op tables propagate
+    ``BAD_PAGE_INDEX``; the default backend maps it to 0
+    (kvCacheManagerV2Utils.cu), so there every row's table spans its full width
+    and ``_refresh_ctx_block_tables`` bounds the extent by the manager's host
+    capacity instead. Per-request on both.
     """
     return (block_counts * page_size - block_size).clamp(min=0)
 
@@ -1367,6 +1367,9 @@ class DFlashSpecMetadata(SpecMetadata):
             )
             if stager is None or not stager.copy(worker._batch_to_slot[:num_seqs], mapping):
                 worker._batch_to_slot[:num_seqs].copy_(mapping, non_blocking=True)
+            if worker._ctx_alloc_pages is not None:
+                worker._stage_alloc_pages(self.request_ids, stager)
+            worker._poll_alloc_refusals()
 
     def is_layer_capture(self, layer_id: int) -> bool:
         return layer_id in self._capture_layer_set
@@ -1448,6 +1451,16 @@ class DFlashWorker(SpecWorkerBase):
     _ctx_served_manager = None
     _ctx_hoist = None
     _fold_draft_model = None
+    # Per batch row, the pages the manager's host-side capacity covers, staged
+    # each step by DFlashSpecMetadata.prepare (_stage_alloc_pages) where the
+    # device table cannot show where an allocation ends; else None.
+    _ctx_alloc_pages = None
+    # Drafter blocks refused for running past their allocation
+    # (_drafter_context_lengths): the device count, its lagged pinned host copy
+    # and the last total reported (_poll_alloc_refusals).
+    _ctx_refused_rows = None
+    _ctx_refused_host = None
+    _ctx_refused_seen = 0
 
     def __init__(
         self,
@@ -1529,8 +1542,8 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_tables = None  # [max_batch+1, max_blocks_per_seq] int32
         self._ctx_block_indptr = None
         # Pages the manager's allocation spans for this request (last valid
-        # entry + 1), per batch row. Saturates at the table width on the
-        # default backend -- dflash_allocated_ctx_limit.
+        # entry + 1), per batch row; on the default backend bounded by
+        # _ctx_alloc_pages -- dflash_allocated_ctx_limit.
         self._ctx_block_counts = None
         self._ctx_block_cols = None  # 1..max_blocks_per_seq, for the extent
         self._ctx_pool_idx = 0
@@ -1821,10 +1834,30 @@ class DFlashWorker(SpecWorkerBase):
         )
         self._ctx_block_counts = torch.zeros(num_slots, dtype=torch.long, device="cuda")
         self._ctx_block_cols = torch.arange(1, max_blocks + 1, dtype=torch.long, device="cuda")
+        # The default V2 backend fills the table through copyBatchBlockOffsetsToDevice,
+        # which maps BAD_PAGE_INDEX to page 0 (kvCacheManagerV2Utils.cu): a row's
+        # unallocated tail then reads as allocated, its extent saturates at the width,
+        # and a write past the allocation lands on page 0 -- another request's. The
+        # attention-op tables (per-layer or per op pool) keep BAD_PAGE_INDEX. Where
+        # they are not used, the manager's host capacity bounds the extent.
+        host_extent = (
+            isinstance(mgr, KVCacheManagerV2)
+            and not per_layer_tables
+            and getattr(mgr, "_attention_op_pool_groups", None) is None
+            and isinstance(getattr(mgr, "kv_cache_map", None), dict)
+        )
+        self._ctx_alloc_pages = (
+            torch.full((num_slots,), max_blocks, dtype=torch.long, device="cuda")
+            if host_extent
+            else None
+        )
+        self._ctx_refused_rows = torch.zeros(1, dtype=torch.long, device="cuda")
+        self._ctx_refused_host = torch.zeros(1, dtype=torch.long, pin_memory=prefer_pinned())
+        self._ctx_refused_seen = 0
         logger.info(
             f"DFlash: ctx block tables {tuple(self._ctx_block_tables.shape)}, "
             f"pool_idx={self._ctx_pool_idx}, divisor={self._ctx_block_divisor}, "
-            f"view_pages={pool[0].size(0)}"
+            f"view_pages={pool[0].size(0)}, extent_from_host_capacity={host_extent}"
         )
         return True
 
@@ -1883,6 +1916,49 @@ class DFlashWorker(SpecWorkerBase):
             "pages the shared KV cache manager allocated for the request",
         )
 
+    def _stage_alloc_pages(self, request_ids, stager) -> None:
+        """Stage each batch row's allocation extent, in pages, from the manager's host capacity.
+
+        Only where the device table cannot show where an allocation ends
+        (``_ctx_alloc_pages`` is set by ``_init_ctx_block_tables``). Host-side
+        and before the forward, like the slot map, so a captured step replays
+        the current batch's values; a row without a cache keeps the table width.
+        """
+        kv_cache_map = self._ctx_kv_manager.kv_cache_map
+        page = self._ctx_page_size
+        width = self._ctx_block_tables.size(1)
+        pages = [
+            width if cache is None else -(-cache.capacity // page)
+            for cache in map(kv_cache_map.get, request_ids)
+        ]
+        host = torch.tensor(pages, dtype=torch.long, pin_memory=prefer_pinned())
+        dst = self._ctx_alloc_pages[: len(pages)]
+        if stager is None or not stager.copy(dst, host):
+            dst.copy_(host, non_blocking=True)
+
+    def _poll_alloc_refusals(self) -> None:
+        """Report the drafter blocks refused at the end of their allocation, without a host sync.
+
+        Reads the pinned copy the previous call queued, then queues the next one
+        behind the work already on the stream, so the total lags a step or two
+        and never waits for the GPU. Warns at the first refusal and at every
+        1000 since; the total is ``dflash_alloc_refused_rows``.
+        """
+        refused = self._ctx_refused_rows
+        if refused is None or torch.cuda.is_current_stream_capturing():
+            return
+        total = int(self._ctx_refused_host[0])
+        if total > self._ctx_refused_seen:
+            if self._ctx_refused_seen == 0 or total // 1000 > self._ctx_refused_seen // 1000:
+                logger.warning(
+                    f"DFlash: dflash_alloc_refused_rows={total}: drafter blocks refused because "
+                    "the request's context reached the end of the pages the KV cache manager "
+                    "allocated; each such row drafted from a truncated context and wrote "
+                    "nothing outside its own pages"
+                )
+            self._ctx_refused_seen = total
+        self._ctx_refused_host.copy_(refused, non_blocking=True)
+
     def _refresh_ctx_block_tables(self, attn_metadata, num_seqs: int) -> bool:
         """Decode this iteration's draft block table into the persistent buffer.
 
@@ -1914,10 +1990,14 @@ class DFlashWorker(SpecWorkerBase):
         # i.e. last valid entry + 1. Not the number of valid entries -- a
         # sliding-window layer's evicted pages are placeholders BEFORE its live
         # tail (per-layer tables of a unified cache), so a count stops at the
-        # window and caps every longer context there. Informative only on the
-        # python V2 backend; the cpp one already mapped BAD_PAGE_INDEX to 0.
+        # window and caps every longer context there. A table that mapped
+        # BAD_PAGE_INDEX to 0 spans the full width; the manager's host capacity
+        # (_ctx_alloc_pages, staged by prepare) bounds it there.
         valid_cols = (encoded >= 0) * self._ctx_block_cols[: encoded.size(1)]
-        self._ctx_block_counts[:num_seqs].copy_(valid_cols.amax(dim=1))
+        extent = valid_cols.amax(dim=1)
+        if self._ctx_alloc_pages is not None:
+            extent = torch.minimum(extent, self._ctx_alloc_pages[:num_seqs])
+        self._ctx_block_counts[:num_seqs].copy_(extent)
         decoded = encoded.clamp_(min=0).div_(self._ctx_block_divisor, rounding_mode="floor")
         self._ctx_block_tables[:num_seqs].copy_(decoded.to(torch.int32))
         return True
@@ -2039,6 +2119,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_tables = None
         self._ctx_block_counts = None
         self._ctx_block_cols = None
+        self._ctx_alloc_pages = None
         max_batch = spec_metadata.max_num_requests
 
         self._max_ctx, runtime_max, max_pos = self._served_max_ctx(draft_model, attn_metadata)
@@ -2616,7 +2697,9 @@ class DFlashWorker(SpecWorkerBase):
         arena (``WindowArenaInplace``) the columns are bounded by the slot's logical width and
         shifted by its window offset.
         """
-        offsets = torch.arange(gen_hs.shape[0] // slots.shape[0], dtype=torch.long, device="cuda")
+        offsets = torch.arange(
+            gen_hs.shape[0] // slots.shape[0], dtype=torch.long, device=slots.device
+        )
         if hoisted is None:
             projected_to_store = draft_model.project_target_hidden(
                 gen_hs.reshape(-1, gen_hs.shape[-1])
@@ -2628,9 +2711,10 @@ class DFlashWorker(SpecWorkerBase):
             # Windowed arena: physical columns.
             col_idx = (ctx_len - self._ctx_base[slots]).unsqueeze(1) + offsets.unsqueeze(0)
         if self._ctx_block_tables is not None:
-            # Bound by what the manager handed THIS request: the masked
-            # entries below are still written (fixed-size, for graph
-            # safety) and a placeholder page resolves to another's.
+            # Bound by what the manager handed THIS request (on every
+            # backend: _refresh_ctx_block_tables): the masked entries below
+            # are still written (fixed-size, for graph safety) and a
+            # placeholder page resolves to another's.
             gen_capacity = self._ctx_block_counts[rows] * self._ctx_page_size
             col_idx = torch.minimum(col_idx, (gen_capacity - 1).unsqueeze(1)).clamp_(min=0)
         elif self._ctx_keep:
@@ -2713,10 +2797,17 @@ class DFlashWorker(SpecWorkerBase):
             allocated = dflash_allocated_ctx_limit(
                 self._ctx_block_counts, self._ctx_page_size, block_size
             )[rows]
-            if self._ctx_unified_cache:
-                if _ALLOC_CHECK_DEBUG and not torch.cuda.is_current_stream_capturing():
+            if self._ctx_unified_cache and _ALLOC_CHECK_DEBUG:
+                # Debug only: trap at the first block that would leave its pages.
+                if not torch.cuda.is_current_stream_capturing():
                     self._log_allocation_shortfall(num_ctx, allocated, slots, rows, block_size)
                 self._check_block_within_allocation(num_ctx, allocated, block_size)
+            # getattr: fused commits borrow this method onto their own worker state.
+            refused = getattr(self, "_ctx_refused_rows", None)
+            if refused is not None:
+                # Such a block is refused instead: the truncation below keeps its
+                # writes on the request's own last pages, and it is counted.
+                refused.add_((num_ctx > allocated).sum())
             num_ctx = torch.minimum(num_ctx, allocated)
         return num_ctx
 
@@ -2779,8 +2870,8 @@ class DFlashWorker(SpecWorkerBase):
             vals_pinned = torch.tensor(values, dtype=torch.long, pin_memory=pinned)
             self._ctx_len.index_copy_(
                 0,
-                slots_pinned.to("cuda", non_blocking=True),
-                vals_pinned.to("cuda", non_blocking=True),
+                slots_pinned.to(self._ctx_len.device, non_blocking=True),
+                vals_pinned.to(self._ctx_len.device, non_blocking=True),
             )
             return
         # Windowed arena: each slot's base moves with its length.
