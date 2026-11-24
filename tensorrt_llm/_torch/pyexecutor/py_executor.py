@@ -458,6 +458,19 @@ def _host_sub(executor, name: str):
     return ht.sub(name) if ht is not None else _NO_SUB
 
 
+#: TLLM_HOST_PHASE_FORWARD_SUBS=1 (default off; with TLLM_HOST_PHASE_TIMING): the forward phase's pieces as sub-timers
+#: -- forward.pre (from _forward_step's start to the model call: keep-alive, head-split plan, route capture, dummy
+#: counts), forward.model (the model engine's forward: input preparation, the layers' launches and the KV connector's
+#: per-layer hooks, whose pre / post halves the connector times as layer_hooks.pre / layer_hooks.post). Read once;
+#: diagnostic only.
+_FORWARD_SUBS = os.environ.get("TLLM_HOST_PHASE_FORWARD_SUBS", "0") == "1"
+
+
+def _forward_sub(executor, name: str):
+    """``_host_sub`` for the forward phase's pieces when _FORWARD_SUBS is on; the shared no-op context otherwise."""
+    return _host_sub(executor, name) if _FORWARD_SUBS else _NO_SUB
+
+
 def _join_pending_page_reads(executor, requests) -> None:
     """The unified KV pool's landed-after-H2D mode: before `executor`'s thread frees or slides pages of `requests`,
     the KV cache manager's stream waits for their page reads still running on a pool loader stream (a load's
@@ -10059,6 +10072,7 @@ class PyExecutor:
     def _forward_step(self,
                       scheduled_requests: ScheduledRequests,
                       new_tensors_device: Optional[SampleStateTensors] = None):
+        forward_t0 = time.perf_counter() if _FORWARD_SUBS else None
         # Before any GPU work of the step: no idle-keepalive chunk may run alongside a forward (it waits for the
         # chunks in flight and restarts the idle clock; gpu_keepalive.yield_for_work). Rank-local.
         keepalive = getattr(self, "_gpu_keepalive", None)
@@ -10140,8 +10154,12 @@ class PyExecutor:
             self.execution_stream.wait_stream(torch.cuda.current_stream())
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
             with torch.cuda.stream(self.execution_stream):
-                outputs = forward(scheduled_requests, self.resource_manager,
-                                  new_tensors_device, cache_indirection_buffer)
+                ht = getattr(self, "_ht_cur", None) if forward_t0 is not None else None
+                if ht is not None:
+                    ht.note_sub("forward.pre", time.perf_counter() - forward_t0)
+                with _forward_sub(self, "forward.model"):
+                    outputs = forward(scheduled_requests, self.resource_manager,
+                                      new_tensors_device, cache_indirection_buffer)
                 self._maybe_record_hang_diagnostic_phase(
                     "forward_returned",
                     scheduled_requests,

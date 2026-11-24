@@ -60,6 +60,11 @@ if TYPE_CHECKING:
     from ..resource_manager import KVCacheManager
     from .kv_cache_layout import KvCacheLayout
 
+#: TLLM_HOST_PHASE_FORWARD_SUBS=1 (py_executor's forward sub-timers): the per-layer hooks' halves as their own
+#: sub-timers too, layer_hooks.pre (the layer's load wait, and an in-pass load's landing wait) and layer_hooks.post
+#: (the layer's save), inside layer_hooks. Read once; diagnostic only.
+_FORWARD_SUBS = os.environ.get("TLLM_HOST_PHASE_FORWARD_SUBS", "0") == "1"
+
 #: Opt-in (default off; attention DP): the completion step that runs right before an iteration schedules
 #: (`apply_local_prefix_load_completions`) first collects the prefix loads the worker finished since the last
 #: iteration's tail. Today a load is taken up only at the tail (`get_finished`), which runs right after the previous
@@ -2352,7 +2357,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         timer = self.host_timer
         if timer is not None:
             with timer.sub("layer_hooks"):
-                self._layer_pre_hook(module)
+                if _FORWARD_SUBS:
+                    with timer.sub("layer_hooks.pre"):
+                        self._layer_pre_hook(module)
+                else:
+                    self._layer_pre_hook(module)
         else:
             self._layer_pre_hook(module)
 
@@ -2367,7 +2376,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         timer = self.host_timer
         if timer is not None:
             with timer.sub("layer_hooks"):
-                self.worker.save_kv_layer(module.layer_idx, torch.cuda.current_stream())
+                if _FORWARD_SUBS:
+                    with timer.sub("layer_hooks.post"):
+                        self.worker.save_kv_layer(module.layer_idx, torch.cuda.current_stream())
+                else:
+                    self.worker.save_kv_layer(module.layer_idx, torch.cuda.current_stream())
         else:
             self.worker.save_kv_layer(module.layer_idx, torch.cuda.current_stream())
 

@@ -101,3 +101,32 @@ def test_the_store_worker_takes_the_timer_for_its_page_wait_snapshots():
 
     src = inspect.getsource(MooncakeStoreConnectorWorker)
     assert 'timer.note_sub("load.page_waits"' in src
+
+
+def test_forward_subs_split_the_layer_hooks_and_are_off_by_default(monkeypatch):
+    """TLLM_HOST_PHASE_FORWARD_SUBS: with the switch, each per-layer hook's half is a sub-timer of its own inside
+    "layer_hooks" (pre: the load wait; post: the save); without it, "layer_hooks" alone, as before. The executor's
+    forward pieces use the same switch (_forward_sub: the shared no-op context when off)."""
+    import torch
+
+    import tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector as kcc
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    calls = []
+    worker = SimpleNamespace(wait_for_layer_load=lambda idx, stream: calls.append(("load", idx)),
+                             save_kv_layer=lambda idx, stream: calls.append(("save", idx)))
+    manager = SimpleNamespace(worker=worker, _landing_open=None, host_timer=Timer())
+    manager._layer_pre_hook = lambda module: KvCacheConnectorManager._layer_pre_hook(manager, module)
+    module = SimpleNamespace(layer_idx=3)
+    assert kcc._FORWARD_SUBS is False and pe._FORWARD_SUBS is False  # off unless the environment says 1
+    timer = Timer()
+    assert pe._forward_sub(SimpleNamespace(_ht_cur=timer), "forward.model") is pe._NO_SUB
+    monkeypatch.setattr(kcc, "_FORWARD_SUBS", True)
+    monkeypatch.setattr(pe, "_FORWARD_SUBS", True)
+    KvCacheConnectorManager.layer_pre_hook(manager, module)
+    KvCacheConnectorManager.layer_post_hook(manager, module)
+    assert calls == [("load", 3), ("save", 3)]
+    assert manager.host_timer.subs == ["layer_hooks", "layer_hooks.pre", "layer_hooks", "layer_hooks.post"]
+    with pe._forward_sub(SimpleNamespace(_ht_cur=timer), "forward.model"):
+        pass
+    assert timer.subs == ["forward.model"]

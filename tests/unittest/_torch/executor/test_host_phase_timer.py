@@ -371,6 +371,26 @@ def test_stall_lines_are_capped_per_window_and_counted_on_the_summary():
     assert timer._stall_logged == 0 and timer._stall_dropped == 0  # the next window starts over
 
 
+
+def test_stall_line_cap_comes_from_the_environment():
+    """TLLM_HOST_PHASE_STALL_MAX raises the per-window cap (default 20); negative values are refused."""
+    assert hpt.from_env(0, environ={hpt.ENV_WINDOW: "10", hpt.ENV_GPU_GAP: "0"}).stall_max == hpt.STALL_MAX_PER_WINDOW
+    timer = hpt.from_env(0, environ={hpt.ENV_WINDOW: "1", hpt.ENV_GPU_GAP: "0", hpt.ENV_STALL_MAX: "50"})
+    assert timer.stall_max == 50
+    clock, cpu, lines = FakeClock(), FakeCpu(), []
+    timer = hpt.HostPhaseTimer(1, rank=3, clock=clock, log=lines.append, stall_ms=150.0, cpu_clocks=cpu.clocks(),
+                               stall_max=50)
+    timer.begin(0)
+    for _ in range(53):
+        clock.advance(200.0)
+        timer.mark("head")
+    timer.end()
+    assert len([s for s in lines if s.startswith("host-phase stall")]) == 50
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert "stall lines 50 logged, 3 dropped" in summary
+    with pytest.raises(ValueError):
+        hpt.from_env(0, environ={hpt.ENV_WINDOW: "10", hpt.ENV_GPU_GAP: "0", hpt.ENV_STALL_MAX: "-1"})
+
 def test_gc_pauses_are_summed_by_generation_and_charged_to_their_phase():
     timer, clock, cpu, lines = _stall_timer(window=2, stall_ms=0.0)
     timer.gc_installed = True
@@ -418,3 +438,83 @@ def test_the_step_split_parsers_still_read_a_summary_with_gc_and_stall_parts():
     summary, = [s for s in lines if s.startswith("host-phase rank=3")]
     subs = re.search(r"subs ms/step mean/max \(calls/step\): (.*?); (?:threads cpu|phase mean)", summary)
     assert subs and subs.group(1) == "verdicts.commit 2.00/2.0 (1.0)"
+
+
+# ------------------------------------------------------------------ TLLM_HOST_PHASE_GIL: off-CPU time per phase
+
+
+def _gil_timer(window=2, stall_ms=0.0):
+    clock, cpu, lines = FakeClock(), FakeCpu(), []
+    timer = hpt.HostPhaseTimer(window, rank=3, clock=clock, log=lines.append, stall_ms=stall_ms,
+                               cpu_clocks=cpu.clocks(), gil=True)
+    return timer, clock, cpu, lines
+
+
+def test_gil_accounting_charges_every_segment_to_its_phase_and_reports_per_step():
+    """A 10 ms forward segment in which the executor ran 4 ms and the other threads 8 ms: 6 ms off its CPU, of which
+    6 ms (the smaller of off-CPU and the others' CPU) is the likely lock wait. A 20 ms wait segment with the executor
+    off its CPU and no other thread running: off-CPU 20 ms, lock wait 0 (a blocking wait). Two iterations a window."""
+    timer, clock, cpu, lines = _gil_timer()
+    for it in range(2):
+        timer.begin(it)
+        clock.advance(10.0)
+        cpu.own += 0.004
+        cpu.proc += 0.004 + 0.008
+        timer.mark("forward")
+        clock.advance(20.0)
+        timer.mark("wait")
+        timer.end()
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert "gil wait est ms/step in the critical window 6.00" in summary
+    assert "gil est/off-cpu/other cpu ms/step by phase: forward 6.00/6.00/8.00, wait 0.00/20.00/0.00" in summary
+    assert summary.index("gil wait est") < summary.index("phase mean/p90/max ms:")
+    assert timer._gil_est == [0.0] * len(hpt.PHASES)  # the next window starts over
+
+
+def test_gil_accounting_is_bounded_by_the_off_cpu_time():
+    """The other threads ran 30 ms in a 10 ms segment the executor spent 9 ms on its CPU: only 1 ms can be a wait."""
+    timer, clock, cpu, lines = _gil_timer(window=1)
+    timer.begin(0)
+    clock.advance(10.0)
+    cpu.own += 0.009
+    cpu.proc += 0.009 + 0.030
+    timer.mark("schedule")
+    timer.end()
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert "schedule 1.00/1.00/30.00" in summary
+
+
+def test_gil_off_by_default_reads_no_cpu_clock_and_prints_no_part():
+    calls, lines = [], []
+    timer = hpt.HostPhaseTimer(1, rank=0, clock=FakeClock(), log=lines.append, stall_ms=0.0,
+                               cpu_clocks=(lambda: calls.append(1) or 0.0, lambda: calls.append(2) or 0.0))
+    timer.begin(0)
+    timer.mark("head")
+    timer.end()
+    assert calls == [] and not any("gil wait est" in s for s in lines)
+
+
+def test_gil_and_stall_lines_share_the_clock_reads():
+    timer, clock, cpu, lines = _gil_timer(window=1, stall_ms=150.0)
+    timer.begin(0)
+    clock.advance(200.0)
+    cpu.own += 0.050
+    cpu.proc += 0.050 + 0.140
+    timer.mark("forward")
+    timer.end()
+    stall, = [s for s in lines if s.startswith("host-phase stall")]
+    assert "executor thread cpu 50.0 ms, other threads cpu 140.0 ms" in stall
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert "forward 140.00/150.00/140.00" in summary
+
+
+@pytest.mark.parametrize("value,ok", [("0", True), ("1", True), ("yes", False)])
+def test_gil_env(monkeypatch, value, ok):
+    env = {hpt.ENV_WINDOW: "4", hpt.ENV_GPU_GAP: "0", hpt.ENV_GIL: value}
+    if ok:
+        timer = hpt.from_env(rank=0, environ=env)
+        assert timer.gil is (value == "1")
+        timer.uninstall_gc()
+    else:
+        with pytest.raises(ValueError, match=hpt.ENV_GIL):
+            hpt.from_env(rank=0, environ=env)
