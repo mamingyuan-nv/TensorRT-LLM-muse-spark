@@ -635,6 +635,19 @@ def _drop_verdict_hold(request) -> None:
         holds.discard(VERDICT_HOLD)
 
 
+#: The in-pass landing failure's restart reason (PyExecutor._restart_failed_landings' default).
+_IN_PASS_LOAD_FAILED = "its in-pass load failed (watchdog or loader)"
+#: Set to 1 (default off) for an in-pass load's failure to restart its request with the pool: released as a restart
+#: (the pool's keep=True, no `lost`, no tombstone) and offered a prefix once more instead of recomputing its prompt.
+INPASS_RESTART_KEEPS_POOL_ENV = "TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL"
+#: Restarts with the pool per request; past them, a further failure recomputes as before (no endless re-binding).
+INPASS_RESTART_REUSE_MAX = 2
+
+
+def _inpass_restart_keeps_pool() -> bool:
+    return os.environ.get(INPASS_RESTART_KEEPS_POOL_ENV, "0").strip() == "1"
+
+
 def _forget_pool_context_estimate(executor, request) -> None:
     """TRTLLM_KV_POOL: a request restarting from its prompt has the scheduler retake its memoized uncached-prompt
     estimate (KVCacheV2Scheduler.forget_pool_context_estimate: the whole prompt now; a no-op with the pool off)."""
@@ -5386,25 +5399,44 @@ class PyExecutor:
     def _restart_failed_landings(
             self,
             failed: List[LlmRequest],
-            why: str = "its in-pass load failed (watchdog or loader)") -> None:
+            why: str = _IN_PASS_LOAD_FAILED) -> None:
         """Requests whose computed KV cannot be used -- an in-pass load that failed, a pool load whose read-back
         verdict came back bad (`_kv_pool_restart_bad_verdicts`) -- recompute from their prompt: their pages go back,
-        their pass outputs, KV and saves are discarded, and no connector load serves them again (`mark_no_offer`)."""
+        their pass outputs, KV and saves are discarded, and no connector load serves them again (`mark_no_offer`).
+
+        INPASS_RESTART_KEEPS_POOL_ENV (default off), an in-pass load's failure only (not a bad verdict): the request
+        runs again under the same id with the pool -- its pages are freed as a restart (`py_pool_restart`: the
+        pool's `release(keep=True)` returns its grants and keeps its write target, so the directory is told no `lost`
+        and a fresh lookup is answered, not "gone") and the connector offers it a prefix once more
+        (`offer_once_more`); at most INPASS_RESTART_REUSE_MAX times per request, then it recomputes as before. 11-24
+        (A02 S1): a bind wait that timed out failed an in-pass load, the restart was released in full (its state
+        was not CONTEXT_INIT any more), its id tombstoned, and every later lookup answered gone: 680 k-token
+        prompts recomputed whole, turn after turn."""
         from .llm_request import rewind_context_after_cache_drop
         connector = self.kv_connector_manager
+        keep_pool = why == _IN_PASS_LOAD_FAILED and _inpass_restart_keeps_pool()
         for request in failed:
-            self._free_request_resources(request)  # (takes VERDICT_HOLD off: no verdict comes for that load now)
+            reuse = keep_pool and getattr(request, "py_pool_restarts", 0) < INPASS_RESTART_REUSE_MAX
+            request.py_pool_restart = reuse  # read by the pool's release: a restart, not an end
+            try:
+                self._free_request_resources(request)  # (takes VERDICT_HOLD off: no verdict comes for that load now)
+            finally:
+                request.py_pool_restart = False
             # Nothing was handed off (the sampler skipped it, or the pool's send gate held it): back to the prompt,
             # at its first chunk.
             request.reset_for_recompute(request.prompt_len)
             rewind_context_after_cache_drop(
                 request, self.kv_cache_manager.tokens_per_block)
             request.py_num_connector_matched_tokens = 0
-            connector.mark_no_offer(request)
+            if reuse:
+                request.py_pool_restarts = getattr(request, "py_pool_restarts", 0) + 1
+                connector.offer_once_more(request)
+            else:
+                connector.mark_no_offer(request)
             _forget_pool_context_estimate(self, request)
             logger.warning(
                 f"request {request.py_request_id}: {why}: its pass outputs, KV and saves are discarded and it "
-                "recomputes")
+                + ("runs again with the pool's prefix (a fresh lookup)" if reuse else "recomputes"))
 
     def _kv_connector_l1_presave(self) -> None:
         """Mooncake store L1-exclusive pre-save (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE,

@@ -289,6 +289,8 @@ def _end_reason(request: LlmRequest) -> str:
     name = getattr(getattr(request, "state", None), "name", "")
     if name == "DISAGG_TRANS_ERROR":
         return "send_failed"
+    if getattr(request, "py_pool_restart", False) is True:
+        return "restart"  # the executor restarts it with the pool (an in-pass load's failure): whatever its state now
     if name == "CONTEXT_INIT":
         return "restart"  # a failed prefix load drops the allocation and restarts the request from its first chunk
     return "freed"

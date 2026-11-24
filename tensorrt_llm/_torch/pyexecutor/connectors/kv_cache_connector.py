@@ -1899,6 +1899,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         failed, self._failed_load_requests = self._failed_load_requests, []
         return failed
 
+    def offer_once_more(self, request: LlmRequest) -> None:
+        """A restarted request the executor runs again with the pool (PyExecutor._restart_failed_landings under
+        TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL): the connector offers it a prefix again -- a fresh lookup --
+        instead of keeping it off (`mark_no_offer`); the executor bounds how many times."""
+        self._no_offer_request_ids.discard(request.request_id)
+        self._reoffer_request_ids.discard(request.request_id)
+
     def mark_no_offer(self, request: LlmRequest) -> None:
         """Keep a restarted request off the connector until it retires (survives a reset).
 
