@@ -3851,10 +3851,13 @@ class Directory:
         return key
 
     def _announce(self, field: str, value: dict, but: str = "", roles: Sequence[str] = ROLES) -> None:
-        """Pushed to every rank and mover of `roles` (but `but`): new or gone exports, gen sources (None: gone)."""
+        """Pushed to every rank and mover of `roles` (but `but`): new or gone exports, gen sources (None: gone) -- one
+        message object for them all, which the server packs once (DirectoryServer._route: a gen source is 1.27 MB,
+        2216763 pushed each to 11 movers)."""
+        msg = {"op": "hello", field: value}
         for p, i in self.peers.items():
             if p != but and i["role"] in roles:
-                self._send(p, {"op": "hello", field: value})
+                self._send(p, msg)
 
     def _device_arena(self, msg: dict, peer: str, machine: str, export: dict) -> Optional[str]:
         """A rank's device arena: its export keyed `<machine>/gpu<device>`, grains under NUMA 65536 + device. Refused
@@ -7009,8 +7012,10 @@ class Directory:
           demoted_pred_row_bytes (now: the demoted ends, their windows, the rows only they hold -- the audit's)}.
         - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, in
           `tick` ("tick") and, in the server, in making and writing the stats line ("stats": the line before this
-          one's and earlier), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
-          by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere);
+          one's and earlier), in packing an output frame ("encode": one a message, a push to many links packed once)
+          and in each write of a link's queued frames ("send"), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc
+          {count, total_ms, max_ms, by_generation}: the cyclic collector's pauses in this process (the server's
+          gc_probe; zeros elsewhere);
           retired (the retired-task table: flat once clean tasks go after retired_clean_s) and gc_frozen
           (gc.get_freeze_count(): what the server froze out of the collector's passes -- a walk of them all: counted
           on the last line and with debug, repeated between), beside the table sizes.
@@ -7151,7 +7156,7 @@ class Directory:
                 **(self.load_move_stats() if self.load_is_move else {}),
                 **({"victims": self.victims.stats()} if self.victims is not None else {}),
                 "version": self._v, "precopy": self.precopy_stats(walks["oldest"]), "us_per_msg": per_msg,
-                "cpu_s": round(sum(c[1] for c in self.cpu.values()), 3),  # (in handle, tick and the stats lines)
+                "cpu_s": round(sum(c[1] for c in self.cpu.values()), 3),  # (handle, tick, stats lines, encode, send)
                 "cpu_ms_per_handoff": round(sum(c[1] for c in self.cpu.values()) * 1e3 /
                                             max(1, counts.get("in_handoff", 0)), 3),
                 "msg_us": msg_us, "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
@@ -7613,6 +7618,7 @@ class DirectoryServer:
                  freeze_s: float = 2.0, record: Optional["_Recorder"] = None, priority_inputs: bool = False,
                  bulk_slice_s: float = 0.002):
         self.directory = directory
+        self._took = getattr(directory, "_took", None) or (lambda key, dt: None)  # (a test's stand-in may time nothing)
         self.record = record  # every input to a file (`_Recorder`), off unless given
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
@@ -7646,7 +7652,7 @@ class DirectoryServer:
         self._ids = itertools.count(1)
         self._stop = False
         self.counts = {"accepted": 0, "closed": 0, "eof_partial_frames": 0, "frames_in": 0, "frames_out": 0,
-                       "undeliverable": 0}
+                       "frames_shared": 0, "undeliverable": 0}
         if address_file:
             tmp = f"{address_file}.tmp.{os.getpid()}"
             with open(tmp, "w") as f:
@@ -7832,16 +7838,32 @@ class DirectoryServer:
                 self.directory._let_go_clock()
 
     def _route(self, out: Iterable[Tuple[str, dict, bytes]]) -> None:
+        """Each output packed and written to its link; a message object sent to several links (Directory._announce)
+        packed once, its frame shared. The packing and the writing are timed into the directory's stats ("encode",
+        "send": msg_us, us_per_msg, cpu_s), the directory's CPU gate sees them."""
+        packed: Dict[int, Tuple[dict, bytes, bytes]] = {}  # id(msg) -> (msg, payload, frame): `out` holds them alive
         for dest, msg, payload in out:
             c = self._conns.get(dest)
             if c is None or c.closed:
                 self.counts["undeliverable"] += 1
                 continue
-            c.out.append(pack_frame(msg, payload))
+            hit = packed.get(id(msg))
+            if hit is not None and hit[0] is msg and hit[1] is payload:
+                frame = hit[2]
+                self.counts["frames_shared"] += 1
+            else:
+                t0 = time.perf_counter()
+                frame = pack_frame(msg, payload)
+                self._took("encode", time.perf_counter() - t0)
+                packed[id(msg)] = (msg, payload, frame)
+            c.out.append(frame)
             self.counts["frames_out"] += 1
             self._write(c)
 
     def _write(self, c: _Conn) -> None:
+        """What the link takes of its queued frames now; a frame cut short stays as a memoryview of its rest (no copy
+        of the rest at each partial send: a 20.8 MB answer, 256 KiB a send, copied 78 times before)."""
+        t0 = time.perf_counter()
         while c.out:
             buf = c.out[0]
             try:
@@ -7850,11 +7872,13 @@ class DirectoryServer:
                 n = 0
             except OSError:
                 self._close(c)
+                self._took("send", time.perf_counter() - t0)
                 return
             if n < len(buf):
-                c.out[0] = buf[n:]
+                c.out[0] = (buf if isinstance(buf, memoryview) else memoryview(buf))[n:]
                 break
             c.out.popleft()
+        self._took("send", time.perf_counter() - t0)
         try:
             self._sel.modify(c.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if c.out else 0), c)
         except (KeyError, ValueError, OSError):
