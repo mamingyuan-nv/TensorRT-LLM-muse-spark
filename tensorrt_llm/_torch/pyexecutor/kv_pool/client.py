@@ -56,10 +56,12 @@ __all__ = ["DirectoryClient", "DirectoryRefused", "connect", "resolve_address"]
 def _say(text: str) -> None:
     print(f"[kv-pool client] {text}", file=sys.stderr, flush=True)
 
-#: A frame of LARGE_FRAME_BYTES or more, and every hello -- which carries the rank's NIXL agent description: a 189 GiB
-#: pool in 32 MiB registrations is tens of MB (2216765: a gen hello refused "closed" at its start) -- goes out with a
-#: deadline of its own (SEND_TIMEOUT_S, `_send_all`), the socket's 50 ms timeout (the receiver thread's tick) left as
-#: it is; a smaller frame keeps the 50 ms (a directory that takes nothing of it for that long breaks the link).
+#: A frame of LARGE_FRAME_BYTES or more, and every hello -- a generation rank's carries its NIXL agent description,
+#: 1.27 MB for a 188.9 GiB pool (2216763 / 2212629's recordings; ~105 B per 32 MiB) -- goes out with a deadline of its
+#: own (SEND_TIMEOUT_S, `_send_all`), the socket's 50 ms timeout (the receiver thread's tick) left as it is; a smaller
+#: frame keeps the 50 ms (a directory that takes nothing of it for that long breaks the link). 2216765's gen hello was
+#: refused "closed" at its start: the directory, busy packing the large frames of the start (its hello answers of up
+#: to 20.8 MB, each source pushed to every mover), read nothing of the hello for over 50 ms.
 SEND_TIMEOUT_S = 60.0
 
 Answer = Dict[str, object]
