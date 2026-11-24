@@ -882,7 +882,8 @@ def install_finalize_in_workspace(
         f"{_dispatch.TAG} dep8 finalize_in_workspace installed: the finalize of the {len(moes)} flat MoE "
         "layers stores BF16 once (tile / sparse kernels as the built-in, the sparse band hoisted at "
         "160..512 rows) into the one-sided combine workspace when the round allows it; the BF16-expert "
-        f"layers {[index for index, _ in bf16_moes]} the same through the built-in scheduler's finalize hook"
+        f"layers {[index for index, _ in bf16_moes]} the same through the built-in scheduler's finalize hook "
+        f"(finalize_in_workspace fallback counter armed on layers {[index for index, _ in bf16_moes]})"
     )
     return op
 

@@ -74,6 +74,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenMoE
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor
 from tensorrt_llm.logger import logger
 
+from . import finalize_fallback as _ff
 from .dispatch import TAG
 
 
@@ -519,16 +520,23 @@ def workspace_round(comm: Any, rows: int) -> int:
     round's maximum as the dispatch recorded it, and the combine is neither low-precision nor CFT
     (``use_cft_for_combine``: the image's CFT combine takes rounds of at most 128 tokens per rank
     when the driver supports counted writes; it reads its own staging, not the workspace)."""
+    return workspace_round_why(comm, rows)[0]
+
+
+def workspace_round_why(comm: Any, rows: int) -> Tuple[int, str]:
+    """``workspace_round`` and, when it is 0, the first of its conditions that failed (the fallback's reason)."""
     runtime_max = rows // comm.ep_size
-    if (
-        runtime_max > 0
-        and rows == comm.ep_size * runtime_max
-        and runtime_max == comm._dispatch_state.get("runtime_max_tokens_per_rank")
-        and not comm.use_low_precision_combine
-        and not comm.use_cft_for_combine(runtime_max)
-    ):
-        return runtime_max
-    return 0
+    if runtime_max <= 0:
+        return 0, "fewer rows than ep_size"
+    if rows != comm.ep_size * runtime_max:
+        return 0, "rows not a multiple of ep_size"
+    if runtime_max != comm._dispatch_state.get("runtime_max_tokens_per_rank"):
+        return 0, "rows not ep_size x the dispatch's round maximum"
+    if comm.use_low_precision_combine:
+        return 0, "low-precision combine"
+    if comm.use_cft_for_combine(runtime_max):
+        return 0, "CFT combine"
+    return runtime_max, ""
 
 
 class WorkspaceFinalize:
@@ -543,9 +551,11 @@ class WorkspaceFinalize:
     follows in the same forward: the scheduler's ``.to(bf16)`` is then the identity and the combine
     reads the payload in place (its staging copy and the cast kernel disappear). Bitwise the built-in
     finalize (FP32 sum) + the scheduler's cast + the staging copy, as on the flat chain. Every other
-    call is the module's own finalize, unchanged. The scheduler decides the flag afresh on every
-    forward before the finalize runs (``_build_comm_plan``), so a True set here reaches only this
-    forward's combine; replay runs what the capture decided.
+    call is the module's own finalize, unchanged -- counted, the first one warned about, with its
+    reason (``finalize_fallback.FALLBACK``: its kernels are the built-in's, compiled only when one runs).
+    The scheduler decides the flag afresh on every forward before the finalize runs
+    (``_build_comm_plan``), so a True set here reaches only this forward's combine; replay runs what
+    the capture decided.
     """
 
     def __init__(self, moe: MuseSparkOpenMoE, op: Any, pdl: bool) -> None:
@@ -569,7 +579,7 @@ class WorkspaceFinalize:
         moe = self.moe
         comm = moe.experts.comm
         rows = int(num_tokens)
-        runtime_max = workspace_round(comm, rows) if (
+        runtime_max, why = workspace_round_why(comm, rows) if (
             tuple(routing_weights.shape) == (rows, TOP_K)
             and routing_weights.is_contiguous()
             and expanded_idx_to_permuted_idx.numel() == rows * TOP_K
@@ -577,9 +587,10 @@ class WorkspaceFinalize:
             and gemm2_output.is_cuda
             and gemm2_output.stride(-1) == 1
             and gemm2_output.shape[-1] >= HIDDEN
-        ) else 0
+        ) else (0, "operands the op does not take")
         if not runtime_max:
             self.builtin += 1
+            _ff.FALLBACK.note(why, rows, moe.layer_idx, torch.cuda.is_current_stream_capturing(), log=logger, tag=TAG)
             return moe.finalize(
                 gemm2_output, expanded_idx_to_permuted_idx, routing_weights, num_tokens, token_selected_slots
             )
