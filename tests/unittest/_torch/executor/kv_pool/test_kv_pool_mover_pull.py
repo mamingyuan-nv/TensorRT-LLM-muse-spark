@@ -621,8 +621,9 @@ def test_a_merging_source_counts_its_descriptors_and_keeps_them_inside_its_pads(
 
 
 def test_a_source_that_merges_sends_a_runs_pages_as_one_descriptor_per_chunk(monkeypatch):
-    """NixlPullSource(merge=True) -- PAD_INFLIGHT_ENV in the mover's environment (make_gen_source) --: pages that
-    follow each other in the source and in the pad go as one descriptor a VMM chunk; without it, one a page."""
+    """NixlPullSource(merge=True) -- PAD_MERGE_ENV=1 in the mover's environment (make_gen_source) --: pages that follow
+    each other in the source and in the pad go as one descriptor a VMM chunk; without it, one a page. The depth
+    (PAD_INFLIGHT_ENV) no longer turns it on; a value but 0 / 1 is refused."""
     base, chunk = 1 << 40, 4 * PAGE
     for merge, want in ((False, 6), (True, 2)):
         mod, box = fake_nixl()
@@ -635,11 +636,15 @@ def test_a_source_that_merges_sends_a_runs_pages_as_one_descriptor_per_chunk(mon
             assert xfer.remote[1] == [(base + PAGE, 3 * PAGE, 4), (base + 4 * PAGE, 3 * PAGE, 4)]
     arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
     try:
-        for value, merged in (("", False), ("6", True)):
-            monkeypatch.setenv(km.PAD_INFLIGHT_ENV, value)
+        monkeypatch.setenv("TRTLLM_KV_POOL_PAD_INFLIGHT", "8")  # the depth alone: no merge
+        for value, merged in (("", False), ("0", False), ("1", True)):
+            monkeypatch.setenv(km.PAD_MERGE_ENV, value)
             mod, _box = fake_nixl()
             got = km.make_gen_source({"kind": "nixl"}, arena, [], fa_group=FA, name="kvpool-mover-m0", nixl=mod)
             assert got.merge is merged
+        monkeypatch.setenv(km.PAD_MERGE_ENV, "8")
+        with pytest.raises(km.MoverError, match="0 or 1"):
+            km.make_gen_source({"kind": "nixl"}, arena, [], fa_group=FA, name="kvpool-mover-m0", nixl=fake_nixl()[0])
     finally:
         arena.close()
 

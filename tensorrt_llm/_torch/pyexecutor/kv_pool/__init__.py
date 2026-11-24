@@ -71,10 +71,14 @@ LANDED_AFTER_H2D_ENV = "TRTLLM_KV_POOL_LANDED_AFTER_H2D"
 #: priority 90 in the reuse tree and lowered to its 35 at `copy_done` or after CTX_COPY_S (ctx_side.CtxPool).
 CTX_COPY_ENV = "TRTLLM_KV_POOL_CTX_COPY"
 #: The landing pad's pieces in flight per load, off (two) unless set: a context rank's loaders keep that many pulls of
-#: a generation rank's or a lender's HBM out at once, and a mover whose environment has it merges each read's
-#: neighbouring descriptors (ctx_side.pad_inflight, mover.NixlPullSource). Checks are unchanged: a piece is copied
-#: H2D only once its check passed.
+#: a generation rank's or a lender's HBM out at once (ctx_side.pad_inflight; the depth alone -- 2196212: eight is the
+#: knee). Checks are unchanged: a piece is copied H2D only once its check passed.
 PAD_INFLIGHT_ENV = "TRTLLM_KV_POOL_PAD_INFLIGHT"
+#: The pull descriptors merged, off unless 1 (the mover's environment; mover.NixlPullSource `merge`): a read's
+#: neighbouring descriptors -- following each other on both sides, inside one VMM chunk and one of the agent's own
+#: registrations -- go as one. On Muse Spark's V2 layout (a pool a region) nothing has neighbours on both sides: it
+#: joins nothing and costs its Python (2196212, v2 depth 8: 0.126 -> 0.134 s/GiB); apart from PAD_INFLIGHT_ENV since.
+PAD_MERGE_ENV = "TRTLLM_KV_POOL_PAD_MERGE"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")

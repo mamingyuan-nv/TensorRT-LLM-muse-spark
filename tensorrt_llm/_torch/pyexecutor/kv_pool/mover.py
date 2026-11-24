@@ -113,7 +113,7 @@ if __package__ in (None, ""):  # run by path: this directory is the package; ten
     _SPEC.loader.exec_module(_PKG)
     __package__ = "kv_pool"
 
-from . import PAD_INFLIGHT_ENV  # noqa: E402
+from . import PAD_MERGE_ENV  # noqa: E402
 from . import arena as pool_arena  # noqa: E402
 from . import fastpass  # noqa: E402
 from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
@@ -575,7 +575,7 @@ class NixlPullSource(GenSource):
     transfer, a timed-out one on until it ended. One that did not complete -- an error, or still running after
     `hard_s` -- may still write (`read_may_still_write`): PadUnsafe, ended once the endpoints to its peer were closed
     after it (`_reset`: remove_remote_agent, the peer added back for later reads; counted `endpoint_resets`), FLUSH_S
-    more, and its handle let go. `merge` (PAD_INFLIGHT_ENV in the mover's environment): a read's neighbouring
+    more, and its handle let go. `merge` (PAD_MERGE_ENV=1 in the mover's environment): a read's neighbouring
     descriptors -- pages that follow each other on both sides -- go as one (`_merged`), fewer for the NIC to walk."""
 
     kind = "nixl"
@@ -2563,6 +2563,14 @@ def _plan_text(r: Mapping) -> str:
             f"socket limit {r['socket_limit_gib']} GiB{part}; per NUMA node: {rules}")
 
 
+def pad_merge() -> bool:
+    """PAD_MERGE_ENV: the pull descriptors merged (off unless 1; anything else but 0 / empty refused)."""
+    raw = os.environ.get(PAD_MERGE_ENV, "").strip()
+    if raw not in ("", "0", "1"):
+        raise MoverError(f"{PAD_MERGE_ENV}={raw!r}: 0 or 1")
+    return raw == "1"
+
+
 def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: Sequence[Sequence[int]], *,
                     fa_group: int, name: str, nixl=None, writeback: bool = False) -> GenSource:
     """The mover's GenSource from its config's `gen_source` {kind "nixl", ucx_tls ("rc,self": no CUDA transport),
@@ -2583,7 +2591,7 @@ def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: S
         spans = arena.spans([Grains(arena.machine, *(int(x) for x in run)) for run in pads])
     return NixlPullSource(name, spans, fa_group=fa_group, threads=int(cfg.get("threads", 4)), nixl=nixl,
                           remote_mem=str(cfg.get("remote_mem", "VRAM")),
-                          merge=bool(os.environ.get(PAD_INFLIGHT_ENV, "").strip()))
+                          merge=pad_merge())
 
 
 def _tensorrt_llm_imported() -> bool:
