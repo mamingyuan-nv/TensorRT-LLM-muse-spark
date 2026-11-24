@@ -273,7 +273,8 @@ def bare_pool(budget_s: float, per_block: float, **state):
     pool.__dict__.update(_lock=threading.Lock(), _count_lock=threading.Lock(), counts={}, _closed=False, _ticks=10,
                          _released_rids=set(), _partial_ok=True, fa_group=0, gen=("g", 0), _in_flight=None,
                          release_budget_s=budget_s, _close_s_per_block=per_block, _step_spent_s=0.0,
-                         _partial_s=0.0, _partial_pages=0, _partial_ms_max=0.0, _partial_pages_step_max=0, **state)
+                         _partial_s=0.0, _partial_pages=0, _partial_ms_max=0.0, _partial_pages_step_max=0,
+                         keep_on_gen=False, _keep_ranges=0, _keep_s=0.0, _keep_delays=deque(), **state)
     return pool
 
 
