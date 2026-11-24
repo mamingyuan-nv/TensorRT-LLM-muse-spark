@@ -187,41 +187,69 @@ def test_a_rank_s_cheaper_early_closes_do_not_loosen_the_budget(world):
     assert w.pool.stats()["release_close"]["us_per_block"] == pytest.approx(0.85)
 
 
-def test_post_hold_releases_share_the_step_s_budget(world):
-    """pull: six requests held at once give back their window pages and IndexMapper slots RELEASE_AFTER_TICKS later;
-    with a budget of 2.5 such releases (each timed) a step takes three, the next the rest -- off, all six at once."""
-    def held_six(**kw):
-        w = world(writeback="pull", pages_per_step=4, lead_s=0.0, partial_release=True, window_release=True,
-                  release_window=True, win_slots=32, win_pages=2, slots=64, **kw)
-        for mover in w.movers.values():
-            mover.hold = True
-        reqs = [w.request(200 + i, blocks=BLOCKS, max_new=1) for i in range(6)]
-        for req in reqs:
-            w.receive(req)
+def held_at_once(world, n: int, **kw):
+    """pull: `n` requests held at once (their pulls held: they stay), their post-hold releases due RELEASE_AFTER_TICKS
+    later; each window release timed one unit (the pool's `_perf`: a release's two reads are one unit apart)."""
+    w = world(writeback="pull", pages_per_step=4, lead_s=0.0, partial_release=True, window_release=True,
+              release_window=True, win_slots=8 * n, win_pages=2, slots=16 * n, **kw)
+    for mover in w.movers.values():
+        mover.hold = True
+    reqs = [w.request(200 + i, blocks=BLOCKS, max_new=1) for i in range(n)]
+    for req in reqs:
+        w.receive(req)
+    w.step(1)
+    for req in reqs:
+        assert not w.terminate(req)
+    clock = [0.0]
+
+    def perf():
+        clock[0] += 1.0
+        return clock[0]
+
+    w.pool._perf = perf
+    return w
+
+
+def post_hold_per_step(w):
+    """(IndexMapper slots, window releases) given back at each step with any, over the steps their holds come due."""
+    out, before = [], (0, 0)
+    for _ in range(gs.RELEASE_AFTER_TICKS + 6):
         w.step(1)
-        for req in reqs:
-            assert not w.terminate(req)
-        clock = [0.0]
+        now = (w.pool.counts.get("held_index_slots_released", 0), w.pool.counts.get("window_release_requests", 0))
+        if now != before:
+            out.append((now[0] - before[0], now[1] - before[1]))
+        before = now
+    return out
 
-        def perf():  # a release's two reads are one unit apart: each release takes one unit
-            clock[0] += 1.0
-            return clock[0]
 
-        w.pool._perf = perf
-        return w
+def test_post_hold_window_releases_share_the_step_s_budget_and_every_due_slot_goes_at_once(world):
+    """Six requests held at once: RELEASE_AFTER_TICKS later all six IndexMapper slots go back in that step; their
+    window releases share the step's budget -- 2.5 of them a step: three, then the rest -- off, all six at once."""
+    assert post_hold_per_step(held_at_once(world, 6, release_budget_s=2.5)) == [(6, 3), (0, 3)]
+    off = held_at_once(world, 6)
+    assert post_hold_per_step(off) == [(6, 6)] and "release_budget_post_hold_deferred" not in off.pool.counts
 
-    def slots_per_step(w):
-        out, before = [], 0
-        for _ in range(gs.RELEASE_AFTER_TICKS + 3):
-            w.step(1)
-            now = w.pool.counts.get("held_index_slots_released", 0)
-            out.append(now - before)
-            before = now
-        return [n for n in out if n]
 
-    assert slots_per_step(held_six(release_budget_s=2.5)) == [3, 3]
-    off = held_six()
-    assert slots_per_step(off) == [6] and "release_budget_post_hold_deferred" not in off.pool.counts
+@pytest.mark.parametrize("budget", [0.0, 2.5])
+def test_a_burst_past_the_step_s_release_cap_gives_every_due_index_slot_back_in_its_step(world, budget):
+    """Twelve held at once -- more than a step's MAX_RELEASES: every IndexMapper slot goes back in the step they come
+    due (O(pools) each: a burst must not keep the rows a receive needs); the window releases stay paced -- at most
+    MAX_RELEASES a step, and within the budget when there is one."""
+    steps = post_hold_per_step(held_at_once(world, 12, release_budget_s=budget))
+    assert steps[0][0] == 12 and sum(n for n, _ in steps) == 12
+    windows = [m for _, m in steps]
+    assert sum(windows) == 12 and max(windows) <= gs.MAX_RELEASES
+    if budget:
+        assert windows == [3, 3, 3, 3]
+
+
+@pytest.mark.parametrize("budget", [0.0, 2.5])
+def test_with_the_slots_under_the_step_s_cap_again_a_burst_keeps_its_rows_steps_longer(world, monkeypatch, budget):
+    """The ablation (the slots released only with the windows, MAX_RELEASES a step and within the budget, as before):
+    the burst's twelve rows come back over two steps or more -- the test above fails."""
+    monkeypatch.setattr(gs.GenPool, "_post_hold_slots", lambda self, busy: None)
+    steps = post_hold_per_step(held_at_once(world, 12, release_budget_s=budget))
+    assert steps[0][0] < 12 and [n for n, _ in steps] == ([8, 4] if not budget else [3, 3, 3, 3])
 
 
 def test_closes_deferred_past_the_launch_are_counted_and_not_measured(world):

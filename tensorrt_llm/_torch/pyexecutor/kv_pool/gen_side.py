@@ -182,7 +182,8 @@ would have covered it are counted (lazy_admission_held_steps; per streak lazy_ad
 lazy_admission_wait_s); the hold alarm is such a wait past TRTLLM_KV_POOL_GEN_HOLD_ALARM_S, and until it rings every
 held request counts as pages coming back (`holds_pages`). A held request gives its IndexMapper slot back once its
 last resize is past (RELEASE_AFTER_TICKS ticks after its `take`; KVCacheManagerV2.release_index_slot, counted
-held_index_slots_released): it is never scheduled again, and its readers
+held_index_slots_released) -- every one due at that step, however many: outside MAX_RELEASES and the close budget,
+which pace only the window releases -- it is never scheduled again, and its readers
 -- gen_reads, pulls -- take the pages its first gen_end named, not that row of the batched page table, so many held
 chains do not fill the mapper (2 x max_num_sequences rows in disaggregated serving). With
 TRTLLM_KV_POOL_GEN_RELEASE_WINDOW=1 (coordinator 11-22, way (a); off by default) its window layer groups' pages --
@@ -1470,6 +1471,7 @@ class _Req:
     #: full-attention pages, its window pages unless given back): they all go only when it is released whole
     extra: Optional[Dict[int, int]] = None
     windows: Optional[List[Tuple[int, int, int]]] = None  # pull_lazy: its window groups to give back (post hold)
+    slot_released: bool = False  # its IndexMapper slot went back (post hold: `_post_hold_slots`, once)
     budget_deferred: bool = False  # its hold ended and the close budget left it for a later step at least once
     #: the copy path broke while it was held with named (readable) pages: given up (`lost` sent) but kept until the
     #: directory's release rows come (they wait for its gen readers, I16) -- when, by this rank's clock
@@ -1685,6 +1687,7 @@ class GenPool:
         self._window_release_ok = self.release_window
         self._window_released: Dict[int, int] = {}  # layer group -> pages given back at holds
         self._post_hold: Deque[_Req] = deque()  # held, their window pages and slot not given back yet (oldest first)
+        self._slot_q: Deque[_Req] = deque()  # ... their IndexMapper slots: every due one goes at the next step
         #: the request ids of the batch the executor launched and has not processed yet (its update_resources still
         #: resizes them); None: none to ask (tests), the lag alone
         self._in_flight = in_flight
@@ -1977,6 +1980,7 @@ class GenPool:
                 self._held_extra[pg] = self._held_extra.get(pg, 0) + n
             self._held_win_max = max(self._held_win_max, sum(self._held_extra.get(pg, 0) for pg in self.groups.win))
             self._post_hold.append(st)  # its window pages and its slot, once its cache's last resize is past
+            self._slot_q.append(st)
 
     def _busy_rids(self) -> Any:
         """The request ids the executor's launched, unprocessed batch holds (its update_resources resizes them)."""
@@ -1991,23 +1995,26 @@ class GenPool:
 
     def _post_hold_releases(self) -> None:
         """pull / pull_lazy, every step (executor thread): the held requests whose take is RELEASE_AFTER_TICKS ticks
-        old and that no unprocessed batch holds -- their caches' last update_resources is past -- give back their window
-        pages (RELEASE_WINDOW_ENV) and their IndexMapper slot, oldest first, at most MAX_RELEASES requests a step --
-        with the close budget at least one, then only while the step's release work is under it (each one timed)."""
-        done, busy, budget = 0, None, self.release_budget_s
+        old and that no unprocessed batch holds -- their caches' last update_resources is past. First their IndexMapper
+        slots, every one due (`_post_hold_slots`); then their window pages (RELEASE_WINDOW_ENV), oldest first, at most
+        MAX_RELEASES requests a step -- with the close budget at least one, then only while the step's release work is
+        under it (each one timed)."""
+        with self._lock:
+            due = any(q and self._ticks - q[0].ended_tick >= RELEASE_AFTER_TICKS
+                      for q in (self._slot_q, self._post_hold))
+        if not due:
+            return
+        busy = self._busy_rids()
+        if busy is None:
+            return
+        self._post_hold_slots(busy)
+        done, budget = 0, self.release_budget_s
         while done < MAX_RELEASES:
             if budget and done and self._step_spent_s >= budget:
                 self._count("release_budget_post_hold_deferred")  # the step's budget is used: the rest next step
                 return
             with self._lock:
                 if not self._post_hold or self._ticks - self._post_hold[0].ended_tick < RELEASE_AFTER_TICKS:
-                    return
-            if busy is None:
-                busy = self._busy_rids()
-                if busy is None:
-                    return
-            with self._lock:
-                if not self._post_hold:
                     return
                 if self._post_hold[0].rid in busy:  # a batch still resizes it: next step (the queue keeps its order)
                     self._count("release_deferred_in_flight")
@@ -2021,13 +2028,37 @@ class GenPool:
             started = self._perf()
             if windows and self._window_release_ok:
                 self._release_windows(st, windows, extra)
-            self._release_slot(st)
+            if not st.slot_released:  # (`_post_hold_slots` gave it back already, unless it was not there)
+                self._release_slot(st)
             self._step_spent_s += self._perf() - started
             with self._lock:
                 if self._held.get(st.rid) is st and st.extra is not None:
                     for pg, n in st.extra.items():
                         self._held_extra[pg] = self._held_extra.get(pg, 0) - n + extra.get(pg, 0)
                     st.extra = extra
+
+    def _post_hold_slots(self, busy) -> None:
+        """The IndexMapper slots of every held request due this step (RELEASE_AFTER_TICKS ticks past its take, no
+        unprocessed batch holding it), oldest first -- all of them, outside MAX_RELEASES and the close budget: each is
+        O(pools) (KVCacheManagerV2.release_index_slot), and a burst of finished chains held at once must not keep the
+        rows a receive needs (the mapper has 2 x max_num_sequences: a full one makes _create_kv_cache refuse, the
+        receive waits). One that a batch still resizes waits for the next step, in its place; one released or lost
+        meanwhile is passed by."""
+        later: List[_Req] = []
+        while True:
+            with self._lock:
+                if not self._slot_q or self._ticks - self._slot_q[0].ended_tick < RELEASE_AFTER_TICKS:
+                    break
+                st = self._slot_q.popleft()
+                if st.slot_released or self._held.get(st.rid) is not st or st.state != "held":
+                    continue
+                if st.rid in busy:
+                    later.append(st)
+                    continue
+            self._release_slot(st)
+        if later:
+            with self._lock:
+                self._slot_q.extendleft(reversed(later))
 
     def _release_windows(self, st: _Req, windows: List[Tuple[int, int, int]], extra: Dict[int, int]) -> None:
         """RELEASE_WINDOW_ENV: release_block_pages(window layer group, 0, its blocks) for each of `windows` ((layer
@@ -2061,7 +2092,8 @@ class GenPool:
 
     def _release_slot(self, st: _Req) -> None:
         """pull / pull_lazy: a held request's IndexMapper slot back to its manager (see `_after_hold`), counted
-        (held_index_slots_released); a manager without the call keeps it, said once."""
+        (held_index_slots_released); a manager without the call keeps it, said once. Tried once a request."""
+        st.slot_released = True
         if not self._slot_release_ok:
             return
         release = getattr(st.kvm, "release_index_slot", None)
@@ -2095,7 +2127,7 @@ class GenPool:
         self._end_step()
         if self._release_q:
             self._partial_releases()
-        if self._post_hold:
+        if self._post_hold or self._slot_q:
             self._post_hold_releases()
         if self.lazy and now - self._room_at >= ROOM_GAP_S:
             self._room_at = now
