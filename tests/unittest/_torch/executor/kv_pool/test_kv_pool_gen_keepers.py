@@ -113,3 +113,19 @@ def test_ok_or_retry_task_0_rows_stay_stale_whatever_their_cause(world):
     assert pool.counts["landed_stale"] == 2 and pool._held[8].pending() == pending
     assert not any(k.startswith("released_blocks_") for k in pool.counts)
     assert gs.RELEASE_CAUSES == {"pull": "pull", "moved": "moved", "lost": "lost"}
+
+
+def test_the_keepers_kv_is_what_the_router_s_key_counts_and_the_held_split_says_kept(world):
+    """held_kv_tokens (the attention-DP router's TLLM_ADP_ROUTE_HELD_POOL key): the full-attention pages the keepers
+    keep -- prompt blocks not released yet and their decode's pages, the room report's held_finished_pages -- times
+    tokens_per_block; the readable line's held split names them kept (pull_lazy), the stats line's held_split_pages
+    counts them awaiting (none awaits its close: no hold ended)."""
+    w = world(slots=64, win_slots=16, win_pages=2)
+    for rid in (1, 2):
+        kept(w, rid, 5)
+    pool = w.pool
+    fa = pool.groups.fa
+    pages = pool._held_blocks + pool._held_extra.get(fa, 0)
+    assert pool._held_blocks == 10 and pool.held_kv_tokens() == pages * pool.tokens_per_block
+    assert pool.stats()["held_split_pages"] == {"awaiting_pull": 10, "awaiting_close": 0}
+    assert "= 10 kept (pulled when the rank is short of room) + 0 awaiting their close" in pool.report_line()

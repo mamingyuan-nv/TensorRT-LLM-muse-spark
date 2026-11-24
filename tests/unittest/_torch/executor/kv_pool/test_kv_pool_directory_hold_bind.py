@@ -122,3 +122,54 @@ def test_a_valve_chain_whose_context_write_finds_no_room_is_the_pools_loss():
     assert c["dropped_on_hold_cap_blocks"] == c["fa_no_room_blocks"] > 0
     assert p.d.stats()["valve_bind_per_rank"]["dropped_on_hold_cap_bytes"] == c["dropped_on_hold_cap_blocks"] * MIB
     assert len(b["fa_write"]) == (40 - c["dropped_on_hold_cap_blocks"]) // 4
+
+
+# ---- keep_on_gen (pull_lazy): a rank's room is its watermark's, not the pull-mode hold budget
+
+
+def lazy(**options) -> Pool:
+    """pull_lazy with keep_on_gen: each rank's low water 4 FA pages and its early band 2 more (top 6 pages)."""
+    options.setdefault("gen_writeback", "pull_lazy")
+    options.setdefault("keep_on_gen", True)
+    options.setdefault("keep_low_water_gib", 4 * MIB / GIB)
+    options.setdefault("keep_early_band_gib", 2 * MIB / GIB)
+    options.setdefault("demote_small_tokens", 0)
+    return pool(**options)
+
+
+def room(p: Pool, gen: int, free: int, held_pages: int, total: int = 64):
+    p.send({"op": "room", "peer": f"gen{gen}", "total_pages": total, "free_pages": free, "need_pages": 0,
+            "held_finished_pages": held_pages, "win_total_pages": 0, "win_free_pages": 0, "win_need_pages": 0,
+            "win_held_finished_pages": 0, "held_finished": 1 if held_pages else 0})
+
+
+def test_with_keep_on_gen_a_rank_s_room_is_its_free_pages_above_the_early_band():
+    """Rank 0 keeps 30 pages with 7 free (1 above its band's top of 6), rank 1 keeps 10 with 8 free (2 above): a
+    2-block chain fits rank 1 (a candidate), a 3-block one fits no rank (inclusive) -- however far past the pull-mode
+    hold budget (2 MiB) both ranks are: that budget is not used with keep_on_gen."""
+    p = lazy(hold_bind_per_rank=True)
+    room(p, 0, free=7, held_pages=30)
+    room(p, 1, free=8, held_pages=10)
+    _, b2 = bind_new(p, "r2", 2)
+    assert not b2.get("fa_write") and not p.d.counts.get("valve_bind_per_rank_chains")
+    _, b3 = bind_new(p, "r3", 3)
+    assert b3["fa_write"] and p.d.counts["valve_bind_per_rank_chains"] == 1
+    assert p.d.counts["valve_bind_per_rank_bytes"] == 3 * MIB
+
+
+def test_with_keep_on_gen_an_empty_or_unreported_rank_takes_any_chain():
+    p = lazy(hold_bind_per_rank=True)
+    room(p, 0, free=7, held_pages=30)  # (rank 1 has sent no room yet: unknown, never decides)
+    _, b = bind_new(p, "r2", 5)
+    assert not b.get("fa_write")
+    room(p, 1, free=0, held_pages=0)  # it keeps nothing: an empty rank takes any one chain
+    _, b = bind_new(p, "r3", 5)
+    assert not b.get("fa_write") and not p.d.counts.get("valve_bind_per_rank_chains")
+
+
+def test_without_the_switch_keep_on_gen_binds_are_as_before():
+    p = lazy()
+    room(p, 0, free=0, held_pages=30)
+    room(p, 1, free=0, held_pages=30)
+    _, b = bind_new(p, "r2", 3)
+    assert not b.get("fa_write") and not p.d.counts.get("sel_hold_predicted_chains")

@@ -562,7 +562,8 @@ DEFAULTS = {
     #                               held >= private, or holding nothing: one chain larger than a budget may go to an
     #                               empty rank), in place of the ranks' summed holds against the summed budgets (a
     #                               bind does not know its rank yet; the router's held-KV key places it on the least
-    #                               held one). Counted valve_bind_per_rank_*; a valve chain
+    #                               held one); with keep_on_gen the budget is the watermark's (free FA pages above the
+    #                               early band, `_hold_no_rank_room`). Counted valve_bind_per_rank_*; a valve chain
     #                               whose context write found no room is the pool's loss (dropped_on_hold_cap_*).
     #                               Off by default (it changes which chains go inclusive);
     #                               TRTLLM_KV_POOL_HOLD_BIND_PER_RANK=1 on
@@ -1948,15 +1949,28 @@ class Directory:
             held * self.fa_page_bytes > self._hold_budget(key)
 
     def _hold_no_rank_room(self, private: int) -> bool:
-        """`hold_bind_per_rank`: no generation rank has room for `private` bytes within its own hold budget -- none
-        holds nothing, and the most room any has (budget - held) is less --, so wherever the router's held-KV key
-        places the chain (the least held rank) it would push that rank past its budget. False without generation
-        ranks."""
-        if not (self.hold_valve and self.gen_writeback == "pull" and self.gen_peers):
+        """`hold_bind_per_rank`: no generation rank has room for `private` bytes within its own budget -- none holds
+        nothing, and none has room for it --, so wherever the router's held-KV key places the chain (the least held
+        rank) it would push that rank past its budget. A rank's room: in pull mode its hold budget less what it holds
+        (`_hold_budget` - `_held`); with keep_on_gen (pull_lazy) its last room report's free FA pages above its early
+        band's top (`_keep_marks`: max(keep_low_water_gib, its need) + keep_early_band_gib) -- the pages it may still
+        keep before the watermark takes its oldest chains; the pull-mode budget is not used there (no double count),
+        a rank without a report yet has room. False without generation ranks, or in another mode."""
+        if not (self.hold_valve and self.gen_peers):
+            return False
+        if self.gen_writeback == "pull":
+            for k in self.gen_peers:
+                held = self._held.get(k, 0)
+                if held == 0 or self._hold_budget(k) - held * self.fa_page_bytes >= private:
+                    return False
+            return True
+        if not self._keep_on():
             return False
         for k in self.gen_peers:
-            held = self._held.get(k, 0)
-            if held == 0 or self._hold_budget(k) - held * self.fa_page_bytes >= private:
+            r = self._room.get(f"{k[0]}/{k[1]}")
+            marks = self._keep_marks(r) if r is not None else None
+            if marks is None or r["held_finished_pages"] == 0 or \
+                    (r["free_pages"] - marks[1]) * self.fa_page_bytes >= private:
                 return False
         return True
 

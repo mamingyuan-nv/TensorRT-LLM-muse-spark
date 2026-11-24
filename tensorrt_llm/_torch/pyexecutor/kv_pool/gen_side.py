@@ -2344,10 +2344,14 @@ class GenPool:
         return self._held_blocks - closing, closing
 
     def held_kv_tokens(self) -> int:
-        """The prompt KV this rank holds for the pool (`_held_blocks` pages x tokens_per_block): pages that are taken
-        until their pulls land and their close runs -- the attention-DP router's held-KV key counts them
-        (adp_router TLLM_ADP_ROUTE_HELD_POOL). O(1), no lock (one int read)."""
-        return self._held_blocks * self.tokens_per_block
+        """The full-attention KV this rank's held finished requests keep (their prompt blocks not released yet,
+        `_held_blocks`, and their decode's own pages, `_held_extra` of the FA group -- the room report's
+        held_finished_pages), x tokens_per_block: pages no decode can use until they go -- in pull mode awaiting their
+        pulls, in pull_lazy kept (keep_on_gen: until the watermark takes them or a next turn takes them over), in
+        either awaiting their close. The attention-DP router's held-KV key counts them (adp_router
+        TLLM_ADP_ROUTE_HELD_POOL). O(1), no lock (two reads)."""
+        extra = self._held_extra.get(self.groups.fa, 0) if self.groups is not None else 0
+        return (self._held_blocks + extra) * self.tokens_per_block
 
     def _deferred_fa(self) -> int:
         """The full-attention pages (any group without pool groups) of the releases deferred now."""
@@ -3894,8 +3898,9 @@ class GenPool:
             counts = " ".join(f"{k} {v}" for k, v in sorted(self.counts.items()) if v)
         with self._lock:
             pull_wait, close_wait = self._held_split_locked()
+        waiting = "kept (pulled when the rank is short of room)" if self.lazy else "awaiting their pulls"
         return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages = "
-                f"{pull_wait} awaiting their pulls + {close_wait} awaiting their close, p99 "
+                f"{pull_wait} {waiting} + {close_wait} awaiting their close, p99 "
                 f"{p99} over {len(samples)} steps); step quota epoch {self._quota_epoch}: {self._quota_bytes:.0f} B "
                 f"= {self._step_pages} pages a step (rate {self._quota_bps / (1 << 30):.2f} GiB/s); decode model step "
                 f"{self.model.step_s * 1e3:.1f} ms, {self.model.tok_per_step:.2f} tokens/step; executor thread {calls}")
