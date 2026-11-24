@@ -4918,7 +4918,13 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
     @model_validator(mode='after')
     def validate_swa_endpoint_rewind(self) -> 'KvCacheConfig':
         if self.block_reuse_config.swa_endpoint_rewind_tokens > 0:
-            if not self.enable_block_reuse:
+            # TRTLLM_KV_POOL_CTX_NO_REUSE=1 (the unified KV pool's context
+            # servers with block reuse off, route B): the KV cache manager
+            # ignores the rewind with reuse off (its endpoint priorities need
+            # reuse), and the pool's connector reads it for its window rewind
+            # tail, so it may stay.
+            if not self.enable_block_reuse and os.environ.get(
+                    "TRTLLM_KV_POOL_CTX_NO_REUSE", "0").strip() != "1":
                 raise ValueError(
                     "block_reuse_config.swa_endpoint_rewind_tokens requires "
                     "kv_cache_config.enable_block_reuse=True.")
