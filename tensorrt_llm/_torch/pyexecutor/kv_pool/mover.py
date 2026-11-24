@@ -94,6 +94,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -162,6 +163,9 @@ RESULT_OPS = ("sig", "win_landed", "landed", "verified", "pull_ended")
 CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
 PULL_MISMATCH_LOGS = 32  # pulls with pages not their signatures said in full on stderr, then every power of two
+#: An error no path of a task expected (Mover.internal_error): the task answered refused / failed, never dropped, the
+#: loop that met it alive; said with its whole traceback, the first INTERNAL_LOGS and then every power of two.
+INTERNAL_LOGS = 20
 #: A NIXL pull source's scratch for a mismatch's second read away from its destination (NixlPullSource.read_scratch):
 #: one small registration of its own (DMA regions of 2^32 bytes and more wrap at 4 GiB-aligned addresses: 11-19)
 SCRATCH_BYTES = 256 << 20
@@ -1106,6 +1110,7 @@ class Mover:
         #: those of land pulls, pages whose bytes are another page's of the task (a shifted mapping), and of a
         #: second read of the mismatching pages into the source's own scratch, the pages it read right (the first
         #: read brought wrong bytes) or wrong again (the source's bytes are not what was signed)
+        self._internal: Dict[str, int] = {}  # internal_error, by where
         self._mismatch = {"tasks": 0, "pages": 0, "land_pages": 0, "shifted_pages": 0, "scratch_ok_pages": 0,
                           "scratch_bad_pages": 0, "scratch_failed": 0}
         #: pulls answered unsafe (their read may still write), by path: a rank's landing pad (gen HBM), its pad for
@@ -1131,6 +1136,26 @@ class Mover:
     def _pull_counts(self, task: "_Task") -> dict:
         return self._land_stats if task.header.get("land") else self._pull_stats
 
+    def internal_error(self, where: str, header: Mapping, exc: BaseException) -> str:
+        """An error `where` (plan, queue, start, pull, finish, serve) did not expect while handling the task `header`:
+        counted (stats `internal`), said with its traceback (INTERNAL_LOGS, then every power of two). Returns the
+        answer's error text."""
+        with self._lock:
+            self._internal[where] = self._internal.get(where, 0) + 1
+            n = sum(self._internal.values())
+        if n <= INTERNAL_LOGS or not n & (n - 1):
+            _log(self.machine, f"INTERNAL ERROR #{n} in {where} of task {header.get('task')} ({header.get('kind')}, "
+                 f"rid {header.get('rid')}): {type(exc).__name__}: {exc}; answered, not dropped\n"
+                 + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip())
+        return f"internal error in {where}: {type(exc).__name__}: {exc}"
+
+    def refuse(self, header: Mapping, replies: Sequence[Reply], why: str) -> "_Task":
+        """`header` answered refused through `replies` without planning it (a task the server could not submit)."""
+        task = _Task(str(header.get("kind")), dict(header), None, [], [], list(replies), time.perf_counter())
+        task.error = f"refused: {why}"
+        self._finish(task)
+        return task
+
     @staticmethod
     def _pin(cpus: Sequence[int]) -> None:
         if cpus:
@@ -1150,8 +1175,9 @@ class Mover:
         task = _Task(str(kind), dict(header), None, [], [], list(replies), time.perf_counter(), trusted=bool(trusted))
         try:
             self._plan(task, payload)
-        except (MoverError, pool_arena.ArenaError, KeyError, TypeError, ValueError) as exc:
-            task.error = f"refused: {exc}"
+        except Exception as exc:  # noqa: BLE001 - a task this mover cannot take: answered refused, never dropped
+            expected = isinstance(exc, (MoverError, pool_arena.ArenaError, KeyError, TypeError, ValueError))
+            task.error = f"refused: {exc}" if expected else f"refused: {self.internal_error('plan', header, exc)}"
             if task.kind == "pull":
                 with self._lock:
                     self._pull_counts(task)["refused"] += 1
@@ -1164,7 +1190,15 @@ class Mover:
             else:
                 jobs.append((numa, [i]))
         if task.kind == "pull":  # read first, on a thread of its own (it waits on the transfer), then checked
-            self._pulls.submit(self._pull, task, jobs, self._enqueue("pull", len(task.pieces) * task.plan.page_bytes))
+            key = self._enqueue("pull", len(task.pieces) * task.plan.page_bytes)
+            try:
+                self._pulls.submit(self._pull, task, jobs, key)
+            except Exception as exc:  # noqa: BLE001 - not queued (a pool shut down): nothing read, refused
+                self._dequeue("pull", key)
+                task.error = f"refused: {self.internal_error('queue', header, exc)}"
+                with self._lock:
+                    self._pull_counts(task)["refused"] += 1
+                self._finish(task)
             return task
         self._start(task, jobs)
         return task
@@ -1180,14 +1214,43 @@ class Mover:
             self._queued[kind].pop(key, None)
 
     def _start(self, task: _Task, jobs: List[Tuple[int, List[int]]]) -> None:
+        """The task's jobs on its nodes' pools; a job that cannot be queued fails the task (internal_error), which
+        is answered once the jobs queued before it ran -- never dropped, never answered twice."""
         task.results = [None] * len(task.pieces)
         task.left = len(jobs)
-        for numa, pages in jobs:
-            self._pools[numa].submit(self._job, task, numa, pages,
-                                     self._enqueue(task.kind, len(pages) * task.plan.page_bytes))
+        for i, (numa, pages) in enumerate(jobs):
+            key = self._enqueue(task.kind, len(pages) * task.plan.page_bytes)
+            try:
+                self._pools[numa].submit(self._job, task, numa, pages, key)
+            except Exception as exc:  # noqa: BLE001 - this job and the rest not queued: they fail the task
+                self._dequeue(task.kind, key)
+                why = self.internal_error("start", task.header, exc)
+                with self._lock:
+                    task.error = task.error or why
+                    task.left -= len(jobs) - i
+                    last = task.left == 0
+                if last:
+                    self._finish(task)
+                return
 
     def _pull(self, task: _Task, jobs: List[Tuple[int, List[int]]], key: int = -1) -> None:
-        """A pull's read into its pad pages, then the same check as a read-back; a read that failed is answered."""
+        """A pull's read into its pad pages, then the same check as a read-back; a read that failed is answered. An
+        error no path expected is answered too (internal_error): refused before the read, failed after a read that
+        ended, unsafe after one that may still write -- once, and never while its check jobs still run."""
+        try:
+            self._pull_read(task, jobs, key)
+        except Exception as exc:  # noqa: BLE001 - a pull is never dropped
+            why = self.internal_error("pull", task.header, exc)
+            if task.done.is_set() or task.left > 0:  # answered already, or its check jobs answer it
+                return
+            if task.pull in ("read", "void"):  # the read ended (every byte in or none): nothing writes any more
+                task.pull = "failed"
+            task.error = task.error or f"pull: {why}"
+            if task.pull == "unsafe" and task.ended is not None and not task.header.get("land"):
+                task.ends = True
+            self._finish(task)
+
+    def _pull_read(self, task: _Task, jobs: List[Tuple[int, List[int]]], key: int = -1) -> None:
         self._dequeue("pull", key)
         timeout = float(task.header.get("timeout_s") or PULL_TIMEOUT_S)
         started = time.perf_counter()
@@ -1488,6 +1551,45 @@ class Mover:
             self._finish(task)
 
     def _finish(self, task: _Task) -> None:
+        """Answer `task` through its replies (each on its own: one broken receiver keeps nothing from the others), then
+        an unsafe read's follow-up. An answer that cannot be made is replaced by a short one saying so (_short_answer:
+        internal_error) -- a task is never left unanswered."""
+        h = task.header
+        try:
+            op, fields, payload = self._answer_of(task)
+        except Exception as exc:  # noqa: BLE001 - the answer itself failed: the short one
+            op, fields, payload = self._short_answer(task, self.internal_error("finish", h, exc))
+        task.answer = (op, fields, payload)
+        task.done.set()
+        for reply in task.replies:
+            try:
+                reply(op, fields, payload)
+            except Exception as exc:  # noqa: BLE001 - one broken receiver must not keep the answer from the others
+                print(f"[kv-pool mover] reply of task {h.get('task')} failed: {exc!r}", file=sys.stderr, flush=True)
+        if task.ended is not None and (task.trusted or not h.get("land")):
+            self._after_unsafe(task, task.ended)  # after its unsafe answer went out, never before
+
+    def _short_answer(self, task: _Task, why: str) -> Tuple[str, dict, bytes]:
+        """The answer of a task whose answer could not be made: ok false, the error; a pull says how its read ended
+        as far as known (refused: not attempted; unsafe stays unsafe, its follow-up kept; else failed)."""
+        h = task.header
+        fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
+                  "pages": len(h.get("pages") or ()), "mover": self.machine, "ok": False,
+                  "error": f"{task.error}; {why}" if task.error else why}
+        if "meta" in h:
+            fields["meta"] = h["meta"]
+        kind = task.kind
+        op = {"land": "landed", "readback": "verified", "pull": "landed" if h.get("land") else "verified"}.get(
+            kind, task.plan.op if task.plan else "sig")
+        if kind == "pull":
+            fields["pull"] = task.pull if task.pull in ("refused", "failed", "unsafe") else "failed"
+            if h.get("land"):
+                fields["land"] = bool(task.trusted)
+            if task.ends:
+                fields["ends"] = True
+        return op, fields, b""
+
+    def _answer_of(self, task: _Task) -> Tuple[str, dict, bytes]:
         h = task.header
         n = len(h.get("pages") or ())
         fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
@@ -1523,7 +1625,10 @@ class Mover:
                 fields.update(mismatch=mismatch[:LIST_CAP], mismatch_pages=len(mismatch),
                               first=[[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:4]])
                 if mismatch and task.kind == "pull":
-                    fields.update(self.mismatch_evidence(task, sigs, mismatch))
+                    try:  # evidence only: a fault in it never changes the answer (2204288: a source's where() raised)
+                        fields.update(self.mismatch_evidence(task, sigs, mismatch))
+                    except Exception as exc:  # noqa: BLE001
+                        fields["evidence_error"] = self.internal_error("evidence", h, exc)
                 ok = ok and not mismatch
             fields["ok"] = ok
         if task.parts is not None:  # one verdict a part: [first_block, count, how, ok, mismatch_pages]
@@ -1550,15 +1655,7 @@ class Mover:
                 k["refused"] += int(bool(task.error))
                 k["nonfinite_pages"] += fields.get("bad_pages", 0)
                 k["mismatch_pages"] += fields.get("mismatch_pages", 0)
-        task.answer = (op, fields, payload)
-        task.done.set()
-        for reply in task.replies:
-            try:
-                reply(op, fields, payload)
-            except Exception as exc:  # noqa: BLE001 - one broken receiver must not keep the answer from the others
-                print(f"[kv-pool mover] reply of task {h.get('task')} failed: {exc!r}", file=sys.stderr, flush=True)
-        if task.ended is not None and (task.trusted or not h.get("land")):
-            self._after_unsafe(task, task.ended)  # after its unsafe answer went out, never before
+        return op, fields, payload
 
     def mismatch_evidence(self, task: _Task, sigs: Sequence[int], mismatch: Sequence[int]) -> dict:
         """A pull's pages that are not their signatures, what the mover can tell of them (counted, `pull_mismatch` on
@@ -1631,7 +1728,7 @@ class Mover:
             out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
                    "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
                    "pull_mismatch": dict(self._mismatch),
-                   "unsafe": dict(self._unsafe),
+                   "unsafe": dict(self._unsafe), **({"internal": dict(self._internal)} if self._internal else {}),
                    "pulls": dict(self._pull_stats, latency_ms=self._latency[False].stats(),
                                  land=dict(self._land_stats, latency_ms=self._latency[True].stats())),
                    "pass": self.pass_info["impl"]}
@@ -1758,6 +1855,12 @@ class TaskRing:
             self._words[3] = tail + _align8(_REC.size + length)
             (hlen, ) = struct.unpack_from("<I", body)
             return json.loads(body[4:4 + hlen]), body[4 + hlen:]
+
+    def positions(self) -> dict:
+        """The ring's counters as both sides see them: head (the producer's), tail (the consumer's), the next
+        sequence the consumer expects, the bytes between (what a stuck ring says)."""
+        head, tail = int(self._words[2]), int(self._words[3])
+        return {"head": head, "tail": tail, "backlog_bytes": head - tail, "next_sequence": self._get_seq + 1}
 
     def backlog(self) -> int:
         """Bytes put and not taken yet."""
@@ -2041,7 +2144,11 @@ class MoverServer:
             with self._lock:
                 conns = [c for c in self._conns if not c.broken]
             for c in conns:
-                item = c.ring.get()
+                try:
+                    item = c.ring.get()
+                except Exception as exc:  # noqa: BLE001 - a ring that cannot be read: that rank refused, the loop lives
+                    self._ring_broken(c, f"its ring could not be read: {type(exc).__name__}: {exc}", exc)
+                    continue
                 if item is None:
                     self._watch_stuck(c)
                     continue
@@ -2049,7 +2156,13 @@ class MoverServer:
                 c.stuck_since = 0.0
                 header, payload = item
                 self.counts["tasks"] += 1
-                self.mover.submit(header, payload, replies=[self._to_engine(c)] + self._to_directory())
+                replies = [self._to_engine(c)] + self._to_directory()
+                try:
+                    self.mover.submit(header, payload, replies=replies)
+                except Exception as exc:  # noqa: BLE001 - submit answers every task itself; the loop lives regardless
+                    why = self.mover.internal_error("serve", header, exc)
+                    with contextlib.suppress(Exception):
+                        self.mover.refuse(header, replies, why)
             if busy:
                 idle = 0.0001
             else:
@@ -2063,9 +2176,20 @@ class MoverServer:
         now = time.monotonic()
         c.stuck_since = c.stuck_since or now
         if now - c.stuck_since > self._stuck_s:  # bytes are there but no record matches its crc: refuse loudly
-            c.broken = f"ring of rank {c.attach.get('rank')} stuck for {self._stuck_s} s"
             self.counts["stuck"] += 1
-            print(f"[kv-pool mover] {c.broken}", file=sys.stderr, flush=True)
+            self._ring_broken(c, f"its ring stuck for {self._stuck_s} s: {c.ring.positions()}")
+
+    def _ring_broken(self, c: _Conn, why: str, exc: Optional[BaseException] = None) -> None:
+        """Rank `c` read no more: said (with the traceback of `exc`), and its socket closed, so that its MoverLink
+        reads EOF (`eof`, `unanswered`) instead of waiting on tasks this mover will never answer. What it posted
+        before stays its own to settle: a read already posted may still write."""
+        c.broken = f"rank {c.attach.get('rank')}: {why}"
+        text = f"[kv-pool mover] {c.broken}; its connection closed (EOF to its link)"
+        if exc is not None:
+            text += "\n" + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()
+        print(text, file=sys.stderr, flush=True)
+        with contextlib.suppress(OSError):
+            c.sock.shutdown(socket.SHUT_RDWR)
 
     def _to_engine(self, c: _Conn) -> Reply:
         def reply(op: str, fields: dict, payload: bytes) -> None:
@@ -2200,6 +2324,10 @@ class MoverLink:
         self._lock = threading.Lock()
         self._waiting: Dict[int, Callable[[str, dict, bytes], None]] = {}
         self.unclaimed: List[Tuple[str, dict, bytes]] = []
+        self.rank = int(rank)
+        #: set once the mover's side of the connection closed (or this link did): no answer comes any more
+        self.eof = threading.Event()
+        self._closing = False
         self._reader = threading.Thread(target=self._read_loop, name="kvpool-mover-link", daemon=True)
         self._reader.start()
 
@@ -2253,6 +2381,23 @@ class MoverLink:
         return task_id
 
     def _read_loop(self) -> None:
+        try:
+            self._read_answers()
+        finally:
+            self.eof.set()
+            with self._lock:
+                left = sorted(self._waiting)
+            if left and not self._closing:
+                print(f"[kv-pool mover link] rank {self.rank}: the mover closed this connection; {len(left)} tasks "
+                      f"unanswered ({left[:16]}): a read it posted for one may still write", file=sys.stderr,
+                      flush=True)
+
+    def unanswered(self) -> List[int]:
+        """The tasks posted here that got no answer (after `eof`: none will)."""
+        with self._lock:
+            return sorted(self._waiting)
+
+    def _read_answers(self) -> None:
         while True:
             try:
                 got = recv_frame(self._sock)
@@ -2270,6 +2415,7 @@ class MoverLink:
                 cb(op, header, payload)
 
     def close(self) -> None:
+        self._closing = True
         with contextlib.suppress(OSError):
             self._sock.shutdown(socket.SHUT_RDWR)
         self._sock.close()
