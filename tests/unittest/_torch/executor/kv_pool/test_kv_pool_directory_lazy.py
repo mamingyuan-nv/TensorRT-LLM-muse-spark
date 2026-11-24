@@ -274,3 +274,27 @@ def test_each_lazy_ablation_does_what_it_says(ablate):
             p.t += 2.0
             p.tick(0.0)  # short past a plan's due time: dropped instead of waiting
             assert p.d.counts.get("void_tail_lazy_lag") and p.seg(c, 0) is None
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_keep_on_gen_takes_a_short_rank_s_held_chains_oldest_first_by_the_pool_s_lru(keep):
+    """Design 89 section 2.8 (`keep_on_gen`): a held chain is the pool's like its ends -- marked held, then demoting
+    once selected -- and its age is its end's place in the pool's one LRU. "old" ended first but a lookup read its
+    end since: by the LRU it is the youngest, so a short rank's two chains to free are "mid" and "new". Without the
+    option: by when the decodes ended, "old" and "mid"."""
+    p = pool(keep_on_gen=keep)
+    for i, rid in enumerate(("old", "mid", "new")):
+        finished(p, rid, first_page=10 * i)
+        p.t += 1.0
+    p.lookup("reader", chain("old", 8))  # a real use of old's end
+    p.t += 1.0
+    assert [p.d.keep_mark(r) for r in ("old", "mid", "new")] == ["held"] * 3
+    room(p, free=5, held=3, held_pages=24)
+    pulled = sorted({m["rid"] for m in pulls(p)})
+    assert pulled == (["mid", "new"] if keep else ["mid", "old"])
+    assert {r: p.d.keep_mark(r) for r in ("old", "mid", "new")} == \
+        {r: "demoting" if r in pulled else "held" for r in ("old", "mid", "new")}
+    st = p.d.stats()
+    assert ("keep_on_gen" in st) == keep
+    if keep:
+        assert (st["keep_on_gen"]["held"], st["keep_on_gen"]["demoting"]) == (1, 2)

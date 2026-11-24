@@ -157,6 +157,14 @@ pull with no room waits for host eviction. A held request asks for a plan every 
 way). The stats line: lazy_held_bytes (now and a series), held_finished, lazy_pull_binding (fa / win / both per
 chain selected), lazy_pulls, lazy_pull_bytes, lazy_pull_latency_s (shortness began -> the chain landed), lazy_reads.
 
+Keep on gen (`keep_on_gen`, pull_lazy, TRTLLM_KV_POOL_KEEP_ON_GEN=1; design 89 section 2.8, the coordinator 11-23):
+the chains held on the ranks are the pool's like its ends. Each held chain is marked reclaimable / demotable
+(`keep_mark`: held -- its rank keeps it, readable there --, demoting -- selected, its pulls on their way), and takes
+its place in the pool's one LRU by its end's (`_chain_order`; a chain whose end went: when its decode ended): a short
+rank's held chains are taken oldest first by that order, not by when their decodes ended. No output length is used.
+The stats line: keep_on_gen (held / demoting chains, how many are older than the host LRU's oldest end, the oldest
+held chain's place and the host's).
+
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
 then. With M4 they go as soon as the context rank's pages are the verified one copy: once its loads passed a
@@ -484,6 +492,9 @@ DEFAULTS = {
     "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
     #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
+    "keep_on_gen": False,  # pull_lazy: held chains in the pool's one LRU, marked reclaimable / demotable, a short
+    #                        rank's taken oldest first by their ends' order (design 89 section 2.8;
+    #                        TRTLLM_KV_POOL_KEEP_ON_GEN=1)
     "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
     #                              among the machines with free room for its chain, ahead of any eviction; when none
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
@@ -5962,7 +5973,8 @@ class Directory:
             sel.pop(rid, None)
             self._lazy_short[key] = now
         q = None
-        for rid in sorted(held, key=held.get, reverse="I26" in self.ablate):  # (ties: in the order they ended)
+        order = (lambda x: (self._chain_order(x, held), held[x])) if self._keep_on() else held.get
+        for rid in sorted(held, key=order, reverse="I26" in self.ablate):  # (ties: in the order they ended)
             if len(sel) + len(freed) >= chains:
                 break
             if rid in sel:
@@ -5975,6 +5987,48 @@ class Directory:
             for x in sorted(self._gen_owned(self.reqs[rid]), key=lambda y: y.start):
                 if self._pullable(x) and self._pull_only(x):
                     q.append(x)
+
+    def _keep_on(self) -> bool:
+        return self.keep_on_gen and self.gen_writeback == "pull_lazy"
+
+    def _chain_order(self, rid: str, held: Dict[str, float]) -> float:
+        """A held chain's place in the pool's one LRU (`keep_on_gen`): its end's (`_order`), else -- its end went --
+        when its decode ended."""
+        req = self.reqs.get(rid)
+        u = req.unit if req is not None else None
+        return self._order(u) if u is not None and u.live else held[rid]
+
+    def keep_mark(self, rid: str) -> Optional[str]:
+        """`keep_on_gen`: a held chain's mark -- held (reclaimable, demotable: its rank keeps it, readable there),
+        demoting (selected: its pulls on their way) --, or None (not held on a rank)."""
+        for key, held in self._lazy_held.items():
+            if rid in held:
+                return "demoting" if rid in self._lazy_sel.get(key, {}) else "held"
+        return None
+
+    def _host_tail(self) -> Optional[float]:
+        """The host LRU's oldest end's place (`_order`) among the host arenas (no device arena), or None."""
+        tops = [u for u in (self._heap_top(a) for a in self.arenas.values() if a.owner is None) if u is not None]
+        return min((u.order for u in tops), default=None)
+
+    def keep_stats(self) -> dict:
+        """`keep_on_gen`'s part of the stats line: the held chains marked held / demoting, how many held ones are older
+        than the host LRU's oldest end now (what the age rule would drop), the oldest held chain's place and the
+        host's, as ages in s."""
+        now = self.clock()
+        tail = self._host_tail()
+        marks = {"held": 0, "demoting": 0}
+        older, oldest = 0, None
+        for key, held in self._lazy_held.items():
+            for rid in held:
+                mark = "demoting" if rid in self._lazy_sel.get(key, {}) else "held"
+                marks[mark] += 1
+                order = self._chain_order(rid, held)
+                oldest = order if oldest is None else min(oldest, order)
+                older += int(mark == "held" and tail is not None and order < tail)
+        return {"on": self._keep_on(), **marks, "older_than_host_tail": older,
+                "oldest_held_age_s": round(now - oldest, 3) if oldest is not None else None,
+                "host_tail_age_s": round(now - tail, 3) if tail is not None else None}
 
     def _lazy_landed(self, rid: str, key: str) -> None:
         """A pull of a chain held on rank `key` landed: once nothing of it is held any more (its request may be done
@@ -6023,7 +6077,8 @@ class Directory:
                 "lazy_pull_latency_s": {"p50": round(lat[len(lat) // 2], 3),
                                         "p99": round(lat[min(len(lat) - 1, len(lat) * 99 // 100)], 3),
                                         "n": len(lat)} if lat else None,
-                "lazy_reads": {"blocks": c.get("lazy_read_blocks", 0), "bytes": c.get("lazy_read_bytes", 0)}}
+                "lazy_reads": {"blocks": c.get("lazy_read_blocks", 0), "bytes": c.get("lazy_read_bytes", 0)},
+                **({"keep_on_gen": self.keep_stats()} if self._keep_on() else {})}
 
     def _sig_timeouts(self, now: float) -> None:
         """Pull mode: a request's gen-held blocks whose writer sig has not come sig_wait_s after its decode ended are
@@ -7475,6 +7530,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         #                                     NIC loopback pull), read once
     if os.environ.get("TRTLLM_KV_POOL_MOVE_USED_ONLY", "").strip() == "0" and "move_used_only" not in options:
         options["move_used_only"] = False  # A/B only: moves take the whole grant again (I60's hole)
+    if os.environ.get("TRTLLM_KV_POOL_KEEP_ON_GEN", "").strip() == "1" and "keep_on_gen" not in options:
+        options["keep_on_gen"] = True  # pull_lazy: held chains in the pool's one LRU (design 89 section 2.8)
     if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
     if os.environ.get("TRTLLM_KV_POOL_ALLOC_EXTENTS", "").strip() == "1" and "alloc_extents" not in options:
