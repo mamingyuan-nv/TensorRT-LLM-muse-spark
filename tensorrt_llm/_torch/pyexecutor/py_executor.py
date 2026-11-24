@@ -461,9 +461,9 @@ def _host_sub(executor, name: str):
 
 #: TLLM_HOST_PHASE_FORWARD_SUBS=1 (default off; with TLLM_HOST_PHASE_TIMING): the forward phase's pieces as sub-timers
 #: -- forward.pre (from _forward_step's start to the model call: keep-alive, head-split plan, route capture, dummy
-#: counts), forward.model (the model engine's forward: input preparation, the layers' launches and the KV connector's
-#: per-layer hooks, whose pre / post halves the connector times as layer_hooks.pre / layer_hooks.post). Read once;
-#: diagnostic only.
+#: counts), forward.model (the model engine's forward), and inside it the decoder runner's forward.prepare_inputs (the
+#: inputs and metadata) and forward.run (the model's launches: eager or the breakable graph, the KV connector's
+#: per-layer hooks inside, which the connector times as layer_hooks.pre / layer_hooks.post). Read once; diagnostic only.
 _FORWARD_SUBS = os.environ.get("TLLM_HOST_PHASE_FORWARD_SUBS", "0") == "1"
 
 
@@ -10271,6 +10271,10 @@ class PyExecutor:
                       scheduled_requests: ScheduledRequests,
                       new_tensors_device: Optional[SampleStateTensors] = None):
         forward_t0 = time.perf_counter() if _FORWARD_SUBS else None
+        if forward_t0 is not None:  # the runner's own pieces (forward.prepare_inputs / forward.run), once
+            runner = getattr(self.model_engine, "_runner", None)
+            if runner is not None and getattr(runner, "host_sub", None) is None:
+                runner.host_sub = lambda name, executor=self: _host_sub(executor, name)
         # Before any GPU work of the step: no idle-keepalive chunk may run alongside a forward (it waits for the
         # chunks in flight and restarts the idle clock; gpu_keepalive.yield_for_work). Rank-local.
         keepalive = getattr(self, "_gpu_keepalive", None)

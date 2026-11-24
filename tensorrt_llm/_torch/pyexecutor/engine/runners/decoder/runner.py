@@ -4686,22 +4686,24 @@ class DecoderRunner(ScheduledModelRunner):
                     enable_spec_decode=enable_spec_decode,
                     promoted=bool(execution_promoted_context_ids),
                 )
+            host_sub = getattr(self, "host_sub", None)  # TLLM_HOST_PHASE_FORWARD_SUBS: the executor's sub-timers
             try:
-                inputs, gather_ids, runtime_draft_len = self._prepare_inputs(
-                    execution_requests,
-                    kv_cache_manager,
-                    attn_metadata,
-                    spec_metadata,
-                    new_tensors_device,
-                    cache_indirection_buffer,
-                    resource_manager,
-                    can_run_graph,
-                    execution_promoted_context_ids,
-                    use_lora_graph=use_lora_graph,
-                    enable_spec_decode=enable_spec_decode,
-                    runtime_draft_len=runtime_draft_len,
-                    is_dummy=is_dummy,
-                )
+                with host_sub("forward.prepare_inputs") if host_sub is not None else contextlib.nullcontext():
+                    inputs, gather_ids, runtime_draft_len = self._prepare_inputs(
+                        execution_requests,
+                        kv_cache_manager,
+                        attn_metadata,
+                        spec_metadata,
+                        new_tensors_device,
+                        cache_indirection_buffer,
+                        resource_manager,
+                        can_run_graph,
+                        execution_promoted_context_ids,
+                        use_lora_graph=use_lora_graph,
+                        enable_spec_decode=enable_spec_decode,
+                        runtime_draft_len=runtime_draft_len,
+                        is_dummy=is_dummy,
+                    )
             except BaseException:
                 if stager is not None:
                     stager.discard()
@@ -4755,11 +4757,12 @@ class DecoderRunner(ScheduledModelRunner):
                         and not has_multimodal_inputs
                         and breakable_runner.has_graph(num_tokens)
                     )
-                    if can_run_breakable_graph and not breakable_runner.is_warming_up:
-                        outputs = breakable_runner.execute(num_tokens, forward_step)
-                    else:
-                        # real eager or BCG warmup or PCG
-                        outputs = forward_step()
+                    with host_sub("forward.run") if host_sub is not None else contextlib.nullcontext():
+                        if can_run_breakable_graph and not breakable_runner.is_warming_up:
+                            outputs = breakable_runner.execute(num_tokens, forward_step)
+                        else:
+                            # real eager or BCG warmup or PCG
+                            outputs = forward_step()
                 else:
                     needs_capture = self.cuda_graph_runner.needs_capture(key)
                     if needs_capture:
