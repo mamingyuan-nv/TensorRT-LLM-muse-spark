@@ -323,6 +323,7 @@ import selectors
 import socket
 import sys
 import time
+import traceback
 from collections import deque
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -1136,6 +1137,8 @@ class Directory:
         self._pushed: Optional[set] = None  # `_evict_oldest`: the arenas whose heaps its eviction pushed into
         self._lat: Dict[str, list] = {}  # op -> [the last 4096 times in handle (s), the most since the start]
         self._iv: Dict[str, list] = {}  # op -> [n, s, the most] since the last stats line (msg_us n / s / max_iv)
+        #: where the directory says a fault of its own measurement (the server's log; stderr without one)
+        self.say: Callable[[str], None] = lambda line: print(line, file=sys.stderr, flush=True)
         self.tombs: Dict[str, Tuple[float, str]] = {}
         self._tomb_q: deque = deque()
         self.quarantine: Dict[str, List[_Host]] = {}
@@ -7226,10 +7229,25 @@ class Directory:
             self._frozen = gc.get_freeze_count()
         return self._frozen
 
-    def stats_line(self, full: bool = False) -> str:
-        """A stats line: its interval numbers (msg_us n / s / max_iv) end here, the next interval starts."""
-        st = self._drain(self._stats_gen(full, line=True))
-        return "[kv-pool directory] " + json.dumps(st, separators=(",", ":"), default=str)
+    def stats_line(self, full: bool = False) -> Optional[str]:
+        """A stats line: its interval numbers (msg_us n / s / max_iv) end here, the next interval starts. None if
+        making it raised (`_stats_failed`: said, counted; the directory serves on)."""
+        try:
+            st = self._drain(self._stats_gen(full, line=True))
+            return "[kv-pool directory] " + json.dumps(st, separators=(",", ":"), default=str)
+        except Exception:  # noqa: BLE001 - measurement never takes the directory down
+            self._stats_failed("a stats line")
+            return None
+
+    def _stats_failed(self, what: str) -> None:
+        """A stats line that raised (2220914: a sliced line's live dict iterator across a yield took the directory
+        down): its traceback said, counted (counts.stats_errors, on the next line), the line dropped -- the next one
+        starts anew (the dropped line's interval numbers, msg_us n / s / max_iv, go with it) -- and the directory
+        serves on."""
+        self._line = None
+        self._count("stats_errors")
+        self.say(f"[kv-pool directory] ERROR: {what} raised (stats_errors {self.counts.get('stats_errors')}); the line "
+                 f"dropped, the next starts anew, serving on:\n{traceback.format_exc().rstrip()}")
 
     def stats_begin(self) -> bool:
         """stats_sliced: a stats line starts -- the server's, every stats_every_s; its parts come with `stats_step`
@@ -7258,6 +7276,9 @@ class Directory:
         except StopIteration as done:
             self._line = None
             return done.value
+        except Exception:  # noqa: BLE001 - measurement never takes the directory down
+            self._stats_failed("a stats line in parts")
+            return None
 
     def _line_gen(self):
         st = yield from self._stats_gen(False, line=True)
@@ -7663,6 +7684,8 @@ class DirectoryServer:
         if self._logger is not None:
             atexit.register(self._logger.flush, 5.0)  # (a death's last lines too)
         self.log = log or self._logger.put
+        if isinstance(directory, Directory):
+            directory.say = self.log  # (its measurement's faults in this log)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, int(port)))
@@ -7721,7 +7744,9 @@ class DirectoryServer:
                     if self.directory.stats_begin():
                         self._line_at = now
                 else:
-                    self.log(self.directory.stats_line())
+                    line = self.directory.stats_line()
+                    if line is not None:  # (None: it raised -- said and counted by the directory)
+                        self.log(line)
                 self.directory._took("stats", time.perf_counter() - t0)  # (on this one thread, as long as a message)
             if getattr(self.directory, "_line", None) is not None:
                 self._stats_parts(idle=not busy, now=now)
@@ -8110,7 +8135,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        server.log(directory.stats_line(full=True))
+        last = directory.stats_line(full=True)
+        if last is not None:  # (None: it raised -- said and counted)
+            server.log(last)
         if record is not None:
             record.close()
             server.log(f"[kv-pool directory] recorded {record.counts} to {args.record}")

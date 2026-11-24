@@ -16,8 +16,10 @@
 
 2220914's directory died at its start: "RuntimeError: dictionary changed size during iteration" in _stats_gen -- the
 sliced line's loop over the live `self.arenas` dict yielded between arenas, and a rank's pool registration added one
-in between. Now the line walks a snapshot (its free / total read with each arena's row: the line adds up), and no
-generator of kv_pool yields inside a loop over a live container (an AST rule)."""
+in between. Now the line walks a snapshot (its free / total read with each arena's row: the line adds up), no
+generator of kv_pool yields inside a loop over a live container (an AST rule), and a stats line that raises anyway
+is said with its traceback, counted (counts.stats_errors) and dropped -- the next line starts anew and the directory
+serves on."""
 
 __extra_import_path__ = ["."]
 
@@ -73,6 +75,50 @@ def test_arenas_that_join_and_leave_between_a_lines_parts_never_break_it_and_it_
     nxt = parts_until_line(p.d)
     assert "m7/0" in nxt["arenas"] and "m0/gpu3" not in nxt["arenas"]
     assert nxt["grains_total"] == sum(r["total"] for r in nxt["arenas"].values())
+
+
+def test_a_stats_line_that_raises_is_said_counted_and_dropped_and_the_directory_serves_on():
+    """Measurement never takes the directory down: a fault injected in the line's generator -- in parts, and at once --
+    is logged with its traceback, counted, the line dropped; messages go on being handled and the next line comes
+    whole, stats_errors 1 (then 2) on it."""
+    for sliced in (True, False):
+        said = []
+        p = Pool(debug=False, stats_sliced=sliced)
+        p.d.say = said.append
+        real, calls = p.d.hold_stats, {"n": 0}
+
+        def broken():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise KeyError("injected")
+            return real()
+
+        p.d.hold_stats = broken
+        if sliced:
+            assert p.d.stats_begin()
+            while p.d._line is not None:
+                assert p.d.stats_step(0.0) is None
+        else:
+            assert p.d.stats_line() is None
+        assert p.d.counts["stats_errors"] == 1 and p.d._line is None
+        assert len(said) == 1 and "ERROR: a stats line" in said[0] and "Traceback" in said[0]
+        assert "KeyError: 'injected'" in said[0]
+        p.turn("r2", chain("r2", 8))  # (serving on)
+        st = parts_until_line(p.d) if sliced else json.loads(p.d.stats_line()[len(PREFIX):])
+        assert st["counts"]["stats_errors"] == 1 and st["msg_us"]["lookup"]["n"] >= 1 and len(said) == 1
+
+
+def test_the_server_logs_a_failed_line_and_keeps_serving():
+    d = kd.Directory(FP, segment_blocks=4)
+    logged = []
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=logged.append, stats_s=3600.0)
+    try:
+        assert d.say == logged.append  # (the directory's faults go to the server's log)
+        d.hold_stats = lambda: 1 / 0
+        assert d.stats_line() is None and d.counts["stats_errors"] == 1
+        assert any("ZeroDivisionError" in x and "Traceback" in x for x in logged)
+    finally:
+        server.close()
 
 
 #: What a loop holding a yield may iterate: a snapshot made there, or a local name (bound to one).
