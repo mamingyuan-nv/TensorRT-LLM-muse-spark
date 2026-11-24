@@ -341,7 +341,7 @@ if __package__ in (None, ""):  # run by path (as mover.py): this directory is th
 
 from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QUARANTINED, G_READ,  # noqa: E402
                        G_RELEASED, G_WRITING, HASH_BYTES, HOST, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, LANDING,
-                       LEAVING, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, VICTIM, WAIT,
+                       LARGE_FRAME_BYTES, LEAVING, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, VICTIM, WAIT,
                        grains_for, pack_frame, pack_u64, split_pages)
 from .victim import INVARIANTS as VICTIM_INVARIANTS  # noqa: E402
 from .victim import OPTIONS as VICTIM_OPTIONS  # noqa: E402
@@ -7639,7 +7639,8 @@ class DirectoryServer:
         self._conns: Dict[str, _Conn] = {}
         self._ids = itertools.count(1)
         self._stop = False
-        self.counts = {"accepted": 0, "closed": 0, "frames_in": 0, "frames_out": 0, "undeliverable": 0}
+        self.counts = {"accepted": 0, "closed": 0, "eof_partial_frames": 0, "frames_in": 0, "frames_out": 0,
+                       "undeliverable": 0}
         if address_file:
             tmp = f"{address_file}.tmp.{os.getpid()}"
             with open(tmp, "w") as f:
@@ -7729,6 +7730,11 @@ class DirectoryServer:
         except OSError:
             data = b""
         if not data:
+            if c.inbuf:  # a frame cut short: said, never closed silently (2216765)
+                want = FRAME.size + sum(FRAME.unpack_from(c.inbuf)) if len(c.inbuf) >= FRAME.size else None
+                self.counts["eof_partial_frames"] += 1
+                self.log(f"[kv-pool directory] {c.peer}: EOF on a partial frame, {len(c.inbuf)} of "
+                         f"{want if want is not None else '?'} B")
             if c.queue:
                 c.eof = True  # (what it sent before goes first)
                 try:
@@ -7756,6 +7762,8 @@ class DirectoryServer:
             payload = bytes(c.inbuf[FRAME.size + hlen:end])
             del c.inbuf[:end]
             self.counts["frames_in"] += 1
+            if end >= LARGE_FRAME_BYTES:
+                self.log(f"[kv-pool directory] {c.peer}: a {end} B {msg.get('op')} frame in")
             msg["peer"] = c.peer
             if self.priority_inputs:
                 self._enqueue(c, msg, payload)

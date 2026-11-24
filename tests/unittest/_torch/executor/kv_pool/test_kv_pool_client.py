@@ -174,6 +174,24 @@ def test_a_50_mb_hello_reaches_a_slow_directory(capsys, monkeypatch):
     fake.close()
 
 
+def test_a_link_cut_inside_a_frame_is_said_by_the_directory(tmp_path):
+    lines = []
+    d = kd.Directory(FP, debug=True, segment_blocks=4)
+    srv = kd.DirectoryServer(d, "127.0.0.1", 0, str(tmp_path / "address"), tick_s=0.02, stats_s=3600,
+                             log=lines.append)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    host, port = srv.address.rsplit(":", 1)
+    s = socket.create_connection((host, int(port)))
+    s.sendall(kp.FRAME.pack(20, 1000) + b"x" * 100)  # a frame of 12 + 20 + 1000 B, 112 B of it sent
+    s.close()
+    assert wait_for(lambda: srv.counts["closed"] == 1)
+    assert srv.counts["eof_partial_frames"] == 1
+    assert any("EOF on a partial frame, 112 of 1032 B" in line for line in lines), lines
+    srv.stop()
+    th.join(5)
+
+
 def test_hello_through_the_address_file_and_a_refused_layout(server):
     srv, path = server
     c = kc.connect(path, "ctx", "m0", numa=0, fingerprint=FP)
