@@ -2650,16 +2650,19 @@ def plan_start_text(nodes: Sequence[int], fit: Optional[Mapping] = None) -> str:
     min / low / high watermarks (boost included) and boost, GiB."""
     gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
     parts = []
+    factor = pool_arena.watermark_boost_factor()
     for n in nodes:
         info = pool_arena.node_meminfo(n)
         marks = pool_arena.zone_watermarks(n)
         total = {k: sum(int(w.get(k, 0)) for w in marks.values()) for k in ("min", "low", "high", "boost")}
+        top = pool_arena.boost_ceiling(marks, factor) or {}
         parts.append(f"NUMA {n} MemFree {gib(info.get('MemFree'))} GiB (>= 2 MiB "
                      f"{gib(pool_arena.node_buddy(n).get('free_2m_bytes'))}, clean file "
                      f"{gib(pool_arena.node_clean_cache(info) if info else None)}, reclaimable "
                      f"{gib(pool_arena.node_reclaimable(info) if info else None)}; watermarks min / low / high "
                      f"{gib(total['min'])} / {gib(total['low'])} / {gib(total['high'])} GiB, boost "
-                     f"{gib(total['boost'])})")
+                     f"{gib(total['boost'])}, up to {gib(top.get('boost_max'))}: min / high up to "
+                     f"{gib(top.get('min_max'))} / {gib(top.get('high_max'))} GiB)")
     avail = None
     with contextlib.suppress(OSError, ValueError):
         with open("/proc/meminfo") as f:
@@ -2669,7 +2672,8 @@ def plan_start_text(nodes: Sequence[int], fit: Optional[Mapping] = None) -> str:
         floors = ", ".join(f"{n}: {b / (1 << 30):g}" for n, b in sorted(fit["floors"].items()))
         rule = (f"; fit room {fit.get('fit_room')}, floor {{{floors}}} GiB, dynamic floor max(floor, zoneinfo "
                 f"{fit.get('wmark')} (boost included) + {fit.get('wmark_margin_bytes', 0) / (1 << 30):g} GiB)")
-    return (f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; " + "; ".join(parts) + rule
+    return (f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; watermark_boost_factor {factor}; "
+            + "; ".join(parts) + rule
             + f"; vmstat {json.dumps(build_vmstat(), sort_keys=True)}")
 
 

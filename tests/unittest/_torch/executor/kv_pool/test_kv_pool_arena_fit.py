@@ -104,6 +104,8 @@ def test_a_fragmented_node_failing_halfway_is_shrunk_and_the_other_node_makes_up
         m = SHRINK_RE.search(err)
         assert m and m.groups() == ("m0", "0", "25", "30") and "5 segments moved to NUMA 1" in err
         assert "no further reclaim pass" in err and "one more reclaim pass" not in err
+        assert "; the node then: MemFree " in err and ">= 2 MiB free" in err and "boost" in err  # its parts apart
+        assert a.made[0]["floor_stop"]["memfree_now_bytes"] == drv.node_free_bytes[0]
         assert len(a.export()["numa"]["1"]) == 35
     finally:
         a.close()
@@ -445,6 +447,20 @@ def test_build_vmstat_sums_allocstall_and_reads_the_rest(tmp_path):
     assert km.build_vmstat(str(tmp_path / "missing")) == {}
 
 
+def test_the_boost_ceiling_is_the_unboosted_high_times_the_factor(tmp_path):
+    """zoneinfo's watermarks include today's boost; the kernel boosts a zone up to its unboosted high x
+    watermark_boost_factor / 10000 (2200716: high 12.4 GiB, factor 15000, boost most 18.61 GiB)."""
+    g = 1 << 20  # MiB as the unit: whole numbers
+    marks = {"Normal": {"min": 8300 * g + 1000 * g, "low": 10300 * g + 1000 * g, "high": 12400 * g + 1000 * g,
+                        "boost": 1000 * g}}
+    top = ka.boost_ceiling(marks, 15000)
+    assert top == {"boost_max": 18600 * g, "high_max": 31000 * g, "min_max": 26900 * g}
+    assert ka.boost_ceiling(marks, None) is None and ka.boost_ceiling({}, 15000) is None
+    (tmp_path / "factor").write_text("15000\n")
+    assert ka.watermark_boost_factor(str(tmp_path / "factor")) == 15000
+    assert ka.watermark_boost_factor(str(tmp_path / "missing")) is None
+
+
 def test_zone_watermarks_are_read_per_node(tmp_path):
     page = ka.mmap.PAGESIZE
     path = tmp_path / "zoneinfo"
@@ -527,6 +543,7 @@ def test_the_mover_fits_its_arena_and_says_plan_start_fit_shrink_and_parity(monk
         assert start < shrink < parity  # the plan's start first: the smoke judges the floor from it
         assert "MemFree" in lines[start] and ">= 2 MiB" in lines[start] and "; vmstat {" in lines[start]
         assert "dynamic floor max(floor, zoneinfo high (boost included) + 4 GiB)" in lines[start]
+        assert "watermark_boost_factor" in lines[start] and "min / high up to" in lines[start]
         assert any(x.startswith("[kv-pool mover] m0: arena build:") and "vmstat change" in x for x in lines)
         assert set(report["build_vmstat"]) >= {"s"}
         build = next(x for x in lines if "arena build:" in x)

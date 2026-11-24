@@ -993,10 +993,18 @@ class CuMemArena(HostArena):
         why = "?" if not stop else stop["at"]
         to = f"NUMA {later}" if later is not None else (f"NUMA {list(earlier)} (topped up)" if earlier else "nowhere")
         gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+        st = stop or {}
         print(f"[kv-pool arena] {self.machine}: arena shrink: NUMA {numa} made {made} of {asked} segments ({why}; "
-              f"MemFree {gib((stop or {}).get('memfree_bytes'))} GiB, floor {gib((stop or {}).get('floor_bytes'))} "
-              f"GiB; no further reclaim pass): {asked - made} segments moved to {to}"
-              + (f" ({stop['said']})" if stop and stop.get("said") else ""), file=sys.stderr, flush=True)
+              f"MemFree {gib(st.get('memfree_bytes'))} GiB, floor {gib(st.get('floor_bytes'))} "
+              f"GiB; no further reclaim pass): {asked - made} segments moved to {to}; {self._stop_parts(st)}"
+              + (f" ({st['said']})" if st.get("said") else ""), file=sys.stderr, flush=True)
+
+    @staticmethod
+    def _stop_parts(stop: Mapping) -> str:
+        gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+        return (f"the node then: MemFree {gib(stop.get('memfree_now_bytes'))} GiB, >= 2 MiB free "
+                f"{gib(stop.get('contiguous_now_bytes'))} GiB, reclaimable page cache "
+                f"{gib(stop.get('reclaimable_now_bytes'))} GiB, boost {gib(stop.get('boost_now_bytes'))} GiB")
 
     def _reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False, floor: Optional[int] = None) -> dict:
         reclaim = getattr(self._driver, "reclaim", None)
@@ -1029,9 +1037,20 @@ class CuMemArena(HostArena):
         kept = made - (1 if at == "after" else 0)
         out = {"at": at, "memfree_bytes": free, "floor_bytes": int(floor), "segments_made": kept,
                "segments_asked": int(count), "short_bytes": (int(count) - kept) * seg}
+        out.update(self._stop_facts(numa))  # the node apart: whether a boost, its blocks or its cache stopped it
         if said:
             out["said"] = said
         return out
+
+    def _stop_facts(self, numa: int) -> dict:
+        """A stopped node's parts, bytes (None unknown): its MemFree, its free memory in blocks of 2 MiB and more, its
+        reclaimable page cache and its zones' boost now -- the stop's `memfree_bytes` is their sum in an "available"
+        fit."""
+        room = self._node_room(numa)
+        boost = sum(int(w.get("boost", 0)) for w in (room.get("watermarks") or {}).values())
+        return {"memfree_now_bytes": room.get("memfree"), "contiguous_now_bytes": room.get("contiguous"),
+                "reclaimable_now_bytes": room.get("reclaimable"),
+                "boost_now_bytes": boost if room.get("watermarks") else None}
 
     @staticmethod
     def _available(room: Mapping) -> Optional[int]:
@@ -1065,8 +1084,9 @@ class CuMemArena(HostArena):
         gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
         print(f"[kv-pool arena] {self.machine}: NUMA {numa}: stopped at its floor ({stop['at']}): MemFree "
               f"{gib(stop['memfree_bytes'])} GiB, floor {gib(stop['floor_bytes'])} GiB, kept "
-              f"{stop['segments_made']} of {stop['segments_asked']} segments, short {gib(stop['short_bytes'])} GiB"
-              + (f" ({stop['said']})" if stop.get("said") else ""), file=sys.stderr, flush=True)
+              f"{stop['segments_made']} of {stop['segments_asked']} segments, short {gib(stop['short_bytes'])} GiB; "
+              f"{self._stop_parts(stop)}" + (f" ({stop['said']})" if stop.get("said") else ""), file=sys.stderr,
+              flush=True)
 
     def top_up(self, numa: int, count: int, *, cards: Sequence[int], floor: Optional[int] = None,
                reclaim: bool = True) -> dict:
@@ -1892,6 +1912,24 @@ def node_buddy(node: int) -> dict:
     return {"zones": zones, "page_bytes": page, "free_bytes": sum(c * (page << o) for o, c in blocks),
             "free_2m_bytes": sum(c * (page << o) for o, c in blocks if o >= big),
             "max_order": max((o for o, c in blocks if c), default=-1)}
+
+
+def watermark_boost_factor(path: str = "/proc/sys/vm/watermark_boost_factor") -> Optional[int]:
+    """vm.watermark_boost_factor (None if unreadable): a zone's boost goes up to its high watermark x it / 10000."""
+    value = _read_value(path)
+    return int(value) if value and value.strip().isdigit() else None
+
+
+def boost_ceiling(marks: Mapping[str, Mapping[str, int]], factor: Optional[int]) -> Optional[dict]:
+    """A node's watermarks at their most boosted, bytes, from zoneinfo's (which include today's boost): the boost can
+    reach the unboosted high x factor / 10000 (the kernel's boost_watermark); None without the factor."""
+    if factor is None or not marks:
+        return None
+    high = sum(int(w.get("high", 0)) for w in marks.values())
+    boost = sum(int(w.get("boost", 0)) for w in marks.values())
+    top = (high - boost) * int(factor) // 10000
+    return {"boost_max": top, "high_max": high - boost + top, "min_max": sum(int(w.get("min", 0)) for w in
+                                                                             marks.values()) - boost + top}
 
 
 def zone_watermarks(node: int, path: str = "/proc/zoneinfo") -> Dict[str, Dict[str, int]]:
