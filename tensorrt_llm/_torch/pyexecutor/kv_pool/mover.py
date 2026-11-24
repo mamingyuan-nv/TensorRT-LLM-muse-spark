@@ -499,23 +499,31 @@ def _chunks(address: int, nbytes: int, regions: Sequence[Tuple[int, int, int]]) 
 
 
 def _merged(local: Sequence[Tuple[int, int, int]], remote: Sequence[Tuple[int, int, int]],
-            regions: Sequence[Tuple[int, int, int]]) -> Tuple[list, list]:
+            regions: Sequence[Tuple[int, int, int]], local_regs: Sequence[Tuple[int, int]]) -> Tuple[list, list]:
     """One transfer's descriptor lists, (address, bytes, device) each side, with neighbours merged: one descriptor
-    where both sides continue the one before on the same device and the remote bytes stay inside one VMM chunk of one
-    registration (`regions`, as `_chunks`: a request may not cross one; an address no registration holds is never
-    merged). The bytes moved, and where, are the same."""
+    where both sides continue the one before on the same device, the remote bytes stay inside one VMM chunk of one
+    registration (`regions`, as `_chunks`: a request may not cross one) and the local bytes inside one of this agent's
+    own registrations (`local_regs`, (address, bytes): a landing pad's grain runs, or the arena's segments, are
+    registered each on its own -- two that happen to be neighbours in memory are still two); an address no
+    registration holds, on either side, is never merged. The bytes moved, and where, are the same."""
     def chunk_of(address: int):
         for base, total, chunk in regions:
             if base <= address < base + total:
                 return base, (address - base) // chunk if 0 < chunk < total else 0
         return None
 
+    def local_of(address: int, nbytes: int):
+        for base, total in local_regs:
+            if base <= address and address + nbytes <= base + total:
+                return base
+        return None
+
     out_l: list = []
     out_r: list = []
     last = None
     for (la, ln, ld), (ra, rn, rd) in zip(local, remote):
-        where = chunk_of(ra)
-        if out_l and where is not None and where == last:
+        where = chunk_of(ra), local_of(la, ln)
+        if out_l and None not in where and where == last:
             pa, pn, pd = out_l[-1]
             qa, qn, qd = out_r[-1]
             if pa + pn == la and qa + qn == ra and pd == ld and qd == rd:
@@ -735,9 +743,11 @@ class NixlPullSource(GenSource):
                     self._word_blocks.append(block)
                     self._word_cv.notify()
 
-    @staticmethod
-    def _page_descs(peer: _Peer, regions: Sequence[Tuple[int, int, int]], pages: Sequence[int],
+    def _page_descs(self, peer: _Peer, regions: Sequence[Tuple[int, int, int]], pages: Sequence[int],
                     dsts: Sequence[Sequence[Tuple[int, int]]], merge: bool = False):
+        """One read's (local, remote) descriptor lists: page `pages[i]`'s regions onto the spans `dsts[i]`, cut at the
+        source's VMM chunks; with `merge`, neighbours joined (`_merged`, inside one chunk and one of this agent's
+        registrations). Counted: `descs` sent, `descs_merged` saved by the merge."""
         local, remote = [], []
         for page, spans in zip(pages, dsts):
             pieces = [(base + stride * int(page), size) for base, stride, size in regions]
@@ -745,7 +755,12 @@ class NixlPullSource(GenSource):
                 for address, m in _chunks(sa, n, peer.chunks):
                     local.append((da + address - sa, m, 0))
                     remote.append((address, m, peer.device_of(address)))
-        return _merged(local, remote, peer.chunks) if merge else (local, remote)
+        cut = len(remote)
+        if merge:
+            local, remote = _merged(local, remote, peer.chunks, self.registered)
+        self.counts["descs"] = self.counts.get("descs", 0) + len(remote)
+        self.counts["descs_merged"] = self.counts.get("descs_merged", 0) + cut - len(remote)
+        return local, remote
 
     def _transfer(self, key: str, peer: _Peer, local, remote, remote_mem: str, what: str, deadline: float,
                   timeout_s: float) -> None:

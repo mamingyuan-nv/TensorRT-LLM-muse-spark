@@ -575,13 +575,49 @@ def test_merged_descriptors_join_neighbours_only_inside_one_vmm_chunk_on_one_dev
               (base + 5 * M, M, 4),  # a gap on the local side before it
               (base + 6 * M, M, 5),  # another device
               (1 << 30, M, 4)]  # no registration holds it
-    lo, re_ = km._merged(local, remote, regions)
+    pads = [(0x1000, 16 << 20)]  # this agent's one DRAM registration
+    lo, re_ = km._merged(local, remote, regions, pads)
     assert re_ == [(base, 4 * M, 4), (base + 4 * M, M, 4), (base + 5 * M, M, 4), (base + 6 * M, M, 5), (1 << 30, M, 4)]
     assert lo == [(0x1000, 4 * M, 0), (0x1000 + 4 * M, M, 0), (0x1000 + 6 * M, M, 0), (0x1000 + 7 * M, M, 0),
                   (0x1000 + 8 * M, M, 0)]
     assert sum(n for _a, n, _d in lo) == sum(n for _a, n, _d in local) == sum(n for _a, n, _d in re_)
     whole = [(base, 16 << 20, 0)]  # a registration with no chunks: one chunk
-    assert km._merged(local[:2], remote[:2], whole) == ([(0x1000, 2 * M, 0)], [(base, 2 * M, 4)])
+    assert km._merged(local[:2], remote[:2], whole, pads) == ([(0x1000, 2 * M, 0)], [(base, 2 * M, 4)])
+
+
+def test_merged_descriptors_never_join_across_two_local_registrations():
+    """mover._merged on the local side: two of this agent's registrations that are neighbours in memory (a pad's grain
+    runs, the arena's segments: each registered on its own) are still two -- a descriptor never covers both -- and a
+    local address no registration holds is never merged; inside one registration neighbours join as before."""
+    base, M = 1 << 40, 1 << 20
+    regions = [(base, 16 << 20, 16 << 20)]
+    local = [(0x1000 + j * M, M, 0) for j in range(4)]
+    remote = [(base + j * M, M, 4) for j in range(4)]
+    one = [(0x1000, 4 * M)]
+    two = [(0x1000, 2 * M), (0x1000 + 2 * M, 2 * M)]  # neighbours in memory, registered apart
+    assert km._merged(local, remote, regions, one) == ([(0x1000, 4 * M, 0)], [(base, 4 * M, 4)])
+    assert km._merged(local, remote, regions, two) == ([(0x1000, 2 * M, 0), (0x1000 + 2 * M, 2 * M, 0)],
+                                                       [(base, 2 * M, 4), (base + 2 * M, 2 * M, 4)])
+    assert km._merged(local, remote, regions, []) == (local, remote)  # no registration holds them: as they are
+    straddle = [(0x1000, M + M // 2), (0x1000 + M + M // 2, 3 * M)]  # page 1 is in neither whole: never joined
+    lo, _re = km._merged(local, remote, regions, straddle)
+    assert lo == [(0x1000, M, 0), (0x1000 + M, M, 0), (0x1000 + 2 * M, 2 * M, 0)]
+
+
+def test_a_merging_source_counts_its_descriptors_and_keeps_them_inside_its_pads(monkeypatch):
+    """NixlPullSource(merge=True) over two pads registered apart that are neighbours in memory: a read whose pages run
+    over both sends one descriptor a pad, never one over the two; `descs` / `descs_merged` say what went out and what
+    the merge saved."""
+    base, chunk = 1 << 40, 64 * PAGE
+    pads = [(0x1000, 3 * PAGE), (0x1000 + 3 * PAGE, 3 * PAGE)]
+    mod, box = fake_nixl()
+    src = km.NixlPullSource("kvpool-mover-m0", pads, fa_group=FA, nixl=mod, merge=True)
+    src.connect({"g/0": gen_published([[base, PAGE, PAGE]], [[base, 64 * PAGE, 4]], [(base, 64 * PAGE, chunk)])})
+    src.read("g", 0, 9, list(range(1, 7)), [[(0x1000 + j * PAGE, PAGE)] for j in range(6)], 5.0)
+    xfer, = box[0].xfers
+    assert xfer.remote[1] == [(base + PAGE, 3 * PAGE, 4), (base + 4 * PAGE, 3 * PAGE, 4)]
+    assert [(a, n) for a, n, _d in xfer.local[1]] == pads
+    assert src.counts["descs"] == 2 and src.counts["descs_merged"] == 4
 
 
 def test_a_source_that_merges_sends_a_runs_pages_as_one_descriptor_per_chunk(monkeypatch):
