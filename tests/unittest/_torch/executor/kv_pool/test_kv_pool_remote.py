@@ -474,6 +474,44 @@ def test_import_at_start_maps_every_expected_arena_on_the_calling_thread_and_nev
     assert drv.live()["maps"] == 0
 
 
+def test_import_at_start_says_its_wait_and_what_the_imports_cost_the_host(capsys):
+    """M1x3 2194607: the engines wait for the movers' arenas at the pool's start -- bounded, said every `say_s`, never
+    once serving -- and the summary carries the wait and this machine's / this process's memory before and after the
+    imports (every NUMA node's MemFree, VmRSS, VmPTE): the 11-node smoke's sample of what IMPORT_AT_START costs."""
+    import threading
+
+    m1, m2 = owner_arena("m1", FakeCuMemDriver()), owner_arena("m2", FakeCuMemDriver())
+    drv = FakeCuMemDriver()
+    remote = importing(drv)
+    readings = iter([{"MemFree": 100 << 30, "MemAvailable": 120 << 30, "numa_free": {0: 60 << 30, 1: 40 << 30},
+                      "VmRSS": 2 << 30, "VmPTE": 1 << 20},
+                     {"MemFree": 99 << 30, "MemAvailable": 119 << 30, "numa_free": {0: 59 << 30, 1: 40 << 30},
+                      "VmRSS": 3 << 30, "VmPTE": 3 << 20}])
+    try:
+        remote.offer({"m1": m1.export()})
+        late = threading.Timer(0.3, lambda: remote.offer({"m2": m2.export()}))
+        late.start()
+        summary = remote.import_at_start(2, timeout_s=10, say_s=0.1, memory=lambda: next(readings))
+        late.join()
+        err = capsys.readouterr().err
+        assert "waiting for the host arenas at the start (TRTLLM_KV_POOL_IMPORT_AT_START): 1 of 2 offered" in err
+        assert summary["wait_s"] >= 0.25 and summary["arenas"] == 2
+        host = summary["host"]
+        assert host["before"]["numa0_free"] == 60.0 and host["after"]["numa0_free"] == 59.0
+        assert host["change"] == {"MemFree": -1.0, "MemAvailable": -1.0, "VmRSS": 1.0, "VmPTE": 0.002, "VmPin": None,
+                                  "numa0_free": -1.0, "numa1_free": 0.0}
+    finally:
+        remote.close()
+        m1.close()
+        m2.close()
+
+
+def test_host_memory_now_reads_this_machine_and_this_process():
+    now = kr.host_memory_now()
+    assert now["MemFree"] > 0 and now["MemAvailable"] > 0 and now["VmRSS"] > 0
+    assert now["numa_free"] and all(v > 0 for v in now["numa_free"].values())
+
+
 @pytest.mark.parametrize("why", ["machine_mappings", "timeout", "import_failed"])
 def test_import_at_start_refuses_to_start_and_never_half_maps(why):
     """Over the pool's share of the machine's GPU mappings it maps nothing; a machine whose export never comes, or

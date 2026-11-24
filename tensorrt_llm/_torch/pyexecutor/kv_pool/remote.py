@@ -61,6 +61,7 @@ CUDA (the runtime's events, l1_peer's CopyEngine) is imported lazily, when no st
 """
 
 import json
+import os
 import sys
 import threading
 import time
@@ -106,6 +107,8 @@ MACHINE_BPS = 60e9
 IMPORT_AT_START_ENV = "TRTLLM_KV_POOL_IMPORT_AT_START"
 IMPORT_WAIT_S_ENV = "TRTLLM_KV_POOL_IMPORT_WAIT_S"
 IMPORT_WAIT_S = 1800.0
+#: While it waits for the arenas at the start, an engine says how many are offered every this many seconds.
+IMPORT_WAIT_SAY_S = 60.0
 #: One machine's GPU mappings at most (2^19, measured 2115791: every process's, the hand-off's cuda_ipc imports
 #: included); the pool's own imports take half of it at most, estimated at the start for every engine of the machine
 #: (each imports the same arenas) and refused before anything is mapped.
@@ -276,7 +279,8 @@ class RemoteArenas:
             self.import_pending()
 
     def import_at_start(self, expect: int, *, timeout_s: float = IMPORT_WAIT_S, slots: int = 1,
-                        local_segments: int = 0, limit: Optional[int] = None) -> dict:
+                        local_segments: int = 0, limit: Optional[int] = None, say_s: float = IMPORT_WAIT_SAY_S,
+                        memory: Optional[Callable[[], dict]] = None) -> dict:
         """IMPORT_AT_START_ENV: every arena this engine will read, imported on the calling thread before it serves.
         Waits (at most `timeout_s`) until `expect` host arenas -- this machine's own included -- are offered; checks
         this machine's GPU mappings -- this engine's segments to import plus `local_segments` (its own machine's
@@ -284,20 +288,31 @@ class RemoteArenas:
         MACHINE_MAPPINGS): over it, refused before anything is mapped; imports them all (and any device arena
         offered by then); then seals: an export offered later is never imported (`late`). Raises ArenaError on a
         timeout, over the limit, or an import that failed: the pool does not start. Returns the summary: per arena its
-        import's segments, GiB and seconds (import, map, set-access), the totals, the mappings and the limit."""
+        import's segments, GiB and seconds (import, map, set-access), the totals, the mappings and the limit, how long
+        it waited (`wait_s`), and this machine's and this process's memory before and after the imports (`host`:
+        host_memory_now, or `memory`; every NUMA node's MemFree, VmRSS, VmPTE -- what the imports cost the host). While
+        it waits it says, every `say_s`, how many arenas are offered (stderr)."""
         limit = int(MACHINE_MAPPINGS * POOL_MAPPING_SHARE) if limit is None else int(limit)
-        deadline = time.monotonic() + float(timeout_s)
+        started_wait = time.monotonic()
+        deadline = started_wait + float(timeout_s)
+        said = started_wait
         with self._cv:
             while True:
                 hosts = {k for k, e in self._offered.items() if e.get("kind") != CuMemDeviceArena.kind}
                 hosts |= {self.machine} & set(self._arenas)
                 if len(hosts) >= int(expect):
                     break
-                left = deadline - time.monotonic()
+                now = time.monotonic()
+                left = deadline - now
                 if left <= 0:
                     raise ArenaError(f"{len(hosts)} of the {expect} host arenas ({IMPORT_AT_START_ENV}) offered in "
                                      f"{timeout_s:g} s ({sorted(hosts)}): the pool does not start")
-                self._cv.wait(min(left, 1.0))
+                if now - said >= float(say_s):
+                    said = now
+                    print(f"[kv-pool remote] {self.machine}: waiting for the host arenas at the start "
+                          f"({IMPORT_AT_START_ENV}): {len(hosts)} of {expect} offered after {now - started_wait:.0f} s "
+                          f"({sorted(hosts)}), at most {left:.0f} s more", file=sys.stderr, flush=True)
+                self._cv.wait(max(0.01, min(left, 1.0, float(say_s) - (now - said))))
             pending = list(self._queue)
             segments = sum(len(rows) for k in pending for rows in (self._offered[k].get("numa") or {}).values())
         mine = segments + int(local_segments)
@@ -307,9 +322,13 @@ class RemoteArenas:
                              f"{local_segments} of its own machine's), {machine_mappings} for the machine's {slots} "
                              f"engines, over the pool's {limit} ({POOL_MAPPING_SHARE:g} of {MACHINE_MAPPINGS}): "
                              "nothing mapped, the pool does not start")
+        waited = time.monotonic() - started_wait
+        memory = memory or host_memory_now
+        host_before = memory()
         started = time.perf_counter()
         self.import_pending()
         wall = time.perf_counter() - started
+        host_after = memory()
         with self._cv:
             failed = {k: self.failed[k] for k in pending if k in self.failed}
             self.sealed = True
@@ -326,6 +345,7 @@ class RemoteArenas:
                 "map_ms_per_segment": round(1e3 * total["map_s"] / n, 3),
                 "access_s": round(total["access_s"], 4), "reserve_s": round(total["reserve_s"], 4),
                 "mappings": mine, "machine_mappings": machine_mappings, "limit": limit, "slots": int(slots),
+                "wait_s": round(waited, 3), "host": host_memory_delta(host_before, host_after),
                 "per_arena": {k: {f: (round(v, 4) if isinstance(v, float) else v) for f, v in c.items()}
                               for k, c in costs.items()}}
 
@@ -1236,3 +1256,57 @@ def plan_rows_table(tables: Dict[int, RegionTable], rows: Sequence[Tuple[int, in
         return empty, empty, empty, empty
     return (np.concatenate(parts_d), np.concatenate(parts_s), np.concatenate(parts_z),
             np.cumsum(np.concatenate(counts)))
+
+
+def host_memory_now() -> dict:
+    """This machine's memory and this process's now, bytes: MemFree and MemAvailable (/proc/meminfo), every NUMA node
+    with memory its MemFree (/sys/devices/system/node), and VmRSS / VmPTE / VmPin (/proc/self/status). A field that
+    cannot be read is left out."""
+    def kib(path: str, keys: Sequence[str], node: bool = False) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        try:
+            with open(path) as f:
+                for line in f:
+                    parts = line.split()
+                    if node:  # "Node 0 MemFree:   123 kB"
+                        parts = parts[2:]
+                    if len(parts) >= 2 and parts[0].rstrip(":") in keys and parts[1].isdigit():
+                        out[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        except OSError:
+            pass
+        return out
+
+    out: Dict[str, Any] = dict(kib("/proc/meminfo", ("MemFree", "MemAvailable")))
+    nodes: Dict[int, int] = {}
+    root = "/sys/devices/system/node"
+    try:
+        names = sorted(n for n in os.listdir(root) if n.startswith("node") and n[4:].isdigit())
+    except OSError:
+        names = []
+    for name in names:
+        info = kib(os.path.join(root, name, "meminfo"), ("MemTotal", "MemFree"), node=True)
+        if info.get("MemTotal") and "MemFree" in info:
+            nodes[int(name[4:])] = info["MemFree"]
+    out["numa_free"] = nodes
+    out.update(kib("/proc/self/status", ("VmRSS", "VmPTE", "VmPin")))
+    return out
+
+
+def host_memory_delta(before: Mapping, after: Mapping) -> dict:
+    """Two host_memory_now readings, GiB, and what changed between them (after - before): the imports' cost here."""
+    gib = lambda b: None if b is None else round(int(b) / (1 << 30), 3)  # noqa: E731
+
+    def num(d, k):
+        return d.get(k)
+
+    out = {"before": {}, "after": {}, "change": {}}
+    for k in ("MemFree", "MemAvailable", "VmRSS", "VmPTE", "VmPin"):
+        b, a = num(before, k), num(after, k)
+        out["before"][k], out["after"][k] = gib(b), gib(a)
+        out["change"][k] = None if a is None or b is None else gib(int(a) - int(b))
+    nb, na = before.get("numa_free") or {}, after.get("numa_free") or {}
+    for n in sorted(set(nb) | set(na), key=int):
+        b, a = nb.get(n), na.get(n)
+        out["before"][f"numa{n}_free"], out["after"][f"numa{n}_free"] = gib(b), gib(a)
+        out["change"][f"numa{n}_free"] = None if a is None or b is None else gib(int(a) - int(b))
+    return out
