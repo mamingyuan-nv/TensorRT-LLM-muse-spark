@@ -113,7 +113,7 @@ if __package__ in (None, ""):  # run by path: this directory is the package; ten
     _SPEC.loader.exec_module(_PKG)
     __package__ = "kv_pool"
 
-from . import PAD_MERGE_ENV  # noqa: E402
+from . import PAD_FAST_DESCS_ENV, PAD_MERGE_ENV  # noqa: E402
 from . import arena as pool_arena  # noqa: E402
 from . import fastpass  # noqa: E402
 from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
@@ -535,6 +535,68 @@ def _merged(local: Sequence[Tuple[int, int, int]], remote: Sequence[Tuple[int, i
     return out_l, out_r
 
 
+def _fast_descs(regions: Sequence[Tuple[int, int, int]], pages: Sequence[int], dsts: Sequence[Sequence[Tuple[int, int]]],
+                chunks: Sequence[Tuple[int, int, int]], spans: Sequence[Tuple[int, int, int]],
+                local_regs: Sequence[Tuple[int, int]], merge: bool):
+    """NixlPullSource._page_descs by numpy: (local, remote) int64 arrays of shape (n, 3) -- (address, bytes, device)
+    rows, the same rows in the same order as the Python loop (and `_merged` with `merge`) -- or None when this read is
+    not one it takes as it is (a page in several spans or one shorter than its regions, a region piece across a VMM
+    chunk of the registration `_chunks` would cut it at, an address no span of the peer holds): the caller goes the
+    Python way, which cuts, or raises, as it always did."""
+    k, nreg = len(pages), len(regions)
+    if not k or not nreg or any(len(d) != 1 for d in dsts):
+        return None
+    reg = np.asarray(regions, dtype=np.int64).reshape(nreg, 3)
+    base, stride, size = reg[:, 0], reg[:, 1], reg[:, 2]
+    off = np.cumsum(size) - size
+    dst = np.asarray([d[0] for d in dsts], dtype=np.int64).reshape(k, 2)
+    if (dst[:, 1] < int(size.sum())).any():
+        return None
+    page = np.asarray(pages, dtype=np.int64)
+    la = (dst[:, :1] + off[None, :]).ravel()
+    ra = (base[None, :] + stride[None, :] * page[:, None]).ravel()
+    n = np.broadcast_to(size, (k, nreg)).ravel()
+    # `_chunks`: the first registration holding the address with a chunk smaller than itself cuts it -- here no piece
+    # may need a cut
+    todo = np.ones(ra.size, dtype=bool)
+    for cb, ct, cc in chunks:
+        if not 0 < cc < ct:
+            continue
+        hit = todo & (ra >= cb) & (ra < cb + ct)
+        if hit.any() and ((ra[hit] - cb) // cc != (ra[hit] + n[hit] - 1 - cb) // cc).any():
+            return None
+        todo &= ~hit
+    dev = np.full(ra.size, -1, dtype=np.int64)  # peer.device_of: the first span holding the address
+    for sb, sn, sd in spans:
+        hit = (dev < 0) & (ra >= sb) & (ra < sb + sn)
+        dev[hit] = sd
+    if (dev < 0).any():
+        return None
+    if merge and ra.size > 1:
+        # `_merged`: where = (the first registration holding the remote address, its chunk), (the local registration
+        # holding the local bytes); joined to the run before when both sides continue it, on its device, where equal
+        ci = np.full(ra.size, -1, dtype=np.int64)
+        cx = np.zeros(ra.size, dtype=np.int64)
+        for i, (cb, ct, cc) in enumerate(chunks):
+            hit = (ci < 0) & (ra >= cb) & (ra < cb + ct)
+            ci[hit] = i
+            cx[hit] = (ra[hit] - cb) // cc if 0 < cc < ct else 0
+        li = np.full(ra.size, -1, dtype=np.int64)
+        for i, (lb, ln) in enumerate(local_regs):
+            hit = (li < 0) & (la >= lb) & (la + n <= lb + ln)
+            li[hit] = i
+        known = (ci >= 0) & (li >= 0)
+        join = np.zeros(ra.size, dtype=bool)
+        join[1:] = ((la[:-1] + n[:-1] == la[1:]) & (ra[:-1] + n[:-1] == ra[1:]) & (dev[:-1] == dev[1:])
+                    & known[1:] & known[:-1] & (ci[:-1] == ci[1:]) & (cx[:-1] == cx[1:]) & (li[:-1] == li[1:]))
+        start = np.flatnonzero(~join)
+        n = np.add.reduceat(n, start)
+        la, ra, dev = la[start], ra[start], dev[start]
+    local = np.stack([la, n, np.zeros_like(n)], axis=1)
+    remote = np.stack([ra, n, dev], axis=1)
+    return local, remote
+
+
 def _nixl_module():
     """NIXL's Python package (nixl-cu13, nixl-cu12 or the nixl meta-package): no tensorrt_llm, no torch."""
     for name in ("nixl_cu13", "nixl_cu12", "nixl"):
@@ -581,10 +643,12 @@ class NixlPullSource(GenSource):
     kind = "nixl"
 
     def __init__(self, name: str, pads: Sequence[Tuple[int, int]], *, fa_group: int, threads: int = 4, nixl=None,
-                 remote_mem: str = "VRAM", hard_s: float = 30.0, flush_s: float = FLUSH_S, merge: bool = False):
+                 remote_mem: str = "VRAM", hard_s: float = 30.0, flush_s: float = FLUSH_S, merge: bool = False,
+                 fast_descs: bool = False):
         mod = nixl if nixl is not None else _nixl_module()
         self.name = str(name)
         self.merge = bool(merge)
+        self.fast_descs = bool(fast_descs)  # PAD_FAST_DESCS_ENV: `_fast_descs`, arrays to NIXL
         self.fa_group = int(fa_group)
         self.remote_mem = str(remote_mem)
         self.hard_s = float(hard_s)
@@ -747,7 +811,16 @@ class NixlPullSource(GenSource):
                     dsts: Sequence[Sequence[Tuple[int, int]]], merge: bool = False):
         """One read's (local, remote) descriptor lists: page `pages[i]`'s regions onto the spans `dsts[i]`, cut at the
         source's VMM chunks; with `merge`, neighbours joined (`_merged`, inside one chunk and one of this agent's
-        registrations). Counted: `descs` sent, `descs_merged` saved by the merge."""
+        registrations). Counted: `descs` sent, `descs_merged` saved by the merge. With `fast_descs`: the same rows as
+        int64 arrays (`_fast_descs`; counted `descs_fast`), the Python way for a read it does not take."""
+        if self.fast_descs:
+            got = _fast_descs(regions, pages, dsts, peer.chunks, peer.spans, self.registered, merge)
+            if got is not None:
+                cut = len(pages) * len(regions)
+                self.counts["descs"] = self.counts.get("descs", 0) + len(got[1])
+                self.counts["descs_merged"] = self.counts.get("descs_merged", 0) + cut - len(got[1])
+                self.counts["descs_fast"] = self.counts.get("descs_fast", 0) + 1
+                return got
         local, remote = [], []
         for page, spans in zip(pages, dsts):
             pieces = [(base + stride * int(page), size) for base, stride, size in regions]
@@ -762,6 +835,20 @@ class NixlPullSource(GenSource):
         self.counts["descs_merged"] = self.counts.get("descs_merged", 0) + cut - len(remote)
         return local, remote
 
+    def _xfer_descs(self, rows, mem: str):
+        """The agent's descriptor list of `rows`: (address, bytes, device) tuples, or `_fast_descs`' (n, 3) array as it
+        is -- NIXL takes a uint64 array; an agent that refuses one gets tuples from then on (counted
+        descs_array_refused)."""
+        if isinstance(rows, np.ndarray):
+            if getattr(self, "_arrays_ok", True):
+                try:
+                    return self.agent.get_xfer_descs(rows.astype(np.uint64, copy=False), mem)
+                except (TypeError, ValueError):
+                    self._arrays_ok = False
+                    self.counts["descs_array_refused"] = 1
+            rows = [tuple(r) for r in rows.tolist()]
+        return self.agent.get_xfer_descs(rows, mem)
+
     def _transfer(self, key: str, peer: _Peer, local, remote, remote_mem: str, what: str, deadline: float,
                   timeout_s: float) -> None:
         """One READ of `remote` (`remote_mem`) of source `key` into `local` (DRAM), waited for until `deadline`; a
@@ -771,8 +858,8 @@ class NixlPullSource(GenSource):
         with self._lock:  # the agent's calls are serialized: lock_wait_s / lock_held_s say what that costs a read
             got = time.perf_counter()
             try:
-                handle = self.agent.initialize_xfer("READ", self.agent.get_xfer_descs(local, "DRAM"),
-                                                    self.agent.get_xfer_descs(remote, remote_mem), peer.name)
+                handle = self.agent.initialize_xfer("READ", self._xfer_descs(local, "DRAM"),
+                                                    self._xfer_descs(remote, remote_mem), peer.name)
                 try:
                     state = self.agent.transfer(handle)
                 except Exception:  # noqa: BLE001 - posted in part or not at all: as an error, which may still write
@@ -2571,6 +2658,14 @@ def pad_merge() -> bool:
     return raw == "1"
 
 
+def pad_fast_descs() -> bool:
+    """PAD_FAST_DESCS_ENV: the pull descriptors by numpy, as arrays (off unless 1; any other value but 0 refused)."""
+    raw = os.environ.get(PAD_FAST_DESCS_ENV, "").strip()
+    if raw not in ("", "0", "1"):
+        raise MoverError(f"{PAD_FAST_DESCS_ENV}={raw!r}: 0 or 1")
+    return raw == "1"
+
+
 def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: Sequence[Sequence[int]], *,
                     fa_group: int, name: str, nixl=None, writeback: bool = False) -> GenSource:
     """The mover's GenSource from its config's `gen_source` {kind "nixl", ucx_tls ("rc,self": no CUDA transport),
@@ -2591,7 +2686,7 @@ def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: S
         spans = arena.spans([Grains(arena.machine, *(int(x) for x in run)) for run in pads])
     return NixlPullSource(name, spans, fa_group=fa_group, threads=int(cfg.get("threads", 4)), nixl=nixl,
                           remote_mem=str(cfg.get("remote_mem", "VRAM")),
-                          merge=pad_merge())
+                          merge=pad_merge(), fast_descs=pad_fast_descs())
 
 
 def _tensorrt_llm_imported() -> bool:

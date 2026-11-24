@@ -79,6 +79,13 @@ PAD_INFLIGHT_ENV = "TRTLLM_KV_POOL_PAD_INFLIGHT"
 #: registrations -- go as one. On Muse Spark's V2 layout (a pool a region) nothing has neighbours on both sides: it
 #: joins nothing and costs its Python (2196212, v2 depth 8: 0.126 -> 0.134 s/GiB); apart from PAD_INFLIGHT_ENV since.
 PAD_MERGE_ENV = "TRTLLM_KV_POOL_PAD_MERGE"
+#: The pull descriptors built by numpy and handed to NIXL as arrays, off unless 1 (the mover's environment;
+#: mover.NixlPullSource `fast_descs`): the same descriptors, in the same order, as the per-piece Python loop -- which,
+#: with NIXL's own conversion of a list of tuples, was the mover's CPU ceiling on the V2 layout (2196212, v2 depth 8:
+#: 995.6 descriptors a 32 MiB piece, descs 1.98 s + the agent's lock 3.28 s in a 5.2 s arm, 8.4 GB/s). A read the fast
+#: path cannot take as it is (a page in several spans, a piece over a VMM chunk, an address no registration holds)
+#: goes the Python way.
+PAD_FAST_DESCS_ENV = "TRTLLM_KV_POOL_PAD_FAST_DESCS"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")
