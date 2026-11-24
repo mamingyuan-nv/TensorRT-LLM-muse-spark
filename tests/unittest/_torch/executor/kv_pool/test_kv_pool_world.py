@@ -291,7 +291,7 @@ CTX_SEGMENTS = 6
 PAD_GRAINS = 8  # a context rank's landing pad: two pulls of four pages in flight
 #: the shuffled-answer arm: the world's flush of the pad pull answers its movers hold (World.flush_pad_answers), called
 #: by a loader's every wait (`flushing_threading`: ctx_side's Event); None in every other arm
-PAD_ANSWER_FLUSH: List[Optional[object]] = [None]
+PAD_ANSWER_FLUSH: List[Optional[object]] = [None]  # (a weakref.WeakMethod: the hook never keeps a world alive)
 #: the pad merge arm: a generation rank's VMM chunks -- interleaved, a page and a half (every third boundary inside a
 #: page's second region: a merged page is cut there); v2, three region pages a region's pool
 NIXL_CHUNK_PAGES = 1.5
@@ -983,7 +983,7 @@ class CtxRank:
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=0.05 if world.pad_faults else 2.0, retry_s=STEP,
                                     retry_max_s=4 * STEP, answer_ttl_s=5.0,
-                                    gen_piece_bytes=4 * GRAIN_BYTES,
+                                    gen_piece_bytes=world.pad_piece_grains * GRAIN_BYTES,
                                     gen_read_timeout_s=0.05 if world.pad_faults else 1.0,
                                     pad_inflight=world.pad_inflight))
         real_release = self.pool.pad.release  # (the pad-fault arm's timeouts are short: a late pull's loader waits)
@@ -1060,7 +1060,8 @@ class _FlushingEvent(threading.Event):
     world's random order (World.flush_pad_answers) -- a loader with eight pieces out gets their answers out of order."""
 
     def wait(self, timeout=None):
-        hook = PAD_ANSWER_FLUSH[0]
+        ref = PAD_ANSWER_FLUSH[0]
+        hook = ref() if ref is not None else None
         if hook is not None and not self.is_set():
             hook()
         return super().wait(timeout)
@@ -1374,7 +1375,10 @@ class World:
         self.pad_shuffle = bool(pad_shuffle)
         self.held_answers: List[tuple] = []
         self.pad_held_max = 0
-        PAD_ANSWER_FLUSH[0] = self.flush_pad_answers if self.pad_shuffle else None
+        PAD_ANSWER_FLUSH[0] = weakref.WeakMethod(self.flush_pad_answers) if self.pad_shuffle else None
+        #: a piece's pages: 4 (a slice of PAD_GRAINS * depth / 2 grains); the shuffled-answer arm's 1 -- a load of 8
+        #: pages has eight pieces out, its pad exactly eight slices
+        self.pad_piece_grains = 1 if self.pad_shuffle else 4
         #: every landing pad page a pull wrote: its first byte's address -> (bytes, its pull's state: "pending" until
         #: the mover answered, then "passed" or "refused"), and the steps whose next pull breaks a bit (the `pad` check)
         self.pad_pages: Dict[int, Tuple[int, str]] = {}
@@ -1494,7 +1498,8 @@ class World:
             a = self.arenas[machine] = ka.AnonArena.create(machine, {0: segs * SEG}, segment_bytes=SEG,
                                                            lock=False)
             exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
-                                                                    pad_grains=PAD_GRAINS * self.pad_inflight // 2)),
+                                                                    pad_grains=PAD_GRAINS * self.pad_inflight // 2
+                                                                    * self.pad_piece_grains // 4)),
                                      kind="cumem", pid=1)
             if self.pull:  # its arena registered for the write-back: the directory's land pulls go here
                 exports[machine]["writeback"] = True
@@ -1544,8 +1549,9 @@ class World:
 
     def flush_pad_answers(self) -> None:
         """The shuffled-answer arm: every held pad pull answer out, in a random order (counted when it is not the
-        order of their posts: pad_answers_reordered). Ablated (pad_answer_fifo): the answers in that order, each to
-        the callback of the pull posted in its place -- a link that routes answers by order, not by task."""
+        order of their posts: pad_answers_reordered). Ablated (pad_answer_fifo): each answer to the callback of the
+        pull posted after its own (the last one's to the first's) -- a link that routes answers by their place, not by
+        their task, whenever two or more are out."""
         held, self.held_answers = self.held_answers, []
         if not held:
             return
@@ -1553,8 +1559,11 @@ class World:
         self.rng.shuffle(held)
         if [h[4] for h in held] != [h[4] for h in posted]:
             self.count("pad_answers_reordered")
-        callbacks = [h[0] for h in (posted if "pad_answer_fifo" in self.ablate else held)]
-        for cb, (_own, op, fields, out, _task) in zip(callbacks, held):
+        if "pad_answer_fifo" in self.ablate:
+            routed = [(posted[(i + 1) % len(posted)][0], h) for i, h in enumerate(posted)]
+        else:
+            routed = [(h[0], h) for h in held]
+        for cb, (_own, op, fields, out, _task) in routed:
             cb(op, fields, out)
 
     def fail(self, check: str, detail: str) -> None:
@@ -3316,11 +3325,12 @@ def test_with_failed_pad_pulls_the_world_keeps_every_invariant(seed, topology, i
 @pytest.mark.parametrize("topology", ("g1", "dep16"))
 @pytest.mark.parametrize("seed", SEEDS)
 def test_with_eight_pad_pieces_answered_out_of_order_the_world_keeps_every_invariant(monkeypatch, seed, topology):
-    """TRTLLM_KV_POOL_PAD_INFLIGHT=8 (pool-full's depth), its answers out of order: every pad pull's answer held until
-    its loader next waits, then all held ones in a random order (flushing_threading), PAD_FLIP_STEPS' pulls broken
-    and PAD_H2D_FAIL_STEPS' H2D submits failed among them: every check holds -- `pad` (a piece copied only on its own
-    pull's passed check), `pad_reuse` (a slice back only once nothing writes it), `copy`, `stuck` (every slice back
-    at the drain) --, eight pieces were really out at once and their answers came out of order."""
+    """TRTLLM_KV_POOL_PAD_INFLIGHT=8 (pool-full's depth), its answers out of order: pieces of one page (a pad of eight
+    slices), every pad pull's answer held until its loader next waits, then all held ones in a random order
+    (flushing_threading), PAD_FLIP_STEPS' pulls broken and PAD_H2D_FAIL_STEPS' H2D submits failed among them: every
+    check holds -- `pad` (a piece copied only on its own pull's passed check), `pad_reuse` (a slice back only once
+    nothing writes it), `copy`, `stuck` (every slice back at the drain) --, answers came out of order, and eight
+    pieces were out at once (held max 8)."""
     monkeypatch.setattr(kc, "threading", flushing_threading())
     w = World(seed, topology=topology, pad_inflight=8, pad_flips=True, pad_h2d_fails=True, pad_shuffle=True).run()
     print(f"\n[world {topology} pad x8 shuffled {seed}] held max {w.pad_held_max} {w.stats}")
@@ -3330,10 +3340,12 @@ def test_with_eight_pad_pieces_answered_out_of_order_the_world_keeps_every_invar
 
 
 def test_eight_pad_answers_handed_out_by_order_not_by_task_are_caught_on_every_seed(monkeypatch):
-    """The ablation of the answers' routing (pad_answer_fifo: the shuffled answers each to the callback of the pull
-    posted in its place, as a link routing by order would): a broken piece's refusal reaches another piece and its
-    own copy goes ahead on another's pass -- `pad` (or the bytes it loaded, `load`) catches it on all eight seeds."""
+    """The ablation of the answers' routing (pad_answer_fifo: each answer to the callback of the pull posted after its
+    own, as a link routing by place would), broken pieces every 20 steps: a broken piece's refusal reaches another
+    piece and its own copy goes ahead on another's pass -- `pad` (or the bytes it loaded, `load`) catches it on all
+    eight seeds."""
     monkeypatch.setattr(kc, "threading", flushing_threading())
+    monkeypatch.setitem(globals(), "PAD_FLIP_STEPS", tuple(range(20, 300, 20)))  # more broken pieces to mis-route
     missed = []
     for seed in SEEDS:
         try:
