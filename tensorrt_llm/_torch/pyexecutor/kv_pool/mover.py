@@ -2563,6 +2563,11 @@ ARENA_FIT_PASS_MODE_ENV = "TRTLLM_KV_POOL_ARENA_FIT_PASS_MODE"
 #: kernel's settings said once ("kernel facts"), the samples summed up at the build's end ("build series"). Empty:
 #: nothing (the default). For the fit pass's benches (2203562's kswapd at 7-8 GiB/s against a bench's 25).
 BUILD_SERIES_ENV = "TRTLLM_KV_POOL_ARENA_BUILD_SERIES"
+#: The symmetric plan from the node's limit (basis - growth - floor) and the cap, the sockets' limit (n x the smaller
+#: socket's room) not applied: what a socket cannot take the fit moves to the other (off by default; numa_plan
+#: "node_limit_plan" wins over it). 2203562's T11: 733.6 by the sockets (387.2 / 407.7 GiB free + clean) against the
+#: node's 752.
+PLAN_NODE_LIMIT_ENV = "TRTLLM_KV_POOL_ARENA_PLAN_NODE_LIMIT"
 BUILD_SERIES_S = 1.0
 #: A command run once and waited for before the plan, after the engines attached (the pool arms' slot of the off arm's
 #: premount drop helper, at the same moment): split as a shell would (shlex), with PREPLAN_PIN_GIB_ENV in its
@@ -2936,10 +2941,19 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
     whole = lambda gib: int(gib * (1 << 30)) // seg * seg  # noqa: E731 - bytes in whole segments
     nodes = sorted(int(name[len("node"):]) for name in lend.socket_room) or [0]
     sym_gib = int(int(lend.lend_gib) * part)
+    sym_binding = lend.binding
+    node_plan = plan.get("node_limit_plan")
+    if node_plan is None:
+        node_plan = os.environ.get(PLAN_NODE_LIMIT_ENV, "").strip().lower() in ("1", "true", "on", "yes")
+    if node_plan:  # the node's limit and the cap alone; the fit moves what a socket cannot take
+        cap = settings.cap_gib if settings.cap_gib is not None else float("inf")
+        whole_node = int(max(0.0, min(float(lend.node_limit), float(cap))))
+        if whole_node > int(lend.lend_gib):
+            sym_gib, sym_binding = int(whole_node * part), "node+cap (sockets' limit not applied)"
     sym = {n: (sym_gib << 30) // len(nodes) // seg * seg for n in nodes}
     own, own_binding, own_total = _per_socket_lend(lend, settings)
     mine = {int(name[len("node"):]): whole(gib * part) for name, gib in own.items()}
-    by_socket = {"symmetric": {"lend_gib": sym_gib, "binding": lend.binding,
+    by_socket = {"symmetric": {"lend_gib": sym_gib, "binding": sym_binding,
                                "numa_gib": {n: round(b / (1 << 30), 2) for n, b in sym.items()}},
                  "per_socket": {"lend_gib": int(own_total * part + 1e-9), "binding": own_binding,
                                 "numa_gib": {n: round(b / (1 << 30), 2) for n, b in sorted(mine.items())}}}
@@ -2958,6 +2972,8 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
                            for name, p in zip(PLAN_BASES, (by_mem, by_fcf))},
               "numa_gib": {n: round(b / (1 << 30), 2) for n, b in numa_bytes.items()},
               "rounding_gib": round(((lend_gib << 30) - sum(numa_bytes.values())) / (1 << 30), 2)}
+    if node_plan:
+        report["node_limit_plan"] = True
     return numa_bytes, report
 
 

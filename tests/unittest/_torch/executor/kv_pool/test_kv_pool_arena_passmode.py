@@ -338,3 +338,21 @@ def test_the_mover_samples_its_build_and_says_the_kernel_facts(monkeypatch, caps
         assert drv2.reclaim_modes == [None, None]
     finally:
         a.close()
+
+
+def test_the_node_limit_plan_drops_the_sockets_limit_on_an_unbalanced_node(monkeypatch):
+    """2203562's T11 at its plan: free + clean file 387.2 / 407.7 GiB, high watermarks 12.5 / 12.3, growth 2, floor
+    41, cap 760. By the sockets' limit (2 x the smaller room) 733 GiB; by the node's limit 751. Off: as before."""
+    rule = km.host_lend_rule()
+    sock = rule.SocketSnapshot
+    snap = rule.NodeSnapshot(751.2, [sock("node0", 264.5, 122.7, 0.0, 0.0, 12.5),
+                                     sock("node1", 405.9, 1.8, 0.0, 0.0, 12.3)])
+    plan = {"growth_gib": 2, "floor_gib": 41, "cap_gib": 760, "basis": "free_clean_file"}
+    monkeypatch.delenv(km.PLAN_NODE_LIMIT_ENV, raising=False)
+    nb, report = km.plan_numa_bytes(plan, 4 << 30, snapshot=snap, rule=rule)
+    assert report["lend_gib"] == 733 and report["binding"] == "socket" and "node_limit_plan" not in report
+    nb, report = km.plan_numa_bytes(dict(plan, node_limit_plan=True), 4 << 30, snapshot=snap, rule=rule)
+    assert report["lend_gib"] == 751 and report["node_limit_plan"] and report["binding"].startswith("node+cap")
+    assert nb == {0: 372 << 30, 1: 372 << 30}  # (whole 4 GiB segments a node); the fit moves what NUMA 0 cannot take
+    monkeypatch.setenv(km.PLAN_NODE_LIMIT_ENV, "1")
+    assert km.plan_numa_bytes(dict(plan, cap_gib=740), 4 << 30, snapshot=snap, rule=rule)[1]["lend_gib"] == 740
