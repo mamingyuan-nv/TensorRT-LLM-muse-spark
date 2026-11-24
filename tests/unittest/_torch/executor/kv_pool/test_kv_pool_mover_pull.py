@@ -27,6 +27,7 @@ __extra_import_path__ = ["."]
 
 import ctypes
 import os
+import random
 import struct
 import sys
 import threading
@@ -575,18 +576,55 @@ def test_merged_descriptors_join_neighbours_only_inside_one_vmm_chunk_on_one_dev
               (base + 5 * M, M, 4),  # a gap on the local side before it
               (base + 6 * M, M, 5),  # another device
               (1 << 30, M, 4)]  # no registration holds it
-    lo, re_ = km._merged(local, remote, regions)
+    pads = [(0x1000, 16 << 20)]  # this agent's one DRAM registration
+    lo, re_ = km._merged(local, remote, regions, pads)
     assert re_ == [(base, 4 * M, 4), (base + 4 * M, M, 4), (base + 5 * M, M, 4), (base + 6 * M, M, 5), (1 << 30, M, 4)]
     assert lo == [(0x1000, 4 * M, 0), (0x1000 + 4 * M, M, 0), (0x1000 + 6 * M, M, 0), (0x1000 + 7 * M, M, 0),
                   (0x1000 + 8 * M, M, 0)]
     assert sum(n for _a, n, _d in lo) == sum(n for _a, n, _d in local) == sum(n for _a, n, _d in re_)
     whole = [(base, 16 << 20, 0)]  # a registration with no chunks: one chunk
-    assert km._merged(local[:2], remote[:2], whole) == ([(0x1000, 2 * M, 0)], [(base, 2 * M, 4)])
+    assert km._merged(local[:2], remote[:2], whole, pads) == ([(0x1000, 2 * M, 0)], [(base, 2 * M, 4)])
+
+
+def test_merged_descriptors_never_join_across_two_local_registrations():
+    """mover._merged on the local side: two of this agent's registrations that are neighbours in memory (a pad's grain
+    runs, the arena's segments: each registered on its own) are still two -- a descriptor never covers both -- and a
+    local address no registration holds is never merged; inside one registration neighbours join as before."""
+    base, M = 1 << 40, 1 << 20
+    regions = [(base, 16 << 20, 16 << 20)]
+    local = [(0x1000 + j * M, M, 0) for j in range(4)]
+    remote = [(base + j * M, M, 4) for j in range(4)]
+    one = [(0x1000, 4 * M)]
+    two = [(0x1000, 2 * M), (0x1000 + 2 * M, 2 * M)]  # neighbours in memory, registered apart
+    assert km._merged(local, remote, regions, one) == ([(0x1000, 4 * M, 0)], [(base, 4 * M, 4)])
+    assert km._merged(local, remote, regions, two) == ([(0x1000, 2 * M, 0), (0x1000 + 2 * M, 2 * M, 0)],
+                                                       [(base, 2 * M, 4), (base + 2 * M, 2 * M, 4)])
+    assert km._merged(local, remote, regions, []) == (local, remote)  # no registration holds them: as they are
+    straddle = [(0x1000, M + M // 2), (0x1000 + M + M // 2, 3 * M)]  # page 1 is in neither whole: never joined
+    lo, _re = km._merged(local, remote, regions, straddle)
+    assert lo == [(0x1000, M, 0), (0x1000 + M, M, 0), (0x1000 + 2 * M, 2 * M, 0)]
+
+
+def test_a_merging_source_counts_its_descriptors_and_keeps_them_inside_its_pads(monkeypatch):
+    """NixlPullSource(merge=True) over two pads registered apart that are neighbours in memory: a read whose pages run
+    over both sends one descriptor a pad, never one over the two; `descs` / `descs_merged` say what went out and what
+    the merge saved."""
+    base, chunk = 1 << 40, 64 * PAGE
+    pads = [(0x1000, 3 * PAGE), (0x1000 + 3 * PAGE, 3 * PAGE)]
+    mod, box = fake_nixl()
+    src = km.NixlPullSource("kvpool-mover-m0", pads, fa_group=FA, nixl=mod, merge=True)
+    src.connect({"g/0": gen_published([[base, PAGE, PAGE]], [[base, 64 * PAGE, 4]], [(base, 64 * PAGE, chunk)])})
+    src.read("g", 0, 9, list(range(1, 7)), [[(0x1000 + j * PAGE, PAGE)] for j in range(6)], 5.0)
+    xfer, = box[0].xfers
+    assert xfer.remote[1] == [(base + PAGE, 3 * PAGE, 4), (base + 4 * PAGE, 3 * PAGE, 4)]
+    assert [(a, n) for a, n, _d in xfer.local[1]] == pads
+    assert src.counts["descs"] == 2 and src.counts["descs_merged"] == 4
 
 
 def test_a_source_that_merges_sends_a_runs_pages_as_one_descriptor_per_chunk(monkeypatch):
-    """NixlPullSource(merge=True) -- PAD_INFLIGHT_ENV in the mover's environment (make_gen_source) --: pages that
-    follow each other in the source and in the pad go as one descriptor a VMM chunk; without it, one a page."""
+    """NixlPullSource(merge=True) -- PAD_MERGE_ENV=1 in the mover's environment (make_gen_source) --: pages that follow
+    each other in the source and in the pad go as one descriptor a VMM chunk; without it, one a page. The depth
+    (PAD_INFLIGHT_ENV) no longer turns it on; a value but 0 / 1 is refused."""
     base, chunk = 1 << 40, 4 * PAGE
     for merge, want in ((False, 6), (True, 2)):
         mod, box = fake_nixl()
@@ -599,11 +637,116 @@ def test_a_source_that_merges_sends_a_runs_pages_as_one_descriptor_per_chunk(mon
             assert xfer.remote[1] == [(base + PAGE, 3 * PAGE, 4), (base + 4 * PAGE, 3 * PAGE, 4)]
     arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
     try:
-        for value, merged in (("", False), ("6", True)):
-            monkeypatch.setenv(km.PAD_INFLIGHT_ENV, value)
+        monkeypatch.setenv("TRTLLM_KV_POOL_PAD_INFLIGHT", "8")  # the depth alone: no merge
+        for value, merged in (("", False), ("0", False), ("1", True)):
+            monkeypatch.setenv(km.PAD_MERGE_ENV, value)
             mod, _box = fake_nixl()
             got = km.make_gen_source({"kind": "nixl"}, arena, [], fa_group=FA, name="kvpool-mover-m0", nixl=mod)
             assert got.merge is merged
+        monkeypatch.setenv(km.PAD_MERGE_ENV, "8")
+        with pytest.raises(km.MoverError, match="0 or 1"):
+            km.make_gen_source({"kind": "nixl"}, arena, [], fa_group=FA, name="kvpool-mover-m0", nixl=fake_nixl()[0])
+    finally:
+        arena.close()
+
+
+def _slow_source(registered):
+    """A NixlPullSource's descriptor half alone (no agent): the Python way (`fast_descs` off)."""
+    src = km.NixlPullSource.__new__(km.NixlPullSource)
+    src.registered, src.counts, src.fast_descs = list(registered), {}, False
+    return src
+
+
+def _rows(x):
+    return [tuple(int(v) for v in r) for r in x]
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_numpy_descriptors_are_the_python_loops_row_for_row(seed):
+    """mover._fast_descs (TRTLLM_KV_POOL_PAD_FAST_DESCS) against NixlPullSource._page_descs' Python loop over random
+    layouts -- one to four regions, strides of a page or of a region (V2: a pool a region), page runs and scattered
+    pages, pads of whole pages or of grains, VMM chunks that cut pieces or not, two devices, one or two local
+    registrations --, merged and not: the same rows in the same order wherever it takes the read; it declines (None)
+    only for a piece over a VMM chunk, a page in two spans or an address outside every span."""
+    rng = random.Random(seed)
+    nreg = rng.choice((1, 2, 4))
+    sizes = [rng.choice((8, 24, 32, 40)) << 10 for _ in range(nreg)]
+    page = sum(sizes)
+    slots = 64
+    interleaved = rng.random() < 0.5
+    base = 1 << 40
+    if interleaved:
+        regions = [(base + sum(sizes[:r]), page, sizes[r]) for r in range(nreg)]
+        spans = [(base, page * slots, 4)]
+    else:
+        regions = [(base + r * (1 << 30), sizes[r], sizes[r]) for r in range(nreg)]
+        spans = [(base + r * (1 << 30), sizes[r] * slots, 4 + r % 2) for r in range(nreg)]
+    chunk = rng.choice((0, 1 << 20, 3 * page, page * slots * 2, 96 << 10))
+    chunks = [(b, n, chunk) for b, n, _d in spans]
+    k = rng.randint(1, 12)
+    pages = (list(range(rng.randint(0, slots - k), slots))[:k] if rng.random() < 0.5
+             else rng.sample(range(slots), k))
+    grain = rng.choice((page, 512 << 10)) if page <= 512 << 10 else page
+    pad = 0x10000000
+    dsts = [[(pad + j * grain, grain)] for j in range(k)]
+    if rng.random() < 0.1:  # a page in two spans: the Python way
+        dsts[0] = [(pad, sizes[0]), (pad + sizes[0], page)]
+    regs = [(pad, k * grain)] if rng.random() < 0.7 else [(pad, grain), (pad + grain, (k - 1) * grain)]
+    peer = km._Peer("p", "", regions, spans, chunks)
+    for merge in (False, True):
+        want = _slow_source(regs)._page_descs(peer, regions, pages, dsts, merge)
+        got = km._fast_descs(regions, pages, dsts, chunks, spans, regs, merge)
+        if got is None:
+            crosses = any((ra - b) // c != (ra + n - 1 - b) // c for b, t, c in chunks if 0 < c < t
+                          for ra, n in [(rb + st * p, sz) for p in pages for rb, st, sz in regions] if b <= ra < b + t)
+            assert crosses or len(dsts[0]) > 1, (seed, merge)
+            continue
+        assert got[0].dtype == np.int64 and got[0].shape == (len(want[0]), 3)
+        assert _rows(got[0]) == want[0] and _rows(got[1]) == want[1], (seed, merge)
+
+
+def test_a_source_with_fast_descriptors_hands_nixl_arrays_and_the_same_rows(monkeypatch):
+    """NixlPullSource(fast_descs=True) -- PAD_FAST_DESCS_ENV=1 in the mover's environment (make_gen_source) --: a
+    read's descriptors go to the agent as a uint64 array, the same rows as without it (descs_fast counts the reads it
+    took); a page in two spans goes the Python way; an agent that refuses arrays gets tuples (descs_array_refused)."""
+    base, chunk = 1 << 40, 4 * PAGE
+    published = gen_published([[base, PAGE, PAGE]], [[base, 64 * PAGE, 4]], [(base, 64 * PAGE, chunk)])
+    seen = {}
+    for fast in (False, True):
+        mod, box = fake_nixl()
+        src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 8 << 20)], fa_group=FA, nixl=mod, merge=True,
+                                fast_descs=fast)
+        src.connect({"g/0": published})
+        src.read("g", 0, 9, list(range(1, 7)), [[(0x1000 + j * PAGE, PAGE)] for j in range(6)], 5.0)
+        xfer, = box[0].xfers
+        seen[fast] = (_rows(xfer.local[1]), _rows(xfer.remote[1]))
+        assert isinstance(xfer.remote[1][0], np.ndarray) is fast and src.counts.get("descs_fast", 0) == int(fast)
+    assert seen[True] == seen[False] and seen[True][1] == [(base + PAGE, 3 * PAGE, 4), (base + 4 * PAGE, 3 * PAGE, 4)]
+    mod, box = fake_nixl()
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 8 << 20)], fa_group=FA, nixl=mod, fast_descs=True)
+    src.connect({"g/0": published})
+    src.read("g", 0, 9, [1], [[(0x1000, PAGE // 2), (0x1000 + PAGE // 2, PAGE // 2)]], 5.0)  # two spans: Python
+    assert "descs_fast" not in src.counts
+    assert _rows(box[0].xfers[0].remote[1]) == [(base + PAGE, PAGE // 2, 4), (base + PAGE + PAGE // 2, PAGE // 2, 4)]
+
+    def refuse(descs, mem):
+        if isinstance(descs, np.ndarray):
+            raise TypeError("descs must be a list")
+        return (mem, list(descs))
+
+    box[0].get_xfer_descs = refuse
+    src.read("g", 0, 9, [2], [[(0x1000, PAGE)]], 5.0)
+    assert src.counts["descs_array_refused"] == 1 and box[0].xfers[-1].remote[1] == [(base + 2 * PAGE, PAGE, 4)]
+    arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
+    try:
+        for value, on in (("", False), ("0", False), ("1", True)):
+            monkeypatch.setenv(km.PAD_FAST_DESCS_ENV, value)
+            got = km.make_gen_source({"kind": "nixl"}, arena, [], fa_group=FA, name="kvpool-mover-m0",
+                                     nixl=fake_nixl()[0])
+            assert got.fast_descs is on
+        monkeypatch.setenv(km.PAD_FAST_DESCS_ENV, "yes")
+        with pytest.raises(km.MoverError, match="0 or 1"):
+            km.make_gen_source({"kind": "nixl"}, arena, [], fa_group=FA, name="kvpool-mover-m0", nixl=fake_nixl()[0])
     finally:
         arena.close()
 

@@ -161,6 +161,21 @@ held request's landed blocks back while it holds the rest -- and, release_window
 checks above judge it (release: never a page the directory still needs; gen_read, gen_bytes, pull_bad); with a
 release one block past the range it asked for, it fails on every seed.
 
+The pad merge arms (World(pad_merge="interleaved" | "v2"), with the pad flips): every context machine's mover reads
+generation HBM through the real NixlPullSource with its merge on (TRTLLM_KV_POOL_PAD_INFLIGHT in the mover's
+environment) over a NIXL stand-in that moves the bytes (BytesAgent). "interleaved" (both topologies, two and four pieces
+in flight): the generation ranks' full-attention regions next to each other in one pool (InterleavedDevice: a page one
+span of HBM, VMM chunks of NIXL_CHUNK_PAGES pages), so a page's regions really go as one descriptor (a landing pad
+page fills only the head of its grain: no two pages are neighbours there). "v2": a pool a region as the V2 manager
+lays them out (Device) -- nothing has neighbours on both sides, the merge joins nothing (descs_merged 0: what it does
+on Muse Spark's 32 regions). Checked besides:
+  nixl_desc a descriptor inside one of the mover agent's own registrations and one VMM chunk of one of the generation
+            rank's registrations, both sides the same length (else NIXL refuses the transfer, as here)
+  pad_bytes a pad pull whose pages are not their signatures with no bit broken on its way (PAD_FLIP_STEPS) -- bytes a
+            merge moved from the wrong place
+With a merge that joins descriptors whose remote sides do not continue each other, or one across a VMM chunk, it fails
+on every seed; with a piece copied whatever its check said, `pad` catches it as in the pad arms.
+
 The rollback arm (World(tail=ROLLBACK_TAIL), both topologies, and with M4): every end's window snapshot holds its
 window and the rewind tail below it, the context ranks' lookups carry the tail (CtxPool.set_rewind_tail), and
 sessions rewrite the last blocks of their prompts (ROLLBACK_REWRITE, ROLLBACK_PLAN: the tail's edge and one past it
@@ -199,6 +214,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import weakref
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -273,6 +289,12 @@ SEGMENTS = 2  # a generation machine's arena per NUMA node; a context machine's 
 GEN_NUMAS = 2  # a generation machine's host NUMA nodes, its four GPUs split 2 + 2 (gen_gpus)
 CTX_SEGMENTS = 6
 PAD_GRAINS = 8  # a context rank's landing pad: two pulls of four pages in flight
+#: the shuffled-answer arm: the world's flush of the pad pull answers its movers hold (World.flush_pad_answers), called
+#: by a loader's every wait (`flushing_threading`: ctx_side's Event); None in every other arm
+PAD_ANSWER_FLUSH: List[Optional[object]] = [None]  # (a weakref.WeakMethod: the hook never keeps a world alive)
+#: the pad merge arm: a generation rank's VMM chunks -- interleaved, a page and a half (every third boundary inside a
+#: page's second region: a merged page is cut there); v2, three region pages a region's pool
+NIXL_CHUNK_PAGES = 1.5
 #: The pad arms (World pad_flips): the first landing-pad pull after each of these steps finds one bit off on its way
 #: (FakeGenSource.flip): its check fails, and nothing of it may reach a KV page (the `pad` check) -- on every seed, by
 #: construction. Off elsewhere: a failed pull restarts its load and would move every other arm's trajectory.
@@ -427,7 +449,7 @@ WORLD_LOST_HOLD_S = 150 * STEP
 #: pools' copy_sync claims the drain without running the stream, so a failed batch is reported drained with its piece
 #: still queued (as every failed batch was before 6df373caee); gen_break_frees_named and gen_lost_frees_before_ack,
 #: the generation ranks' (gen_side.GEN_ABLATIONS).
-WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named", "gen_lost_frees_before_ack")
+WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named", "gen_lost_frees_before_ack", "pad_answer_fifo")
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
 #: Steps a returning session starts: an earlier session's whole chain again, looked up long after its ends were made
@@ -694,6 +716,7 @@ class MoverSim:
         return out
 
     def run_due(self) -> None:
+        self.w.flush_pad_answers()  # (the shuffled-answer arm: none left over from a load that did not wait)
         later = []
         while self.q and self.q[0][0] <= self.w.t + 1e-12:
             t, s, header, payload, on_result = heapq.heappop(self.q)
@@ -714,6 +737,7 @@ class MoverSim:
     def _run(self, header, payload, on_result, late: bool = False) -> None:
         pad = header["kind"] == "pull" and not header.get("land")  # a context rank's pull into its landing pad
         fault = None
+        flipped = False
         if pad and not late and self.w.pad_fault_due and self.w.step_no >= self.w.pad_fault_due[0][0] and \
                 "instance" in (header.get("source") or {}) and "kind" not in header["source"]:  # a gen rank's HBM
             fault = self.w.pad_fault_due.pop(0)[1]
@@ -730,6 +754,7 @@ class MoverSim:
                 self.w.pad_flip_due.pop(0)
                 self.w.gen_source.flip = 1  # this pull's first page breaks a bit on its way: its check fails
                 self.w.count("pad_flips")
+                flipped = True
         if True:
             for address, n in self.busy_of(header):  # a pull writes its pad pages first, any other task reads
                 (self.w.cpu_writes if header["kind"] == "pull" else self.w.cpu_reads)(address, n)
@@ -789,6 +814,12 @@ class MoverSim:
                 state = "passed" if fields.get("ok") and fields.get("pull") == "read" else "refused"
                 for address, n in self.busy_of(header):
                     self.w.pad_pages[address] = (n, state)
+                if self.w.pad_merge and int(fields.get("mismatch_pages") or 0) and not flipped \
+                        and self.w.pad_violation is None:  # (the pad merge arm) no fault of the world's made it
+                    self.w.pad_violation = ("pad_bytes", f"t={self.w.t:.2f}: pad pull {header.get('task')} of "
+                                            f"{header.get('rid')}: {fields.get('mismatch_pages')} of "
+                                            f"{len(header['pages'])} pages not their signatures, no bit broken on "
+                                            f"its way (first {fields.get('first')})")
             if header["kind"] == "readback":
                 self.w.readbacks.setdefault(str(header.get("rid")), []).append(bool(fields.get("ok")))
             if header["kind"] == "sign" and fields.get("ok") is not None:
@@ -796,7 +827,10 @@ class MoverSim:
             if header["kind"] == "pull":
                 self.w.count(("land_pulls_" if header.get("land") else "pulls_") + str(fields["pull"]) +
                              ("" if fields.get("ok") or fields["pull"] != "read" else "_bad"))
-            if on_result is not None:
+            if on_result is not None and pad and self.w.pad_shuffle:  # held: out at the loader's next wait
+                self.w.held_answers.append((on_result, op, fields, out, int(header["task"])))
+                self.w.pad_held_max = max(self.w.pad_held_max, len(self.w.held_answers))
+            elif on_result is not None:
                 on_result(op, fields, out)
             if fields.get("pull") in (None, "read") or fields.get("land"):  # MoverServer: a pull that checked
                 self.w.links.send(self.peer, "dir", dict(fields, op=op), out)  # nothing is the rank's alone
@@ -968,7 +1002,7 @@ class CtxRank:
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=0.05 if world.pad_faults else 2.0, retry_s=STEP,
                                     retry_max_s=4 * STEP, answer_ttl_s=5.0,
-                                    gen_piece_bytes=4 * GRAIN_BYTES,
+                                    gen_piece_bytes=world.pad_piece_grains * GRAIN_BYTES,
                                     gen_read_timeout_s=0.05 if world.pad_faults else 1.0,
                                     pad_inflight=world.pad_inflight))
         real_release = self.pool.pad.release  # (the pad-fault arm's timeouts are short: a late pull's loader waits)
@@ -1040,6 +1074,166 @@ class NicSource(FakeGenSource):
         return super().read(instance, rank, generation, pages, dsts, timeout_s)
 
 
+class _FlushingEvent(threading.Event):
+    """ctx_side's Event in the shuffled-answer arm: a wait first hands out the pad pull answers the movers hold, in the
+    world's random order (World.flush_pad_answers) -- a loader with eight pieces out gets their answers out of order."""
+
+    def wait(self, timeout=None):
+        ref = PAD_ANSWER_FLUSH[0]
+        hook = ref() if ref is not None else None
+        if hook is not None and not self.is_set():
+            hook()
+        return super().wait(timeout)
+
+
+def flushing_threading() -> types.ModuleType:
+    """The threading module as ctx_side sees it in the shuffled-answer arm: _FlushingEvent for Event, the rest as is."""
+    mod = types.ModuleType("threading_with_flushing_events")
+    mod.__dict__.update({k: getattr(threading, k) for k in dir(threading) if not k.startswith("__")})
+    mod.Event = _FlushingEvent
+    return mod
+
+
+class InterleavedDevice(Device):
+    """A generation rank's device in the pad merge arm: a page's full-attention regions next to each other in one pool
+    (region r of page p at base + p * page + offset_r: stride the page), so a page -- and a run of pages -- is one
+    span of HBM; the window group as Device has it."""
+
+    def __init__(self, slots: int = 64):
+        super().__init__(slots)
+        self.page = sum(n for n, _el in FA_REGIONS_TRUE)
+        self._fa = (ctypes.c_ubyte * (self.page * slots))()
+
+    def regions(self, group: int, page_index: int) -> List[Tuple[int, int]]:
+        if group != FA:
+            return super().regions(group, page_index)
+        if not 0 <= page_index < self.slots:
+            raise IndexError(f"page {page_index} of a {self.slots}-slot device")
+        base = ctypes.addressof(self._fa) + page_index * self.page
+        out, off = [], 0
+        for n, _el in FA_REGIONS_TRUE:
+            out.append((base + off, n))
+            off += n
+        return out
+
+    def fa_layout(self) -> List[Tuple[int, int, int]]:
+        """(base, stride, size) of each full-attention region: what the generation rank publishes."""
+        return [(a, self.page, n) for a, n in self.regions(FA, 0)]
+
+    def span(self) -> Tuple[int, int]:
+        return ctypes.addressof(self._fa), self.page * self.slots
+
+
+def agent_desc(blob: bytes, chunks) -> str:
+    """tensorrt_llm's AgentDesc serialization, hex (mover.parse_agent_desc): the NIXL metadata, then the VMM chunks of
+    the registrations, then an empty bounce handshake."""
+    import struct
+
+    out = struct.pack("<Q", len(blob)) + blob + struct.pack("<Q", len(chunks))
+    for chunk in chunks:
+        out += struct.pack("<QQQ", *chunk)
+    return (out + struct.pack("<Q", 0)).hex()
+
+
+class BytesAgent:
+    """NIXL Python's nixl_agent for the pad merge arm: a READ moves the bytes (memmove, in this process) and -- as
+    NIXL does -- a transfer one of whose descriptors is not inside one of this agent's own registrations, or not
+    inside one VMM chunk of one of the peer's registrations, is refused at initialize_xfer (the `nixl_desc` check).
+    `flip`: the next READ breaks a bit of its first page (the pad flips)."""
+
+    def __init__(self, world: "World", name: str):
+        self.w, self.name = world, name
+        self.registered: List[Tuple[int, int]] = []
+        self.flip = 0
+
+    def register_memory(self, descs, mem):
+        self.registered += [(int(d[0]), int(d[1])) for d in descs]
+
+    def add_remote_agent(self, blob):
+        return bytes(blob).decode()
+
+    def make_connection(self, name):
+        pass
+
+    def remove_remote_agent(self, name):
+        pass
+
+    def get_xfer_descs(self, descs, mem):
+        return mem, [(int(a), int(n), int(d)) for a, n, d in descs]
+
+    def _refuse(self, why: str):
+        if self.w.pad_violation is None:
+            self.w.pad_violation = ("nixl_desc", f"t={self.w.t:.2f}: {why}")
+        raise RuntimeError(f"NIXL_ERR_NOT_FOUND: {why}")
+
+    def initialize_xfer(self, op, local, remote, name):
+        spans, chunks = self.w.nixl_peers[name]
+        (_lm, ld), (_rm, rd) = local, remote
+        if len(ld) != len(rd):
+            self._refuse(f"{len(ld)} local and {len(rd)} remote descriptors")
+        for (la, ln, _x), (ra, rn, _y) in zip(ld, rd):
+            if ln != rn:
+                self._refuse(f"a descriptor pair of {ln} and {rn} B")
+            if not any(b <= la and la + ln <= b + n for b, n in self.registered):
+                self._refuse(f"local [{la:#x}, +{ln}) is not inside one of {self.name}'s registrations")
+            if not any(b <= ra and ra + rn <= b + n for b, n, _d in spans):
+                self._refuse(f"remote [{ra:#x}, +{rn}) is not inside one of {name}'s registrations")
+            for b, total, chunk in chunks:
+                if b <= ra < b + total and 0 < chunk < total and (ra - b) // chunk != (ra + rn - 1 - b) // chunk:
+                    self._refuse(f"remote [{ra:#x}, +{rn}) crosses a VMM chunk of {name} ({chunk} B)")
+        self.w.count("nixl_xfers")
+        return SimpleNamespace(local=ld, remote=rd)
+
+    def transfer(self, handle):
+        for (la, ln, _x), (ra, _rn, _y) in zip(handle.local, handle.remote):
+            ctypes.memmove(la, ra, ln)
+        if self.flip and handle.local:
+            self.flip -= 1
+            byte = ctypes.c_ubyte.from_address(handle.local[0][0] + 7)
+            byte.value ^= 1
+        return "DONE"
+
+    def check_xfer_state(self, handle):
+        return "DONE"
+
+    def release_xfer_handle(self, handle):
+        pass
+
+
+class MergingSource(km.NixlPullSource):
+    """The pad merge arm's GenSource: the mover's real NixlPullSource with its merge on, over BytesAgent -- every
+    context machine's landing pads registered (`pads`, as make_gen_source registers them), a generation rank's
+    published source connected at its first read (here, not on the mover's connect thread: the world keeps its own
+    order). Its merge is PAD_MERGE_ENV's and its numpy descriptors PAD_FAST_DESCS_ENV's, as make_gen_source's (the
+    arms set them). `flip` as FakeGenSource's (MoverSim
+    sets it at PAD_FLIP_STEPS); `hbm` as its, unused."""
+
+    def __init__(self, world: "World", pads):
+        nixl = SimpleNamespace(nixl_agent=lambda name, config: BytesAgent(world, name),
+                               nixl_agent_config=lambda **kw: kw)
+        super().__init__("kvpool-mover-world", pads, fa_group=FA, nixl=nixl, remote_mem="DRAM", merge=km.pad_merge(),
+                         fast_descs=km.pad_fast_descs())
+        self.w = world
+        self.hbm: Dict[Tuple[str, int], Device] = {}
+
+    @property
+    def flip(self) -> int:
+        return self.agent.flip
+
+    @flip.setter
+    def flip(self, value: int) -> None:
+        self.agent.flip = int(value)
+
+    def connect(self, sources) -> None:
+        pass  # (the published sources are connected at their first read)
+
+    def read(self, instance, rank, generation, pages, dsts, timeout_s):
+        key = f"{instance}/{int(rank)}"
+        if key not in self.peers:
+            super().connect({key: self.w.published[key]})
+        return super().read(instance, rank, generation, pages, dsts, timeout_s)
+
+
 class Readable:
     """A generation rank's gen source as GenPool holds it (gen_side.NixlGenSource): its pages are readable where
     they are; the context machines' movers read them from the rank's Device (World.gen_source)."""
@@ -1059,13 +1253,28 @@ class GenRank:
     def __init__(self, world: "World", machine: str, rank: int, gpu: int, gpus: int, numa: int):
         self.w, self.machine, self.rank, self.numa = world, machine, rank, int(numa)
         self.peer = f"gen:{machine}:{rank}"
-        self.device = Device(GEN_SLOTS)
+        self.device = InterleavedDevice(GEN_SLOTS) if world.pad_merge == "interleaved" else Device(GEN_SLOTS)
         self.stream = StreamOrderedCopies()
         hello = gs.gen_hello(instance="g", rank=rank, fingerprint=world.fp, layout=world.doc,
                              export=world.exports[machine], device=gpu, slots=gpus)
         if not world.gen_hello_numa:
             del hello["numa"]
-        hello.update(name=self.peer, gen_source={"kind": "fake", "name": self.peer})
+        source = {"kind": "fake", "name": self.peer}
+        fa_layout = [(a, n, n) for a, n in self.device.regions(FA, 0)]  # (base, stride, size) a region
+        if world.pad_merge:  # its pool registered as NixlGenSource publishes it: its spans and their VMM chunks
+            if world.pad_merge == "interleaved":
+                fa_layout = self.device.fa_layout()
+                spans = [self.device.span()]
+                chunks = [(spans[0][0], spans[0][1], int(NIXL_CHUNK_PAGES * self.device.page))]
+            else:
+                spans = [(a, n * GEN_SLOTS) for a, _st, n in fa_layout]
+                chunks = [(a, total, 3 * n) for (a, total), (_a, _st, n) in zip(spans, fa_layout)]
+            source = {"kind": "nixl", "name": self.peer, "desc": agent_desc(self.peer.encode(), chunks),
+                      "spans": [[a, n, 0] for a, n in spans], "regions": {str(FA): [list(r) for r in fa_layout]},
+                      "page_bytes": sum(n for _a, _st, n in fa_layout)}
+            world.published[f"g/{rank}"] = source
+            world.nixl_peers[self.peer] = ([(a, n, 0) for a, n in spans], chunks)
+        hello.update(name=self.peer, gen_source=source)
         self.client = Client(world, self.peer, "gen", machine, **hello)
         world.gen_source.hbm[("g", rank)] = self.device  # what the context machines' movers pull
         link = gs.GenDirectory(self.client, timeout_s=0.05)
@@ -1076,7 +1285,7 @@ class GenRank:
         arenas.set_local(world.arenas[machine])
         self.kvm = FakeKvManager(world, rank, self.device, window_release=world.release_window,
                                  **({"win_slots": LAZY_WIN_SLOTS} if world.lazy else {}))
-        regions = [(a, n, n) for a, n in self.device.regions(FA, 0)]
+        regions = fa_layout
         lazy = dict(writeback="pull_lazy", groups=gs.PoolGroups(layers={FA: (FA_PG, False), WIN: (WIN_PG, True)},
                                                                 fa=FA_PG, win=(WIN_PG, ), stats=self.kvm.stats))
         self.pool = gs.GenPool(directory=link, layout=world.layout, fa_regions=regions, machine=machine,
@@ -1142,7 +1351,8 @@ class World:
                  gen_lost_ack: Optional[bool] = None, local_tree: bool = False, early_demote: bool = False,
                  partial_release: bool = False, release_window: bool = False, partial_tail: bool = False,
                  landed_early: bool = False,
-                 pull_source_rule: Optional[str] = None, keep: bool = False):
+                 pull_source_rule: Optional[str] = None, pad_merge: Optional[str] = None,
+                 pad_shuffle: bool = False, keep: bool = False):
         """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
         several segments of one chain, the real Mover answering a verdict a part. `local_tree`: the local-tree arm
         (the module doc). `early_demote` (#4, off by default in the pool: its own arm -- it moves what the LRU
@@ -1172,6 +1382,25 @@ class World:
         self.local_had = 0  # ... the blocks of its chain the host held when its last turn started
         self.tail = int(tail)  # the rollback arm: the rewind tail of every end's window snapshot (blocks)
         self.pad_inflight = int(pad_inflight)  # a load's landing pad pieces in flight (TRTLLM_KV_POOL_PAD_INFLIGHT)
+        #: the pad merge arm: pad reads through the real NixlPullSource, merged, over BytesAgent; the generation
+        #: ranks' published sources ("g/<rank>") and, by agent name, their registrations' spans and VMM chunks
+        self.pad_merge = pad_merge
+        if pad_merge not in (None, "interleaved", "v2"):
+            raise ValueError(f"pad_merge {pad_merge!r}: interleaved or v2")
+        if self.pad_merge and (gen_writeback != "d2h" or pad_faults):
+            raise ValueError("the pad merge arms read the landing pads alone: d2h, no pad faults")
+        self.published: Dict[str, dict] = {}
+        self.nixl_peers: Dict[str, tuple] = {}
+        #: the shuffled-answer arm (ctx_side's threading as flushing_threading()): every pad pull's answer is held
+        #: until its loader next waits, then all held ones go out in a random order (`flush_pad_answers`); the most
+        #: held at once -- the pieces a loader really had out
+        self.pad_shuffle = bool(pad_shuffle)
+        self.held_answers: List[tuple] = []
+        self.pad_held_max = 0
+        PAD_ANSWER_FLUSH[0] = weakref.WeakMethod(self.flush_pad_answers) if self.pad_shuffle else None
+        #: a piece's pages: 4 (a slice of PAD_GRAINS * depth / 2 grains); the shuffled-answer arm's 1 -- a load of 8
+        #: pages has eight pieces out, its pad exactly eight slices
+        self.pad_piece_grains = 1 if self.pad_shuffle else 4
         #: every landing pad page a pull wrote: its first byte's address -> (bytes, its pull's state: "pending" until
         #: the mover answered, then "passed" or "refused"), and the steps whose next pull breaks a bit (the `pad` check)
         self.pad_pages: Dict[int, Tuple[int, str]] = {}
@@ -1296,10 +1525,12 @@ class World:
         self.gen_gpus = {m: {n: [j for j in range(ranks) if (j % GEN_NUMAS if i % 2 else j * GEN_NUMAS // ranks) == n]
                              for n in range(GEN_NUMAS)} for i, (m, ranks) in enumerate(gen_side)}
         for machine, ranks in ctx_side:
-            a = self.arenas[machine] = ka.AnonArena.create(machine, {0: CTX_SEGMENTS * SEG}, segment_bytes=SEG,
+            segs = CTX_SEGMENTS + (2 if self.pad_inflight > 4 else 0)  # eight slices a rank: as much room left
+            a = self.arenas[machine] = ka.AnonArena.create(machine, {0: segs * SEG}, segment_bytes=SEG,
                                                            lock=False)
             exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
-                                                                    pad_grains=PAD_GRAINS * self.pad_inflight // 2)),
+                                                                    pad_grains=PAD_GRAINS * self.pad_inflight // 2
+                                                                    * self.pad_piece_grains // 4)),
                                      kind="cumem", pid=1)
             if self.pull and not keep:  # its arena registered for the write-back: the directory's land pulls go here
                 exports[machine]["writeback"] = True  # (the keep arm: the generation machines' alone)
@@ -1315,6 +1546,10 @@ class World:
                 exports[machine]["pull_parts"] = self.pull_parts
         ctx_machines = {m for m, _ in ctx_side}
         self.gen_machines = {m for m, _ in gen_side}
+        if self.pad_merge:  # every context machine's pads registered with the one agent, as make_gen_source does
+            pads = [span for m in sorted(ctx_machines) for span in self.arenas[m].spans(
+                [Grains(m, *(int(x) for x in run)) for run in km.pad_areas(exports[m])])]
+            self.gen_source = MergingSource(self, pads)
         self.movers = {m: MoverSim(self, a, self.layout, self.gen_source if m in ctx_machines or self.pull else None,
                                    km.pad_areas(exports[m])) for m, a in self.arenas.items()}
         for m in self.arenas:
@@ -1343,6 +1578,25 @@ class World:
 
     def count(self, key: str, n: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + n
+
+    def flush_pad_answers(self) -> None:
+        """The shuffled-answer arm: every held pad pull answer out, in a random order (counted when it is not the
+        order of their posts: pad_answers_reordered). Ablated (pad_answer_fifo): each answer to the callback of the
+        pull posted after its own (the last one's to the first's) -- a link that routes answers by their place, not by
+        their task, whenever two or more are out."""
+        held, self.held_answers = self.held_answers, []
+        if not held:
+            return
+        posted = sorted(held, key=lambda h: h[4])
+        self.rng.shuffle(held)
+        if [h[4] for h in held] != [h[4] for h in posted]:
+            self.count("pad_answers_reordered")
+        if "pad_answer_fifo" in self.ablate:
+            routed = [(posted[(i + 1) % len(posted)][0], h) for i, h in enumerate(posted)]
+        else:
+            routed = [(h[0], h) for h in held]
+        for cb, (_own, op, fields, out, _task) in routed:
+            cb(op, fields, out)
 
     def fail(self, check: str, detail: str) -> None:
         raise Violation(check, f"seed {self.seed} t={self.t:.2f} {sorted(self.ablate)}: {detail}")
@@ -3183,7 +3437,7 @@ def test_the_dep16_world_keeps_every_invariant(seed):
     assert nan_after_plan_hit(w), w.stats
 
 
-@pytest.mark.parametrize("topology,inflight", (("g1", 2), ("g1", 4), ("dep16", 4)))
+@pytest.mark.parametrize("topology,inflight", (("g1", 2), ("g1", 4), ("dep16", 4), ("g1", 8)))
 @pytest.mark.parametrize("seed", SEEDS)
 def test_with_failed_pad_pulls_the_world_keeps_every_invariant(seed, topology, inflight):
     """The pad arms: PAD_FLIP_STEPS' pulls fail their check, two pieces in flight (as before) and
@@ -3193,6 +3447,40 @@ def test_with_failed_pad_pulls_the_world_keeps_every_invariant(seed, topology, i
     print(f"\n[world {topology} pad x{inflight} {seed}] {w.stats}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read", "pad_h2d", "pad_flips",
                                         "pad_h2d_fails")), w.stats
+
+
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_with_eight_pad_pieces_answered_out_of_order_the_world_keeps_every_invariant(monkeypatch, seed, topology):
+    """TRTLLM_KV_POOL_PAD_INFLIGHT=8 (pool-full's depth), its answers out of order: pieces of one page (a pad of eight
+    slices), every pad pull's answer held until its loader next waits, then all held ones in a random order
+    (flushing_threading), PAD_FLIP_STEPS' pulls broken and PAD_H2D_FAIL_STEPS' H2D submits failed among them: every
+    check holds -- `pad` (a piece copied only on its own pull's passed check), `pad_reuse` (a slice back only once
+    nothing writes it), `copy`, `stuck` (every slice back at the drain) --, answers came out of order, and eight
+    pieces were out at once (held max 8)."""
+    monkeypatch.setattr(kc, "threading", flushing_threading())
+    w = World(seed, topology=topology, pad_inflight=8, pad_flips=True, pad_h2d_fails=True, pad_shuffle=True).run()
+    print(f"\n[world {topology} pad x8 shuffled {seed}] held max {w.pad_held_max} {w.stats}")
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pad_h2d", "pad_flips", "pad_h2d_fails",
+                                        "pad_answers_reordered")), w.stats
+    assert w.pad_held_max == 8, w.pad_held_max
+
+
+def test_eight_pad_answers_handed_out_by_order_not_by_task_are_caught_on_every_seed(monkeypatch):
+    """The ablation of the answers' routing (pad_answer_fifo: each answer to the callback of the pull posted after its
+    own, as a link routing by place would), broken pieces every 20 steps: a broken piece's refusal reaches another
+    piece and its own copy goes ahead on another's pass -- `pad` (or the bytes it loaded, `load`) catches it on all
+    eight seeds."""
+    monkeypatch.setattr(kc, "threading", flushing_threading())
+    monkeypatch.setitem(globals(), "PAD_FLIP_STEPS", tuple(range(20, 300, 20)))  # more broken pieces to mis-route
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, ablate={"pad_answer_fifo"}, pad_inflight=8, pad_flips=True, pad_shuffle=True).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check in ("pad", "load", "copy"), v
+    assert not missed, f"pad answers routed by order went uncaught on seeds {missed}"
 
 
 def test_a_pad_slice_whose_h2d_submit_failed_left_out_is_caught_on_every_seed(monkeypatch):
@@ -3288,6 +3576,112 @@ def test_a_pad_piece_copied_whatever_its_check_said_is_caught_on_every_seed(monk
         except Violation as v:
             assert v.check == "pad", v
     assert not missed, f"a pad piece copied before its verdict went uncaught on seeds {missed}"
+
+
+@pytest.mark.parametrize("layout,topology,inflight", (("interleaved", "g1", 2), ("interleaved", "g1", 4),
+                                                     ("interleaved", "dep16", 4), ("v2", "g1", 4)))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_with_merged_pad_descriptors_the_world_keeps_every_invariant(monkeypatch, seed, layout, topology, inflight):
+    """The pad merge arms: every pad read through the real NixlPullSource with its merge on, PAD_FLIP_STEPS' pulls
+    broken on their way: every check holds -- `nixl_desc` (every descriptor inside one registration and one VMM chunk
+    on both sides) and `pad_bytes` (no page off its signature but the broken ones) too. Interleaved, the merge really
+    joined descriptors; v2 (a pool a region), it joined none."""
+    monkeypatch.setenv(km.PAD_MERGE_ENV, "1")
+    w = World(seed, topology=topology, pad_inflight=inflight, pad_flips=True, pad_merge=layout).run()
+    c = w.gen_source.counts
+    print(f"\n[world {topology} pad merge {layout} x{inflight} {seed}] {w.stats}\n[nixl] {c}")
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pad_flips", "nixl_xfers")), w.stats
+    assert c["descs"] > 0 and c["reads"] == w.stats["nixl_xfers"], c
+    assert (c["descs_merged"] > 0) if layout == "interleaved" else (c["descs_merged"] == 0), c
+
+
+@pytest.mark.parametrize("seed", SEEDS[:2])
+def test_with_the_merge_switch_off_the_interleaved_world_sends_every_region_apart(monkeypatch, seed):
+    """PAD_MERGE_ENV unset -- TRTLLM_KV_POOL_PAD_INFLIGHT set, the depth alone since the split --: the same arm joins
+    nothing (descs_merged 0) and keeps every invariant."""
+    monkeypatch.delenv(km.PAD_MERGE_ENV, raising=False)
+    monkeypatch.setenv(kc.PAD_INFLIGHT_ENV, "4")
+    w = World(seed, pad_inflight=4, pad_flips=True, pad_merge="interleaved").run()
+    assert not w.gen_source.merge and w.gen_source.counts["descs_merged"] == 0 and w.stats.get("nixl_xfers"), w.stats
+
+
+@pytest.mark.parametrize("layout,merge", (("interleaved", "1"), ("v2", "0"), ("v2", "1")))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_with_numpy_pull_descriptors_the_world_keeps_every_invariant(monkeypatch, seed, layout, merge):
+    """TRTLLM_KV_POOL_PAD_FAST_DESCS=1 (mover._fast_descs, the descriptors handed to NIXL as arrays) in the pad merge
+    arms, four pieces in flight, the pad flips: every check holds (`nixl_desc` on every row the arrays carry,
+    `pad_bytes`, `pad`); the reads went the numpy way (descs_fast), interleaved with the merge joining descriptors,
+    v2 joining none."""
+    monkeypatch.setenv(km.PAD_FAST_DESCS_ENV, "1")
+    monkeypatch.setenv(km.PAD_MERGE_ENV, merge)
+    w = World(seed, pad_inflight=4, pad_flips=True, pad_merge=layout).run()
+    c = w.gen_source.counts
+    print(f"\n[world pad fast descs {layout} merge {merge} {seed}] {w.stats}\n[nixl] {c}")
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "pad_flips", "nixl_xfers")), w.stats
+    assert c.get("descs_fast", 0) > 0 and not c.get("descs_array_refused"), c
+    assert (c["descs_merged"] > 0) if layout == "interleaved" else (c["descs_merged"] == 0), c
+
+
+def _merged_any_gap(local, remote, regions, local_regs):
+    """The ablation of km._merged's remote side: neighbours joined wherever the local side continues -- a remote gap
+    (pages that are not neighbours in HBM) read as if it were none."""
+    out_l, out_r = [], []
+    for (la, ln, ld), (ra, rn, rd) in zip(local, remote):
+        if out_l and out_l[-1][0] + out_l[-1][1] == la and out_r[-1][2] == rd:
+            out_l[-1] = (out_l[-1][0], out_l[-1][1] + ln, ld)
+            out_r[-1] = (out_r[-1][0], out_r[-1][1] + rn, rd)
+            continue
+        out_l.append((la, ln, ld))
+        out_r.append((ra, rn, rd))
+    return out_l, out_r
+
+
+def _merged_any_chunk(local, remote, regions, local_regs):
+    """The ablation of km._merged's VMM chunk rule: neighbours on both sides joined across a chunk boundary."""
+    out_l, out_r = [], []
+    for (la, ln, ld), (ra, rn, rd) in zip(local, remote):
+        if out_l and out_l[-1][0] + out_l[-1][1] == la and out_r[-1][0] + out_r[-1][1] == ra and out_r[-1][2] == rd:
+            out_l[-1] = (out_l[-1][0], out_l[-1][1] + ln, ld)
+            out_r[-1] = (out_r[-1][0], out_r[-1][1] + rn, rd)
+            continue
+        out_l.append((la, ln, ld))
+        out_r.append((ra, rn, rd))
+    return out_l, out_r
+
+
+@pytest.mark.parametrize("ablation,layout,caught", ((_merged_any_gap, "v2", ("pad_bytes", "nixl_desc")),
+                                                    (_merged_any_chunk, "interleaved", ("nixl_desc", ))),
+                         ids=["remote_gap", "vmm_chunk"])
+def test_a_merge_that_joins_what_it_must_not_is_caught_on_every_seed(monkeypatch, ablation, layout, caught):
+    """The ablations of the merge (km._merged): joined across a remote gap (v2: a page's next region read from its
+    first region's pool -- the mover's signature check refuses the piece and `pad_bytes` says no fault of the world's
+    made it; past the end of a pool, `nixl_desc`) or across a VMM chunk (interleaved: `nixl_desc`, NIXL's refusal), on
+    all eight seeds, two pieces in flight."""
+    monkeypatch.setenv(km.PAD_MERGE_ENV, "1")
+    monkeypatch.setattr(km, "_merged", ablation)
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, pad_flips=True, pad_merge=layout).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check in caught, v
+    assert not missed, f"a merge by {ablation.__name__} went uncaught on seeds {missed}"
+
+
+def test_with_merged_descriptors_a_pad_piece_copied_whatever_its_check_said_is_caught_on_every_seed(monkeypatch):
+    """The pad check's ablation (ctx_side.CtxPool._pad_checked: every answered pull counts as checked) in the pad merge
+    arm, four pieces in flight: PAD_FLIP_STEPS' broken pieces reach KV pages -- `pad` catches it on all eight seeds."""
+    monkeypatch.setenv(km.PAD_MERGE_ENV, "1")
+    monkeypatch.setattr(kc.CtxPool, "_pad_checked", staticmethod(lambda fields: True))
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, pad_inflight=4, pad_flips=True, pad_merge="interleaved").run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check == "pad", v
+    assert not missed, f"a merged pad piece copied before its verdict went uncaught on seeds {missed}"
 
 
 def test_the_clean_world_exercises_every_rule():
