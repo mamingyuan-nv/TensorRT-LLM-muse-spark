@@ -37,8 +37,8 @@ Environment (read once at executor construction):
 
 * ``TLLM_HOST_PHASE_PREPARE_SUBS=1`` (default off; a measurement, with ``TLLM_HOST_PHASE_FORWARD_SUBS=1``): the decoder
   runner's input preparation (``forward.prepare_inputs``) split into consecutive pieces, each a sub-timer named
-  ``prep.<piece>`` (``Laps``); and while a torch profiler records (the executor's ``/start_profile`` window), every
-  sub-timer and piece is also a ``torch.profiler.record_function`` range of the same name, so a trace shows them.
+  ``prep.<piece>`` (``Laps``); and while a torch profiler records (the executor's ``/start_profile`` window; checked at each
+  iteration's start), every sub-timer and piece is also a ``torch.profiler.record_function`` range of the same name, so a trace shows them.
 
 * ``TLLM_HOST_PHASE_GIL=1`` (default off): the executor thread's time off its CPU per phase -- each segment's wall
   time less the thread's own CPU, the other threads' CPU over it, and the smaller of the two (the time it most likely
@@ -270,6 +270,7 @@ class HostPhaseTimer:
         #: PREPARE_SUBS (ENV_PREPARE_SUBS; set by from_env): ``laps`` for the runner's input preparation, and profiler
         #: ranges for every sub-timer while a torch profiler records.
         self.prepare_subs = False
+        self._ranges_on = False  # PREPARE_SUBS and a torch profiler recording at this iteration's begin
         self._gil_off: List[float] = [0.0] * len(PHASES)
         self._gil_other: List[float] = [0.0] * len(PHASES)
         self._gil_est: List[float] = [0.0] * len(PHASES)
@@ -308,6 +309,7 @@ class HostPhaseTimer:
     # ------------------------------------------------------------------ loop hooks
     def begin(self, it: int) -> None:
         self._cur = IterRecord(it=int(it))
+        self._ranges_on = self.prepare_subs and _profiler_recording()
         self._last_mark = self._clock()
         self._phase_for_coll = 0
         if self.stall_s > 0 or self.gil:
@@ -596,7 +598,7 @@ class _SubTimer:
         self._timer, self._name, self._t0, self._range = timer, name, 0.0, None
 
     def __enter__(self) -> "_SubTimer":
-        if self._timer.prepare_subs:
+        if self._timer._ranges_on:
             self._range = _profiler_range(self._name)
         self._t0 = self._timer._clock()
         return self
@@ -609,12 +611,19 @@ class _SubTimer:
         return False
 
 
-def _profiler_range(name: str):
-    """An entered ``torch.profiler.record_function(name)`` while a torch profiler records, else None."""
+def _profiler_recording() -> bool:
+    """Whether a torch profiler records now (read once per iteration, at ``begin``)."""
     try:
         import torch
-        if not torch.autograd._profiler_enabled():
-            return None
+        return bool(torch.autograd._profiler_enabled())
+    except Exception:  # diagnostic only
+        return False
+
+
+def _profiler_range(name: str):
+    """An entered ``torch.profiler.record_function(name)``, or None if it cannot be opened."""
+    try:
+        import torch
         rf = torch.profiler.record_function(name)
         rf.__enter__()
         return rf
@@ -637,7 +646,7 @@ class Laps:
     def next(self, name: str) -> None:
         self.end()
         self._name = name
-        self._range = _profiler_range(name)
+        self._range = _profiler_range(name) if self._timer._ranges_on else None
         self._t0 = self._timer._clock()
 
     def end(self) -> None:

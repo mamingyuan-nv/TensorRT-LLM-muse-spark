@@ -565,22 +565,28 @@ def test_prepare_pieces_and_sub_timers_are_profiler_ranges_only_while_a_profiler
         laps.next("prep.ctx_requests")
         laps.end()
     assert timer._subs["prep.ctx_requests"][1] == 1  # timed with no profiler, and no range opened
+    assert timer._ranges_on is False
+    timer.end()
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        with timer.sub("before_begin"):  # the profiler state is read at the iteration's start
+            pass
+        timer.begin(1)
         with timer.sub("forward.model"):
             laps = timer.laps()
             laps.next("prep.ctx_requests")
             laps.next("prep.attn_metadata")
             laps.end()
-    timer.end()
+        timer.end()
     names = [e.name for e in prof.events()]
+    assert "before_begin" not in names
     assert names.count("forward.model") == 1
     assert names.count("prep.ctx_requests") == 1 and names.count("prep.attn_metadata") == 1
     timer.prepare_subs = False  # without the switch, a sub-timer is no range even under a profiler
-    timer.begin(1)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        timer.begin(2)
         with timer.sub("forward.model"):
             pass
-    timer.end()
+        timer.end()
     assert "forward.model" not in [e.name for e in prof.events()]
 
 
