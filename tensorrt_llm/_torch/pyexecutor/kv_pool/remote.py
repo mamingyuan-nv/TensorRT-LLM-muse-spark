@@ -1163,3 +1163,76 @@ def plan_copies(pages: Sequence[Tuple[Sequence[Tuple[int, int]], Sequence[Tuple[
         sizes += z
         ends.append(len(sizes))
     return dsts, srcs, sizes, ends
+
+
+#: A layer group's page regions as arrays (ctx_side.LOAD_PLAN_NUMPY_ENV): page p's region r is at bases[r] + strides[r]
+#: x p and holds sizes[r] bytes -- a V2 layout's (connectors/mooncake_store/addressing.py: base + stride x page).
+RegionTable = Tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def region_table(device_regions: Callable[[int, int], Sequence[Tuple[int, int]]], group: int,
+                 probe_pages: Sequence[int] = (0, 1, 2)) -> Optional[RegionTable]:
+    """The group's RegionTable derived from `device_regions(group, page)` at `probe_pages` (the first two give the
+    bases and strides, every other one must agree, region by region); None if they do not -- the regions are not
+    affine in the page index, and the per-page path must plan them."""
+    rows = [[(int(a), int(n)) for a, n in device_regions(group, int(p))] for p in probe_pages]
+    if len(rows) < 2 or not rows[0] or any(len(r) != len(rows[0]) for r in rows):
+        return None
+    p0, p1 = int(probe_pages[0]), int(probe_pages[1])
+    a0 = np.array([a for a, _ in rows[0]], dtype=np.int64)
+    a1 = np.array([a for a, _ in rows[1]], dtype=np.int64)
+    sizes = np.array([n for _, n in rows[0]], dtype=np.int64)
+    if (a1 - a0).size and np.any((a1 - a0) % (p1 - p0)):
+        return None
+    strides = (a1 - a0) // (p1 - p0)
+    bases = a0 - strides * p0
+    for p, r in zip(probe_pages, rows):
+        if not (np.array_equal(np.array([a for a, _ in r], dtype=np.int64), bases + strides * int(p))
+                and np.array_equal(np.array([n for _, n in r], dtype=np.int64), sizes)):
+            return None
+    return bases, strides, sizes
+
+
+def plan_rows_table(tables: Dict[int, RegionTable], rows: Sequence[Tuple[int, int, Sequence[Tuple[int, int]]]], *,
+                    to_host: bool):
+    """`plan_copies` of (group, page index, host pieces) rows, the device regions from `tables` (RegionTable by
+    group): runs of consecutive rows of one group whose host bytes are one piece of at least the page's bytes are
+    planned as arrays -- one copy per region, page-major in region order, exactly plan_copies' copies for them --,
+    any other row through page_copies. (dsts, srcs, sizes, page_ends) int64 arrays for `BatchCopier.submit`."""
+    parts_d: List[np.ndarray] = []
+    parts_s: List[np.ndarray] = []
+    parts_z: List[np.ndarray] = []
+    counts: List[np.ndarray] = []
+    i, n = 0, len(rows)
+    while i < n:
+        group, _page, host = rows[i]
+        bases, strides, sizes = tables[group]
+        need = int(sizes.sum())
+        if len(host) == 1 and int(host[0][1]) >= need:
+            j = i + 1
+            while j < n and rows[j][0] == group and len(rows[j][2]) == 1 and int(rows[j][2][0][1]) >= need:
+                j += 1
+            pages = np.fromiter((int(r[1]) for r in rows[i:j]), dtype=np.int64, count=j - i)
+            starts = np.fromiter((int(r[2][0][0]) for r in rows[i:j]), dtype=np.int64, count=j - i)
+            offsets = np.cumsum(sizes) - sizes
+            dev = (bases[None, :] + strides[None, :] * pages[:, None]).ravel()
+            hst = (starts[:, None] + offsets[None, :]).ravel()
+            z = np.broadcast_to(sizes, (j - i, sizes.size)).ravel()
+            parts_d.append(hst if to_host else dev)
+            parts_s.append(dev if to_host else hst)
+            parts_z.append(z)
+            counts.append(np.full(j - i, sizes.size, dtype=np.int64))
+            i = j
+            continue
+        regions = list(zip((bases + strides * int(_page)).tolist(), sizes.tolist()))
+        d, s, z = page_copies(regions, host, to_host=to_host)
+        parts_d.append(np.asarray(d, dtype=np.int64))
+        parts_s.append(np.asarray(s, dtype=np.int64))
+        parts_z.append(np.asarray(z, dtype=np.int64))
+        counts.append(np.array([len(z)], dtype=np.int64))
+        i += 1
+    if not counts:
+        empty = np.zeros(0, dtype=np.int64)
+        return empty, empty, empty, empty
+    return (np.concatenate(parts_d), np.concatenate(parts_s), np.concatenate(parts_z),
+            np.cumsum(np.concatenate(counts)))

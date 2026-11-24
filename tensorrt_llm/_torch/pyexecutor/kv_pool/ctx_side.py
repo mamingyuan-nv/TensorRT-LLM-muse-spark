@@ -138,7 +138,8 @@ from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, OK, REFUSED, UNKNOWN,
                        WAIT, Grains, grains_for, pack_u64, split_pages, unpack_u64)
 from . import victim_lender
-from .remote import NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, slot_numa
+from .remote import (NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, plan_rows_table,
+                     region_table, slot_numa)
 
 __all__ = [
     "BindAnswer",
@@ -195,6 +196,13 @@ LOAD_YIELD_MS_ENV = "TRTLLM_KV_POOL_LOAD_YIELD_MS"
 #: call that ends a request here (`handoff`, `release`, `note_end`, `close`) drains the queue first, so no state a
 #: pass sets is read before the pass ran.
 SAVE_ASYNC_ENV = "TRTLLM_KV_POOL_SAVE_ASYNC"
+#: "1" (default off): the loader threads plan a load's host-to-device copies and its read-back's device-to-host
+#: copies as numpy arrays (remote.plan_rows_table) from each layer group's region table (page p's region r at
+#: base + stride x p: remote.region_table, derived from `device_regions` at the pool's start and checked against it on
+#: three pages; a group whose regions are not affine refuses the start) instead of a Python tuple per region and
+#: page (a V2 page has a region per layer and buffer: ~1,000 per block, all of it under the GIL). The copies are the
+#: same, in the same order; a page whose host bytes are split over several pieces is planned as before.
+LOAD_PLAN_NUMPY_ENV = "TRTLLM_KV_POOL_LOAD_PLAN_NUMPY"
 #: PAD_INFLIGHT_ENV's largest value (a load of 4 GiB in 32 MiB pieces waited on two at a time took about 0.27 s)
 PAD_INFLIGHT_MAX = 64
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
@@ -1245,7 +1253,8 @@ class CtxPool:
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
                  pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False, lender=None,
                  landed_after_h2d: Optional[bool] = None, ctx_copy: Optional[bool] = None,
-                 save_async: bool = False, save_thread_init: Optional[Callable[[], None]] = None):
+                 save_async: bool = False, save_thread_init: Optional[Callable[[], None]] = None,
+                 plan_numpy: bool = False):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -1411,6 +1420,16 @@ class CtxPool:
         #: SAVE_ASYNC_ENV: the passes `snapshot` queued and not run yet (FIFO), how many there are, and the planner
         #: thread (threads=True) -- without threads, `drain_saves` runs them on its caller (the CPU tests' world)
         self.save_async = bool(save_async)
+        #: LOAD_PLAN_NUMPY_ENV: each pool group's region table (and a page's device bytes), or None (per-page plans)
+        self.region_tables: Optional[Dict[int, Any]] = None
+        if plan_numpy:
+            tables = {g: region_table(device_regions, g) for g in (self.fa_group, self.win_group)}
+            bad = [g for g, t in tables.items() if t is None]
+            if bad:
+                raise ValueError(f"{LOAD_PLAN_NUMPY_ENV}=1: layer groups {bad}' page regions are not base + stride x "
+                                 "page (the per-page plans must run)")
+            self.region_tables = tables
+            self._table_bytes = {g: int(t[2].sum()) for g, t in tables.items()}
         self._snap_q: Deque[tuple] = deque()
         self._snap_cv = threading.Condition()
         self._snap_running = 0
@@ -2153,6 +2172,9 @@ class CtxPool:
             return self._load_failed(st, f"the end's window snapshot has {win_pages} pages, this rank reads "
                                      f"{len(st.snapshot)} (another rewind tail?)", reoffer=False)
         planned: Dict[Any, List[Tuple[Sequence[Tuple[int, int]], List[Tuple[int, int]]]]] = {}
+        #: LOAD_PLAN_NUMPY_ENV: per source, (group, page index, host pieces) rows planned from the region tables
+        planned_np: Dict[Any, List[Tuple[int, int, List[Tuple[int, int]]]]] = {}
+        tables = self.region_tables
         loaded: List[Tuple[int, int, BoundPage]] = []  # (group, page index, bound page)
         gen_items: List[Tuple[Any, int, List[Tuple[int, int]]]] = []  # (GenRead | VictimRead, k, device regions)
         nbytes = 0
@@ -2166,24 +2188,39 @@ class CtxPool:
                     bound = answer.fa.get(block)
                     if bound is None and block in answer.gen:  # in a generation rank's HBM: read, checked, then H2D
                         row, k = answer.gen[block]
-                        regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
-                        gen_items.append((row, k, regions))
+                        if tables is not None and group in tables:  # LOAD_PLAN_NUMPY_ENV: the page index alone
+                            gen_items.append((row, k, int(page_index)))
+                            nbytes += self._table_bytes[group]
+                        else:
+                            regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
+                            gen_items.append((row, k, regions))
+                            nbytes += sum(n for _, n in regions)
                         loaded.append((group, int(page_index), BoundPage(group, block, (), row.sigs[k])))
-                        nbytes += sum(n for _, n in regions)
                         continue
                 elif block is not None and group == self.win_group:
                     slot = st.snapshot_slot.get(block)
                     bound = answer.win[slot] if slot is not None and slot < len(answer.win) else None
                     vw = answer.vwin
                     if bound is None and vw is not None and slot is not None and slot < vw.count:  # a lent window
-                        regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
-                        gen_items.append((vw, slot, regions))
+                        if tables is not None and group in tables:  # LOAD_PLAN_NUMPY_ENV: the page index alone
+                            gen_items.append((vw, slot, int(page_index)))
+                            nbytes += self._table_bytes[group]
+                        else:
+                            regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
+                            gen_items.append((vw, slot, regions))
+                            nbytes += sum(n for _, n in regions)
                         loaded.append((group, int(page_index), BoundPage(group, slot, (), vw.sigs[slot])))
-                        nbytes += sum(n for _, n in regions)
                         continue
                 if bound is None:
                     self.counts["bind_short"] += 1
                     return self._load_failed(st, f"layer group {group} block {block} is not in the bind", True)
+                if tables is not None and group in tables:  # LOAD_PLAN_NUMPY_ENV: no tuple per region here
+                    spans = self._spans(bound.runs)
+                    planned_np.setdefault(self.arenas.source(bound.runs[0]), []).append(
+                        (group, int(page_index), spans))
+                    loaded.append((group, int(page_index), bound))
+                    nbytes += self._table_bytes[group]
+                    continue
                 regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
                 spans = self._spans(bound.runs)
                 source = self.arenas.source(bound.runs[0])
@@ -2213,6 +2250,8 @@ class CtxPool:
                 stamps.mark("start")
             tickets = [self._submit(copier, plan_copies(rows, to_host=False), source=source)
                        for source, rows in planned.items()]
+            tickets += [self._submit(copier, plan_rows_table(tables, rows, to_host=False), source=source)
+                        for source, rows in planned_np.items()]
             if tl is not None:
                 issue = self._clock()
             gen_tickets, failure = self._gen_load(st, gen_items, copier)
@@ -2413,12 +2452,17 @@ class CtxPool:
                        "gen_read_nonfinite" if fields.get("bad_pages") else "gen read check refused")
                 return f"{why}: {fields.get('first') or fields.get('error') or fields}", False
             region = p["region"]
-            copies = [(regions, [(region.address + j * gpp * GRAIN_BYTES, page_bytes)])
-                      for j, (_row, _k, regions) in enumerate(p["piece"])]
+            if all(isinstance(target, int) for _row, _k, target in p["piece"]):  # LOAD_PLAN_NUMPY_ENV: page indices
+                plan = plan_rows_table(self.region_tables,
+                                       [(group, target, [(region.address + j * gpp * GRAIN_BYTES, page_bytes)])
+                                        for j, (_row, _k, target) in enumerate(p["piece"])], to_host=False)
+            else:
+                plan = plan_copies([(regions, [(region.address + j * gpp * GRAIN_BYTES, page_bytes)])
+                                    for j, (_row, _k, regions) in enumerate(p["piece"])], to_host=False)
             with p["lock"]:
                 p["freed"] = True  # by the H2D copies' end, below
             try:
-                ticket = self._submit(copier, plan_copies(copies, to_host=False), then=self._pad_after_h2d(region))
+                ticket = self._submit(copier, plan, then=self._pad_after_h2d(region))
             except BaseException:  # its `then` is dropped: the slice back here (load() fails the load)
                 self._pad_back_after_failed_h2d(region)
                 raise
@@ -2771,9 +2815,16 @@ class CtxPool:
                         assert fits >= 1, f"a {region.nbytes} B check slice for {gpp}-grain pages"
                         chunk = rows[start:start + fits]
                         pages = [[[numa, seg, first + j * gpp, gpp]] for j in range(len(chunk))]
-                        copies = [([(int(a), int(n)) for a, n in self.device_regions(group, page_index)],
-                                   [(region.address + j * gpp * GRAIN_BYTES, gpp * GRAIN_BYTES)])
-                                  for j, (page_index, _bound) in enumerate(chunk)]
+                        if self.region_tables is not None and group in self.region_tables:  # LOAD_PLAN_NUMPY_ENV
+                            plan = plan_rows_table(
+                                self.region_tables,
+                                [(group, page_index, [(region.address + j * gpp * GRAIN_BYTES, gpp * GRAIN_BYTES)])
+                                 for j, (page_index, _bound) in enumerate(chunk)], to_host=True)
+                        else:
+                            plan = plan_copies(
+                                [([(int(a), int(n)) for a, n in self.device_regions(group, page_index)],
+                                  [(region.address + j * gpp * GRAIN_BYTES, gpp * GRAIN_BYTES)])
+                                 for j, (page_index, _bound) in enumerate(chunk)], to_host=True)
                         header = {"kind": "readback", "group": group, "pages": pages, "rid": st.drid, "version": 0,
                                   "meta": {"grants": grants}}
                         sigs = pack_u64([bound.sig for _, bound in chunk])
@@ -2781,7 +2832,7 @@ class CtxPool:
                             st.readbacks += 1
                         counted = True
                         outstanding.append(self._submit(
-                            copier, plan_copies(copies, to_host=True),
+                            copier, plan,
                             then=lambda _t, h=header, sg=sigs, r=region: self._readback_ran(rb, st, h, sg, r,
                                                                                             bind_id)))
                         rb["queued"] += 1
@@ -4346,6 +4397,14 @@ def load_copy_engine(device_index: Optional[int], environ=os.environ):
     return engine
 
 
+def load_plan_numpy_on(environ=os.environ) -> bool:
+    """LOAD_PLAN_NUMPY_ENV: 0 (default) or 1."""
+    raw = (environ.get(LOAD_PLAN_NUMPY_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{LOAD_PLAN_NUMPY_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
 def save_async_on(environ=os.environ) -> bool:
     """SAVE_ASYNC_ENV: 0 (default) or 1."""
     raw = (environ.get(SAVE_ASYNC_ENV, "0") or "0").strip()
@@ -4442,7 +4501,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
                    ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits,
                    pad=pad, load_is_move=s.load_is_move, timeline=s.timeline, lender=lender, save_async=save_async,
-                   save_thread_init=(lambda: _set_device(device_index)) if save_async else None)
+                   save_thread_init=(lambda: _set_device(device_index)) if save_async else None,
+                   plan_numpy=load_plan_numpy_on())
     if lender is not None:
         lender.host_spans = lambda runs: pool._spans([Grains(machine, *(int(x) for x in r)) for r in runs])
     if pool.ctx_copy and lender is None:  # with a lender its source is the copy's too (CtxPool.start_copy)
@@ -4464,7 +4524,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
          f"{len(load_copiers)} loaders, load-is-move {'on' if pool.load_is_move else 'off'}, saves "
-         f"{'asynchronous (' + SAVE_ASYNC_ENV + '=1)' if save_async else 'in the pass'}"
+         f"{'asynchronous (' + SAVE_ASYNC_ENV + '=1)' if save_async else 'in the pass'}, load plans "
+         f"{'numpy (' + LOAD_PLAN_NUMPY_ENV + '=1)' if pool.region_tables is not None else 'per page'}"
          + (" (inert: a read-back share below 1 moves nothing)" if pool.load_is_move and s.readback < 1.0 else "")
          + (f", request timelines on ({TIMELINE_ENV})" if pool.timeline else "")
          + (f", lends its free KV pages (victim pages, {victim_lender.DEFAULTS['step_bytes'] >> 20} MiB a step at most by "

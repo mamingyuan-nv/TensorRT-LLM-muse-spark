@@ -450,7 +450,7 @@ WORLD_LOST_HOLD_S = 150 * STEP
 #: still queued (as every failed batch was before 6df373caee); gen_break_frees_named and gen_lost_frees_before_ack,
 #: the generation ranks' (gen_side.GEN_ABLATIONS).
 WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named", "gen_lost_frees_before_ack", "pad_answer_fifo",
-                   "ctx_late_saves")
+                   "ctx_late_saves", "ctx_plan_reversed")
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
 #: Steps a returning session starts: an earlier session's whole chain again, looked up long after its ends were made
@@ -999,6 +999,7 @@ class CtxRank:
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, mode="unique",
             readback=1.0, threads=False, clock=lambda: world.t, limits=self.limits, pad=pad,
             load_is_move=world.m4, landed_after_h2d=world.landed_early, save_async=world.save_async,
+            plan_numpy=world.load_plan_numpy,
             tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5, check_take_s=0.05,
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=0.05 if world.pad_faults else 2.0, retry_s=STEP,
@@ -1006,6 +1007,8 @@ class CtxRank:
                                     gen_piece_bytes=world.pad_piece_grains * GRAIN_BYTES,
                                     gen_read_timeout_s=0.05 if world.pad_faults else 1.0,
                                     pad_inflight=world.pad_inflight))
+        if "ctx_plan_reversed" in world.ablate:  # the ablation: every region table's regions in reverse order
+            self.pool.region_tables = {g: tuple(a[::-1].copy() for a in t) for g, t in self.pool.region_tables.items()}
         real_release = self.pool.pad.release  # (the pad-fault arm's timeouts are short: a late pull's loader waits)
 
         def release(region):  # the `pad_reuse` check, as a slice goes back (then any take may hand it out)
@@ -1352,7 +1355,7 @@ class World:
                  pad_h2d_fails: bool = False, pad_faults: bool = False, pull_parts: bool = False,
                  gen_lost_ack: Optional[bool] = None, local_tree: bool = False, early_demote: bool = False,
                  partial_release: bool = False, release_window: bool = False, partial_tail: bool = False,
-                 landed_early: bool = False, save_async: bool = False,
+                 landed_early: bool = False, save_async: bool = False, load_plan_numpy: bool = False,
                  pull_source_rule: Optional[str] = None, pad_merge: Optional[str] = None,
                  pad_shuffle: bool = False, keep: bool = False):
         """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
@@ -1515,6 +1518,10 @@ class World:
         #: request ends here (`handoff` / `release` drain first). The `ctx_late_saves` ablation: a pass's copy-on-save
         #: issued only two steps later, after its request may have ended and its pages been reused (no join)
         self.save_async = bool(save_async)
+        #: the numpy load plans' arm (LOAD_PLAN_NUMPY_ENV): every context rank's loads and read-backs planned from
+        #: its region tables. The `ctx_plan_reversed` ablation: the tables' regions in reverse order (each region still
+        #: gets its own size: a page's bytes land in the wrong regions)
+        self.load_plan_numpy = bool(load_plan_numpy) or "ctx_plan_reversed" in self.ablate
         self.poisoned: Dict[str, set] = {}
         self.gen_source = NicSource(self) if self.pull or self.pad_faults else FakeGenSource()  # every context
         #                                                                    machine's mover pulls
@@ -3452,6 +3459,25 @@ def test_the_async_save_world_keeps_every_invariant(seed, arm):
     kw = dict(gen_writeback="pull", load_is_move=True, landed_early=True) if arm == "m1x3" else {}
     w = World(seed, save_async=True, **kw).run()
     assert all(w.stats.get(k) for k in ("ctx_saves_queued", "loads", "handoffs", "gen_done")), w.stats
+
+
+@pytest.mark.parametrize("arm", ("d2h", "m1x3"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_numpy_load_plan_world_keeps_every_invariant(seed, arm):
+    """LOAD_PLAN_NUMPY_ENV: every context rank's loads and read-backs planned from its region tables: every check
+    holds -- d2h, and M1x3's pool arm (pull, M4, landed-after-H2D)."""
+    kw = dict(gen_writeback="pull", load_is_move=True, landed_early=True) if arm == "m1x3" else {}
+    w = World(seed, load_plan_numpy=True, **kw).run()
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done")), w.stats
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_numpy_plans_from_reversed_region_tables_are_caught(seed):
+    """The numpy load plans' ablation: the region tables' regions in reverse order -- every loaded page's bytes land
+    in the wrong regions. Every seed must fail a check."""
+    with pytest.raises(Violation) as err:
+        World(seed, ablate=("ctx_plan_reversed", )).run()
+    print(f"\n[world plan reversed {seed}] {str(err.value)[:300]}")
 
 
 @pytest.mark.parametrize("seed", SEEDS)
