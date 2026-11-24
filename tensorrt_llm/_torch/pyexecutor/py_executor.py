@@ -491,6 +491,26 @@ def _note_pool_executor(key: str, n: int = 1, pool=None) -> None:
 #: in-pass admission and the held block commits (minma/kvcm-lent-pages-inpass fbdc2a14a6).
 HELD_COMMITS_IMAGE = "b690cpp-fbdc2a14a6"
 
+#: TRTLLM_KV_POOL_CTX_NO_REUSE=1 (default off; the unified pool's "context only transfers", route B): a KV connector on
+#: KVCacheManagerV2 is allowed with KV cache block reuse off when the context attention reads a served prefix from its
+#: pages -- chunked prefill on (the attention's runtime features: the TRTLLM backend then runs paged context FMHA for
+#: every context chunk) and not an MLA model (its cached-KV context path is not validated with reuse off). Anything
+#: else is refused as without the switch. The KV cache manager itself is unchanged: with reuse off it matches and
+#: commits nothing, and a connector-served prefix is all the cached KV a request has.
+CTX_NO_REUSE_ENV = "TRTLLM_KV_POOL_CTX_NO_REUSE"
+
+
+def _ctx_no_reuse_refusal(attn_runtime_features, mla: bool) -> Optional[str]:
+    """Why CTX_NO_REUSE_ENV cannot let a connector run with block reuse off (None: it can)."""
+    if attn_runtime_features is None:
+        return "the model engine exposes no attention runtime features (chunked prefill cannot be confirmed)"
+    if not getattr(attn_runtime_features, "chunked_prefill", False):
+        return ("chunked prefill is off, so the context attention does not read the served prefix from its pages "
+                "(set enable_chunked_prefill=True)")
+    if mla:
+        return "the model uses MLA, whose cached-KV context path is not validated with block reuse off"
+    return None
+
 
 def _kv_cache_manager_lacks(manager, needs) -> List[str]:
     """Which of `needs` the KV cache manager's class lacks: "in_pass" (``try_admit_early_prefix_load(in_pass=)``) or a
@@ -1633,7 +1653,9 @@ class PyExecutor:
                 if not capacity_only:
                     self._reject_non_gpu_cache_tiers(self.kv_cache_manager)
                     self._reject_connector_prefix_without_block_reuse(
-                        self.kv_cache_manager)
+                        self.kv_cache_manager,
+                        getattr(self.model_engine, "attn_runtime_features",
+                                None), self._model_is_mla())
                 layout = build_kv_cache_layout_v2(self.kv_cache_manager)
                 self.kv_connector_manager.reject_flat_only_scheduler(
                     len(layout.groups))
@@ -1728,8 +1750,15 @@ class PyExecutor:
 
         set_source(source)
 
+    def _model_is_mla(self) -> bool:
+        """Whether the served model uses MLA (its pretrained config, as the attention metadata reads it)."""
+        from .config_utils import is_mla
+        model_config = getattr(getattr(self.model_engine, "model", None), "model_config", None)
+        return bool(is_mla(getattr(model_config, "pretrained_config", None)))
+
     @staticmethod
-    def _reject_connector_prefix_without_block_reuse(kv_cache_manager) -> None:
+    def _reject_connector_prefix_without_block_reuse(kv_cache_manager, attn_runtime_features=None, mla: bool = False,
+                                                     environ=os.environ) -> None:
         """Reject a connector on KVCacheManagerV2 with block reuse disabled.
 
         V2 honours a connector-served prefix whatever ``enable_block_reuse``
@@ -1751,9 +1780,26 @@ class PyExecutor:
         anyway -- so it miscomputes nothing. That it silently discards the
         connector's work, and reports a negative ``computed_position`` while
         doing so, is a separate defect tracked in the backlog.
+
+        CTX_NO_REUSE_ENV=1 allows it where the served prefix is read from its pages: chunked prefill on (the context
+        attention's paged path, `attn_runtime_features`) and not MLA (`mla`); refused as above otherwise.
         """
         if getattr(kv_cache_manager, "enable_block_reuse", True):
             return
+        raw = (environ.get(CTX_NO_REUSE_ENV, "0") or "0").strip()
+        if raw not in ("0", "1"):
+            raise ValueError(f"{CTX_NO_REUSE_ENV} must be 0 or 1, got {raw!r}")
+        if raw == "1":
+            why = _ctx_no_reuse_refusal(attn_runtime_features, mla)
+            if why is None:
+                logger.info(f"{CTX_NO_REUSE_ENV}=1: KV cache block reuse is off with a KV connector -- nothing is "
+                            "matched or committed locally, and the context attention reads every connector-served "
+                            "prefix from its pages (chunked prefill)")
+                return
+            raise NotImplementedError(
+                "KV Cache Connector is not supported with KV cache block reuse disabled here: "
+                f"{CTX_NO_REUSE_ENV}=1 allows it only when the context attention reads the served prefix from its "
+                f"pages, and {why}.")
         raise NotImplementedError(
             "KV Cache Connector is not supported with KV cache block reuse "
             "disabled. The connector's prefix is honoured "
