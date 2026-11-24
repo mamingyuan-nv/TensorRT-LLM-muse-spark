@@ -457,9 +457,17 @@ class CuMemDriver:
         """The node's compaction at the start (create's `fit`): compact_node (root's; {skipped: why} if refused)."""
         return compact_node(numa)
 
+    def thp_compact(self, numa: int, nbytes: int, floor: Optional[int]) -> dict:
+        """create's `thp_compact`: thp_compact_node."""
+        return thp_compact_node(numa, nbytes, floor)
+
     def node_watermarks(self, numa: int) -> Dict[str, Dict[str, int]]:
         """NUMA node `numa`'s zones' watermarks now (zone_watermarks), bytes: create's `fit` says them."""
         return zone_watermarks(numa)
+
+    def node_reclaimable(self, numa: int) -> Optional[int]:
+        """NUMA node `numa`'s page cache the kernel can reclaim without writing or unmapping (node_reclaimable)."""
+        return node_reclaimable(node_meminfo(numa))
 
     def use(self, device: int) -> None:
         """Make `device`'s primary context current on the calling thread (retained once per process)."""
@@ -648,7 +656,8 @@ class CuMemArena(HostArena):
                segment_bytes: int = SEGMENT_BYTES, driver=None, cpu_access: bool = True, posix_fd: bool = True,
                device_access: bool = False, shrink_floor: float = SHRINK_FLOOR,
                on_event: Optional[Callable[..., None]] = None, floor_bytes: Optional[Mapping[int, int]] = None,
-               fit: bool = False) -> "CuMemArena":
+               fit: bool = False, thp_compact: bool = False, fit_room: str = "contiguous",
+               wmark_margin: int = 4 << 30, wmark: str = "high") -> "CuMemArena":
         """Allocate `numa_bytes[n] // segment_bytes` segments on each node n and map them for this CPU (`cpu_access`)
         and, with `device_access`, for every GPU of `devices_by_numa`. A node's GPUs (`devices_by_numa[n]`) alternate
         as its segments' forwarding cards, the token buckets' keys.
@@ -684,6 +693,20 @@ class CuMemArena(HostArena):
             out-of-memory gets no further pass -- the node keeps what it made ("arena shrink", said) and its missing
             segments are moved on to the next node (to the earlier ones, topped up without a pass, after the last);
             what no node could take is the arena's shortfall (`fit["short_segments"]`). Never refused.
+        `thp_compact` (with `fit`; off by default): after its pass every node is also compacted by the kernel itself,
+        no root needed -- anonymous memory bound to it, MADV_HUGEPAGE, faulted (thp_compact_node: each huge-page fault
+        compacts the node for its block where THP's defrag allows) up to its plan, never below its floor, then
+        unmapped -- before the fit reads its free blocks: its seconds and the node's free memory in blocks of 2 MiB and
+        more before / after said.
+        `fit_room` "available" (with `fit`; off: "contiguous"), after O5 (2199156: the driver backs a host NUMA
+        segment with 64 KiB pages -- 4 GiB segments made to the floor on a node with 44.4 GiB in blocks of 2 MiB and
+        more, the kernel migrating 93 GiB for them -- and 2194607's NUMA 0 stopped at the boosted watermarks, its page
+        cache gone): no reclaim pass at all; each node's room is its MemFree plus its reclaimable page cache
+        (node_reclaimable) less its dynamic floor -- the larger of its floor and its zones' high watermarks (boost
+        included) plus `wmark_margin` --, the free memory in blocks of 2 MiB and more left out; cuMemCreate's own
+        allocations make the kernel reclaim and migrate. The checks before and after every segment read the same
+        sum against the dynamic floor, the watermarks read again each time; `wmark` ("high", the default, "low" or
+        "min") is the watermark the dynamic floor takes.
         Without `fit`, `floor_bytes` alone floors the creates (checked before and after every segment, never refused
         there) and the passes (numa_reclaim `floor`) of the nodes it names; each node is made as ever, one by one.
         `made[n]` gets floor_bytes / floor_stop (where it stopped, MemFree, floor, short_bytes) for a floored node,
@@ -699,6 +722,11 @@ class CuMemArena(HostArena):
         devices = sorted({int(d) for ds in devices_by_numa.values() for d in ds})
         arena = cls(machine, segment_bytes, drv, owner=True, cpu_access=cpu_access, device_access=device_access,
                     devices=devices if device_access else ())
+        if fit_room not in ("contiguous", "available"):
+            raise ArenaError(f"fit_room {fit_room!r}: contiguous or available")
+        if wmark not in ("min", "low", "high"):
+            raise ArenaError(f"wmark {wmark!r}: min, low or high")
+        arena._room, arena._wmark_margin, arena._wmark = (fit_room if fit else "contiguous"), int(wmark_margin), wmark
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
         try:
             nodes = sorted((int(k), int(v)) for k, v in numa_bytes.items())
@@ -717,11 +745,26 @@ class CuMemArena(HostArena):
             asks = dict(counts)
             if fit:  # every node's pass and compaction before the first create: nothing faulted once creates start
                 before = {numa: arena._node_room(numa) for numa in counts}
-                for numa in counts:
-                    passes[numa] = [arena._reclaim(numa, counts[numa] * segment_bytes, floor=floors[numa])]
+                for numa in counts:  # ("available": none -- the creates make the kernel reclaim)
+                    passes[numa] = [] if fit_room == "available" else [
+                        arena._reclaim(numa, counts[numa] * segment_bytes, floor=floors[numa])]
                 compacted = {numa: arena._compact(numa) for numa in counts}
-                arena.fit = fit_to_contiguous(counts, segment_bytes, floors, {n: arena._node_room(n) for n in counts},
-                                              passes=passes, compacted=compacted, before=before)
+                if thp_compact:
+                    for numa in counts:
+                        compacted[numa]["thp"] = arena._thp_compact(numa, counts[numa] * segment_bytes, floors[numa])
+                rooms = {n: arena._node_room(n) for n in counts}
+                fit_floors = dict(floors)
+                if fit_room == "available":  # MemFree + reclaimable cache less the dynamic floor
+                    fit_floors = {n: arena._dyn_floor(n, floors[n], rooms[n].get("watermarks")) for n in counts}
+                    rooms = {n: dict(r, memfree=None if r.get("memfree") is None else r["memfree"] + int(
+                        r.get("reclaimable") or 0), contiguous=None, contiguous_ignored=r.get("contiguous"))
+                             for n, r in rooms.items()}
+                arena.fit = fit_to_contiguous(counts, segment_bytes, fit_floors, rooms, passes=passes,
+                                              compacted=compacted, before=before)
+                arena.fit["room"] = fit_room
+                if fit_room == "available":
+                    for n in counts:
+                        arena.fit["nodes"][n]["dyn_floor_bytes"] = fit_floors[n]
                 arena._say_fit(arena.fit)
                 asks = {n: arena.fit["nodes"][n]["ask_segments"] for n in counts}
             order = list(counts)
@@ -865,8 +908,10 @@ class CuMemArena(HostArena):
         watermarks (None / {} unknown)."""
         read = getattr(self._driver, "node_contiguous", None)
         marks = getattr(self._driver, "node_watermarks", None)
+        free_cache = getattr(self._driver, "node_reclaimable", None)
         return {"memfree": self._node_free(numa), "contiguous": None if read is None else read(int(numa)),
-                "watermarks": {} if marks is None else marks(int(numa))}
+                "watermarks": {} if marks is None else marks(int(numa)),
+                "reclaimable": None if free_cache is None else free_cache(int(numa))}
 
     def _compact(self, numa: int) -> dict:
         """The node's one compaction at the start (`driver.compact`: compact_node); said where it was refused."""
@@ -877,6 +922,23 @@ class CuMemArena(HostArena):
         if out.get("skipped"):
             print(f"[kv-pool arena] {self.machine}: compaction at the start on NUMA {numa}: not done "
                   f"({out['skipped']}); going on", file=sys.stderr, flush=True)
+        return out
+
+    def _thp_compact(self, numa: int, nbytes: int, floor: Optional[int]) -> dict:
+        """The node's compaction by huge-page faults at the start (`driver.thp_compact`), said."""
+        run = getattr(self._driver, "thp_compact", None)
+        out = {"skipped": "no THP compaction here"} if run is None else run(int(numa), int(nbytes), floor)
+        gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+        if out.get("skipped"):
+            text = f"not done ({out['skipped']})"
+        else:
+            text = (f"{gib(out.get('touched_bytes'))} GiB faulted as huge pages ({gib(out.get('huge_bytes'))} GiB of "
+                    f"them huge) in {out.get('s', 0):.1f} s; >= 2 MiB free {gib(out.get('contiguous_before'))} -> "
+                    f"{gib(out.get('contiguous_after'))} GiB; MemFree {gib(out.get('memfree_before'))} -> "
+                    f"{gib(out.get('memfree_after'))} GiB")
+            text += ", stopped at the floor" if out.get("floor_stop") else ""
+        print(f"[kv-pool arena] {self.machine}: THP compaction at the start on NUMA {numa}: {text}", file=sys.stderr,
+              flush=True)
         return out
 
     def _say_fit(self, fit: Mapping) -> None:
@@ -895,7 +957,9 @@ class CuMemArena(HostArena):
             print(f"[kv-pool arena] {self.machine}: arena fit: NUMA {n}: MemFree "
                   f"{gib(r['memfree_before_reclaim_bytes'])} -> {gib(r['memfree_after_reclaim_bytes'])} GiB over its "
                   f"reclaim pass, now {gib(r['memfree_bytes'])} GiB, >= 2 MiB free "
-                  f"{gib(r['contiguous_before_bytes'])} -> {gib(r['contiguous_bytes'])} GiB, floor "
+                  f"{gib(r['contiguous_before_bytes'])} -> {gib(r['contiguous_bytes'])} GiB, reclaimable page cache "
+                  f"(FilePages - Mapped - Shmem - Dirty - Writeback) {gib(r.get('reclaimable_before_bytes'))} -> "
+                  f"{gib(r.get('reclaimable_bytes'))} GiB, floor "
                   f"{gib(r['floor_bytes'])} GiB, watermarks ({marks or '?'}); plan "
                   f"{gib(r['plan_segments'] * seg)} GiB, asks {gib(r['ask_segments'] * seg)} GiB ("
                   f"{gib(r['moved_out_segments'] * seg)} GiB less than its plan, {gib(r['moved_in_segments'] * seg)} "
@@ -937,6 +1001,11 @@ class CuMemArena(HostArena):
         if floor is None:
             return None
         free = self._node_free(numa)
+        if getattr(self, "_room", "contiguous") == "available":  # MemFree + reclaimable cache, the dynamic floor
+            read = getattr(self._driver, "node_reclaimable", None)
+            extra = read(int(numa)) if read is not None else None
+            free = None if free is None else free + int(extra or 0)
+            floor = self._dyn_floor(numa, floor)
         seg = self.segment_bytes
         if at == "before" and (free is None or free - seg >= floor):
             return None
@@ -948,6 +1017,15 @@ class CuMemArena(HostArena):
         if said:
             out["said"] = said
         return out
+
+    def _dyn_floor(self, numa: int, floor: int, marks: Optional[Mapping] = None) -> int:
+        """The larger of `floor` and the node's zones' watermarks (the arena's `wmark`, high by default; boost included:
+        /proc/zoneinfo's are the boosted ones) plus the arena's watermark margin, read now unless `marks` is given."""
+        if marks is None:
+            read = getattr(self._driver, "node_watermarks", None)
+            marks = read(int(numa)) if read is not None else {}
+        high = sum(int(w.get(getattr(self, "_wmark", "high"), 0)) for w in (marks or {}).values())
+        return max(int(floor), high + int(getattr(self, "_wmark_margin", 0))) if high else int(floor)
 
     def _give_back_last(self, card: int, rows: List[dict]) -> None:
         """Unmap and release the segment just made (a floored node's "after" check), its export row closed."""
@@ -1515,6 +1593,16 @@ def node_meminfo(node: int) -> Dict[str, int]:
     return out
 
 
+def node_reclaimable(info: Mapping[str, int]) -> Optional[int]:
+    """A node's page cache the kernel can reclaim without a write-back or an unmap: FilePages less Mapped, Shmem,
+    Dirty and Writeback (node_clean_cache counts mapped pages too: the M1x3 2194607 pass after its out-of-memory faulted
+    against clean cache that did not give way). None without FilePages."""
+    if "FilePages" not in info:
+        return None
+    return max(0, info["FilePages"] - info.get("Mapped", 0) - info.get("Shmem", 0) - info.get("Dirty", 0)
+               - info.get("Writeback", 0))
+
+
 def node_clean_cache(info: Mapping[str, int]) -> int:
     """The page cache the kernel can drop on a node without writing it back: file pages less dirty and in-flight."""
     return max(0, info.get("Active(file)", 0) + info.get("Inactive(file)", 0) - info.get("Dirty", 0)
@@ -1615,6 +1703,30 @@ def thp_settings() -> dict:
                                           for v in out["sizes"].values())
     out["compacts"] = bool(enabled and out["defrag"] in ("always", "madvise", "defer+madvise"))
     return out
+
+
+def thp_compact_node(node: int, nbytes: int, floor: Optional[int], *, meminfo=None, buddy=None, bind=None,
+                     populate=None, thp=None) -> dict:
+    """NUMA node `node` compacted by the kernel itself, no root needed: anonymous memory bound to it, MADV_HUGEPAGE,
+    faulted up to `nbytes` (+ RECLAIM_MARGIN_BYTES) and never below `floor` of its MemFree (_fault_pass), then
+    unmapped -- each huge-page fault makes the kernel compact the node for a 2 MiB block where THP's defrag allows
+    (thp_settings `compacts`). At the start only (create's `thp_compact`), never while serving. Returns {s,
+    touched_bytes, huge_bytes, floor_stop, contiguous_before / _after, memfree_before / _after, thp} or {skipped}."""
+    meminfo, buddy = meminfo or node_meminfo, buddy or node_buddy
+    settings = (thp or thp_settings)()
+    if not settings.get("compacts"):
+        return {"skipped": f"THP enabled {settings.get('enabled')}, defrag {settings.get('defrag')}: a madvised fault "
+                           "does not compact here", "thp": settings}
+    before, free0 = (buddy(node) or {}).get("free_2m_bytes"), meminfo(node).get("MemFree")
+    t0 = time.monotonic()
+    big = max(RECLAIM_CHUNK_BYTES, 4 * int(settings.get("pmd_bytes") or 0))
+    p = _fault_pass(node, int(nbytes) + RECLAIM_MARGIN_BYTES, chunk=big, safety=RECLAIM_SAFETY_BYTES, meminfo=meminfo,
+                    bind=bind or numa_bind, populate=populate or _populate, hugepage=True, floor=floor)
+    return {"s": round(time.monotonic() - t0, 3), "touched_bytes": p.get("touched_bytes", 0),
+            "huge_bytes": p.get("huge_bytes", 0), "floor_stop": bool(p.get("floor_stop")),
+            "contiguous_before": before, "contiguous_after": (buddy(node) or {}).get("free_2m_bytes"),
+            "memfree_before": free0, "memfree_after": meminfo(node).get("MemFree"), "thp": settings,
+            **({"skipped": p["skipped"]} if p.get("skipped") else {})}
 
 
 def compact_node(node: int) -> dict:
@@ -1895,6 +2007,8 @@ def fit_to_contiguous(counts: Mapping[int, int], segment_bytes: int, floors: Map
                     "memfree_after_reclaim_bytes": first[0].get("memfree_after"),
                     "watermarks": dict(rooms[n].get("watermarks") or {}),
                     "watermarks_before": dict(((before or {}).get(n) or {}).get("watermarks") or {}),
+                    "reclaimable_before_bytes": ((before or {}).get(n) or {}).get("reclaimable"),
+                    "reclaimable_bytes": rooms[n].get("reclaimable"),
                     "contiguous_before_bytes": ((before or {}).get(n) or {}).get("contiguous"),
                     "compaction": dict((compacted or {}).get(n) or {})}
     left = sum(r["moved_out_segments"] for r in nodes.values())

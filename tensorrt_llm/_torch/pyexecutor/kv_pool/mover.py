@@ -2535,6 +2535,29 @@ ARENA_FLOOR_GIB_ENV = "TRTLLM_KV_POOL_ARENA_FLOOR_GIB"
 ARENA_FLOOR_GIB = 20.0
 #: The off arm's host store on this node, GiB (optional): the plan parity line says the fitted lend over it.
 ARENA_PARITY_REF_GIB_ENV = "TRTLLM_KV_POOL_ARENA_PARITY_REF_GIB"
+#: With the fit, every node also compacted at the start by huge-page faults (CuMemArena.create `thp_compact`; off by
+#: default; numa_plan "thp_compact" wins over it).
+ARENA_THP_COMPACT_ENV = "TRTLLM_KV_POOL_ARENA_THP_COMPACT"
+#: With the fit, each node's room (off: "contiguous", its free memory in blocks of 2 MiB and more): "available" (O5,
+#: 2199156: the driver backs host NUMA segments with 64 KiB pages) -- its MemFree plus its reclaimable page cache
+#: less its dynamic floor (the larger of the floor and its zones' high watermarks, boost included, plus
+#: ARENA_WMARK_MARGIN_GIB_ENV, default 4), no reclaim pass (CuMemArena.create `fit_room`). numa_plan "fit_room" /
+#: "wmark_margin_gib" win over them.
+ARENA_FIT_ROOM_ENV = "TRTLLM_KV_POOL_ARENA_FIT_ROOM"
+ARENA_WMARK_MARGIN_GIB_ENV = "TRTLLM_KV_POOL_ARENA_WMARK_MARGIN_GIB"
+ARENA_WMARK_MARGIN_GIB = 4.0
+#: The watermark the dynamic floor takes (high by default; "low" or "min"; numa_plan "wmark" wins over it).
+ARENA_WMARK_ENV = "TRTLLM_KV_POOL_ARENA_WMARK"
+#: A command run once and waited for before the plan, after the engines attached (the pool arms' slot of the off arm's
+#: premount drop helper, at the same moment): split as a shell would (shlex), with PREPLAN_PIN_GIB_ENV in its
+#: environment -- the plan's lend before the fit, GiB --; killed after PREPLAN_TIMEOUT_S_ENV (default 120 s); its return
+#: code, seconds and last PREPLAN_TAIL lines of output said in the mover's log; a failure is said, never an error.
+#: Empty: nothing (the default).
+PREPLAN_CMD_ENV = "TRTLLM_KV_POOL_PREPLAN_CMD"
+PREPLAN_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_PREPLAN_TIMEOUT_S"
+PREPLAN_PIN_GIB_ENV = "TRTLLM_KV_POOL_PREPLAN_PIN_GIB"
+PREPLAN_TIMEOUT_S = 120.0
+PREPLAN_TAIL = 20
 
 
 def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
@@ -2559,20 +2582,65 @@ def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
     if any(given[int(n)] < 0 for n in nodes):
         raise MoverError(f"numa_floor_gib {value}: no negative floor")
     ref = plan.get("parity_ref_gib", os.environ.get(ARENA_PARITY_REF_GIB_ENV, "").strip() or None)
+    thp = plan.get("thp_compact")
+    if thp is None:
+        thp = os.environ.get(ARENA_THP_COMPACT_ENV, "").strip().lower() in ("1", "true", "on", "yes")
+    room = str(plan.get("fit_room") or os.environ.get(ARENA_FIT_ROOM_ENV, "").strip() or "contiguous")
+    if room not in ("contiguous", "available"):
+        raise MoverError(f"fit_room {room!r}: contiguous or available")
+    margin = float(plan.get("wmark_margin_gib", os.environ.get(ARENA_WMARK_MARGIN_GIB_ENV, "").strip()
+                            or ARENA_WMARK_MARGIN_GIB))
+    wmark = str(plan.get("wmark") or os.environ.get(ARENA_WMARK_ENV, "").strip() or "high")
+    if wmark not in ("min", "low", "high"):
+        raise MoverError(f"wmark {wmark!r}: min, low or high")
     return {"floors": {int(n): int(given[int(n)] * (1 << 30)) for n in nodes},
-            "parity_ref_gib": None if ref is None else float(ref)}
+            "parity_ref_gib": None if ref is None else float(ref), "thp_compact": bool(thp), "fit_room": room,
+            "wmark_margin_bytes": int(margin * (1 << 30)), "wmark": wmark}
+
+
+def run_preplan(machine: str, cmd: str, pin_gib: float, timeout_s: float) -> dict:
+    """PREPLAN_CMD_ENV: `cmd` run and waited for, PREPLAN_PIN_GIB_ENV = `pin_gib` in its environment, killed after
+    `timeout_s`; its last PREPLAN_TAIL lines of output said ("preplan| ..."), then its return code and seconds
+    ("preplan: rc ... in ... s"). Never raises: the plan goes on whatever it did."""
+    import shlex
+    import subprocess
+
+    t0 = time.monotonic()
+    try:
+        argv = shlex.split(cmd)
+        env = dict(os.environ, **{PREPLAN_PIN_GIB_ENV: str(int(pin_gib))})
+        done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=float(timeout_s),
+                              check=False, env=env)
+        rc, out = done.returncode, done.stdout or b""
+    except subprocess.TimeoutExpired as exc:  # (subprocess.run kills it)
+        argv, rc, out = shlex.split(cmd), f"timeout after {timeout_s:g} s (killed)", exc.stdout or b""
+    except (OSError, ValueError) as exc:
+        argv, rc, out = [cmd], f"not run ({getattr(exc, 'strerror', None) or exc})", b""
+    lines = out.decode(errors="replace").splitlines()
+    for line in lines[-PREPLAN_TAIL:]:
+        _log(machine, f"preplan| {line}")
+    s = round(time.monotonic() - t0, 3)
+    _log(machine, f"preplan: rc {rc} in {s} s ({argv[:1]}, {PREPLAN_PIN_GIB_ENV}={int(pin_gib)}, {len(lines)} lines "
+         "of output)")
+    return {"argv": argv, "rc": rc, "s": s, "lines": len(lines)}
 
 
 def plan_start_text(nodes: Sequence[int]) -> str:
     """The "plan start" line (the smoke judges every NUMA node's MemFree floor from it): its time, MemAvailable, and
-    each node's MemFree, free memory in blocks of 2 MiB and more and clean page cache, GiB."""
+    each node's MemFree, free memory in blocks of 2 MiB and more, clean and reclaimable page cache, and its zones'
+    min / low / high watermarks (boost included) and boost, GiB."""
     gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
     parts = []
     for n in nodes:
         info = pool_arena.node_meminfo(n)
+        marks = pool_arena.zone_watermarks(n)
+        total = {k: sum(int(w.get(k, 0)) for w in marks.values()) for k in ("min", "low", "high", "boost")}
         parts.append(f"NUMA {n} MemFree {gib(info.get('MemFree'))} GiB (>= 2 MiB "
                      f"{gib(pool_arena.node_buddy(n).get('free_2m_bytes'))}, clean file "
-                     f"{gib(pool_arena.node_clean_cache(info) if info else None)})")
+                     f"{gib(pool_arena.node_clean_cache(info) if info else None)}, reclaimable "
+                     f"{gib(pool_arena.node_reclaimable(info) if info else None)}; watermarks min / low / high "
+                     f"{gib(total['min'])} / {gib(total['low'])} / {gib(total['high'])} GiB, boost "
+                     f"{gib(total['boost'])})")
     avail = None
     with contextlib.suppress(OSError, ValueError):
         with open("/proc/meminfo") as f:
@@ -2591,6 +2659,11 @@ def plan_parity_text(fit: Mapping, segment_bytes: int, lend_gib: float, ref_gib:
     if ref_gib:
         out += (f"; off reference {ref_gib:.0f} GiB: {100.0 * asked / ref_gib:.1f}% planned, "
                 f"{100.0 * made / ref_gib:.1f}% made")
+    gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+    out += "; at the arena: " + "; ".join(  # the node as it was then: its history apart from the pool's design
+        f"NUMA {n} MemFree {gib(r.get('memfree_bytes'))} GiB, reclaimable page cache "
+        f"{gib(r.get('reclaimable_bytes'))} GiB, >= 2 MiB free {gib(r.get('contiguous_bytes'))} GiB"
+        for n, r in sorted(fit["nodes"].items()))
     return out
 
 
@@ -2976,8 +3049,15 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
     if cfg.get("numa_plan"):  # sized like a mainline donor from this node's free memory now
         nodes = sorted(int(k) for k in (cfg.get("devices_by_numa") or {0: 0}))
         fit = arena_fit_settings(cfg["numa_plan"], nodes)
+        preplan = os.environ.get(PREPLAN_CMD_ENV, "").strip()
+        if preplan:  # the pin: the plan's lend before the fit, as it is now
+            _, first = plan_numa_bytes(cfg["numa_plan"], segment_bytes)
+            ran = run_preplan(machine, preplan, first["lend_gib"],
+                              float(os.environ.get(PREPLAN_TIMEOUT_S_ENV, "").strip() or PREPLAN_TIMEOUT_S))
         _log(machine, plan_start_text(nodes))
         numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], segment_bytes)
+        if preplan:
+            plan_report["preplan"] = ran
         _log(machine, _plan_text(plan_report))
         if not numa_bytes:
             raise MoverError(f"the plan leaves no arena ({plan_report['binding']}): {plan_report}")
@@ -3022,7 +3102,10 @@ def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], serve
             machine, event, nodes, pids, numa=numa, segments_made=made, segments=count,
             create_error=None if exc is None else str(exc))  # never "error": the sbatch's sign of a failed mover
         if fit is not None:
-            options.update(fit=True, floor_bytes={int(n): int(b) for n, b in fit["floors"].items()})
+            options.update(fit=True, floor_bytes={int(n): int(b) for n, b in fit["floors"].items()},
+                           thp_compact=bool(fit.get("thp_compact")), fit_room=str(fit.get("fit_room") or "contiguous"),
+                           wmark_margin=int(fit.get("wmark_margin_bytes", 4 << 30)),
+                           wmark=str(fit.get("wmark") or "high"))
     elif fit is not None:
         raise MoverError(f"{ARENA_FIT_ENV}: the fit is a cumem arena's, not {kind!r}'s")
     elif kind == "mooncake":

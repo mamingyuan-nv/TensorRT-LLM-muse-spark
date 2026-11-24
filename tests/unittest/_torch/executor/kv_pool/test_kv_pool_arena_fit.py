@@ -165,6 +165,138 @@ def test_what_no_node_can_take_is_the_arenas_shortfall():
         a.close()
 
 
+def test_the_fit_says_each_nodes_reclaimable_page_cache_before_and_after_its_pass(capsys):
+    drv = FakeCuMemDriver()
+    drv.reclaimable_bytes = {0: 5 * GIB}
+    a = fitted(drv, {0: 2 * SEG}, fit=True)
+    try:
+        assert a.fit["nodes"][0]["reclaimable_before_bytes"] == a.fit["nodes"][0]["reclaimable_bytes"] == 5 * GIB
+        assert "reclaimable page cache (FilePages - Mapped - Shmem - Dirty - Writeback) 5.0 -> 5.0 GiB" in \
+            capsys.readouterr().err
+    finally:
+        a.close()
+    info = {"FilePages": 100, "Mapped": 30, "Shmem": 5, "Dirty": 2, "Writeback": 1}
+    assert ka.node_reclaimable(info) == 62 and ka.node_reclaimable({}) is None
+    assert ka.node_reclaimable({"FilePages": 3, "Mapped": 9}) == 0
+
+
+def test_the_thp_compaction_at_the_start_runs_once_a_node_before_the_fit_reads_its_blocks(capsys):
+    drv = FakeCuMemDriver()
+    drv.node_free_bytes = {0: FLOOR + 100 * SEG, 1: FLOOR + 100 * SEG}
+    drv.contiguous_bytes = {0: 12 * SEG + SLACK, 1: 100 * SEG + SLACK}
+    drv.thp_frees = {0: 18 * SEG}  # NUMA 0's blocks put back together by the kernel's compaction
+    a = fitted(drv, {0: 30 * SEG, 1: 30 * SEG}, fit=True, thp_compact=True)
+    try:
+        calls = [c[0] for c in drv.calls if c[0] in ("reclaim", "compact", "thp_compact", "create")]
+        first = calls.index("create")
+        assert calls[:first].count("thp_compact") == 2 and "thp_compact" not in calls[first:]  # at the start only
+        assert [c[3] for c in drv.calls if c[0] == "thp_compact"] == [FLOOR, FLOOR]  # each under its floor
+        assert a.fit["nodes"][0]["ask_segments"] == 30 and a.segments(0) == 30  # fitted after it: nothing moved
+        assert a.fit["nodes"][0]["compaction"]["thp"]["contiguous_after"] == 30 * SEG + SLACK
+        assert "THP compaction at the start on NUMA 0:" in capsys.readouterr().err
+    finally:
+        a.close()
+    drv = FakeCuMemDriver()
+    a = fitted(drv, {0: 2 * SEG}, fit=True)  # off by default
+    try:
+        assert not [c for c in drv.calls if c[0] == "thp_compact"]
+    finally:
+        a.close()
+
+
+def test_thp_compact_node_says_where_thp_cannot_compact_and_stays_above_the_floor():
+    out = ka.thp_compact_node(0, 8 * U, 4 * U, thp=lambda: {"compacts": False, "enabled": "never", "defrag": "never"})
+    assert "does not compact here" in out["skipped"]
+    node = PartialCache(free=20 * U, cache=0, low=0, yields=0)
+    out = ka.thp_compact_node(0, 40 * U, 8 * U, meminfo=node.meminfo, buddy=lambda n: {"free_2m_bytes": 0},
+                              bind=lambda a, n, k: True, populate=node.populate,
+                              thp=lambda: {"compacts": True, "pmd_bytes": 0})
+    assert out["floor_stop"] and node.lowest >= 8 * U and out["touched_bytes"] <= 12 * U
+
+
+def test_the_other_node_is_asked_its_whole_room_when_the_shortfall_is_larger():
+    """2198120's NUMA 1: 365 GiB free, 317.8 GiB of it in blocks of 2 MiB and more, its plan 400: its room is the
+    blocks less FIT_SLACK_BYTES in whole 4 GiB segments (78 = 312 GiB) and it is asked all of it -- here with NUMA 0
+    short too, so the other node takes its whole room and the rest fits nowhere."""
+    g = GIB
+    fit = ka.fit_to_contiguous({0: 100, 1: 100}, 4 * g, {0: 20 * g, 1: 20 * g},
+                               {0: {"memfree": 260 * g, "contiguous": 150 * g},
+                                1: {"memfree": 365 * g, "contiguous": int(317.8 * g)}})
+    n1 = fit["nodes"][1]
+    assert n1["room_segments"] == 78 and n1["ask_segments"] == n1["room_segments"]  # its whole room
+    fit = ka.fit_to_contiguous({0: 60, 1: 60}, 4 * g, {0: 20 * g, 1: 20 * g},
+                               {0: {"memfree": 200 * g, "contiguous": 150 * g},
+                                1: {"memfree": 400 * g, "contiguous": 398 * g}})
+    n0, n1 = fit["nodes"][0], fit["nodes"][1]
+    assert n0["ask_segments"] == 37 and n1["ask_segments"] == 60 + 23 and fit["unplaced_segments"] == 0
+    assert n1["ask_segments"] <= n1["room_segments"]
+
+
+def test_o5_the_available_room_no_pass_and_the_dynamic_floor_under_boosted_watermarks(capsys):
+    """fit_room "available" (O5, 2199156): no reclaim pass; each node's room is its MemFree plus its reclaimable page
+    cache less the larger of its floor and its zones' high watermarks (boost included) plus the margin; the free
+    memory in blocks of 2 MiB and more left out; the same sum checked before and after every segment, the watermarks
+    read again each time (2194607's NUMA 0 stopped at the boosted watermarks)."""
+    drv = FakeCuMemDriver()
+    drv.node_free_bytes = {0: 10 * SEG, 1: FLOOR + 40 * SEG}
+    drv.reclaimable_bytes = {0: 40 * SEG, 1: 0}
+    drv.contiguous_bytes = {0: SEG, 1: SEG}  # fragmented: left out
+    drv.watermarks = {0: {"Normal": {"min": 6 * SEG, "low": 7 * SEG, "high": 8 * SEG, "boost": 5 * SEG}}, 1: {}}
+    margin = 2 * SEG
+    a = fitted(drv, {0: 30 * SEG, 1: 30 * SEG}, fit=True, fit_room="available", wmark_margin=margin)
+    try:
+        assert drv.reclaims == []  # no pass: the creates make the kernel reclaim
+        f0, f1 = a.fit["nodes"][0], a.fit["nodes"][1]
+        assert f0["dyn_floor_bytes"] == max(FLOOR, 8 * SEG + margin) == 10 * SEG  # the boosted high + margin
+        assert f0["room_segments"] == 10 + 40 - 10 and f0["ask_segments"] == 30  # MemFree + cache - dynamic floor
+        assert f1["dyn_floor_bytes"] == FLOOR and f1["room_segments"] == 40 and a.fit["room"] == "available"
+        assert a.segments(0) == 30 and a.segments(1) == 30 and a.fit["short_segments"] == 0
+    finally:
+        a.close()
+    # a boost rising while the node is made: the floor read again before the next segment stops it there
+    drv = FakeCuMemDriver()
+    drv.node_free_bytes = {0: 40 * SEG}
+    drv.reclaimable_bytes = {0: 0}
+    drv.watermarks = {0: {"Normal": {"high": 4 * SEG}}}
+    calls = {"n": 0}
+    orig = drv.node_watermarks
+
+    def rising(numa):
+        calls["n"] += 1
+        if calls["n"] > 6:  # after a few segments the boost jumps
+            return {"Normal": {"high": 30 * SEG}}
+        return orig(numa)
+
+    drv.node_watermarks = rising
+    a = fitted(drv, {0: 20 * SEG}, fit=True, fit_room="available", wmark_margin=0, floors={0: SEG})
+    try:
+        stop = a.made[0]["floor_stop"]
+        assert stop is not None and stop["floor_bytes"] == 30 * SEG and a.segments(0) < 20
+        assert drv.node_free_bytes[0] >= 0
+    finally:
+        a.close()
+    with pytest.raises(ka.ArenaError, match="fit_room"):
+        fitted(FakeCuMemDriver(), {0: SEG}, fit=True, fit_room="huge")
+    drv = FakeCuMemDriver()  # the floor on the boosted min instead (a static floor of nothing)
+    drv.node_free_bytes, drv.reclaimable_bytes = {0: 40 * SEG}, {0: 0}
+    drv.watermarks = {0: {"Normal": {"min": 6 * SEG, "low": 7 * SEG, "high": 8 * SEG}}}
+    a = fitted(drv, {0: 40 * SEG}, fit=True, fit_room="available", wmark_margin=0, wmark="min", floors={0: 0})
+    try:
+        assert a.fit["nodes"][0]["dyn_floor_bytes"] == 6 * SEG and a.segments(0) == 34
+    finally:
+        a.close()
+
+
+def test_the_preplan_command_runs_with_the_pin_is_killed_at_its_timeout_and_never_fails_the_plan(capsys):
+    out = km.run_preplan("m0", "sh -c 'echo pin $TRTLLM_KV_POOL_PREPLAN_PIN_GIB; exit 3'", 646.4, 10)
+    err = capsys.readouterr().err
+    assert out["rc"] == 3 and "preplan| pin 646" in err and "preplan: rc 3 in" in err
+    out = km.run_preplan("m0", "sleep 30", 1, 0.5)
+    assert str(out["rc"]).startswith("timeout") and out["s"] < 10
+    out = km.run_preplan("m0", "/no/such/helper --x", 1, 5)
+    assert str(out["rc"]).startswith("not run")
+
+
 def test_fit_needs_every_nodes_floor():
     with pytest.raises(ka.ArenaError, match="fit needs every node's floor"):
         fitted(FakeCuMemDriver(), {0: 2 * SEG, 1: 2 * SEG}, floors={0: FLOOR}, fit=True)
@@ -284,15 +416,31 @@ def test_zone_watermarks_are_read_per_node(tmp_path):
 
 
 def test_the_fit_switches_are_off_by_default_and_read_from_the_plan_or_the_environment(monkeypatch):
-    for k in (km.ARENA_FIT_ENV, km.ARENA_FLOOR_GIB_ENV, km.ARENA_PARITY_REF_GIB_ENV):
+    for k in (km.ARENA_FIT_ENV, km.ARENA_FLOOR_GIB_ENV, km.ARENA_PARITY_REF_GIB_ENV, km.ARENA_THP_COMPACT_ENV,
+              km.ARENA_FIT_ROOM_ENV, km.ARENA_WMARK_MARGIN_GIB_ENV, km.PREPLAN_CMD_ENV):
         monkeypatch.delenv(k, raising=False)
     assert km.arena_fit_settings({}, [0, 1]) is None
     on = km.arena_fit_settings({"fit": True}, [0, 1])
-    assert on == {"floors": {0: 20 * GIB, 1: 20 * GIB}, "parity_ref_gib": None}
+    assert on == {"floors": {0: 20 * GIB, 1: 20 * GIB}, "parity_ref_gib": None, "thp_compact": False,
+                  "fit_room": "contiguous", "wmark_margin_bytes": 4 * GIB, "wmark": "high"}
     monkeypatch.setenv(km.ARENA_FIT_ENV, "1")
     monkeypatch.setenv(km.ARENA_FLOOR_GIB_ENV, "0:24,1:32")
     monkeypatch.setenv(km.ARENA_PARITY_REF_GIB_ENV, "646")
-    assert km.arena_fit_settings({}, [0, 1]) == {"floors": {0: 24 * GIB, 1: 32 * GIB}, "parity_ref_gib": 646.0}
+    assert km.arena_fit_settings({}, [0, 1]) == {"floors": {0: 24 * GIB, 1: 32 * GIB}, "parity_ref_gib": 646.0,
+                                                 "thp_compact": False, "fit_room": "contiguous",
+                                                 "wmark_margin_bytes": 4 * GIB, "wmark": "high"}
+    monkeypatch.setenv(km.ARENA_FIT_ROOM_ENV, "available")
+    monkeypatch.setenv(km.ARENA_WMARK_MARGIN_GIB_ENV, "2")
+    got = km.arena_fit_settings({}, [0])
+    assert got["fit_room"] == "available" and got["wmark_margin_bytes"] == 2 * GIB
+    with pytest.raises(km.MoverError, match="fit_room"):
+        km.arena_fit_settings({"fit_room": "huge"}, [0])
+    monkeypatch.delenv(km.ARENA_FIT_ROOM_ENV)
+    monkeypatch.delenv(km.ARENA_WMARK_MARGIN_GIB_ENV)
+    monkeypatch.setenv(km.ARENA_THP_COMPACT_ENV, "1")
+    assert km.arena_fit_settings({}, [0])["thp_compact"] is True
+    assert km.arena_fit_settings({"thp_compact": False}, [0])["thp_compact"] is False
+    monkeypatch.delenv(km.ARENA_THP_COMPACT_ENV)
     assert km.arena_fit_settings({"fit": False}, [0, 1]) is None  # the plan's key wins
     assert km.arena_fit_settings({"numa_floor_gib": 16}, [0])["floors"] == {0: 16 * GIB}
     with pytest.raises(km.MoverError, match=r"NUMA \[1\]"):
@@ -332,10 +480,23 @@ def test_the_mover_fits_its_arena_and_says_plan_start_fit_shrink_and_parity(monk
         assert "MemFree" in lines[start] and ">= 2 MiB" in lines[start]
         assert "arena fit: NUMA 0: MemFree" in err and "watermarks" in err
         assert "off reference 646 GiB" in lines[parity] and f"the plan {report['lend_gib']} GiB" in lines[parity]
+        assert "at the arena: NUMA 0 MemFree" in lines[parity] and ">= 2 MiB free" in lines[parity]
         assert "WARNING: arena shrunk" not in err  # the fit's own lines say it
         json.dumps(report, default=str)
     finally:
         a.close()
+    # the preplan command before the plan: run, said, and the plan made all the same when it fails
+    monkeypatch.setenv(km.PREPLAN_CMD_ENV, "sh -c 'echo freed nothing; exit 1'")
+    drv3 = fragmented_driver()
+    monkeypatch.setattr(ka, "CuMemDriver", lambda: drv3)
+    a, report = km._arena_from_config(cfg, "m0")
+    try:
+        err = capsys.readouterr().err
+        assert report["preplan"]["rc"] == 1 and "preplan| freed nothing" in err
+        assert err.index("preplan: rc 1") < err.index("plan start:") and a.nbytes() == 60 * SEG
+    finally:
+        a.close()
+    monkeypatch.delenv(km.PREPLAN_CMD_ENV)
     # off by default: no fit, no plan parity line
     monkeypatch.delenv(km.ARENA_FIT_ENV)
     drv2 = FakeCuMemDriver()

@@ -107,6 +107,8 @@ class FakeCuMemDriver:
         self.compact_result = {"path": "/sys/devices/system/node/node0/compact", "s": 0.0}
         self.compacts: List[int] = []
         self.watermarks: Dict[int, dict] = {}
+        self.reclaimable_bytes: Optional[Dict[int, int]] = None
+        self.thp_frees: Optional[Dict[int, int]] = None
         self.free_bytes = 0  # mem_info's free device memory
         self.wrap: Optional[Tuple[int, int, int]] = None
         self.calls: List[tuple] = []
@@ -176,8 +178,22 @@ class FakeCuMemDriver:
         self.compacts.append(int(numa))
         return dict(self.compact_result)
 
+    def thp_compact(self, numa, nbytes, floor):
+        """create's `thp_compact` stand-in: recorded; frees what `thp_frees` says (contiguous bytes gained)."""
+        self.calls.append(("thp_compact", int(numa), int(nbytes), floor))
+        gain = (self.thp_frees or {}).get(int(numa), 0)
+        before = (self.contiguous_bytes or {}).get(int(numa))
+        if self.contiguous_bytes is not None and gain:
+            self.contiguous_bytes[int(numa)] = (before or 0) + gain
+        return {"s": 0.0, "touched_bytes": int(nbytes), "huge_bytes": int(nbytes), "floor_stop": False,
+                "contiguous_before": before, "contiguous_after": (self.contiguous_bytes or {}).get(int(numa)),
+                "memfree_before": self.node_free(numa), "memfree_after": self.node_free(numa)}
+
     def node_watermarks(self, numa):
         return dict(self.watermarks.get(int(numa), {}))
+
+    def node_reclaimable(self, numa):
+        return (self.reclaimable_bytes or {}).get(int(numa))
 
     def reclaim(self, numa, nbytes, by_contiguous=False, floor=None):
         """arena.reclaim_node's stand-in: recorded; frees what `reclaim_frees` says next (host creates)."""
