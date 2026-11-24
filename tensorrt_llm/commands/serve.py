@@ -880,6 +880,19 @@ def launch_visual_gen_server(
             )
 
 
+def _allow_serving_process_ptrace() -> None:
+    """Under Yama ptrace_scope 1, let a profiler of this user attach to this serving process (it builds no executor,
+    so no HangDump makes the call), only with TLLM_SERVE_ALLOW_PTRACE=1 or TLLM_HANG_DUMP_PYSPY set; default off,
+    nothing is called (hang_dump.allow_ptrace_if_enabled)."""
+    from tensorrt_llm._torch.pyexecutor import hang_dump
+    allowed = hang_dump.allow_ptrace_if_enabled()
+    if allowed is not None:
+        logger.info(
+            f"serving process {os.getpid()}: prctl(PR_SET_PTRACER, ANY) "
+            f"{'set' if allowed else 'refused'} ({hang_dump.SERVE_ALLOW_PTRACE_ENV} / "
+            f"{hang_dump.HANG_DUMP_PYSPY_ENV})")
+
+
 @click.command("serve")
 @click.argument("model", type=str)
 @stability_option(
@@ -1291,6 +1304,7 @@ def serve(
     MODEL: model name or Hugging Face checkpoint path
     """
     logger.set_level(log_level)
+    _allow_serving_process_ptrace()
 
     if not grpc and grpc_protocol != "smg":
         raise click.UsageError("--grpc-protocol requires --grpc")

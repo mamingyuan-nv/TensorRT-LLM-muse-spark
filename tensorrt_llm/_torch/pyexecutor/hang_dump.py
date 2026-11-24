@@ -67,6 +67,22 @@ def allow_ptrace() -> bool:
         return False
 
 
+#: Set to 1 to let a profiler of this user attach to the serving process (trtllm-serve's HTTP server, which builds no
+#: executor and so no HangDump) under Yama ptrace_scope 1. Default off; HANG_DUMP_PYSPY_ENV set also turns it on.
+SERVE_ALLOW_PTRACE_ENV = "TLLM_SERVE_ALLOW_PTRACE"
+
+
+def allow_ptrace_if_enabled(environ: Optional[dict] = None) -> Optional[bool]:
+    """The serving process's counterpart of HangDump's prctl: only when SERVE_ALLOW_PTRACE_ENV is 1 or
+    HANG_DUMP_PYSPY_ENV names a py-spy, call allow_ptrace() once. None when off (nothing called), else its result.
+    Under scope 1 an outside py-spy of the same user is refused without it (measured 11-24: 2224769, Permission
+    Denied without the prctl, attached with it)."""
+    env = os.environ if environ is None else environ
+    if env.get(SERVE_ALLOW_PTRACE_ENV, "0").strip() != "1" and not env.get(HANG_DUMP_PYSPY_ENV):
+        return None
+    return allow_ptrace()
+
+
 def run_with_deadline(fn: Callable[[], object], deadline_s: float) -> Tuple[bool, str]:
     """`fn()` on a helper thread: (True, its text) when it returned within `deadline_s`, else (False, why)."""
     box: List[str] = []

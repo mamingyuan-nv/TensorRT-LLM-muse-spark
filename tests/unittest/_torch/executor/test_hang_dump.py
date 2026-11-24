@@ -114,3 +114,37 @@ def test_hang_detector_idle_seconds():
     finally:
         detector.stop()
     assert detector.seconds_since_checkpoint() is None
+
+
+def _count_allow_ptrace(monkeypatch):
+    calls = []
+    monkeypatch.setattr(HD, "allow_ptrace", lambda: calls.append(1) or True)
+    return calls
+
+
+def test_serving_process_ptrace_off_by_default(monkeypatch):
+    """No switch: the serving process calls no prctl (allow_ptrace untouched, None returned)."""
+    calls = _count_allow_ptrace(monkeypatch)
+    assert HD.allow_ptrace_if_enabled({}) is None
+    assert HD.allow_ptrace_if_enabled({HD.SERVE_ALLOW_PTRACE_ENV: "0"}) is None
+    assert calls == []
+
+
+def test_serving_process_ptrace_on_with_its_switch_or_a_pyspy(monkeypatch):
+    """TLLM_SERVE_ALLOW_PTRACE=1, or TLLM_HANG_DUMP_PYSPY naming a py-spy: one allow_ptrace() call, its result back."""
+    calls = _count_allow_ptrace(monkeypatch)
+    assert HD.allow_ptrace_if_enabled({HD.SERVE_ALLOW_PTRACE_ENV: "1"}) is True
+    assert HD.allow_ptrace_if_enabled({HD.HANG_DUMP_PYSPY_ENV: "/pyspy/py-spy"}) is True
+    assert calls == [1, 1]
+
+
+def test_trtllm_serve_makes_the_call_through_the_switch(monkeypatch):
+    """`trtllm-serve` (commands/serve.py) goes through allow_ptrace_if_enabled before anything else, and only the
+    switch decides: with it off the prctl is never reached."""
+    from tensorrt_llm.commands import serve as serve_mod
+
+    seen = []
+    monkeypatch.setattr(HD, "allow_ptrace_if_enabled", lambda environ=None: seen.append("asked") or None)
+    calls = _count_allow_ptrace(monkeypatch)
+    serve_mod._allow_serving_process_ptrace()
+    assert seen == ["asked"] and calls == []
