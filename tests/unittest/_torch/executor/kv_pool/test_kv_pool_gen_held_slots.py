@@ -31,6 +31,7 @@ import ast
 import ctypes
 import enum
 import os
+import random
 import textwrap
 import threading
 import time
@@ -249,6 +250,59 @@ def test_a_pull_hold_gives_back_its_windows_and_index_slot_and_keeps_its_listed_
     fa = np.asarray(held.cache.get_base_page_indices(FA))
     assert (fa[:held.blocks] >= 0).all()  # its prompt chain's pages stay until they land
     assert not (np.asarray(held.cache.get_base_page_indices(WIN)) >= 0).any()  # its window pages went back
+
+
+def row_burst(world, seed: int) -> dict:
+    """A burst of finished chains held at once with the IndexMapper nearly full (seed: its size, more than a step's
+    MAX_RELEASES, the chains' lengths, the live requests beside it). At the step their post-hold releases come due a
+    wave of receives asks for every row the live requests leave -- one with no row waits (KVCacheManagerV2.
+    _create_kv_cache refuses then; the receive retries at the next step). Returns the counts."""
+    rng = random.Random(seed)
+    burst = rng.randint(gs.MAX_RELEASES + 1, 2 * gs.MAX_RELEASES)
+    live = rng.randint(1, 3)
+    rows = burst + live + rng.randint(0, 2)
+    w = world(writeback="pull", pages_per_step=4, lead_s=0.0, partial_release=True, window_release=True,
+              release_window=True, win_slots=8 * rows, win_pages=2, slots=12 * 2 * rows, index_rows=rows)
+    for mover in w.movers.values():
+        mover.hold = True  # every pull held: the burst's chains stay held
+    for i in range(live):
+        w.receive(w.request(500 + i, blocks=2, max_new=10_000))  # decoding throughout: their rows stay
+    held = [w.request(600 + i, blocks=rng.randint(1, 4), max_new=1) for i in range(burst)]
+    for req in held:
+        w.receive(req)
+    w.step(1)
+    for req in held:
+        assert not w.terminate(req)  # held for its pull
+    for _ in range(gs.RELEASE_AFTER_TICKS + 2):  # up to the step their releases come due
+        w.step(1)
+        if w.pool.counts.get("held_index_slots_released"):
+            break
+    released = w.pool.counts.get("held_index_slots_released", 0)
+    waits = 0
+    for i in range(rows - live):  # the wave
+        if not w.kvms[0]._free_rows:
+            waits += 1  # no row: _create_kv_cache's refusal, the receive waits
+            continue
+        w.receive(w.request(700 + i, blocks=1, max_new=10_000))
+    return {"burst": burst, "rows": rows, "live": live, "released_in_the_due_step": released, "waits": waits}
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_burst_of_held_chains_with_the_index_mapper_nearly_full_leaves_no_receive_waiting(world, seed):
+    """Every held chain's row goes back in the step it comes due, however many: the wave finds a row for each."""
+    got = row_burst(world, seed)
+    assert got["released_in_the_due_step"] == got["burst"] and got["waits"] == 0, got
+
+
+def test_with_the_slots_under_the_step_s_cap_again_the_burst_leaves_receives_waiting_on_every_seed(world,
+                                                                                                    monkeypatch):
+    """The ablation (the rows released only with the windows: MAX_RELEASES a step, as before): on all eight seeds the
+    wave finds the burst's rows past the cap still held and a receive waits."""
+    monkeypatch.setattr(gs.GenPool, "_post_hold_slots", lambda self, busy: None)
+    runs = [row_burst(world, seed) for seed in range(8)]
+    missed = [i for i, got in enumerate(runs) if not got["waits"]]
+    assert not missed, f"no receive waited on seeds {missed}: {runs}"
+    assert all(got["released_in_the_due_step"] == gs.MAX_RELEASES for got in runs), runs
 
 
 @pytest.mark.parametrize("writeback", ["pull", "pull_lazy"])
