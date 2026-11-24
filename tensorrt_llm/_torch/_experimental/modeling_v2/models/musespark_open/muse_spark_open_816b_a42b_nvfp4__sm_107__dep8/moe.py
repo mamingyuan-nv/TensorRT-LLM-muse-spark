@@ -565,6 +565,9 @@ class WorkspaceFinalize:
         #: Calls served in place / by the module's finalize (host counters for the tests).
         self.in_workspace = 0
         self.builtin = 0
+        #: TLLM_MUSESPARK_FINALIZE_WARMUP (default off): the built-in finalize's kernels launched at this process's
+        #: first eager call on a device, once per specialization a fallback can ask for (finalize_fallback).
+        self.warm = _ff.warmup_enabled()
 
     def __call__(
         self,
@@ -578,6 +581,10 @@ class WorkspaceFinalize:
 
         moe = self.moe
         comm = moe.experts.comm
+        if self.warm and _ff.warm_pending(gemm2_output, torch.cuda.is_current_stream_capturing(),
+                                          torch.compiler.is_compiling()):
+            _ff.warm_builtin_finalize(moe, gemm2_output, expanded_idx_to_permuted_idx, routing_weights, log=logger,
+                                      tag=TAG)
         rows = int(num_tokens)
         runtime_max, why = workspace_round_why(comm, rows) if (
             tuple(routing_weights.shape) == (rows, TOP_K)

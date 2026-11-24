@@ -883,7 +883,9 @@ def install_finalize_in_workspace(
         "layers stores BF16 once (tile / sparse kernels as the built-in, the sparse band hoisted at "
         "160..512 rows) into the one-sided combine workspace when the round allows it; the BF16-expert "
         f"layers {[index for index, _ in bf16_moes]} the same through the built-in scheduler's finalize hook "
-        f"(finalize_in_workspace fallback counter armed on layers {[index for index, _ in bf16_moes]})"
+        f"(finalize_in_workspace fallback counter armed on layers {[index for index, _ in bf16_moes]}"
+        + ("; the built-in finalize's kernels warmed at start-up, TLLM_MUSESPARK_FINALIZE_WARMUP" if bf16_moes and all(
+            getattr(moe.experts.unfinalized_combine_fn, "warm", False) for _, moe in bf16_moes) else "") + ")"
     )
     return op
 

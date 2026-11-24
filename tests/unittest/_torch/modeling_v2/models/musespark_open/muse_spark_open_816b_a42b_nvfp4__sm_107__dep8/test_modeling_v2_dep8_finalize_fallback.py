@@ -4,7 +4,11 @@
 workspace_round_why taken from its source: the CPU harness stubs the dep8 package): every fallback counted -- eager
 and inside a capture apart -- with its reason, the first one warned about once, the stats line at the first
 LINE_FIRST fallbacks and then at most every LINE_EVERY_S seconds, in the form the readouts parse; and the reason is
-the first failed condition of workspace_round, which it reproduces (0 exactly when the old conjunction was false)."""
+the first failed condition of workspace_round, which it reproduces (0 exactly when the old conjunction was false).
+The start-up warm-up (TLLM_MUSESPARK_FINALIZE_WARMUP, default off) on CPU tensors with the built-in functions recorded:
+one launch per Triton specialization a fallback can ask for (gemm2 rows 1 / 32 / 33; the tile kernel at 8 warps and,
+under 4WARPS, 4; the sparse kernel under LARGE_FINALIZE_SPARSE), on scratch tensors of the call's dtypes, row stride
+and pointer alignment; once per device, never inside a capture or torch.compile."""
 
 import ast
 import importlib.util
@@ -109,6 +113,70 @@ def test_the_reason_is_the_first_failed_condition_and_the_round_is_unchanged():
         seen.add(reason)
     assert seen == {"", "fewer rows than ep_size", "rows not a multiple of ep_size",
                     "rows not ep_size x the dispatch's round maximum", "low-precision combine", "CFT combine"}
+
+
+def test_the_warmup_switch():
+    assert ff.warmup_enabled({}) is False
+    assert ff.warmup_enabled({ff.WARMUP_ENV: "1"}) is True
+    with pytest.raises(ValueError):
+        ff.warmup_enabled({ff.WARMUP_ENV: "yes"})
+
+
+def test_the_warmup_runs_once_per_device_and_never_in_a_capture(monkeypatch):
+    monkeypatch.setattr(ff, "_WARMED", set())
+    cuda = SimpleNamespace(is_cuda=True, device=SimpleNamespace(index=3))
+    assert ff.warm_pending(cuda, capturing=False, compiling=False)
+    assert not ff.warm_pending(cuda, capturing=True, compiling=False)
+    assert not ff.warm_pending(cuda, capturing=False, compiling=True)
+    assert not ff.warm_pending(SimpleNamespace(is_cuda=False, device=SimpleNamespace(index=None)), False, False)
+    ff._WARMED.add(3)
+    assert not ff.warm_pending(cuda, capturing=False, compiling=False)
+
+
+class Builtin:
+    """The two built-in finalize functions, recorded."""
+
+    def __init__(self):
+        self.calls = []
+
+    def _fused_post_expert_norm_combine(self, gemm2, idx, w, norm, eps, *, num_tokens, top_k, hidden_size, num_warps):
+        self.calls.append(("tile", gemm2, idx, w, num_tokens, num_warps))
+
+    def _sparse_post_expert_norm_combine(self, gemm2, idx, w, norm, eps, *, num_tokens, top_k, hidden_size):
+        self.calls.append(("sparse", gemm2, idx, w, num_tokens, None))
+
+
+def _moe(torch, sparse, four, hidden):
+    return SimpleNamespace(top_k=8, expert_hidden_size=hidden, post_expert_norm_weight=torch.ones(hidden),
+                           post_expert_norm_eps=1e-5, _large_finalize_sparse=sparse, _large_finalize_4warps=four)
+
+
+@pytest.mark.parametrize("sparse,four,hidden,launches,warps", [
+    (False, False, 64, 3, [8]), (True, False, 64, 6, [8]),
+    (False, True, 64, 3, [8]),  # the 4-warp tile only at 4096 wide, top-8 (the built-in's condition)
+    (True, True, 4096, 9, [4, 8])])
+def test_the_warmup_launches_every_specialization_on_the_call_s_dtypes_stride_and_alignment(monkeypatch, sparse, four,
+                                                                                           hidden, launches, warps):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(ff, "_WARMED", set())
+    # the call's own operands: gemm2 rows of a wider buffer (row stride hidden + 16), the index and the weights 4 B
+    # off a 16-byte boundary (a view one element in)
+    gemm2 = torch.zeros((40, hidden + 16), dtype=torch.bfloat16)[:, :hidden]
+    index = torch.zeros(400, dtype=torch.int32)[1:1 + 40 * 8]
+    weights = torch.zeros(400, dtype=torch.float32)[1:1 + 40 * 8].view(40, 8)
+    rec = Builtin()
+    got = ff.warm_builtin_finalize(_moe(torch, sparse, four, hidden), gemm2, index, weights, builtin=rec, torch=torch)
+    assert got == launches == len(rec.calls)
+    assert sorted({c[1].shape[0] for c in rec.calls}) == list(ff.WARM_ROWS)  # gemm2_num_rows: 1, 32, 33
+    for _kind, g, i, w, rows, _warps in rec.calls:
+        assert (g.dtype, g.stride(0), g.shape[1]) == (gemm2.dtype, gemm2.stride(0), gemm2.shape[1])
+        assert (i.dtype, w.dtype) == (index.dtype, weights.dtype) and i.numel() == rows * 8 and w.shape == (rows, 8)
+        for scratch, src in ((g, gemm2), (i, index), (w, weights)):
+            assert scratch.data_ptr() % ff.ALIGN == src.data_ptr() % ff.ALIGN
+        assert bool((i == -1).all())  # every slot non-local: the launch reads no gemm2 row
+    assert sorted({c[5] for c in rec.calls if c[0] == "tile"}) == warps
+    assert sum(c[0] == "sparse" for c in rec.calls) == (len(ff.WARM_ROWS) if sparse else 0)
+    assert None in ff._WARMED  # (a CPU tensor's device index)
 
 
 if __name__ == "__main__":
