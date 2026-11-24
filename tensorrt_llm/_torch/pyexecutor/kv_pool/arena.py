@@ -439,9 +439,27 @@ class CuMemDriver:
             return None
         return values[0] if len(values) == 1 else values
 
-    def reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False) -> dict:
-        """Before cuMemCreate(HOST_NUMA) asks node `numa` for `nbytes`: reclaim_node (the stand-ins record it)."""
-        return reclaim_node(numa, nbytes, by_contiguous=by_contiguous)
+    def reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False, floor: Optional[int] = None) -> dict:
+        """Before cuMemCreate(HOST_NUMA) asks node `numa` for `nbytes`: reclaim_node (the stand-ins record it).
+        `floor`: numa_reclaim's (the node's MemFree its faults never go below)."""
+        return reclaim_node(numa, nbytes, by_contiguous=by_contiguous, floor=floor)
+
+    def node_free(self, numa: int) -> Optional[int]:
+        """NUMA node `numa`'s MemFree now, bytes (None if unreadable): a floored create's check (CuMemArena.create)."""
+        return node_meminfo(numa).get("MemFree")
+
+    def node_contiguous(self, numa: int) -> Optional[int]:
+        """NUMA node `numa`'s free memory in blocks of 2 MiB and more now (/proc/buddyinfo, node_buddy), bytes (None if
+        unreadable): create's `fit`."""
+        return node_buddy(numa).get("free_2m_bytes")
+
+    def compact(self, numa: int) -> dict:
+        """The node's compaction at the start (create's `fit`): compact_node (root's; {skipped: why} if refused)."""
+        return compact_node(numa)
+
+    def node_watermarks(self, numa: int) -> Dict[str, Dict[str, int]]:
+        """NUMA node `numa`'s zones' watermarks now (zone_watermarks), bytes: create's `fit` says them."""
+        return zone_watermarks(numa)
 
     def use(self, device: int) -> None:
         """Make `device`'s primary context current on the calling thread (retained once per process)."""
@@ -629,7 +647,8 @@ class CuMemArena(HostArena):
     def create(cls, machine: str, numa_bytes: Mapping[int, int], *, devices_by_numa: Mapping[int, Sequence[int]],
                segment_bytes: int = SEGMENT_BYTES, driver=None, cpu_access: bool = True, posix_fd: bool = True,
                device_access: bool = False, shrink_floor: float = SHRINK_FLOOR,
-               on_event: Optional[Callable[..., None]] = None) -> "CuMemArena":
+               on_event: Optional[Callable[..., None]] = None, floor_bytes: Optional[Mapping[int, int]] = None,
+               fit: bool = False) -> "CuMemArena":
         """Allocate `numa_bytes[n] // segment_bytes` segments on each node n and map them for this CPU (`cpu_access`)
         and, with `device_access`, for every GPU of `devices_by_numa`. A node's GPUs (`devices_by_numa[n]`) alternate
         as its segments' forwarding cards, the token buckets' keys.
@@ -648,6 +667,27 @@ class CuMemArena(HostArena):
         the second pass), "shrink" or "refuse", and "created" once its creates are over (exc None) -- the mover logs
         every node's memory and its engines' with it, so a node's creates eating into the next node show.
 
+        `fit` (off by default; the mover's TRTLLM_KV_POOL_ARENA_FIT, after M1x3 2194607: NUMA 0's page cache, reclaimed,
+        left 32-34 GiB free with 1.3-4.4 GiB of it in blocks of 2 MiB and more, its creates ran out at 352 of 356-368
+        GiB, and the pass after that out-of-memory faulted the node until the OOM killer took its engines), with
+        `floor_bytes` for every node -- each node's MemFree floor:
+          1 every node's one reclaim pass (fault-in to its plan, then compaction, each only when needed; nothing
+            faulted below the node's floor of free memory and clean cache) and one compaction (`driver.compact`: the
+            kernel's compaction file, said where the container refuses it), all before the first create -- nothing is
+            faulted once creates start
+          2 the plan fitted to each node's room as it is then (fit_to_contiguous): its free memory in blocks of 2 MiB
+            and more (/proc/buddyinfo, `driver.node_contiguous`) and its MemFree less its floor; a node short of its
+            plan asks what it has, the rest is moved to the nodes with room left -- the total kept where it fits
+            (`fit`: every node's numbers, said)
+          3 each node's creates, its MemFree read before and after every segment (`driver.node_free`): a segment
+            that would take it below its floor is not made, one after which it is below is given back at once; an
+            out-of-memory gets no further pass -- the node keeps what it made ("arena shrink", said) and its missing
+            segments are moved on to the next node (to the earlier ones, topped up without a pass, after the last);
+            what no node could take is the arena's shortfall (`fit["short_segments"]`). Never refused.
+        Without `fit`, `floor_bytes` alone floors the creates (checked before and after every segment, never refused
+        there) and the passes (numa_reclaim `floor`) of the nodes it names; each node is made as ever, one by one.
+        `made[n]` gets floor_bytes / floor_stop (where it stopped, MemFree, floor, short_bytes) for a floored node,
+        and with `fit` its fit numbers, asked_segments, moved_in_segments, shrunk_segments.
         Without `device_access` -- the mover -- no CUDA context is made: M0b (2122173) allocated, exported, mapped and
         opened CPU access with none, so the mover takes no GPU memory and the copy-engine half of the selftest runs in
         an engine that imports the arena with a device and CPU access. Should a driver refuse one of these calls
@@ -661,87 +701,285 @@ class CuMemArena(HostArena):
                     devices=devices if device_access else ())
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
         try:
-            for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
-                count = nbytes // segment_bytes
-                cards = [int(d) for d in devices_by_numa.get(numa, ())]
-                if count <= 0:
+            nodes = sorted((int(k), int(v)) for k, v in numa_bytes.items())
+            counts, cards_of, floors = {}, {}, {}
+            for numa, nbytes in nodes:
+                counts[numa] = nbytes // segment_bytes
+                cards_of[numa] = [int(d) for d in devices_by_numa.get(numa, ())]
+                if counts[numa] <= 0:
                     raise ArenaError(f"NUMA {numa}: {nbytes} B is less than one {segment_bytes} B segment")
-                if not cards:
+                if not cards_of[numa]:
                     raise ArenaError(f"NUMA {numa}: no GPU of this node to export its arena through")
-                passes = [arena._reclaim(numa, count * segment_bytes)]
-                if device_access:
-                    drv.use(cards[0])
-                types = arena._granularity(numa, types, cards[0])
-                va = arena._call(cards[0], drv.reserve, count * segment_bytes, arena.align)
-                arena._vas.append((va, count * segment_bytes))
-                rows = arena._exports.setdefault(numa, [])
-                made, oom_after = 0, None
-                while made < count:
-                    if device_access:
-                        drv.use(cards[made % len(cards)])
-                    try:
-                        handle, types = arena._create_segment(numa, types, cards[0])
-                    except ArenaError as exc:
-                        if "OUT_OF_MEMORY" not in str(exc):
-                            raise
-                        if len(passes) == 1:  # one more pass for the rest of the node, then this segment again
-                            oom_after = made
-                            print(f"[kv-pool arena] {machine}: NUMA {numa}: {exc} after {made} of {count} segments "
-                                  f"({made * segment_bytes / (1 << 30):.0f} GiB made; {oom_facts(numa)}): one more "
-                                  "reclaim pass for the rest of the node", file=sys.stderr, flush=True)
-                            if on_event is not None:
-                                on_event("first", numa, made, count, exc)
-                            passes.append(arena._reclaim(numa, (count - made) * segment_bytes, by_contiguous=True))
-                            continue
-                        said = f"{exc} after {made} of {count} segments; reclaim passes {passes_text(passes)}"
-                        short = made < math.ceil(shrink_floor * count - 1e-9)
-                        if on_event is not None:
-                            on_event("refuse" if short else "shrink", numa, made, count, exc)
-                        if short:
-                            raise ArenaError(f"NUMA {numa}: {said}; {oom_facts(numa)}: below the "
-                                             f"{shrink_floor:.0%} a shrunk arena keeps") from exc
-                        print(f"[kv-pool arena] {machine}: WARNING: arena shrunk on NUMA {numa}: "
-                              f"{made * segment_bytes / (1 << 30):.0f} of {count * segment_bytes / (1 << 30):.0f} "
-                              f"GiB ({said})", file=sys.stderr, flush=True)
-                        break
-                    rows.append({"fabric": arena._call(cards[0], drv.export, handle, "fabric").hex(),
-                                 "fd": arena._call(cards[0], drv.export, handle, "posix_fd")
-                                 if types & HANDLE_POSIX_FD else None})
-                    arena._call(cards[0], drv.map, va + made * segment_bytes, segment_bytes, handle)
-                    arena._maps.append((va + made * segment_bytes, segment_bytes))
-                    made += 1
-                if device_access:
-                    drv.use(cards[0])
-                arena._call(cards[0], drv.set_access, va, made * segment_bytes, devices if device_access else [],
-                            numa if cpu_access else None)
-                arena._bases[numa] = [va + s * segment_bytes for s in range(made)]
-                arena._forward[numa] = [cards[s % len(cards)] for s in range(made)]
-                arena.made[numa] = dict(made_row(count * segment_bytes, made * segment_bytes, passes),
-                                        oom_after_segments=oom_after,
-                                        extra_pass=extra_pass_report(passes, oom_after, made))
+                floors[numa] = None if floor_bytes is None or numa not in floor_bytes else int(floor_bytes[numa])
+            if fit and any(f is None for f in floors.values()):
+                raise ArenaError(f"fit needs every node's floor: floor_bytes {floor_bytes} for NUMA {sorted(counts)}")
+            passes: Dict[int, List[dict]] = {}
+            asks = dict(counts)
+            if fit:  # every node's pass and compaction before the first create: nothing faulted once creates start
+                before = {numa: arena._node_room(numa) for numa in counts}
+                for numa in counts:
+                    passes[numa] = [arena._reclaim(numa, counts[numa] * segment_bytes, floor=floors[numa])]
+                compacted = {numa: arena._compact(numa) for numa in counts}
+                arena.fit = fit_to_contiguous(counts, segment_bytes, floors, {n: arena._node_room(n) for n in counts},
+                                              passes=passes, compacted=compacted, before=before)
+                arena._say_fit(arena.fit)
+                asks = {n: arena.fit["nodes"][n]["ask_segments"] for n in counts}
+            order = list(counts)
+            carry = 0
+            for i, numa in enumerate(order):
+                ask, moved_in, carry = asks[numa] + carry, carry, 0
+                if not fit:
+                    passes[numa] = [arena._reclaim(numa, ask * segment_bytes, floor=floors[numa])]
+                res = arena._make_node(numa, ask, cards_of[numa], types, floors[numa], passes[numa],
+                                       fit=fit, shrink_floor=shrink_floor, on_event=on_event)
+                types, made = res["types"], res["made"]
+                arena.made[numa] = dict(made_row(counts[numa] * segment_bytes, made * segment_bytes, passes[numa]),
+                                        oom_after_segments=res["oom_after"],
+                                        extra_pass=extra_pass_report(passes[numa], res["oom_after"], made))
+                if floors[numa] is not None:
+                    arena.made[numa].update(floor_bytes=floors[numa], floor_stop=res["stop"])
+                if fit:
+                    arena.made[numa].update(fit=arena.fit["nodes"][numa], asked_segments=ask,
+                                            moved_in_segments=moved_in, shrunk_segments=ask - made)
+                    carry = ask - made
+                    if carry:
+                        later = order[i + 1] if i + 1 < len(order) else None
+                        arena._say_shrink(numa, made, ask, res["stop"], later, earlier=order[:i])
+                elif res["stop"] is not None:
+                    arena._say_floor_stop(numa, res["stop"])
                 if on_event is not None:
-                    on_event("created", numa, made, count, None)
+                    on_event("created", numa, made, ask, None)
+            if fit and carry:  # the last node fell short: the earlier nodes take it, topped up without a pass
+                for numa in sorted(order[:-1], key=lambda n: -(arena.fit["nodes"][n]["room_segments"]
+                                                              - arena.segments(n))):
+                    up = arena.top_up(numa, carry, cards=cards_of[numa], floor=floors[numa], reclaim=False)
+                    got = up["made_bytes"] // segment_bytes
+                    row = arena.made[numa]
+                    row["moved_in_segments"] += carry
+                    row["created_bytes"] += got * segment_bytes
+                    row["created_share"] = round(row["created_bytes"] / row["planned_bytes"], 4)
+                    row["shrunk"] = row["created_bytes"] < row["planned_bytes"]
+                    row["topped_up"] = {"asked_segments": carry, "made_segments": got, "floor_stop": up["floor_stop"]}
+                    print(f"[kv-pool arena] {machine}: arena fit: NUMA {numa} topped up with {got} of the {carry} "
+                          "segments moved to it (no reclaim pass)", file=sys.stderr, flush=True)
+                    carry -= got
+                    if not carry:
+                        break
+            if fit:
+                arena.fit["short_segments"] = carry
+                arena.fit["made_segments"] = {n: arena.segments(n) for n in order}
+                print(f"[kv-pool arena] {machine}: arena fit: made {sum(arena.fit['made_segments'].values())} of the "
+                      f"plan's {arena.fit['planned_segments']} segments ({arena.fit['made_segments']} per NUMA); short "
+                      f"{carry} segments", file=sys.stderr, flush=True)
             arena.posix_fd = all(r["fd"] is not None for rows in arena._exports.values() for r in rows)
         except BaseException:
             arena.close()
             raise
         return arena
 
-    def _reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False) -> dict:
+    def _make_node(self, numa: int, count: int, cards: Sequence[int], types: int, floor: Optional[int],
+                   passes: List[dict], *, fit: bool, shrink_floor: float, on_event) -> dict:
+        """`count` segments on NUMA node `numa` (create's step 3, or its node as ever without `fit`): reserved, made,
+        exported, mapped, CPU / GPU access set. Floored: MemFree read before and after each segment. An out-of-memory:
+        with `fit` the node keeps what it made, no further pass; without, one more pass for the rest and the segment
+        again, then shrunk at `shrink_floor` or more of the node (floored: kept) or refused. Returns {made, stop,
+        oom_after, types}."""
+        drv, seg, machine = self._driver, self.segment_bytes, self.machine
+        made, oom_after, stop = 0, None, None
+        if count <= 0:
+            return {"made": 0, "stop": None, "oom_after": None, "types": types}
+        if self.device_access:
+            drv.use(cards[0])
+        types = self._granularity(numa, types, cards[0])
+        va = self._call(cards[0], drv.reserve, count * seg, self.align)
+        self._vas.append((va, count * seg))
+        rows = self._exports.setdefault(numa, [])
+        while made < count:
+            stop = self._floor_stop(numa, floor, made, count, "before")
+            if stop is not None:
+                break
+            if self.device_access:
+                drv.use(cards[made % len(cards)])
+            try:
+                handle, types = self._create_segment(numa, types, cards[0])
+            except ArenaError as exc:
+                if "OUT_OF_MEMORY" not in str(exc):
+                    raise
+                if fit:  # no further pass once creates started: the node keeps what it made
+                    oom_after = made
+                    stop = self._floor_stop(numa, floor, made, count, "out_of_memory",
+                                            said=f"{exc} after {made} of {count} segments; {oom_facts(numa)}")
+                    if on_event is not None:
+                        on_event("shrink", numa, made, count, exc)
+                    break
+                if len(passes) == 1:  # one more pass for the rest of the node, then this segment again
+                    oom_after = made
+                    print(f"[kv-pool arena] {machine}: NUMA {numa}: {exc} after {made} of {count} segments "
+                          f"({made * seg / (1 << 30):.0f} GiB made; {oom_facts(numa)}): one more "
+                          "reclaim pass for the rest of the node", file=sys.stderr, flush=True)
+                    if on_event is not None:
+                        on_event("first", numa, made, count, exc)
+                    passes.append(self._reclaim(numa, (count - made) * seg, by_contiguous=True, floor=floor))
+                    continue
+                said = f"{exc} after {made} of {count} segments; reclaim passes {passes_text(passes)}"
+                if floor is not None:  # a floored node keeps what it has: never refused
+                    stop = self._floor_stop(numa, floor, made, count, "out_of_memory", said=said)
+                    if on_event is not None:
+                        on_event("shrink", numa, made, count, exc)
+                    break
+                short = made < math.ceil(shrink_floor * count - 1e-9)
+                if on_event is not None:
+                    on_event("refuse" if short else "shrink", numa, made, count, exc)
+                if short:
+                    raise ArenaError(f"NUMA {numa}: {said}; {oom_facts(numa)}: below the "
+                                     f"{shrink_floor:.0%} a shrunk arena keeps") from exc
+                print(f"[kv-pool arena] {machine}: WARNING: arena shrunk on NUMA {numa}: "
+                      f"{made * seg / (1 << 30):.0f} of {count * seg / (1 << 30):.0f} "
+                      f"GiB ({said})", file=sys.stderr, flush=True)
+                break
+            rows.append({"fabric": self._call(cards[0], drv.export, handle, "fabric").hex(),
+                         "fd": self._call(cards[0], drv.export, handle, "posix_fd")
+                         if types & HANDLE_POSIX_FD else None})
+            self._call(cards[0], drv.map, va + made * seg, seg, handle)
+            self._maps.append((va + made * seg, seg))
+            made += 1
+            stop = self._floor_stop(numa, floor, made, count, "after")
+            if stop is not None:  # this segment took the node below its floor: given back at once
+                self._give_back_last(cards[0], rows)
+                made -= 1
+                stop["given_back"] = 1
+                break
+        if made:
+            if self.device_access:
+                drv.use(cards[0])
+            self._call(cards[0], drv.set_access, va, made * seg, self.devices if self.device_access else [],
+                       numa if self.cpu_access else None)
+            self._bases[numa] = [va + s * seg for s in range(made)]
+            self._forward[numa] = [cards[s % len(cards)] for s in range(made)]
+        else:  # a node that kept nothing (its reservation stays until close)
+            self._exports.pop(numa, None)
+        return {"made": made, "stop": stop, "oom_after": oom_after, "types": types}
+
+    def _node_room(self, numa: int) -> dict:
+        """A node's room for fit_to_contiguous: MemFree, its free memory in blocks of 2 MiB and more, its zones'
+        watermarks (None / {} unknown)."""
+        read = getattr(self._driver, "node_contiguous", None)
+        marks = getattr(self._driver, "node_watermarks", None)
+        return {"memfree": self._node_free(numa), "contiguous": None if read is None else read(int(numa)),
+                "watermarks": {} if marks is None else marks(int(numa))}
+
+    def _compact(self, numa: int) -> dict:
+        """The node's one compaction at the start (`driver.compact`: compact_node); said where it was refused."""
+        compact = getattr(self._driver, "compact", None)
+        if compact is None:
+            return {"skipped": "no compaction here"}
+        out = compact(int(numa))
+        if out.get("skipped"):
+            print(f"[kv-pool arena] {self.machine}: compaction at the start on NUMA {numa}: not done "
+                  f"({out['skipped']}); going on", file=sys.stderr, flush=True)
+        return out
+
+    def _say_fit(self, fit: Mapping) -> None:
+        """One line a node ("arena fit: NUMA n: ..."): MemFree before and after its reclaim pass, its free memory in
+        blocks of 2 MiB and more after it, its plan, what it asks, how much less than its plan, how much it takes
+        for the others, its compaction; then the arena's total."""
+        gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+        seg = self.segment_bytes
+        for n, r in sorted(fit["nodes"].items()):
+            c = r.get("compaction") or {}
+            marks = "; ".join(
+                f"{when} " + ", ".join(f"{z} min {gib(w.get('min'))} low {gib(w.get('low'))} high {gib(w.get('high'))}"
+                                       + (f" boost {gib(w['boost'])}" if w.get("boost") else "")
+                                       for z, w in sorted(r.get(key, {}).items()))
+                for when, key in (("before", "watermarks_before"), ("after", "watermarks")) if r.get(key))
+            print(f"[kv-pool arena] {self.machine}: arena fit: NUMA {n}: MemFree "
+                  f"{gib(r['memfree_before_reclaim_bytes'])} -> {gib(r['memfree_after_reclaim_bytes'])} GiB over its "
+                  f"reclaim pass, now {gib(r['memfree_bytes'])} GiB, >= 2 MiB free "
+                  f"{gib(r['contiguous_before_bytes'])} -> {gib(r['contiguous_bytes'])} GiB, floor "
+                  f"{gib(r['floor_bytes'])} GiB, watermarks ({marks or '?'}); plan "
+                  f"{gib(r['plan_segments'] * seg)} GiB, asks {gib(r['ask_segments'] * seg)} GiB ("
+                  f"{gib(r['moved_out_segments'] * seg)} GiB less than its plan, {gib(r['moved_in_segments'] * seg)} "
+                  f"GiB more for the other nodes); compaction "
+                  f"{'not done (' + str(c['skipped']) + ')' if c.get('skipped') else 'done'}",
+                  file=sys.stderr, flush=True)
+        asked = sum(r["ask_segments"] for r in fit["nodes"].values())
+        print(f"[kv-pool arena] {self.machine}: arena fit: asks {gib(asked * seg)} of the plan's "
+              f"{gib(fit['planned_segments'] * seg)} GiB ({fit['unplaced_segments']} segments fit nowhere)",
+              file=sys.stderr, flush=True)
+
+    def _say_shrink(self, numa: int, made: int, asked: int, stop: Optional[Mapping], later: Optional[int],
+                    earlier: Sequence[int]) -> None:
+        why = "?" if not stop else stop["at"]
+        to = f"NUMA {later}" if later is not None else (f"NUMA {list(earlier)} (topped up)" if earlier else "nowhere")
+        gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+        print(f"[kv-pool arena] {self.machine}: arena shrink: NUMA {numa} made {made} of {asked} segments ({why}; "
+              f"MemFree {gib((stop or {}).get('memfree_bytes'))} GiB, floor {gib((stop or {}).get('floor_bytes'))} "
+              f"GiB; no further reclaim pass): {asked - made} segments moved to {to}"
+              + (f" ({stop['said']})" if stop and stop.get("said") else ""), file=sys.stderr, flush=True)
+
+    def _reclaim(self, numa: int, nbytes: int, by_contiguous: bool = False, floor: Optional[int] = None) -> dict:
         reclaim = getattr(self._driver, "reclaim", None)
         if reclaim is None:
             return {"node": int(numa), "skipped": "no reclaim here"}
-        return reclaim(numa, nbytes, by_contiguous=by_contiguous)
+        if floor is None:  # (a driver stand-in may take no floor)
+            return reclaim(numa, nbytes, by_contiguous=by_contiguous)
+        return reclaim(numa, nbytes, by_contiguous=by_contiguous, floor=int(floor))
 
-    def top_up(self, numa: int, count: int, *, cards: Sequence[int]) -> dict:
+    def _node_free(self, numa: int) -> Optional[int]:
+        read = getattr(self._driver, "node_free", None)
+        return None if read is None else read(int(numa))
+
+    def _floor_stop(self, numa: int, floor: Optional[int], made: int, count: int, at: str, *,
+                    said: str = "") -> Optional[dict]:
+        """A floored node's check (create / top_up): None while it may go on; else where it stopped ("before" a
+        segment that would take MemFree below `floor`, "after" one that did, "out_of_memory"), its MemFree then,
+        the floor, the segments it has and the bytes it is short of its ask. Unknown MemFree never stops it."""
+        if floor is None:
+            return None
+        free = self._node_free(numa)
+        seg = self.segment_bytes
+        if at == "before" and (free is None or free - seg >= floor):
+            return None
+        if at == "after" and (free is None or free >= floor):
+            return None
+        kept = made - (1 if at == "after" else 0)
+        out = {"at": at, "memfree_bytes": free, "floor_bytes": int(floor), "segments_made": kept,
+               "segments_asked": int(count), "short_bytes": (int(count) - kept) * seg}
+        if said:
+            out["said"] = said
+        return out
+
+    def _give_back_last(self, card: int, rows: List[dict]) -> None:
+        """Unmap and release the segment just made (a floored node's "after" check), its export row closed."""
+        va, size = self._maps.pop()
+        self._call(card, self._driver.unmap, va, size)
+        handle = self._handles.pop()
+        self._call(card, self._driver.release, handle)
+        row = rows.pop()
+        if row.get("fd") is not None:
+            with contextlib.suppress(OSError):
+                os.close(int(row["fd"]))
+
+    def _say_floor_stop(self, numa: int, stop: Mapping) -> None:
+        gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+        print(f"[kv-pool arena] {self.machine}: NUMA {numa}: stopped at its floor ({stop['at']}): MemFree "
+              f"{gib(stop['memfree_bytes'])} GiB, floor {gib(stop['floor_bytes'])} GiB, kept "
+              f"{stop['segments_made']} of {stop['segments_asked']} segments, short {gib(stop['short_bytes'])} GiB"
+              + (f" ({stop['said']})" if stop.get("said") else ""), file=sys.stderr, flush=True)
+
+    def top_up(self, numa: int, count: int, *, cards: Sequence[int], floor: Optional[int] = None,
+               reclaim: bool = True) -> dict:
         """Add `count` segments to NUMA node `numa` -- the mover's early arena at attach (Plan B: what the rule's plan
         asks beyond what the early arena holds) --, made as `create` makes a node's: the node's reclaim pass first
         (page cache, then compaction, each only when needed), one more pass for the rest at the first out-of-memory
         (sized by its contiguous shortfall, page cache included: `by_contiguous`), then what it has: never refused,
         the arena keeps what it holds (said). In an address range of their own, mapped for this CPU (and the arena's
         GPUs), exported like the others, their forwarding cards `cards` alternating on from the node's. The owner's
-        alone, before anything was exported. Returns {numa, asked_bytes, made_bytes, oom_after_segments, passes, s,
-        extra_pass (extra_pass_report)}."""
+        alone, before anything was exported. `floor` (off: None): the node's MemFree floor, as `create`'s
+        `floor_bytes` (checked before and after every segment, its passes fault nothing below it; `floor_stop` in the
+        result). Without `reclaim` (create's `fit`: segments moved here after another node's out-of-memory) no pass at
+        all: an out-of-memory keeps what it has. Returns {numa, asked_bytes, made_bytes, oom_after_segments, passes,
+        s, extra_pass (extra_pass_report)}."""
         if not self.owner:
             raise ArenaError("only the process that allocated a cuMem arena adds segments to it")
         numa, count, seg = int(numa), max(0, int(count)), self.segment_bytes
@@ -755,7 +993,7 @@ class CuMemArena(HostArena):
         started = time.monotonic()
         drv = self._driver
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if self.posix_fd or not self._handles else 0)
-        passes = [self._reclaim(numa, count * seg)]
+        passes = [self._reclaim(numa, count * seg, floor=floor)] if reclaim else []
         if self.device_access:
             drv.use(cards[0])
         types = self._granularity(numa, types, cards[0])
@@ -763,8 +1001,11 @@ class CuMemArena(HostArena):
         self._vas.append((va, count * seg))
         rows, bases = self._exports.setdefault(numa, []), self._bases.setdefault(numa, [])
         forward = self._forward.setdefault(numa, [])
-        first, made = len(bases), 0
+        first, made, stop = len(bases), 0, None
         while made < count:
+            stop = self._floor_stop(numa, floor, made, count, "before")
+            if stop is not None:
+                break
             if self.device_access:
                 drv.use(cards[(first + made) % len(cards)])
             try:
@@ -772,9 +1013,9 @@ class CuMemArena(HostArena):
             except ArenaError as exc:
                 if "OUT_OF_MEMORY" not in str(exc):
                     raise
-                if len(passes) == 1:  # one more pass for the rest of the top-up, then this segment again
+                if reclaim and len(passes) == 1:  # one more pass for the rest of the top-up, then this segment again
                     out["oom_after_segments"] = made
-                    passes.append(self._reclaim(numa, (count - made) * seg, by_contiguous=True))
+                    passes.append(self._reclaim(numa, (count - made) * seg, by_contiguous=True, floor=floor))
                     continue
                 print(f"[kv-pool arena] {self.machine}: NUMA {numa}: the top-up made {made} of {count} segments "
                       f"({exc}; reclaim passes {passes_text(passes)}): the node keeps what it has",
@@ -785,9 +1026,15 @@ class CuMemArena(HostArena):
                          if types & HANDLE_POSIX_FD else None})
             self._call(cards[0], drv.map, va + made * seg, seg, handle)
             self._maps.append((va + made * seg, seg))
-            bases.append(va + made * seg)
-            forward.append(cards[(first + made) % len(cards)])
             made += 1
+            stop = self._floor_stop(numa, floor, made, count, "after")
+            if stop is not None:  # this segment took the node below its floor: given back at once
+                self._give_back_last(cards[0], rows)
+                made -= 1
+                stop["given_back"] = 1
+                break
+            bases.append(va + (made - 1) * seg)
+            forward.append(cards[(first + made - 1) % len(cards)])
         if made:
             if self.device_access:
                 drv.use(cards[0])
@@ -800,6 +1047,10 @@ class CuMemArena(HostArena):
         self.posix_fd = all(r["fd"] is not None for node_rows in self._exports.values() for r in node_rows)
         out.update(made_bytes=made * seg, passes=[dict(p) for p in passes], s=round(time.monotonic() - started, 3),
                    extra_pass=extra_pass_report(passes, out["oom_after_segments"], made))
+        if floor is not None:
+            out.update(floor_bytes=int(floor), floor_stop=stop)
+            if stop is not None:
+                self._say_floor_stop(numa, stop)
         return out
 
     def release_top(self, numa: int, count: int) -> int:
@@ -1279,12 +1530,17 @@ def _populate(view: np.ndarray, address: int, length: int) -> None:
         view[::mmap.PAGESIZE] = 1
 
 
-def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bind, populate, hugepage: bool) -> dict:
+def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bind, populate, hugepage: bool,
+                floor: Optional[int] = None) -> dict:
     """Fault up to `target` bytes of anonymous memory bound (MPOL_BIND) to node `node` in `chunk` mappings, held until
     all are in, then unmap them all. `hugepage`: each mapping MADV_HUGEPAGE first, so its faults take huge pages and,
     as THP's defrag allows, compact the node for them. Never more than the node's free + clean page cache less
-    `safety` (an MPOL_BIND fault the node cannot meet would wake the OOM killer), re-read before each chunk. Returns
-    touched_bytes, huge_bytes (the node's AnonHugePages the pass raised), s, and short_bytes / skipped if it stopped."""
+    `safety` (an MPOL_BIND fault the node cannot meet would wake the OOM killer), re-read before each chunk; with
+    `floor`, never more than the node's MemFree less `floor`: the page cache not counted (M1x3 move900 2194607: its
+    pass held the node's MemFree at 11-12 GiB for 10-70 s, the engines on it; the kernel reclaims page cache for
+    such faults only near its watermarks, so a floored pass may reclaim little -- the fit after it plans with what
+    the node has). Returns touched_bytes, huge_bytes (the node's AnonHugePages the pass raised), s, and short_bytes
+    (floor_stop with a floor) / skipped if it stopped."""
     t0 = time.monotonic()
     page = mmap.PAGESIZE
     info = meminfo(node)
@@ -1295,10 +1551,15 @@ def _fault_pass(node: int, target: int, *, chunk: int, safety: int, meminfo, bin
     touched = 0
     try:
         while touched < target:
-            room = info.get("MemFree", 0) + node_clean_cache(info) - int(safety)
+            if floor is None:
+                room = info.get("MemFree", 0) + node_clean_cache(info) - int(safety)
+            else:  # a floored node: its MemFree never below the floor, its page cache not counted
+                room = info.get("MemFree", 0) - int(floor)
             size = -(-min(int(chunk), target - touched) // page) * page
             if room < size:
                 out["short_bytes"] = target - touched
+                if floor is not None:
+                    out["floor_stop"] = True
                 break
             m = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=mmap.PROT_READ | mmap.PROT_WRITE)
             maps.append(m)
@@ -1374,7 +1635,8 @@ def compact_node(node: int) -> dict:
 
 def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, chunk: int = RECLAIM_CHUNK_BYTES,
                  safety: int = RECLAIM_SAFETY_BYTES, meminfo=node_meminfo, buddy=None, bind=numa_bind,
-                 populate=_populate, compact=compact_node, thp=thp_settings, by_contiguous: bool = False) -> dict:
+                 populate=_populate, compact=compact_node, thp=thp_settings, by_contiguous: bool = False,
+                 floor: Optional[int] = None) -> dict:
     """Make NUMA node `node` able to give cuMemCreate(HOST_NUMA) `nbytes` (+ `margin`): free memory, in blocks of
     2 MiB and more. cuMemCreate reclaims no page cache and compacts nothing (2138206 / 2138207 ran out with the page
     cache there; 2139929's ctx node ran out with 85 GiB free but 4.2 GiB of it in blocks of 2 MiB and more). The
@@ -1393,8 +1655,10 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
                    `compacts`), the target faulted as huge pages, each fault compacting the node for one, unmapped
                    as whole huge blocks. If THP cannot compact (defrag never / defer, THP never), the pass says so --
                    `compact_note` -- and does not pretend.
+    `floor` (off: None; a floored create's): neither phase faults the node's MemFree below it (_fault_pass).
     Returns the pass: node, planned_bytes, needed_bytes (the contiguous shortfall), memfree_ / contiguous_before and
-    _after, reclaim {touched_bytes, s, ...}, compaction {sysfs, touched_bytes, huge_bytes, s, ...}, thp, s."""
+    _after, reclaim {touched_bytes, s, ...}, compaction {sysfs, touched_bytes, huge_bytes, s, ...}, thp, s (and
+    floor_bytes with a floor)."""
     t0 = time.monotonic()
     buddy = buddy or node_buddy
     info = meminfo(node)
@@ -1402,6 +1666,8 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
     out = {"node": int(node), "planned_bytes": int(nbytes), "needed_bytes": 0, "memfree_before": info.get("MemFree"),
            "contiguous_before": contig, "memfree_after": info.get("MemFree"), "contiguous_after": contig,
            "reclaim": None, "compaction": None, "touched_bytes": 0, "s": 0.0}
+    if floor is not None:
+        out["floor_bytes"] = int(floor)
     if "MemFree" not in info:
         out["skipped"] = "no meminfo for the node"
         return out
@@ -1410,7 +1676,7 @@ def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, 
     out["needed_bytes"] = max(0, target - have)
     if not out["needed_bytes"]:
         return out
-    pass_args = dict(chunk=chunk, safety=safety, meminfo=meminfo, bind=bind, populate=populate)
+    pass_args = dict(chunk=chunk, safety=safety, meminfo=meminfo, bind=bind, populate=populate, floor=floor)
     fault = max(target, info["MemFree"] + out["needed_bytes"]) if by_contiguous else target
     if by_contiguous:
         out["by_contiguous"] = True
@@ -1487,6 +1753,32 @@ def node_buddy(node: int) -> dict:
     return {"zones": zones, "page_bytes": page, "free_bytes": sum(c * (page << o) for o, c in blocks),
             "free_2m_bytes": sum(c * (page << o) for o, c in blocks if o >= big),
             "max_order": max((o for o, c in blocks if c), default=-1)}
+
+
+def zone_watermarks(node: int, path: str = "/proc/zoneinfo") -> Dict[str, Dict[str, int]]:
+    """Every zone of NUMA node `node` with pages ({zone: {free, min, low, high, boost}}, bytes; {} if unreadable): the
+    kernel reclaims page cache for an allocation only once the zone's free pages fall to these (kswapd below low,
+    direct reclaim below min) -- a floored reclaim pass above them reclaims next to nothing."""
+    page = mmap.PAGESIZE
+    out: Dict[str, Dict[str, int]] = {}
+    zone = None
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("Node "):
+                    head = line.replace(",", " ").split()
+                    zone = head[3] if len(head) >= 4 and head[1] == str(int(node)) and head[2] == "zone" else None
+                    continue
+                if zone is None:
+                    continue
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit() and parts[0] in ("min", "low", "high", "boost"):
+                    out.setdefault(zone, {})[parts[0]] = int(parts[1]) * page
+                elif len(parts) >= 3 and parts[0] == "pages" and parts[1] == "free" and parts[2].isdigit():
+                    out.setdefault(zone, {})["free"] = int(parts[2]) * page
+    except OSError:
+        return {}
+    return {z: w for z, w in out.items() if w.get("high")}
 
 
 def _read_value(path: str) -> Optional[str]:
@@ -1568,14 +1860,63 @@ def oom_facts(node: int) -> str:
             f"{'unlimited' if soft is None else gib(soft)}, hard {'unlimited' if hard is None else gib(hard)}")
 
 
-def reclaim_node(node: int, nbytes: int, *, reclaim=None, by_contiguous: bool = False) -> dict:
+#: fit_to_contiguous: what a node's free memory in blocks of 2 MiB and more keeps beyond the segments it is to take
+#: (cuMemCreate's own allocations, the blocks a create splits).
+FIT_SLACK_BYTES = 2 << 30
+
+
+def fit_to_contiguous(counts: Mapping[int, int], segment_bytes: int, floors: Mapping[int, Optional[int]],
+                      rooms: Mapping[int, Mapping], *, passes: Optional[Mapping[int, Sequence[Mapping]]] = None,
+                      compacted: Optional[Mapping[int, Mapping]] = None,
+                      before: Optional[Mapping[int, Mapping]] = None) -> dict:
+    """The plan (`counts`: segments per NUMA node) fitted to every node's room after its reclaim pass (CuMemArena
+    .create `fit`): a node can take min(its free memory in blocks of 2 MiB and more less FIT_SLACK_BYTES, its MemFree
+    less its floor) in whole segments (`rooms[n]`: memfree, contiguous -- None where unknown, then that limit is not
+    applied); it asks min(its plan, that); what the nodes short of their plan cannot take is moved to the nodes with
+    room left, the most room first; what fits nowhere is `unplaced_segments`. Returns {planned_segments, nodes: {n:
+    plan_segments, memfree_bytes, contiguous_bytes, floor_bytes, room_segments, ask_segments, moved_out_segments,
+    moved_in_segments, memfree_before_reclaim_bytes, memfree_after_reclaim_bytes, contiguous_before_bytes,
+    watermarks_before / watermarks (`before`: the rooms before the passes), compaction}, unplaced_segments}."""
+    seg = int(segment_bytes)
+    nodes: Dict[int, dict] = {}
+    for n, c in counts.items():
+        free, contig = rooms[n].get("memfree"), rooms[n].get("contiguous")
+        limits = []
+        if free is not None and floors.get(n) is not None:
+            limits.append(int(free) - int(floors[n]))
+        if contig is not None:
+            limits.append(int(contig) - FIT_SLACK_BYTES)
+        room = int(c) if not limits else max(0, min(limits) // seg)
+        first = (passes or {}).get(n) or [{}]
+        nodes[n] = {"plan_segments": int(c), "memfree_bytes": free, "contiguous_bytes": contig,
+                    "floor_bytes": floors.get(n), "room_segments": room, "ask_segments": min(int(c), room),
+                    "moved_out_segments": max(0, int(c) - room), "moved_in_segments": 0,
+                    "memfree_before_reclaim_bytes": first[0].get("memfree_before"),
+                    "memfree_after_reclaim_bytes": first[0].get("memfree_after"),
+                    "watermarks": dict(rooms[n].get("watermarks") or {}),
+                    "watermarks_before": dict(((before or {}).get(n) or {}).get("watermarks") or {}),
+                    "contiguous_before_bytes": ((before or {}).get(n) or {}).get("contiguous"),
+                    "compaction": dict((compacted or {}).get(n) or {})}
+    left = sum(r["moved_out_segments"] for r in nodes.values())
+    for n in sorted(nodes, key=lambda k: -(nodes[k]["room_segments"] - nodes[k]["ask_segments"])):
+        give = min(left, nodes[n]["room_segments"] - nodes[n]["ask_segments"])
+        if give > 0:
+            nodes[n]["ask_segments"] += give
+            nodes[n]["moved_in_segments"] = give
+            left -= give
+    return {"planned_segments": sum(int(c) for c in counts.values()), "nodes": nodes, "unplaced_segments": left}
+
+
+def reclaim_node(node: int, nbytes: int, *, reclaim=None, by_contiguous: bool = False,
+                 floor: Optional[int] = None) -> dict:
     """Before cuMemCreate(HOST_NUMA) asks node `node` for `nbytes`: numa_reclaim (reclaim, then compaction, each only
     when needed), with memory_facts of the node before and after. No page-cache drop of the checkpoint: it does nothing
     while the engines map its files (2139929: 140 files advised, MemFree unchanged) -- mover.checkpoint_drop_note says
-    so. `by_contiguous`: numa_reclaim's, for the pass after an out-of-memory. Returns numa_reclaim's pass with
-    `facts` {before, after}."""
+    so. `by_contiguous`: numa_reclaim's, for the pass after an out-of-memory; `floor` its too. Returns numa_reclaim's
+    pass with `facts` {before, after}."""
     before = memory_facts([node])
-    p = reclaim(node, nbytes) if reclaim is not None else numa_reclaim(node, nbytes, by_contiguous=by_contiguous)
+    p = reclaim(node, nbytes) if reclaim is not None else numa_reclaim(node, nbytes, by_contiguous=by_contiguous,
+                                                                       floor=floor)
     return dict(p, facts={"before": before, "after": memory_facts([node])})
 
 

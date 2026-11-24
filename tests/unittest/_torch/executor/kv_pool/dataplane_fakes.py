@@ -78,7 +78,12 @@ class FakeCuMemDriver:
     span): a copy touching base + x for modulus <= x < span touches base + x % modulus instead (a registration that
     wraps), `fail_create` (cuMemCreate runs out of memory), `host_room` (None, or how many more host creates fit
     before cuMemCreate runs out of memory) with `reclaim_frees` (what each `reclaim` call adds to it, in order;
-    every call is recorded in `reclaims`, its `by_contiguous` in `reclaim_contiguous`). GPUs: device d sits on host
+    every call is recorded in `reclaims`, its `by_contiguous` in `reclaim_contiguous`, its `floor` in
+    `reclaim_floors`), `node_free_bytes` (None, or each host NUMA node's MemFree: a host create takes its size there,
+    a release gives it back, `create_extra` more besides; `node_free` reads it, `min_node_free` the lowest each node
+    reached), `host_room_by_numa` (None, or per host NUMA node how many more creates fit there), `contiguous_bytes`
+    (None, or each node's free memory in blocks of 2 MiB and more: `node_contiguous`), `compact_result` (`compact`'s
+    answer, recorded in `compacts`), `watermarks` (`node_watermarks`). GPUs: device d sits on host
     NUMA node `numa_of[d]` (default d // 2, as on a GB300 node) with PCI bus id 0000:<0x10 + d>:00.0; `current` is
     the device of the calling thread's current context (`use`)."""
 
@@ -93,6 +98,15 @@ class FakeCuMemDriver:
         self.reclaim_frees: List[int] = []
         self.reclaims: List[Tuple[int, int]] = []
         self.reclaim_contiguous: List[bool] = []
+        self.reclaim_floors: List[Optional[int]] = []
+        self.node_free_bytes: Optional[Dict[int, int]] = None
+        self.create_extra = 0
+        self.min_node_free: Dict[int, int] = {}
+        self.host_room_by_numa: Optional[Dict[int, int]] = None
+        self.contiguous_bytes: Optional[Dict[int, int]] = None
+        self.compact_result = {"path": "/sys/devices/system/node/node0/compact", "s": 0.0}
+        self.compacts: List[int] = []
+        self.watermarks: Dict[int, dict] = {}
         self.free_bytes = 0  # mem_info's free device memory
         self.wrap: Optional[Tuple[int, int, int]] = None
         self.calls: List[tuple] = []
@@ -131,21 +145,46 @@ class FakeCuMemDriver:
             os.ftruncate(fd, size)
             return self._handle(fd, size, device_memory=device, types=handle_types, device=self.current)
         self.calls.append(("create", size, numa, handle_types, self.current))
-        if self.fail_create or self.host_room == 0:
+        if self.fail_create or self.host_room == 0 or (self.host_room_by_numa or {}).get(int(numa)) == 0:
             raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_OUT_OF_MEMORY")
         if self.host_room is not None:
             self.host_room -= 1
+        if self.host_room_by_numa is not None and int(numa) in self.host_room_by_numa:
+            self.host_room_by_numa[int(numa)] -= 1
         if self.refuse_posix_fd and handle_types & HANDLE_POSIX_FD:
             raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_NOT_SUPPORTED")
         fd = os.memfd_create("fake-cumem")
         os.ftruncate(fd, size)
+        self._take(numa, size + self.create_extra)
         return self._handle(fd, size, numa=numa, types=handle_types, device=self.current)
 
-    def reclaim(self, numa, nbytes, by_contiguous=False):
+    def _take(self, numa, nbytes):
+        if self.node_free_bytes is not None and numa is not None:
+            self.node_free_bytes[int(numa)] = self.node_free_bytes.get(int(numa), 0) - int(nbytes)
+            low = self.min_node_free.get(int(numa))
+            self.min_node_free[int(numa)] = min(self.node_free_bytes[int(numa)], low if low is not None else 1 << 62)
+
+    def node_free(self, numa):
+        """arena.CuMemDriver.node_free's stand-in: `node_free_bytes` (None when it is not set)."""
+        return None if self.node_free_bytes is None else self.node_free_bytes.get(int(numa))
+
+    def node_contiguous(self, numa):
+        return None if self.contiguous_bytes is None else self.contiguous_bytes.get(int(numa))
+
+    def compact(self, numa):
+        self.calls.append(("compact", int(numa)))
+        self.compacts.append(int(numa))
+        return dict(self.compact_result)
+
+    def node_watermarks(self, numa):
+        return dict(self.watermarks.get(int(numa), {}))
+
+    def reclaim(self, numa, nbytes, by_contiguous=False, floor=None):
         """arena.reclaim_node's stand-in: recorded; frees what `reclaim_frees` says next (host creates)."""
         self.calls.append(("reclaim", int(numa), int(nbytes)))
         self.reclaims.append((int(numa), int(nbytes)))
         self.reclaim_contiguous.append(bool(by_contiguous))
+        self.reclaim_floors.append(None if floor is None else int(floor))
         freed = self.reclaim_frees.pop(0) if self.reclaim_frees else 0
         if self.host_room is not None:
             self.host_room += freed
@@ -179,7 +218,10 @@ class FakeCuMemDriver:
         del self.maps[va]
 
     def release(self, handle):
-        os.close(self.handles.pop(handle)["fd"])
+        info = self.handles.pop(handle)
+        os.close(info["fd"])
+        if info.get("numa") is not None and "imported" not in info:
+            self._take(info["numa"], -(info["size"] + self.create_extra))
 
     def set_access(self, va, size, devices, host_numa):
         self.access.append((va, size, tuple(devices), host_numa))

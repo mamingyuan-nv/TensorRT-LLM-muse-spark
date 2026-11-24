@@ -2523,6 +2523,75 @@ def host_lend_rule():
 #: What a plan's node limit starts from (`numa_plan.basis`). memavailable, the default, is mainline's rule;
 #: free_clean_file stays off until validated on the cluster.
 PLAN_BASES = ("memavailable", "free_clean_file")
+#: The arena fitted to each NUMA node's room (off by default; after M1x3 2194607, the coordinator 11-23): every node's
+#: reclaim pass and one compaction before the first create, its faults stopping at the node's MemFree floor; the plan
+#: then fitted to each node's free memory in blocks of 2 MiB and more and its MemFree less the floor, what a node lacks
+#: asked of the others; no pass at all once creates start -- an out-of-memory shrinks its node and moves the rest on
+#: (CuMemArena.create `fit`). The numa_plan keys `fit` / `numa_floor_gib` / `parity_ref_gib` win over these.
+ARENA_FIT_ENV = "TRTLLM_KV_POOL_ARENA_FIT"
+#: Every NUMA node's MemFree floor with the fit, GiB (one number for all, or "node:GiB,node:GiB"): the 11-node smoke's
+#: criterion (>= 20 GiB a NUMA node from the plan's start).
+ARENA_FLOOR_GIB_ENV = "TRTLLM_KV_POOL_ARENA_FLOOR_GIB"
+ARENA_FLOOR_GIB = 20.0
+#: The off arm's host store on this node, GiB (optional): the plan parity line says the fitted lend over it.
+ARENA_PARITY_REF_GIB_ENV = "TRTLLM_KV_POOL_ARENA_PARITY_REF_GIB"
+
+
+def arena_fit_settings(plan: Mapping, nodes: Sequence[int]) -> Optional[dict]:
+    """The fit of a numa_plan (`fit`, else ARENA_FIT_ENV): None when off; else {floors: {node: bytes} (`numa_floor_gib`,
+    else ARENA_FLOOR_GIB_ENV, else ARENA_FLOOR_GIB), parity_ref_gib (`parity_ref_gib`, else ARENA_PARITY_REF_GIB_ENV,
+    else None)}."""
+    on = plan.get("fit")
+    if on is None:
+        on = os.environ.get(ARENA_FIT_ENV, "").strip().lower() in ("1", "true", "on", "yes")
+    if not on:
+        return None
+    value = plan.get("numa_floor_gib", os.environ.get(ARENA_FLOOR_GIB_ENV, "").strip() or ARENA_FLOOR_GIB)
+    if isinstance(value, str) and ":" in value:
+        value = {int(k): float(v) for k, v in (part.split(":") for part in value.split(",") if part)}
+    if isinstance(value, Mapping):
+        given = {int(k): float(v) for k, v in value.items()}
+        missing = sorted(set(int(n) for n in nodes) - set(given))
+        if missing:
+            raise MoverError(f"numa_floor_gib {value} names no floor for NUMA {missing}")
+    else:
+        given = {int(n): float(value) for n in nodes}
+    if any(given[int(n)] < 0 for n in nodes):
+        raise MoverError(f"numa_floor_gib {value}: no negative floor")
+    ref = plan.get("parity_ref_gib", os.environ.get(ARENA_PARITY_REF_GIB_ENV, "").strip() or None)
+    return {"floors": {int(n): int(given[int(n)] * (1 << 30)) for n in nodes},
+            "parity_ref_gib": None if ref is None else float(ref)}
+
+
+def plan_start_text(nodes: Sequence[int]) -> str:
+    """The "plan start" line (the smoke judges every NUMA node's MemFree floor from it): its time, MemAvailable, and
+    each node's MemFree, free memory in blocks of 2 MiB and more and clean page cache, GiB."""
+    gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+    parts = []
+    for n in nodes:
+        info = pool_arena.node_meminfo(n)
+        parts.append(f"NUMA {n} MemFree {gib(info.get('MemFree'))} GiB (>= 2 MiB "
+                     f"{gib(pool_arena.node_buddy(n).get('free_2m_bytes'))}, clean file "
+                     f"{gib(pool_arena.node_clean_cache(info) if info else None)})")
+    avail = None
+    with contextlib.suppress(OSError, ValueError):
+        with open("/proc/meminfo") as f:
+            avail = next((int(x.split()[1]) * 1024 for x in f if x.startswith("MemAvailable:")), None)
+    return f"plan start: at {time.time():.3f}; MemAvailable {gib(avail)} GiB; " + "; ".join(parts)
+
+
+def plan_parity_text(fit: Mapping, segment_bytes: int, lend_gib: float, ref_gib: Optional[float]) -> str:
+    """The "plan parity" line: the lend the fit asks (and the arena made) against the plan's and, given, the off
+    arm's host store on this node."""
+    seg = float(segment_bytes) / (1 << 30)
+    asked = sum(r["ask_segments"] for r in fit["nodes"].values()) * seg
+    made = sum((fit.get("made_segments") or {}).values()) * seg
+    out = (f"plan parity: lend {asked:.0f} GiB after the fit (made {made:.0f} GiB; the plan {lend_gib:.0f} GiB, "
+           f"{fit['planned_segments'] * seg:.0f} GiB in whole segments)")
+    if ref_gib:
+        out += (f"; off reference {ref_gib:.0f} GiB: {100.0 * asked / ref_gib:.1f}% planned, "
+                f"{100.0 * made / ref_gib:.1f}% made")
+    return out
 
 
 def _free_clean_file(rule, snap, settings) -> Tuple[float, object]:
@@ -2821,6 +2890,8 @@ def numa_made(arena: pool_arena.HostArena, numa_bytes: Mapping[int, int], segmen
         row = kept.get(n) or {}
         out[n] = dict(pool_arena.made_row(planned, created, row.get("reclaim", [])),
                       oom_after_segments=row.get("oom_after_segments"), extra_pass=row.get("extra_pass"))
+        out[n].update({k: row[k] for k in ("floor_bytes", "floor_stop", "fit", "asked_segments", "moved_in_segments",
+                                           "shrunk_segments", "topped_up") if k in row})
     return out
 
 
@@ -2893,13 +2964,19 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
     and reported -- and below that the arena is refused. `arena.made` gives every node's planned_bytes,
     created_bytes, created_share, shrunk and reclaim passes (the start line's `numa`); the mover reports, a readout
     judges (a scored run's parity wants nearly all of the plan). `model_dir` (the checkpoint, /model in the mover's
-    container): the start line says why its page cache is not dropped (checkpoint_drop_note). The node's memory is
+    container): the start line says why its page cache is not dropped (checkpoint_drop_note). With the fit
+    (arena_fit_settings, off by default) the arena is made by CuMemArena.create `fit` with every node's floor, and the
+    log has a "plan start" line before the plan and a "plan parity" line after the arena (and the arena's "arena fit" /
+    "arena shrink" lines). The node's memory is
     logged at the plan, after each node and at every out-of-memory (log_memory_facts, with the engines `pids`). With
     `engine_slices` (off by default) and the server holding the engines, the engines make it, a slice each
     (_arena_of_slices)."""
     segment_bytes = int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))
-    plan_report = None
+    plan_report, fit = None, None
     if cfg.get("numa_plan"):  # sized like a mainline donor from this node's free memory now
+        nodes = sorted(int(k) for k in (cfg.get("devices_by_numa") or {0: 0}))
+        fit = arena_fit_settings(cfg["numa_plan"], nodes)
+        _log(machine, plan_start_text(nodes))
         numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], segment_bytes)
         _log(machine, _plan_text(plan_report))
         if not numa_bytes:
@@ -2912,7 +2989,10 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
         _log(machine, note)
         if plan_report is not None:
             plan_report["checkpoint_drop"] = note
-    arena = _make_arena(cfg, machine, numa_bytes, server, pids)
+    arena = _make_arena(cfg, machine, numa_bytes, server, pids, fit=fit)
+    if fit is not None and plan_report is not None:
+        plan_report["fit"] = getattr(arena, "fit", None)
+        _log(machine, plan_parity_text(arena.fit, segment_bytes, plan_report["lend_gib"], fit["parity_ref_gib"]))
     if plan_report is not None:  # both numbers again, now that the arena holds its memory
         after = memory_now(cfg["numa_plan"])
         took = plan_report["mem_available_gib"] + plan_report["engines_gib"] - after["mem_available_gib"]
@@ -2927,10 +3007,11 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
 
 
 def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], server: Optional["MoverServer"] = None,
-                pids: Sequence[int] = ()) -> pool_arena.HostArena:
+                pids: Sequence[int] = (), *, fit: Optional[Mapping] = None) -> pool_arena.HostArena:
     """Make the arena of `numa_bytes` (bytes per NUMA node) as the config says -- kind, segments, its GPUs -- with
     every node's outcome logged (memory facts at each node's end and each out-of-memory); refused below SHRINK_FLOOR
-    of a node's bytes, shrunk (said) above it; `arena.made` its per-node rows."""
+    of a node's bytes, shrunk (said) above it; `arena.made` its per-node rows. `fit` (arena_fit_settings): a cumem
+    arena made by CuMemArena.create `fit` with its floors -- never refused, the arena's own lines say what moved."""
     kind = cfg.get("arena")
     options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
     if (kind or "cumem") == "cumem":
@@ -2940,17 +3021,24 @@ def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], serve
         options["on_event"] = lambda event, numa, made, count, exc: log_memory_facts(
             machine, event, nodes, pids, numa=numa, segments_made=made, segments=count,
             create_error=None if exc is None else str(exc))  # never "error": the sbatch's sign of a failed mover
+        if fit is not None:
+            options.update(fit=True, floor_bytes={int(n): int(b) for n, b in fit["floors"].items()})
+    elif fit is not None:
+        raise MoverError(f"{ARENA_FIT_ENV}: the fit is a cumem arena's, not {kind!r}'s")
     elif kind == "mooncake":
         options.update(cfg.get("mooncake", {}))
     if cfg.get("engine_slices") and server is not None:
         if (kind or "cumem") != "cumem":
             raise MoverError(f"engine_slices needs a cumem arena, not {kind!r}")
+        if fit is not None:
+            raise MoverError(f"engine_slices with {ARENA_FIT_ENV}: the slices take no fit")
         arena = _arena_of_slices(cfg, machine, numa_bytes, options, server)
     else:
         arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
     seg = options["segment_bytes"]
     made = numa_made(arena, numa_bytes, seg)
-    low = {n: m for n, m in made.items() if m["created_share"] < pool_arena.SHRINK_FLOOR - 1e-9}
+    low = {n: m for n, m in made.items() if m["created_share"] < pool_arena.SHRINK_FLOOR - 1e-9
+           and fit is None}  # with the fit a node's shortfall is moved, never refused
     if low:
         arena.close()
         raise MoverError(f"the arena holds less than {pool_arena.SHRINK_FLOOR:.0%} of its plan on NUMA "
@@ -2959,7 +3047,7 @@ def _make_arena(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], serve
         for p in m["reclaim"]:
             who = p.get("by") or (f"slice {p['slice']}" if "slice" in p else "create")
             _log(machine, f"reclaim pass on NUMA {n} ({who}): {reclaim_text(p)}")
-        if m["shrunk"]:
+        if m["shrunk"] and fit is None:  # (with the fit: the arena's "arena fit" / "arena shrink" lines)
             _log(machine, f"WARNING: arena shrunk on NUMA {n}: {m['created_bytes'] / (1 << 30):.0f} of "
                  f"{m['planned_bytes'] / (1 << 30):.0f} GiB ({100 * m['created_share']:.1f}% of the plan)")
     arena.made = made
@@ -3320,7 +3408,10 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
         print(json.dumps({"mover": machine, "listening": cfg["socket"], "pid": os.getpid(), "engines": engines,
                           "attach_timeout_s": timeout_s}), flush=True)
         early_report, watchdog = None, None
-        if cfg.get("early") and cfg.get("numa_plan") and not refusal and (cfg.get("arena") or "cumem") != "cumem":
+        fit_on = bool(cfg.get("numa_plan")) and arena_fit_settings(cfg["numa_plan"], [0]) is not None
+        if cfg.get("early") and fit_on:  # Plan B's early arena is not fitted: made at attach, fitted
+            _log(machine, f"WARNING: {ARENA_FIT_ENV} with an early arena: no early arena, made at attach and fitted")
+        elif cfg.get("early") and cfg.get("numa_plan") and not refusal and (cfg.get("arena") or "cumem") != "cumem":
             _log(machine, f"WARNING: an early arena needs a cumem arena, not {cfg.get('arena')!r}: made at attach")
         elif cfg.get("early") and cfg.get("numa_plan") and not refusal:  # Plan B: the arena now, before the engines
             try:
