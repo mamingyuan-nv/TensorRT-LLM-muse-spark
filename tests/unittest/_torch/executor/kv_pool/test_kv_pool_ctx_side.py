@@ -162,6 +162,10 @@ def test_a_later_turn_loads_the_bytes_an_earlier_turn_wrote_from_both_machines_a
     assert stats["bind_p99_ms"] is not None and stats["ms"]["bind"]["n"] >= 1  # (G1b-7b: the bind round trip)
     assert stats["load_readback_ms"]["n"] == 1 and stats["load_check_ms"]["n"] == 1
     assert stats["recomputed_owned_blocks"] == 0 and stats["recomputed_on_gen_blocks"] == 0
+    hist = stats["load_hist_ms"]  # (the window readouts: cumulative buckets, two lines' difference)
+    assert hist["spec"] == kc.HIST_SPEC and all(sum(hist[k]["n"]) == 1 for k in ("load_copy", "load_readback",
+                                                                                 "load_check"))
+    assert st.pool_blocks == {"host_remote": 10}  # the 10 FA blocks, from the other machine's host arena
 
 
 def test_a_load_from_an_arena_this_rank_can_never_map_recomputes_and_never_restarts_into_it(world):

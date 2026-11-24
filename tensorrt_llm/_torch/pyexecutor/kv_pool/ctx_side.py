@@ -96,6 +96,17 @@ once its life here ends -- hand-off, release, its state dropped -- the directory
 `timeline {json}`: times in seconds from its arrival, its loads with their bytes by source, why the scheduler held it.
 No line is formatted on the executor thread. Off: no Timeline, no line, the stats line unchanged.
 
+The prompt-token ledger and the load-latency histograms (always on, measurement only; counted since the start, so two
+stats lines' difference is a window's): every hand-off adds its request's prompt tokens to the stats line's counts
+tokens_prompt (tokens_requests: the requests), split into tokens_tree (the blocks of its hand-off's `local`: its rank's
+own reuse tree), tokens_pool_<source> (the full-attention blocks its loads of this run wrote, by where they were read:
+host_local / host_remote -- this machine's or another machine's host arena --, hbm -- a device arena --, gen -- a
+generation rank's HBM --, lent -- a lender's lent KV pages) and tokens_computed (the rest; tokens_unbalanced counts a
+hand-off whose tree and pool blocks exceed its prompt, 0 by construction). A request released before its hand-off is
+in none of them. load_hist_ms holds the load copy / read-back / check latencies as fixed log buckets (HIST_EDGES_MS:
+a factor sqrt 2 apart, 0.125 ms .. 65.5 s, and one bucket above) with their sums; hist_quantile reads a quantile off
+one (or off two lines' difference).
+
 Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4; always on with the pool, read-only): the stats line's
 tree_bytes / tree_win_bytes are the GPU pool groups' evictable pages -- this rank's reuse tree -- at the last
 note_iteration; tree_host_dup_bytes / tree_gen_dup_bytes / tree_victim_dup_bytes / tree_private_only_bytes /
@@ -114,6 +125,7 @@ CUDA is never imported here: the worker passes the stream orderings (`order_afte
 callables.
 """
 
+import bisect
 import ctypes
 import dataclasses
 import functools
@@ -133,7 +145,7 @@ import numpy as np
 from . import (CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, PAD_INFLIGHT_ENV, REWIND_TAIL_ENV, TIMELINE_ENV,
                check_pool_only)
 from . import settings as pool_settings
-from .arena import ArenaError, cumem_calls, cumem_since
+from .arena import ArenaError, cumem_calls, cumem_since, is_device_location
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, OK, REFUSED, UNKNOWN,
                        WAIT, Grains, grains_for, pack_u64, split_pages, unpack_u64)
@@ -313,16 +325,61 @@ def _log(level: str, text: str) -> None:
         print(f"[kv-pool ctx] {text}", file=sys.stderr, flush=True)
 
 
-class Samples:
-    """The last `cap` values of one latency (ms), for its p50 / p99 in the stats -- O(1) per value."""
+#: The stats line's load-latency histograms (load_hist_ms): bucket k < HIST_BUCKETS - 1 counts the values in
+#: (HIST_EDGES_MS[k - 1], HIST_EDGES_MS[k]] (bucket 0: up to HIST_EDGES_MS[0]), the last bucket the values above
+#: HIST_EDGES_MS[-1]; the edges a factor sqrt 2 apart, 0.125 ms .. 65.5 s. Cumulative since the start.
+HIST_BUCKETS = 40
+HIST_EDGES_MS = tuple(0.125 * 2**(k / 2) for k in range(HIST_BUCKETS - 1))
+HIST_SPEC = "bucket k < 39: up to 0.125 * 2 ** (k / 2) ms (above bucket k - 1's edge); bucket 39: above 65536 ms"
+#: Where a load read a full-attention block (the prompt-token ledger's tokens_pool_<source>).
+POOL_TOKEN_SOURCES = ("host_local", "host_remote", "hbm", "gen", "lent")
+#: The latencies with a histogram on the stats line: CtxPool.ms key -> its load_hist_ms name (the *_ms names).
+HIST_LATENCIES = {"load_copy": "load_copy", "load_readback": "load_readback", "load_verdict": "load_check"}
 
-    def __init__(self, cap: int = 4096):
+
+def hist_quantile(counts: Sequence[int], q: float) -> Optional[float]:
+    """The q-quantile (0..1, ms) of a HIST_EDGES_MS histogram -- a load_hist_ms entry's `n`, or two lines' difference:
+    geometric within its bucket (bucket 0 from HIST_EDGES_MS[0] / sqrt 2); a quantile in the last bucket reads as its
+    lower edge (a lower bound). None for an empty one."""
+    total = sum(counts)
+    if total <= 0:
+        return None
+    rank = min(max(float(q), 0.0), 1.0) * total
+    below = 0
+    for k, n in enumerate(counts):
+        if n and below + n >= rank:
+            if k >= len(HIST_EDGES_MS):
+                return HIST_EDGES_MS[-1]
+            hi = HIST_EDGES_MS[k]
+            lo = HIST_EDGES_MS[k - 1] if k else hi / 2**0.5
+            return lo * (hi / lo)**((rank - below) / n)
+        below += n
+    return HIST_EDGES_MS[-1]
+
+
+class Samples:
+    """The last `cap` values of one latency (ms), for its p50 / p99 in the stats -- O(1) per value; `hist`: also a
+    HIST_EDGES_MS histogram of every value since the start, with their sum (`histogram`)."""
+
+    def __init__(self, cap: int = 4096, hist: bool = False):
         self._values: Deque[float] = deque(maxlen=int(cap))
         self.count = 0
+        self._hist: Optional[List[int]] = [0] * HIST_BUCKETS if hist else None
+        self._sum = 0.0
 
     def add(self, ms: float) -> None:
-        self._values.append(float(ms))
+        ms = float(ms)
+        self._values.append(ms)
         self.count += 1
+        if self._hist is not None:
+            self._hist[bisect.bisect_left(HIST_EDGES_MS, ms)] += 1
+            self._sum += ms
+
+    def histogram(self) -> Optional[Dict[str, Any]]:
+        """{"n": the HIST_EDGES_MS bucket counts, "sum_ms"} since the start; None without `hist`."""
+        if self._hist is None:
+            return None
+        return {"n": list(self._hist), "sum_ms": round(self._sum, 3)}
 
     def quantiles(self) -> Dict[str, float]:
         values = sorted(self._values)
@@ -1190,6 +1247,9 @@ class _Req:
     #: (the hand-off's `local` is then left out)
     local_first: Optional[int] = None
     computed_from: Optional[int] = None
+    #: the full-attention blocks this run's loads wrote, by where they were read (POOL_TOKEN_SOURCES; each block
+    #: once): its hand-off's tokens_pool_<source>
+    pool_blocks: Dict[str, int] = dataclasses.field(default_factory=dict)
     #: LANDED_AFTER_H2D_ENV: what its passes published while its verdict was pending (guard 1's tripwire, per request):
     #: a bad verdict after it makes them guard_poisoned_signs -- computed over pages that were not the truth, signed
     early_published: int = 0
@@ -1399,7 +1459,8 @@ class CtxPool:
             "load_unmappable",
             "rollback_resumes", "rollback_blocks",
             "dup_samples", "dup_queries", "dup_key_errors", "dup_walk_errors", "dup_query_failed",
-            "dup_unsupported"), 0)
+            "dup_unsupported", "tokens_requests", "tokens_prompt", "tokens_tree", "tokens_computed",
+            "tokens_unbalanced", *(f"tokens_pool_{where}" for where in POOL_TOKEN_SOURCES)), 0)
         if self.landed_after_h2d:  # LANDED_AFTER_H2D_ENV: its counters only with it
             self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
                                deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
@@ -1420,9 +1481,9 @@ class CtxPool:
                        "admission_stall_fa_full": 0.0, "save": 0.0}
         self._unmappable_seen: Set[Tuple[str, int]] = set()  # arenas a load could never map (logged once each)
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
-        self.ms = {k: Samples() for k in ("lookup", "bind", "load_copy", "load_readback", "load_verdict",
-                                          "save_pass", "save_plan")}  # (lookup, bind: a request's round trip,
-        #                                            queueing included; save_plan: an asynchronous pass on its thread)
+        self.ms = {k: Samples(hist=k in HIST_LATENCIES) for k in ("lookup", "bind", "load_copy", "load_readback",
+                                                                   "load_verdict", "save_pass", "save_plan")}
+        # (lookup, bind: a request's round trip, queueing included; save_plan: an asynchronous pass on its thread)
         #: SAVE_ASYNC_ENV: the passes `snapshot` queued and not run yet (FIFO), how many there are, and the planner
         #: thread (threads=True) -- without threads, `drain_saves` runs them on its caller (the CPU tests' world)
         self.save_async = bool(save_async)
@@ -2292,10 +2353,12 @@ class CtxPool:
                 gpu = {}
         fa_blocks = sum(1 for g, _i, _b in loaded if g == self.fa_group)
         bucket = next((f"le_{b}" for b in LOAD_BUCKETS if fa_blocks <= b), f"over_{LOAD_BUCKETS[-1]}")
+        kinds = self._pool_kinds(loaded, answer)
         with self._lock:
             st.loaded = True
             st.loaded_end = int(st.bind_job["hit"]) if st.bind_job is not None else 0
             fa_loaded = [bound for g, _i, bound in loaded if g == self.fa_group]
+            self._add_pool_blocks_locked(st, kinds)  # (before `used` takes this load's blocks)
             st.used_pass = block_runs(bound.block for bound in fa_loaded)
             st.used = merge_runs(st.used, st.used_pass)
             # what the bind granted and this load did not write: served from the rank's own reuse tree (the
@@ -2328,6 +2391,51 @@ class CtxPool:
                                                    gpu=gpu)
         self._maybe_report()
         return LoadResult(True, pages=len(loaded), nbytes=nbytes, readback_pages=posted)
+
+    def _pool_kinds(self, loaded, answer) -> List[Tuple[int, str]]:
+        """(block, source) of a load's full-attention pages (POOL_TOKEN_SOURCES; the loader thread, no lock)."""
+        out = []
+        for group, _page, bound in loaded:
+            if group != self.fa_group:
+                continue
+            if bound.runs:
+                grains = bound.runs[0]
+                where = ("hbm" if is_device_location(grains.numa) else
+                         "host_local" if grains.machine == self.machine else "host_remote")
+            else:  # read through the landing pad: a generation rank's HBM, or a lender's lent pages
+                row = answer.gen.get(bound.block)
+                where = "lent" if row is not None and isinstance(row[0], VictimRead) else "gen"
+            out.append((bound.block, where))
+        return out
+
+    @staticmethod
+    def _add_pool_blocks_locked(st: _Req, kinds: Sequence[Tuple[int, str]]) -> None:
+        """A load's (block, source) into its request's run (`pool_blocks`), the blocks an earlier load of the run
+        wrote (`used`) left out."""
+        if st.used:
+            seen = {b for first, count in st.used for b in range(first, first + count)}
+            kinds = [(b, where) for b, where in kinds if b not in seen]
+        blocks = st.pool_blocks
+        for _b, where in kinds:
+            blocks[where] = blocks.get(where, 0) + 1
+
+    def _note_tokens_locked(self, st: _Req, isl: Optional[int], local) -> None:
+        """The hand-off's prompt-token ledger (tokens_*): its prompt tokens (`isl`, else its full blocks'), those its
+        rank's own reuse tree served (`local`), those its loads brought from the pool by source, the rest computed."""
+        tpb = self.tokens_per_block
+        prompt = int(isl) if isl is not None else st.blocks * tpb
+        tree = sum(int(count) for _first, count in local) * tpb if local else 0
+        pool = 0
+        counts = self.counts
+        for where, blocks in st.pool_blocks.items():
+            counts[f"tokens_pool_{where}"] += blocks * tpb
+            pool += blocks * tpb
+        counts["tokens_requests"] += 1
+        counts["tokens_prompt"] += prompt
+        counts["tokens_tree"] += tree
+        counts["tokens_computed"] += max(0, prompt - tree - pool)
+        if tree + pool > prompt:
+            counts["tokens_unbalanced"] += 1
 
     def _timeline_load(self, tl: Timeline, bind_ready: float, copied: float, loaded, answer, *, issue: float = 0.0,
                        gen_s: float = 0.0, gpu: Optional[Mapping[str, float]] = None) -> dict:
@@ -3772,6 +3880,7 @@ class CtxPool:
             local = self._local_runs(st)
             if local is not None:
                 fields["local"] = used_field(local)
+            self._note_tokens_locked(st, isl, local)
             if max_new is not None:
                 fields["max_new"] = int(max_new)
             payload = b""
@@ -4120,6 +4229,7 @@ class CtxPool:
                                   drained=st.writes_inflight <= 0 and st.signs_inflight <= 0, scope="moved")
             st.move_blocks, st.computed, st.moved_sent = 0, False, False
             st.used_pass, st.used, st.local_first, st.computed_from = (), (), None, None
+            st.pool_blocks = {}
             st.early_published = 0
             st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
             st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot, st.gen_reads = {}, (), (), {}, []
@@ -4210,6 +4320,8 @@ class CtxPool:
                 "loads_over_992_blocks": self.load_blocks[f"over_{LOAD_BUCKETS[-1]}"],
                 "load_copy_ms": ms["load_copy"], "load_readback_ms": ms["load_readback"],
                 "load_check_ms": ms["load_verdict"], "gen_read_bytes": self.counts["gen_read_bytes"],
+                "load_hist_ms": {"spec": HIST_SPEC, **{name: self.ms[k].histogram()
+                                                       for k, name in HIST_LATENCIES.items()}},
                 "gen_read_pad_s": round(self.wait_s["gen_read"], 3), "gen_read_bad": self.counts["gen_read_bad"],
                 "gen_read_loads": self.counts["gen_read_loads"], "pad_retired": self.counts["pad_retired"],
                 "pad_recovered": self.counts["pad_recovered"],

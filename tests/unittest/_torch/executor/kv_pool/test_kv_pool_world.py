@@ -1440,6 +1440,8 @@ class World:
         self.doc = km.layout_doc(self.layout)
         self.truth = Truth()
         self.stats: Dict[str, int] = {}
+        #: per context rank: its hand-offs' prompt tokens, tree and pool tokens (_check_token_ledger)
+        self.token_truth: Dict[str, Dict[str, int]] = {}
         self.peers: Dict[str, object] = {}
         self.links = Links(self)
         self.gibps = gibps_for(4, STEP)
@@ -2749,7 +2751,7 @@ class World:
         # a turn that runs again notes its own again (the connector's new request state)
         t.own_tail = kc.end_tail(self.tail, t.n, end) if self.tail else None
         local = self._tree_prefix(c, t) if self.local_tree else 0
-        t.served = local
+        t.served, t.loaded_blocks = local, 0  # (the prompt-token ledger's tree and pool blocks of this run)
         if t.local_only:
             end, t.unit = 0, None  # its lookup's answer ignored: its tree and a recompute (fa_known stays the pool's)
         if local >= end and self.tail:  # it computes from its tree's prefix: its own tail is at most that far
@@ -2800,6 +2802,7 @@ class World:
         wrong += [f"window {b}" for b in win if c.device.read(WIN, t.win_slots[b]) != truth(WIN, t.hashes[b])]
         t.wrong_load = ", ".join(wrong)
         t.state, t.cur = "prefill", t.end
+        t.loaded_blocks = t.end - t.first
         self.count("loads")
         if t.unit is not None and not wrong:
             self.count("rollback_loads")  # a load inside a deeper end's tail: the truth (its verdict fails otherwise)
@@ -2965,7 +2968,13 @@ class World:
         if t.fault == "late_handoff":  # a short answer whose decode ends before the hand-off is in (I19)
             t.max_new = t.decode_left = 2
             self.slow[("handoff", t.drid)] = self.rng.randint(3, 8)
-        c.pool.handoff(t.rid, [("g", g.rank, t.rid)], max_new=t.max_new)
+        isl = t.n * TPB + (t.tail_tokens or 0)
+        c.pool.handoff(t.rid, [("g", g.rank, t.rid)], max_new=t.max_new, isl=isl)
+        truth = self.token_truth.setdefault(c.peer, dict.fromkeys(("requests", "prompt", "tree", "pool"), 0))
+        truth["requests"] += 1
+        truth["prompt"] += isl
+        truth["tree"] += t.served * TPB
+        truth["pool"] += t.loaded_blocks * TPB
         if self.local_tree:
             self._into_tree(c, t)
         c.turns.remove(t)
@@ -3332,6 +3341,7 @@ class World:
                 for key in ("lost_asked", "lost_answered", "gen_lost_held", "gen_lost_held_timeout"):
                     self.count(key, g.pool.counts.get(key, 0))
             for c in self.ctx:
+                self._check_token_ledger(c)
                 for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "pad_recovered", "remote_task_refused",
                             "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted",
                             "saves_queued"):
@@ -3340,6 +3350,24 @@ class World:
                     self.fail("stuck", f"{c.peer}: {c.pool.pad.in_use()} landing pad slices still out "
                                        f"({c.pool.counts['pad_retired']} retired, {c.pool.counts['pad_recovered']} "
                                        "back after their reads ended)")
+
+    def _check_token_ledger(self, c: "CtxRank") -> None:
+        """The context rank's prompt-token ledger (its stats line's tokens_*) against the world's, over its hand-offs:
+        each one's prompt tokens, its tree prefix (`served`), the FA blocks its run's load wrote and the rest computed;
+        the pool's sources (gen / host_local / host_remote / ...) add up to the load total."""
+        k = c.pool.counts
+        pool = sum(k[f"tokens_pool_{where}"] for where in kc.POOL_TOKEN_SOURCES)
+        truth = dict(self.token_truth.get(c.peer) or dict.fromkeys(("requests", "prompt", "tree", "pool"), 0))
+        truth["computed"] = truth["prompt"] - truth["tree"] - truth["pool"]
+        got = {"requests": k["tokens_requests"], "prompt": k["tokens_prompt"], "tree": k["tokens_tree"], "pool": pool,
+               "computed": k["tokens_computed"]}
+        if got != truth or k["tokens_unbalanced"]:
+            self.fail("token_ledger", f"{c.peer}: the pool's ledger {got} (unbalanced {k['tokens_unbalanced']}) vs "
+                                      f"the world's {truth}")
+        for where in kc.POOL_TOKEN_SOURCES:
+            self.count(f"ctx_tokens_pool_{where}", k[f"tokens_pool_{where}"])
+        self.count("ctx_tokens_pool_host", k["tokens_pool_host_local"] + k["tokens_pool_host_remote"])
+        self.count("ctx_tokens_tree", k["tokens_tree"])
 
     def close(self) -> None:
         """Everything closed, whatever state a failure (or an ablation) left a component in: first what may still copy
@@ -3410,7 +3438,8 @@ EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes
              "fork_bursts", "ctx_peek", "nan_refused_planned",
              "ctx_verify_failed", "ctx_cancel_cancelled", "ctx_cancel_send_failed", "ctx_cancel_timeout",
              "ctx_cancel_error",  # the last five: every path a context request's pages are freed by
-             "pad_h2d")
+             "pad_h2d",
+             "ctx_tokens_pool_host", "ctx_tokens_pool_gen")  # the prompt-token ledger's (_check_token_ledger)
 
 
 def nan_after_plan_hit(w: "World") -> bool:
@@ -3995,7 +4024,7 @@ def test_a_mismatch_evidence_read_into_the_tasks_own_pages_is_caught_on_every_se
 #: The local-tree arm's, on every seed: turns served from their ranks' trees, variants computed and bound under a
 #: pool resume point, and LOCAL_PROBE_STEP's five turns, its last one's tree holding variants under its bind.
 LOCAL_EXERCISED = ("local_reuse_turns", "local_variant_blocks", "local_variants_bound", "local_probe_turn6",
-                   "local_probe_variants_bound", "loads", "handoffs", "gen_done")
+                   "local_probe_variants_bound", "loads", "handoffs", "gen_done", "ctx_tokens_tree")
 #: (pull_lazy is not one: its held chains stay on their ranks and are voided by its NIC faults now and then, so the
 #: probe's chain is seldom the host's turn after turn; 2175988's eager pull is the eager-pull arm's, e7fdeef251)
 LOCAL_ARMS = {"d2h": {}, "m4": {"load_is_move": True}}
@@ -4016,6 +4045,24 @@ def test_the_local_tree_world_keeps_every_invariant(seed, arm):
     print(f"\n[world g1 local-tree {arm} {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     missing = [k for k in LOCAL_EXERCISED if not w.stats.get(k)]
     assert not missing, f"local-tree {arm} seed {seed} did not exercise {missing}"
+
+
+def test_a_ledger_that_counts_window_pages_as_prompt_tokens_is_caught_on_every_seed(monkeypatch):
+    """The prompt-token ledger's check has teeth: a source split that also counts each load's window pages (no
+    prompt tokens of their own: the resumed end's snapshot) as pool tokens fails `token_ledger` on all eight seeds."""
+
+    def every_page(self, loaded, answer):
+        return [(bound.block, "host_local") for _group, _page, bound in loaded]
+
+    monkeypatch.setattr(kc.CtxPool, "_pool_kinds", every_page)
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check == "token_ledger", v
+    assert not missed, f"window pages counted as prompt tokens went uncaught on seeds {missed}"
 
 
 @pytest.mark.parametrize("arm", sorted(LOCAL_ARMS))
