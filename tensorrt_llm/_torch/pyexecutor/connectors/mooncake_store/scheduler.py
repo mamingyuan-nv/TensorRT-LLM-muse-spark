@@ -770,12 +770,16 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if fa_end <= first_block:
             return 0, {}, "fa_miss", first_block, (0, 0)  # nothing past the local match (the worker's labels)
         worker = self._require_worker()
+        pool = self._pool()
+        # the bind's wait rule on the lookup's side (CtxPool.resume_wait_budget: by cost with the pool's cost rule or
+        # its egress schedule on, else the fixed budget) -- so a lookup never resumes where its bind would give up
+        budget = getattr(pool, "resume_wait_budget", None)
         end, outcome = pool_resume(
             answer,
             last_block,
             rewind_blocks=-(-int(self._window_rewind_tokens) // self._tokens_per_block),
             fallback=bool(getattr(worker, "_window_fallback", True)),
-            wait_budget_s=self._pool().tun.bind_wait_s,
+            wait_budget_s=budget(answer) if callable(budget) else pool.tun.bind_wait_s,
         )
         if end <= first_block:
             return 0, {}, "window_miss", fa_end, (0, 0)
