@@ -1525,8 +1525,27 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
         probes = self._probes.pop(request.request_id, 0)
-        discarded = self._discarded.pop(request.request_id, None)
-        self._recompute_noted.pop(request.request_id, None)
+        discarded = None
+        if (state is not None and state.resume_tokens is not None
+                and getattr(getattr(request, "state", None), "name", "") == "CONTEXT_INIT"):
+            # Not a finish: KVCMv2's preempt_request (KV pressure: the request re-prefills from its prompt) or a
+            # cancellation mid-prefill. What this run computed is thrown away -- a `ledger discard`, no ledger line.
+            cause = "cancelled" if getattr(request, "is_finished_due_to_cancellation", False) else "paused"
+            tagged = getattr(request, "py_reset_cause", None)
+            if not tagged:
+                request.py_reset_cause = cause
+            try:
+                noted = self._note_discarded(request, state)
+            finally:
+                if not tagged:
+                    request.py_reset_cause = None
+            pool = self._pool_to_release() if self._pool_books() else None
+            if noted is not None and pool is not None and callable(getattr(pool, "note_discarded", None)):
+                pool.note_discarded(*noted)
+            state = None
+        else:
+            discarded = self._discarded.pop(request.request_id, None)
+            self._recompute_noted.pop(request.request_id, None)
         if self._l1_peer_on:
             service = get_l1_peer_service()
             if service is not None:

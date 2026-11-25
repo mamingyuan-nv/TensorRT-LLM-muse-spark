@@ -954,6 +954,7 @@ def test_t16_a_restarted_requests_thrown_away_prefill_is_in_computed_discarded_a
             w.pump()
             scheduler.reserve_prefix(request, 0, 8)
             scheduler._requests[1].resume_tokens = 0
+        request.state, request.context_current_position = LlmRequestState.GENERATION_COMPLETE, len(tokens)
         scheduler.request_finished(request, [])
         (line,) = [m for m in lines if "ledger req" in m]
         fields = dict(part.split("=", 1) for part in line.split(": ", 1)[1].split() if "=" in part)
@@ -961,6 +962,47 @@ def test_t16_a_restarted_requests_thrown_away_prefill_is_in_computed_discarded_a
         assert fields["computed"] == str(len(tokens))  # this run: the whole prompt from 0
         assert (fields["computed_discarded"], fields["discard_causes"]) == (str(8 * TPB), f"verdict:{8 * TPB}")
         assert int(fields["computed"]) + int(fields["computed_discarded"]) == len(tokens) + 8 * TPB
+    finally:
+        w.close()
+
+
+def test_t16_a_preempted_request_s_partial_prefill_is_a_discard_not_a_ledger_line(store_config, monkeypatch):
+    """KVCMv2's preempt_request (KV pressure) calls request_finished while the request is still mid-prefill
+    (CONTEXT_INIT): that is no finish -- its 6 blocks computed are a `ledger discard` (cause paused), not a ledger line
+    claiming its whole prompt; the re-prefill's run finishes with computed_discarded= on its line."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
+
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args())
+        scheduler._worker = PoolWorker(w.pool)
+        tokens = list(range(13 * TPB + 2))
+        request = make_request(1, tokens, urid=703)
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        scheduler.reserve_prefix(request, 0, 7)
+        scheduler._requests[1].resume_tokens = 0
+        request.context_current_position = 6 * TPB  # preempted mid-prefill (state CONTEXT_INIT)
+        lines = []
+        monkeypatch.setattr(scheduler_module.logger, "info", lambda msg, *a, **k: lines.append(msg))
+        scheduler.request_finished(request, [])
+        assert not [m for m in lines if "ledger req" in m]
+        (line,) = [m for m in lines if "ledger discard" in m]
+        assert " computed_discarded=%d cause=paused " % (6 * TPB) in line
+        assert w.pool.counts["tokens_computed_discarded_paused"] == 6 * TPB
+        scheduler.request_reset(request)  # the executor's teardown after the preemption: nothing more to discard
+        assert len([m for m in lines if "ledger discard" in m]) == 1
+        request.context_current_position = 0  # the re-prefill from its prompt
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        scheduler.reserve_prefix(request, 0, 8)
+        scheduler._requests[1].resume_tokens = 0
+        request.state, request.context_current_position = LlmRequestState.GENERATION_COMPLETE, len(tokens)
+        scheduler.request_finished(request, [])
+        (line,) = [m for m in lines if "ledger req" in m]
+        fields = dict(part.split("=", 1) for part in line.split(": ", 1)[1].split() if "=" in part)
+        assert (fields["computed"], fields["computed_discarded"]) == (str(len(tokens)), str(6 * TPB))
+        assert fields["discard_causes"] == f"paused:{6 * TPB}"
     finally:
         w.close()
 
@@ -1027,6 +1069,7 @@ def test_t17_the_leader_tells_the_pool_the_blocks_a_commit_rebased_after_its_boo
         a_pass(view(moved, range(70, 84)), 8 * TPB, 4 * TPB)
         assert w.pool._state(1).rebased == {2}
         moved[9] = 41  # the last commit: block 9, which the second pass ([8, 12)) saved, rebased too
+        request.state = LlmRequestState.GENERATION_COMPLETE
         scheduler.request_finished_by_layer_group(request, view(moved))  # the final pages
         assert w.pool._state(1).rebased == {2, 9}
     finally:
