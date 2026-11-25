@@ -82,24 +82,30 @@ def _unstarted_and_parked(active_requests) -> "tuple[int, int]":
 
 
 def _pool_group_rows(kv_cache_manager):
-    """[(GPU pool group, available, total)] from the manager's storage statistics (KVCM V2: free plus evictable, the
-    storage allocation draws from), or None when it does not report them."""
+    """[(GPU pool group, available, total, evictable, free)] from the manager's storage statistics (KVCM V2: available
+    is free plus evictable, what the storage allocation draws from; evictable, the pages of the reuse tree no request
+    holds), or None when it does not report them."""
     try:
         from .kv_cache.kv_cache_manager_v2 import GPU_LEVEL
 
         stats = kv_cache_manager._get_storage_statistics(GPU_LEVEL)
         rows = stats.items() if isinstance(stats, dict) else enumerate(stats)
-        return [(pg, int(st.available), int(st.total)) for pg, st in rows]
+        return [(pg, int(st.available), int(st.total), int(st.evictable), int(st.free)) for pg, st in rows]
     except Exception:  # noqa: BLE001 - a log field: no pool groups
         return None
 
 
 def _kv_room_fields(rows, pool_gen=None) -> str:
     """The iteration log line's KV room fields (every arm): kv_avail_pages, per GPU pool group available / total
-    (`_pool_group_rows`: what the gen-init gate and fit-aware binding see); with the unified KV pool's generation side,
-    pool_held_pages, the full-attention pages its held finished requests keep (gen_side.held_kv_tokens). Empty
-    without rows (and without a pool)."""
-    out = ", kv_avail_pages = " + " ".join(f"{pg}:{a}/{t}" for pg, a, t in rows) if rows else ""
+    (`_pool_group_rows`: what the gen-init gate and fit-aware binding see); kv_split_pages, per GPU pool group the
+    pages requests hold (running: total less available), the reuse tree's pages no request holds (tree: evictable) and
+    the truly free ones (free), as running/tree/free; with the unified KV pool's generation side, pool_held_pages, the
+    full-attention pages its held finished requests keep (gen_side.held_kv_tokens). Empty without rows (and without a
+    pool)."""
+    out = ""
+    if rows:
+        out = (", kv_avail_pages = " + " ".join(f"{pg}:{a}/{t}" for pg, a, t, _e, _f in rows) +
+               ", kv_split_pages = " + " ".join(f"{pg}:{t - a}/{e}/{f}" for pg, a, t, e, f in rows))
     if pool_gen is not None:
         try:
             tpb = max(int(getattr(pool_gen, "tokens_per_block", 0) or 0), 1)
@@ -107,6 +113,24 @@ def _kv_room_fields(rows, pool_gen=None) -> str:
         except Exception:  # noqa: BLE001 - a log field
             pass
     return out
+
+
+def _d2h_fields(last: list, now: Optional[float] = None) -> str:
+    """The iteration log line's device-to-host fields (every arm, measurement only): d2h_gibps, the GiB/s this
+    process queued for the KV connector since the previous line (`last`: [time, bytes] of it, updated here; 0 on the
+    first line), and d2h_bytes, the bytes so far by purpose (kv_pool.D2H_KINDS: the pool's saves and read-backs and a
+    generation rank's pre-copies, the Mooncake connector's copy-on-save as "save" -- the same pages into host memory
+    in either arm)."""
+    from .kv_pool import d2h_bytes
+
+    by = d2h_bytes()
+    total = sum(by.values())
+    now = time.monotonic() if now is None else float(now)
+    rate = 0.0
+    if last and last[0] is not None and now > last[0]:
+        rate = (total - last[1]) / (now - last[0]) / float(1 << 30)
+    last[:] = [now, total]
+    return f", d2h_gibps = {rate:.3f}, d2h_bytes = " + " ".join(f"{k}:{v}" for k, v in by.items())
 
 
 @functools.cache
@@ -656,6 +680,8 @@ class PyExecutorProfileManager:
         # Cumulative fetch counter as of the previous iter log line; the
         # per-iteration ``num_fetched`` on the log line is the delta.
         prev_fetch_requests_cur_rank = 0
+        # [time, bytes] of the device-to-host fields on the previous iter log line (`_d2h_fields`).
+        d2h_last = [None, 0]
 
         env_torch_trace_path = os.environ.get(PROFILE_TRACE_ENV_VAR_NAME, None)
         if env_torch_trace_path is not None:
@@ -792,9 +818,9 @@ class PyExecutorProfileManager:
                         # get_kv_cache_stats sums the same rows); other managers keep get_kv_cache_stats.
                         pool_rows = _pool_group_rows(executor.kv_cache_manager)
                         if pool_rows:
-                            total = sum(t for _, _, t in pool_rows)
+                            total = sum(row[2] for row in pool_rows)
                             if total > 0:
-                                kv_util_str = f"{1.0 - sum(a for _, a, _ in pool_rows) / total:.3f}"
+                                kv_util_str = f"{1.0 - sum(row[1] for row in pool_rows) / total:.3f}"
                         else:
                             kv_stats = executor.kv_cache_manager.get_kv_cache_stats()
                             if kv_stats.max_num_blocks > 0:
@@ -840,6 +866,7 @@ class PyExecutorProfileManager:
                         f"num_unstarted_ctx = {num_unstarted}, "
                         f"num_parked_ctx = {num_parked}"
                         + _kv_room_fields(pool_rows, getattr(executor, "_kv_pool_gen", None))
+                        + _d2h_fields(d2h_last)
                     )
 
             # profile_step runs at the start of each executor loop after
