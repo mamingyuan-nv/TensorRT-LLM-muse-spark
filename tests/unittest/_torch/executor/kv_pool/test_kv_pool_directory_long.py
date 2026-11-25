@@ -116,3 +116,63 @@ def test_quarantined_grains_are_counted_by_why_and_held_now_apart_from_since_the
     p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "drained": [b["write"]["task"]]})
     assert p.d.stats()["quarantined_now"] == {"grains": 0, "bytes": 0, "by_cause": {}}
     assert p.d.counts.get("quarantined_grains") == grains  # (since the start)
+
+
+def window_grains(p: Pool) -> int:
+    return p.d.win_grains
+
+
+def fill(p: Pool, arena, keep: int) -> None:
+    """In-flight requests' window targets (bound, never handed off: no unit, nothing evictable) until `arena` has
+    fewer than `keep` free grains."""
+    i = 0
+    while arena.free >= keep:
+        rid = f"fill{i}"
+        p.lookup(rid, chain(rid, 4))
+        b, _ = p.bind(rid, 0, win_pages=1)
+        assert b["write"] is not None, b
+        i += 1
+
+
+def test_a_window_write_without_room_evicts_an_older_whole_end_and_the_long_prefill_registers_its_end():
+    """The window-room rule (11-24 coordinator): a window write that finds no free room evicts an older whole end unit
+    -- its window and its own FA rows together --, never drops its own window while one is there to evict. r0's end
+    (its window in the context machine's arena, its rows on the generation machine's) is the one evictable unit;
+    the arena's rest is in-flight targets. The long prefill r1's bind evicts r0 whole and is given its target; 200 s
+    later its hand-off registers its end (I52)."""
+    p = Pool(segments=1)
+    old = chain("old", 8)
+    p.turn("r0", old)
+    u0 = p.unit(old, 8)
+    arena = u0.win.host.arena
+    rows = [s for s in u0.path if s.units == {u0.uid}]
+    assert rows and all(s.host is not None for s in rows)
+    fill(p, arena, 2 * window_grains(p))
+    c, b = bound(p)  # (its window: 2 pages -- only r0's room holds them)
+    assert not u0.live and p.d.counts["evicted_local"] == 1 and all(p.d.segs.get(s.key) is not s for s in rows)
+    assert not p.d.counts.get("win_no_room")
+    wait(p, 200.0)
+    p.sign("r1", c, 0, 8)
+    p.win("r1", b["write"])
+    p.handoff("r1", c, 0)
+    assert p.unit(c, 8) is not None
+    p.d.check_invariants()
+
+
+def test_a_window_write_drops_its_window_only_when_nothing_is_evictable_and_says_so():
+    """Nothing to evict: the context machine's arena is all in-flight targets (no end unit). r1's window finds no
+    room -- counted, its event naming no evictable end and every arena short of what it needed (what the world's
+    room check, I56, verifies) -- and its hand-off registers no end (handoff_no_end_win_no_room): the one loss of a
+    long prefill's end I52 allows."""
+    p = Pool(segments=1)
+    arena = p.d.arenas[("m0", 0)]
+    fill(p, arena, 2 * window_grains(p))
+    c = chain("r1", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0)
+    assert b["write"] is None and p.d.counts["win_no_room"] == 1 and p.d.counts["win_no_room_valve_off"] == 1
+    e = [e for k, e in p.d.events if k == "ctx_no_room" and e["rid"] == "r1"][-1]
+    assert e["evictable"] == [] and e["need"] == 2 * window_grains(p) and all(f < e["need"] for f in e["free"])
+    p.sign("r1", c, 0, 8)
+    p.handoff("r1", c, 0)
+    assert p.unit(c, 8) is None and p.d.counts["handoff_no_end_win_no_room"] == 1

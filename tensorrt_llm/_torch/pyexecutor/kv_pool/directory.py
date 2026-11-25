@@ -5253,8 +5253,9 @@ class Directory:
             self._count("win_no_room_" + ("no_arena" if not cands else "valve_off" if self._ctx_valve(req) is None
                                           else "nothing_to_give_up"))
             req.gone_why = req.gone_why or "win_no_room"
-            if self.record_events:  # (the world checks that nothing it could have given up was there: I56)
-                self._event("ctx_no_room", rid=req.rid, what="win", arenas=[a.key for a, _ in cands])
+            if self.record_events:  # (the world checks that nothing it could have evicted or given up was there: I56)
+                self._event("ctx_no_room", rid=req.rid, what="win",
+                            **self._no_room_evidence(cands, pages * self.win_grains))
             return None
         arena, runs = got
         w = _Win()
@@ -5270,6 +5271,15 @@ class Directory:
         w.task = t
         req.win = w
         return self._write_info(w)
+
+    def _no_room_evidence(self, cands: Sequence[Tuple[GrainArena, float]], need: int) -> dict:
+        """record_events: what a context rank's write that found no room found -- its candidate arenas, the grains it
+        needed, each one's free grains, and the ends evictable there (the world checks it is none: a write drops its
+        window or rows only once no whole older end unit, window and FA, is left to evict -- I56)."""
+        arenas = [a for a, _ in cands]
+        return {"arenas": [a.key for a in arenas], "need": need, "free": [a.free for a in arenas],
+                "evictable": [u.key for u in self.units.values()
+                              if self._evictable(u) and any(self._touches(u, a) for a in arenas)]}
 
     def _write_deadline(self, now: float) -> float:
         """A context rank's write of a request that has not handed off: no wall-clock deadline while its writer lives
@@ -5334,7 +5344,8 @@ class Directory:
                 self._count("fa_no_room_blocks", sum(x.n for x in fresh[i:]))
                 req.gone_why = req.gone_why or "fa_no_room"
                 if self.record_events:
-                    self._event("ctx_no_room", rid=req.rid, what="fa", arenas=[a.key for a, _ in cands])
+                    self._event("ctx_no_room", rid=req.rid, what="fa",
+                                **self._no_room_evidence(cands, s.n * self.fa_grains))
                 for x in fresh[i:]:  # none of the rest is written either: no rows left behind
                     self._drop_seg(x)
                 break

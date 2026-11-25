@@ -500,6 +500,7 @@ class World:
         self.keep_harmed = {}  # keep_on_gen: an end key -> (its end, the drop): a younger end a keep drop voided
         self.keep_tail = None  # ... (the host LRU's oldest place -- or the chain's, none --, the chain) at a drop
         self.handoff_seen = set()
+        self.room_verified = set()  # requests whose window or FA write found no room, nothing to evict or give up (I56)
         # pull_lazy: each rank's pages in use, its admissions waiting, its refusals' need, its last room report; the
         # requests whose gen_end the directory handled (in that order) and the chains it selected
         self.fa_used, self.win_used = [0] * len(GEN_PEERS), [0] * len(GEN_PEERS)
@@ -682,6 +683,9 @@ class World:
             elif tomb and r.gen_dead:
                 self.count("long_gen_cancelled")  # its generation rank cancelled it -- a gen-side fault, which may
                 #                                   come before the context rank's hand-off: nothing to register
+            elif rid in self.room_verified and (u is None or not u.live):
+                self.count("long_no_room_verified")  # its window or rows found no room and nothing to evict or give
+                #                                      up there (I56, `_ctx_room`): the one loss I52 allows
             elif tomb or u is None or not u.live or u.end != r.n:
                 self.fail("long", f"{rid}'s prefill ({self.long_extra[r.sess.sid]} steps more) registered no end ("
                                   + ("expired before its hand-off" if tomb else f"counts {self._long_counts()}") + ")")
@@ -972,11 +976,20 @@ class World:
                                f"{self.quotas[('bps', ) + key]}")
 
     def _ctx_room(self, e: dict) -> None:
-        """(I56) A context rank's window or FA write found no room on its machine: no unit still landing there held
-        landed grains it could have given up -- a leaf nobody reads, nothing of it moving or held on its rank for
-        pull_lazy, no end of the writer's own chain."""
+        """(I56) A context rank's window or FA write found no room on its machine: no candidate arena had the grains
+        free, no whole end unit (window and FA) was left there to evict -- the write evicts older ends before it
+        drops its window or rows --, and with the valve no unit still landing there held landed grains it could have
+        given up -- a leaf nobody reads, nothing of it moving or held on its rank for pull_lazy, no end of the
+        writer's own chain. Verified, the request's lost end is no I52 violation (`room_verified`)."""
         self.count("ctx_no_room")
-        if not self.d.ctx_write_valve:  # (its option off: as before -- nothing to check)
+        if any(free >= e["need"] for free in e["free"]):
+            self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room though an arena had {max(e['free'])} "
+                                 f"free grains of the {e['need']} it needed")
+        if e["evictable"]:
+            self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room while {len(e['evictable'])} whole "
+                                 "end units there were evictable (it evicts them before it drops its window)")
+        if not self.d.ctx_write_valve:  # (its option off: nothing it could give up -- verified)
+            self.room_verified.add(e["rid"])
             return
         req = self.d.reqs.get(e["rid"])
         keys = {tuple(k) for k in e["arenas"]}
@@ -996,6 +1009,7 @@ class World:
             if any(h.inflight == 0 and h.arena.key in keys for h in hosts):
                 self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room on {sorted(keys)} while the end "
                                      f"at {u.end} (still landing, read by nobody) held landed grains there")
+        self.room_verified.add(e["rid"])
 
     def _missed(self) -> int:
         """G1b's recomputed blocks so far, every reason (other_unsigned is part of other)."""
@@ -2782,10 +2796,44 @@ def test_a_long_prefill_registers_its_end(seed):
 @pytest.mark.parametrize("seed", SEEDS)
 def test_a_long_prefill_registers_its_end_with_its_pulls_deferred(seed):
     """LONG_DEFER: the context ranks' writes give the oldest still-landing units up for room (I56) -- every turn of
-    the long sessions registers its end; I56 ablated, seed 5's s18t1 lost its FA rows at its bind (fa_no_room) and
-    registered none (long; the valve's arms below catch I56 on every seed: ctxroom)."""
+    the long sessions registers its end, but one whose window or FA write found no room with nothing there to evict
+    or give up (the room check verified it: long_no_room_verified -- 5911f55677's seeds 19, 21, 233 and 240 of 250,
+    s18t1's rows at its bind among in-flight targets alone); I56 ablated, seed 5's s18t1 lost its FA rows at its
+    bind (fa_no_room) and registered none (long; the valve's arms below catch I56 on every seed: ctxroom)."""
     w = World(seed, **LONG_DEFER).run()
     assert w.stats.get("long_registered", 0) >= 2, w.stats
+
+
+@pytest.mark.parametrize("seed", [19, 21, 233, 240])
+def test_a_long_prefill_without_room_and_nothing_to_evict_is_the_one_end_i52_lets_go(seed):
+    """The four [long] seeds of the 250-seed sweep (2233610): s18t1's FA write at its bind found the context
+    machine's arena held by in-flight targets alone -- no end unit to evict, nothing landing to give up --, so it
+    registered no end. The room check verifies exactly that (ctxroom: no arena with the grains free, no evictable end
+    there, the valve's units none) and I52 lets that end go (long_no_room_verified); every other long turn registers
+    its end."""
+    w = World(seed, **LONG_DEFER).run()
+    assert w.stats.get("long_no_room_verified", 0) >= 1 and w.stats.get("long_registered", 0) >= 2, w.stats
+
+
+def test_the_room_check_catches_a_context_write_dropped_with_ends_left_to_evict(monkeypatch):
+    """The reverse: a directory whose context writes take free room alone -- never evicting an older end for it --
+    drops windows and rows while whole end units were evictable there: the room check fails (ctxroom) on some seed."""
+    alloc_once = kd.Directory._alloc_once
+
+    def no_evict(self, cands, pages, gpp, kind="write"):
+        if kind.startswith("ctx_"):
+            a = self._fit(cands, pages * gpp)
+            return None if a is None else (a, a.alloc(pages, gpp))
+        return alloc_once(self, cands, pages, gpp, kind)
+
+    monkeypatch.setattr(kd.Directory, "_alloc_once", no_evict)
+    seen = {}
+    for seed in SEEDS:
+        try:
+            World(seed, **LONG_DEFER).run()
+        except Violation as exc:
+            seen[seed] = exc.check
+    assert "ctxroom" in seen.values(), seen
 
 
 @pytest.mark.parametrize("device", [False, True])
