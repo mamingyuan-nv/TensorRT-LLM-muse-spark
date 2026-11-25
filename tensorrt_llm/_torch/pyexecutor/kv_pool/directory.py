@@ -78,8 +78,11 @@ with their writer signatures (the reader checks them before use; a segment whose
 answered wait). Each such copy has a read count (load_done ends it); the generation rank's release of those pages --
 the `landed` note, ok or given up -- waits until it is 0, and gen_end hold lists keep them meanwhile (I16). Every
 reader of a gen GPU together draws on its egress bucket (`GenEgress`, `gen_egress_bps` with `gen_egress_burst`
-banked; 2127844): a gen read the bucket cannot cover is answered wait for that range -- landed by then, it is read
-from the host. The same bucket is the hook for M1b's NIC-pull write-back: `egress.take("instance/rank", bytes)`
+banked; 2127844): a bind books its whole gen-held range on each rank's bucket (`reserve`: first come, first served,
+the bucket in debt for the ones behind) and grants it at once with the schedule -- gen_read_at [at_s, done_s] per
+row, eta_s / eta_bytes for the grant -- the reader pulls no faster; a grant returned unread gives its booking back
+(2221403: answered `wait` past what the bucket held, 256 MiB a round trip, ctx gave up every gen-held tail past
+~20 k blocks). The same bucket is the hook for M1b's NIC-pull write-back: `egress.take("instance/rank", bytes)`
 returns 0.0 (taken) or the seconds until those bytes may go.
 
 Write-back by pull (M1b, `gen_writeback` pull; shapes settled with the data-plane side). In pull modes no generation
@@ -903,6 +906,31 @@ class GenEgress:
         self.waits[gen] = self.waits.get(gen, 0) + 1
         return (need - tokens) / self.rate
 
+    def reserve(self, gen: str, nbytes: int, now: Optional[float] = None) -> Tuple[float, float]:
+        """A gen read of `nbytes` booked on `gen`'s egress now, behind every one booked before it (the bucket goes
+        into debt: the next booking starts later -- first come, first served): (at_s, done_s), seconds from now --
+        when the bucket holds its first min(nbytes, burst) (the reader may start), and when it has covered all of it
+        (the reader spreads its pulls up to then, never faster than the rate). A rate of 0 or less: (0, 0)."""
+        self.granted[gen] = self.granted.get(gen, 0) + int(nbytes)
+        if self.rate <= 0:
+            return 0.0, 0.0
+        now = self.clock() if now is None else now
+        tokens = self.level(gen, now)
+        at = max(0.0, (min(float(nbytes), self.burst) - tokens) / self.rate)
+        done = max(at, (float(nbytes) - tokens) / self.rate)
+        self._b[gen] = [tokens - nbytes, now]
+        if at > 0:
+            self.waits[gen] = self.waits.get(gen, 0) + 1
+        return at, done
+
+    def refund(self, gen: str, nbytes: int, now: Optional[float] = None) -> None:
+        """A booking given back unread (its grant returned, or its reader gone): its bytes back in `gen`'s bucket, at
+        most the burst -- the bookings behind it move up."""
+        if self.rate <= 0 or gen not in self._b:
+            return
+        now = self.clock() if now is None else now
+        self._b[gen] = [min(self.burst, self.level(gen, now) + nbytes), now]
+
     def forget(self, gen: str) -> None:
         """A generation rank that left: its bucket and counts go (Directory._forget_gen)."""
         self._b.pop(gen, None)
@@ -1053,8 +1081,9 @@ class _Req:
 
 class _Grant:
     __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer", "gen_reads", "ctx",
-                 "victim_rows", "used", "span")  # used: [(lo, hi)] its loads wrote (load_done's `used`), None until
-#                                                  then; span: (from, served) of its bind (the fallback)
+                 "victim_rows", "used", "span", "egress")  # used: [(lo, hi)] its loads wrote (load_done's `used`),
+#                       None until then; span: (from, served) of its bind (the fallback); egress: [(gen, bytes)] its gen
+#                       reads booked (`GenEgress.reserve`), given back if it is returned unread
 
 
 class _GenCopy:
@@ -1397,6 +1426,15 @@ class Directory:
         if t0 is not None:
             self._move_release.append(self.clock() - t0)
         self._note(s.rid, tid, s.start, s.n, ok, False, cause=cause)
+
+    def _refund(self, g: _Grant) -> None:
+        """Grant `g`'s gen-read bookings back to their ranks' egress buckets (never read: returned, or its reader
+        gone), counted gen_egress_refunded_bytes."""
+        now = self.clock()
+        for key, nbytes in g.egress:
+            self.egress.refund(key, nbytes, now)
+            self._count("gen_egress_refunded_bytes", nbytes)
+        g.egress = []
 
     def _gen_unread(self, cp: _GenCopy) -> None:
         """A gen read of `cp` ended (load_done, or its reader's link closed): the last one lets a held release go."""
@@ -4142,7 +4180,8 @@ class Directory:
         g = _Grant()
         g.gid, g.rid, g.reads, g.moves, g.pinned, g.loaded, g.handed, g.dead, g.peer = (
             next(self._ids), rid, [], [], True, False, False, False, peer)
-        g.gen_reads, g.ctx, g.victim_rows, g.used, g.span = [], set(), [], None, (frm, frm)
+        g.gen_reads, g.ctx, g.victim_rows, g.used, g.span, g.egress = [], set(), [], None, (frm, frm), []
+        gat: List[List[float]] = []  # gen_read_at: per gen_reads row [at_s, done_s] (its rank's egress booking)
         reads, sigs, pages = [], [], []
         greads, gsigs, gpages = [], [], []  # gen_reads: from a gen rank's HBM, after the host reads and the window
         vreads, vsigs, vpages, vwin = [], [], [], None  # victim pages: from a lender's lent pages, after the gen reads
@@ -4173,12 +4212,17 @@ class Directory:
                 if not owned:
                     gen = self._gen_readable(s)
                     if gen == "ready":  # on gen, not landed: read where it is, a read count holds the pages
-                        wait_s = self.egress.take("/".join(map(str, s.gencopy.gen)), s.n * self.fa_page_bytes)
-                        if wait_s > 0:  # its GPU's egress is spent: wait (or, landed by then, read the host)
-                            self._count("gen_egress_waits")
-                            self._count("gen_egress_wait_us", int(wait_s * 1e6))
-                            wait, why = [s.start, round(wait_s, 6)], "gen_egress"
-                            break
+                        # booked on its GPU's egress behind the reads booked before (never a `wait`: 2221403's 256 MiB
+                        # a round trip timed out every gen-held tail past ~20 k blocks) -- the answer says when
+                        key = "/".join(map(str, s.gencopy.gen))
+                        nbytes = s.n * self.fa_page_bytes
+                        at_s, done_s = self.egress.reserve(key, nbytes, now)
+                        g.egress.append((key, nbytes))
+                        self._count("gen_egress_booked_bytes", nbytes)
+                        if at_s > 0:
+                            self._count("gen_egress_queued")
+                            self._count("gen_egress_queued_us", int(at_s * 1e6))
+                        rows_before = len(greads)
                         if self._in_quiet(str(s.gencopy.gen[0])):  # reads go on in quiet: part of the baseline
                             self._count("gen_reads_in_quiet_bytes", s.n * self.fa_page_bytes)
                         src = self.reqs.get(s.rid)
@@ -4186,6 +4230,10 @@ class Directory:
                             self._count("lazy_read_blocks", s.n)  # a next turn served from a held finished chain
                             self._count("lazy_read_bytes", s.n * self.fa_page_bytes)
                         self._gen_read(g, s, greads)
+                        if len(greads) > rows_before:
+                            gat.append([at_s, done_s])
+                        else:  # (the row it joined: from its first part's start to its last part's end)
+                            gat[-1] = [min(gat[-1][0], at_s), max(gat[-1][1], done_s)]
                         if not tail_bind and self._gen_moves(req, unit, s, inclusive):  # (a tail bind never moves)
                             s.move_by = rid  # taken along by this load: never pulled from that rank now
                             req.gen_moves.append(s)
@@ -4282,6 +4330,12 @@ class Directory:
             self._count(f"bind_wait_{why}")  # (bind_wait_by on the stats line: what it waited for, by owner)
         vwin_sigs = [unit.win.sigs] if vwin is not None else []
         extra = {"victim_reads": vreads, "victim_win": vwin} if self.victims is not None else {}
+        if greads:  # every gen read's booking: when it may start, by when it is covered at its rank's egress rate
+            extra["gen_read_at"] = [[round(a, 6), round(d, 6)] for a, d in gat]
+        if greads or wait is not None:  # the grant's own end: its gen reads covered (and the waited segment's eta)
+            ends = [d for _, d in gat] + ([float(wait[1])] if wait is not None else [])
+            extra["eta_s"] = round(max(ends), 6)
+            extra["eta_bytes"] = sum(n for _, n in g.egress)
         self._reply(msg, status, b"".join(sigs + gsigs + vsigs + vwin_sigs), rid=rid, grant=g.gid, version=self._v,
                     hit=hit, reads=reads, gen_reads=greads, wait=wait, win=win, write=write, fa_write=fa_write,
                     **extra)
@@ -4491,6 +4545,8 @@ class Directory:
         unreadable = self._unreadable_rows(msg.get("unreadable"))
         read_from = self._grant_sources(g) if self._src_q else set()  # (before its reads go)
         used = self._ranges(msg.get("used"))
+        if used == [] and g.egress:  # returned unread (a load given up, a restart): its egress booking goes back
+            self._refund(g)
         if used is None:
             self._count("load_done_without_used")  # (its moves fall back to [from, hit) of its bind)
         else:
@@ -6732,6 +6788,8 @@ class Directory:
                     self._fail(t, "mover_gone", "")
                     self._unquarantine("")
             for g in [g for g in self.grants.values() if g.peer == peer]:
+                if not g.loaded and g.egress:  # its reader is gone: nothing reads what it booked
+                    self._refund(g)
                 g.loaded = True
                 for h in g.reads:
                     self._unread(h)

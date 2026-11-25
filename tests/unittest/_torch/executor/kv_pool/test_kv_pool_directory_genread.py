@@ -177,25 +177,25 @@ def test_the_egress_bucket_takes_what_it_holds_and_says_how_long_the_rest_waits(
     assert kd.GenEgress(0, MIB, lambda: 0.0).take("g/0", 1 << 40) == 0.0  # rate 0: no limit
 
 
-def test_a_gen_read_past_its_gpus_egress_waits_and_reads_the_host_once_landed():
+def test_a_gen_read_past_its_gpus_egress_is_booked_and_scheduled_never_answered_wait():
+    """8 MiB of gen reads against a 4 MiB bucket at 1e8 B/s: granted at once, its row covered 4 MiB / 1e8 s later
+    (gen_read_at, eta_s), never a `wait` (2221403). Given back unread, the booking returns to the bucket; landed
+    meanwhile, the next bind reads the host and books nothing."""
     p = Pool(gen_egress_bps=1e8, gen_egress_burst=float(4 * MIB))
     c = on_gen(p)
     p.lookup("r2", chain("r1", 12, c))
-    b, _ = p.bind("r2", 8)  # [0, 4) fits the bucket, [4, 8) waits for it
-    assert [r[:2] for r in b["gen_reads"]] == [[0, 4]] and b["wait"] == [4, pytest.approx(4 * MIB / 1e8)]
-    assert p.d.counts["gen_egress_waits"] == 1 and p.d.counts["gen_egress_wait_us"] == int(4 * MIB / 1e8 * 1e6)
-    p.t += 4 * MIB / 1e8
-    b2, _ = p.bind("r2", 8, **{"from": 4})
-    assert [r[:2] for r in b2["gen_reads"]] == [[4, 4]] and b2["wait"] is None
+    b, _ = p.bind("r2", 8)
+    later = round(4 * MIB / 1e8, 6)
+    assert [r[:2] for r in b["gen_reads"]] == [[0, 8]] and b["wait"] is None
+    assert b["gen_read_at"] == [[0.0, later]] and b["eta_s"] == later and b["eta_bytes"] == 8 * MIB
+    assert p.d.counts["gen_egress_booked_bytes"] == 8 * MIB and not p.d.counts.get("gen_egress_waits")
     assert p.d.stats()["gen_egress"]["ranks"]["g/0"]["granted_bytes"] == 8 * MIB
-    q = Pool(gen_egress_bps=1e8, gen_egress_burst=float(4 * MIB))
-    c = on_gen(q)
-    q.lookup("r2", chain("r1", 12, c))
-    assert q.bind("r2", 8)[0]["wait"][0] == 4
-    q.land_all("r1")  # landed meanwhile: the host serves it, the gen's egress is not touched
-    b2, _ = q.bind("r2", 8, **{"from": 4})
-    assert b2["gen_reads"] == [] and [r[:2] for r in b2["reads"]] == [[4, 4]]
-    assert q.d.egress.granted == {"g/0": 4 * MIB}
+    p.send({"op": "load_done", "peer": "ctx0", "rid": "r2", "grant": b["grant"], "used": []})
+    assert p.d.counts["gen_egress_refunded_bytes"] == 8 * MIB
+    p.land_all("r1")  # landed meanwhile: the host serves it, the gen's egress is not booked
+    b2, _ = p.bind("r2", 8)
+    assert b2["gen_reads"] == [] and sum(r[1] for r in b2["reads"]) == 8
+    assert "gen_read_at" not in b2 and "eta_s" not in b2 and p.d.counts["gen_egress_booked_bytes"] == 8 * MIB
 
 
 # ---------------------------------------------------------------------------------------------------------------
