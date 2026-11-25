@@ -5408,15 +5408,22 @@ class PyExecutor:
         runs again under the same id with the pool -- its pages are freed as a restart (`py_pool_restart`: the
         pool's `release(keep=True)` returns its grants and keeps its write target, so the directory is told no `lost`
         and a fresh lookup is answered, not "gone") and the connector offers it a prefix once more
-        (`offer_once_more`); at most INPASS_RESTART_REUSE_MAX times per request, then it recomputes as before. 11-24
+        (`offer_once_more`); at most INPASS_RESTART_REUSE_MAX times per request, then it recomputes as before -- unless
+        its load failed at a cut (the pool's CUT_BY_COST_ENV, `restart_makes_progress`): that restart resumes below
+        the block it could not use, every later cut lower still, so it keeps the pool. 11-24
         (A02 S1): a bind wait that timed out failed an in-pass load, the restart was released in full (its state
         was not CONTEXT_INIT any more), its id tombstoned, and every later lookup answered gone: 680 k-token
         prompts recomputed whole, turn after turn."""
         from .llm_request import rewind_context_after_cache_drop
         connector = self.kv_connector_manager
         keep_pool = why == _IN_PASS_LOAD_FAILED and _inpass_restart_keeps_pool()
+        pool = None
+        if keep_pool:
+            from .kv_pool.ctx_side import active
+            pool = active()
         for request in failed:
-            reuse = keep_pool and getattr(request, "py_pool_restarts", 0) < INPASS_RESTART_REUSE_MAX
+            cut = pool is not None and pool.restart_makes_progress(request.request_id)
+            reuse = keep_pool and (getattr(request, "py_pool_restarts", 0) < INPASS_RESTART_REUSE_MAX or cut)
             request.py_pool_restart = reuse  # read by the pool's release: a restart, not an end
             try:
                 self._free_request_resources(request)  # (takes VERDICT_HOLD off: no verdict comes for that load now)
