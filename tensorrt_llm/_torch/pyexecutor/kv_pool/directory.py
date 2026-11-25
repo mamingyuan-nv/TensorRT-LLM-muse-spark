@@ -206,6 +206,14 @@ The keep's age cap (`keep_max_age_s`, item 11c, 300 s, TRTLLM_KV_POOL_KEEP_MAX_A
 reached 1,264-1,581 s): a chain kept that long after its decode ended is taken as the watermark takes one, whatever
 the rank's room -- demoted, or dropped by the same age rule (`_keep_take`) -- counted keep_age_chains.
 
+The keep's per-rank cap (`keep_max_share`, item 11d, 0.7 of the rank's FA pool, TRTLLM_KV_POOL_KEEP_MAX_SHARE, 0:
+off; one full rank must not freeze its DEP16 group): a rank keeps at most that share of its room's total_pages --
+its kept pages are its room's held_finished_pages (`keep_kept_pages`, FA pages: every page its held finished
+requests still hold, a gen move's bridge copy on it included until its release row) -- past it the watermark takes
+its oldest chains by the pool's LRU, as many as bring it back under (counted keep_cap_chains), whatever its free
+pages and whatever the other ranks keep. Bridge copies go first (`_keep_bridges_first`: a directory's
+`_release_bridges(rank, pages)`, line S's, where it has one) under the low water and for the pad dummy.
+
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
 then. With M4 they go as soon as the context rank's pages are the verified one copy: once its loads passed a
@@ -571,6 +579,8 @@ DEFAULTS = {
     #                            module doc; TRTLLM_KV_POOL_KEEP_PAD_RELEASE=0: off, read by the gen ranks too)
     "keep_max_age_s": 300.0,  # keep_on_gen: a chain kept this long after its decode ended is demoted or dropped (the
     #                           module doc; TRTLLM_KV_POOL_KEEP_MAX_AGE_S; 0: no cap)
+    "keep_max_share": 0.7,  # keep_on_gen: a rank keeps at most this share of its FA pool, bridge copies included (the
+    #                         module doc; TRTLLM_KV_POOL_KEEP_MAX_SHARE; 0: no cap)
     "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
     #                              among the machines with free room for its chain, ahead of any eviction; when none
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
@@ -1269,6 +1279,7 @@ class Directory:
         self._flow: Dict[str, dict] = {}  # keep_flow: gen -> its D, E, measured egress and pause (`_keep_flow`)
         self._flow_end: Dict[str, set] = {}  # keep_flow: gen -> the chains a paused keep pulls from their decode end
         self._keep_age_q: Dict[str, list] = {}  # keep_max_age_s: gen -> heap of (decode end, rid) of its held chains
+        self._bridge_freed: Dict[str, List[float]] = {}  # gen -> [bridge pages released, when]: not in a room yet
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
@@ -6292,7 +6303,7 @@ class Directory:
         if keep and self.keep_max_age_s > 0:
             self._keep_aged(key, held, sel, freed, now)
         marks = self._keep_marks(r) if keep else None
-        short, chains, band = [], 0, False
+        short, chains, band, cap_only = [], 0, False, False
         for g, name in (("", "fa"), ("win_", "win")):
             total = r[f"{g}total_pages"]
             if total <= 0:
@@ -6301,11 +6312,19 @@ class Directory:
             per = r[f"{g}held_finished_pages"] / n if n else 0.0
             if marks is not None and not g:  # keep_on_gen's FA marks, in pages: the low water and its band's top
                 low_p, top_p = marks
+                over = self._keep_over(key, r)  # (past the rank's keep cap: as many chains as bring it back under)
+                if over > 0:
+                    chains = max(chains, math.ceil(over / per) if per > 0 else len(held))
                 if free >= top_p:
+                    if over > 0:
+                        short.append(name)
+                        cap_only = True
                     continue
                 short.append(name)
                 if free < low_p:  # under the low water: as many whole chains as bring it back above
-                    chains = max(chains, math.ceil((low_p - free) / per) if per > 0 else len(held))
+                    bridged = self._keep_bridges_first(key, r, low_p - free)  # (bridge copies first)
+                    if free + bridged < low_p:
+                        chains = max(chains, math.ceil((low_p - free - bridged) / per) if per > 0 else len(held))
                 else:  # in the band: one chain a step, up to its top
                     band = True
                     chains = max(chains, self._keep_band(key, now, len(sel) + len(freed),
@@ -6360,7 +6379,8 @@ class Directory:
             self._event("lazy_select", gen=key, rid=rid, ended_at=held[rid], binding=binding)
             if keep:
                 self._keep_band_at[key] = now
-                self._count("keep_band_chains" if band and "fa" in short and len(short) == 1 else "keep_low_chains")
+                self._count("keep_cap_chains" if cap_only else
+                            "keep_band_chains" if band and "fa" in short and len(short) == 1 else "keep_low_chains")
                 if not self._keep_take(key, rid, held, sel, freed, tail, now):  # dropped (its segments a younger
                     cands = deque(sorted((x for x in cands if x in held), key=order))  # end uses: queued here, or
                     #                                     left on the rank) -- the ends its drop voided place their
@@ -6556,6 +6576,38 @@ class Directory:
             freed.setdefault(rid, now)
         return False
 
+    def keep_kept_pages(self, key: str, r: Optional[dict] = None) -> int:
+        """`keep_max_share`: the FA pages gen rank `key` ("instance/rank") keeps, from its last room: its
+        held_finished_pages -- every page its held finished requests still hold, a bridge copy of a gen move on it
+        included until its release row -- in FA pages (fa_page_bytes each); 0 before its first room."""
+        r = self._room.get(key) if r is None else r
+        return int(r["held_finished_pages"]) if r is not None else 0
+
+    def _keep_bridges_first(self, key: str, r: dict, pages: float) -> float:
+        """Bridge copies on rank `key` go before any chain (line S's `_release_bridges(key, pages) -> pages
+        released`, where this directory has one): up to `pages` FA pages released now; returns those still on their
+        way -- released since the rank's last report, or within lazy_release_s before it -- to count as free."""
+        got = self._bridge_freed.get(key)
+        if got is not None and r["at"] >= got[1] + self.lazy_release_s:
+            del self._bridge_freed[key]  # (its report came after the rank released them: in its free pages)
+            got = None
+        pending = float(got[0]) if got is not None else 0.0
+        release = getattr(self, "_release_bridges", None)
+        if release is not None and pages > pending:
+            n = int(release(key, int(math.ceil(pages - pending))) or 0)
+            if n > 0:
+                self._count("keep_bridge_first_pages", n)
+                pending += n
+                self._bridge_freed[key] = [pending, self.clock()]
+        return pending
+
+    def _keep_over(self, key: str, r: dict) -> float:
+        """`keep_max_share`: the FA pages rank `key` keeps past keep_max_share of its pool (<= 0: under it, or no
+        cap)."""
+        if self.keep_max_share <= 0 or r["total_pages"] <= 0:
+            return 0.0
+        return self.keep_kept_pages(key, r) - self.keep_max_share * r["total_pages"]
+
     def _keep_aged(self, key: str, held: Dict[str, float], sel: Dict[str, float], freed: Dict[str, float],
                    now: float) -> None:
         """`keep_max_age_s`: rank `key`'s chains kept that long since their decodes ended (and not taken yet) are
@@ -6587,6 +6639,10 @@ class Directory:
         freed = self._lazy_freed.setdefault(key, {})
         if freed:
             self._count("keep_pad_waits")
+            return
+        r = self._room[key]
+        if self._keep_bridges_first(key, r, max(1, r["need_pages"] - r["free_pages"])) > 0:
+            self._count("keep_pad_bridged")  # (bridge copies first: their pages are on their way)
             return
         for rid in sorted(held, key=lambda x: (self._chain_order(x, held), x)):
             req = self.reqs.get(rid)
@@ -6681,8 +6737,12 @@ class Directory:
                                                       "left_segments", "sibling_forced_drop",
                                                       "sibling_forced_drop_blocks", "episodes",
                                                       "episodes_hard_floor", "pad_reports", "pad_drops",
-                                                      "pad_drop_blocks", "pad_waits", "pad_none", "age_chains")},
-                "max_age_s": self.keep_max_age_s,
+                                                      "pad_drop_blocks", "pad_waits", "pad_none", "age_chains",
+                                                      "cap_chains", "pad_bridged", "bridge_first_pages")},
+                "max_age_s": self.keep_max_age_s, "max_share": self.keep_max_share,
+                "kept_pages": {k: self.keep_kept_pages(k) for k in sorted(self._room)},
+                **({"bridge_pages": {k: self.bridge_pages(k) for k in sorted(self._room)}}
+                   if hasattr(self, "bridge_pages") else {}),
                 **({"flow": self.keep_flow_stats()} if self.keep_flow else {})}
 
     def _lazy_landed(self, rid: str, key: str, nbytes: int = 0) -> None:
@@ -8237,13 +8297,13 @@ def effective_line(d: "Directory") -> str:
     gen_move, the hold valve (hold_valve, hold_committed, hold_bind_per_rank, hold_share, hold_s), keep_on (keep_on_gen
     in effect: pull_lazy), its marks (keep_low_water_gib, keep_early_band_gib), its flow balance (keep_flow_on: in
     effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s) and its backstops (keep_pad_release,
-    keep_max_age_s)."""
+    keep_max_age_s, keep_max_share)."""
     eff = {"component": "directory", "writeback": d.gen_writeback, "keep_on_gen": bool(d.keep_on_gen),
            "pull_gibps_fixed": float(d.pull_gibps_fixed) or None, "pool": os.environ.get("TRTLLM_KV_POOL", ""),
            "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on()}
     for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
               "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
-              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s"):
+              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s", "keep_max_share"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -8305,6 +8365,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     age = os.environ.get("TRTLLM_KV_POOL_KEEP_MAX_AGE_S", "").strip()
     if age and "keep_max_age_s" not in options:
         options["keep_max_age_s"] = float(age)  # the keep's age cap (item 11c: 300 s; 0: none)
+    share = os.environ.get("TRTLLM_KV_POOL_KEEP_MAX_SHARE", "").strip()
+    if share and "keep_max_share" not in options:
+        options["keep_max_share"] = float(share)  # the keep's per-rank cap (item 11d: 0.7 of the FA pool; 0: none)
     for key in ("keep_flow_rho", "keep_flow_hyst", "keep_flow_h_s", "keep_flow_tau_s"):
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:

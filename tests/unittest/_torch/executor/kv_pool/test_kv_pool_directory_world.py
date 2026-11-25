@@ -258,8 +258,11 @@ LAZY_OPTS = dict(lazy_low=0.10, lazy_band=0.10, lazy_recheck_s=0.05, lazy_series
 KEEP_LOW_PAGES, KEEP_BAND_PAGES = 32, 13
 #: ... its orphans' chains (`World(orphans=...)`: more than a host arena's free room) and their siblings' turns
 ORPHAN_BLOCKS, ORPHAN_TURNS = (40, 60), 40
+#: (its backstops off -- the age cap, the per-rank cap: the watermark's own rules, I65-I79; KEEP_CAPS turns them on)
 KEEP_OPTS = dict(keep_on_gen=True, keep_low_water_gib=KEEP_LOW_PAGES * PAGE_BYTES / GIB,
-                 keep_early_band_gib=KEEP_BAND_PAGES * PAGE_BYTES / GIB, demote_small_tokens=0, early_demote=False)
+                 keep_early_band_gib=KEEP_BAND_PAGES * PAGE_BYTES / GIB, demote_small_tokens=0, early_demote=False,
+                 keep_max_age_s=0.0, keep_max_share=0.0)
+KEEP_CAPS = dict(keep_max_age_s=300.0, keep_max_share=0.7)  # (the pool's defaults, items 11c / 11d)
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
               check_slow=0.1, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
               idle=0.12, abandon=0.05, late_sig=0.25, sig_dropped=0.04, pull_refused=0.04, pull_failed=0.04,
@@ -1142,16 +1145,16 @@ class World:
         heard says (lazy_eager), and no older held finished chain of that rank is left unselected (lazy_order)."""
         rank, rid = int(e["gen"].rsplit("/", 1)[1]), e["rid"]
         rep = self.d._room.get(e["gen"])
-        short = rep is not None and any(
+        short = rep is not None and (any(
             rep[f"{g}total_pages"] > 0 and rep[f"{g}free_pages"] < (self._keep_marks(rep)[1] if self._keep(g) else max(
                 self.d.lazy_low, rep[f"{g}need_pages"] / rep[f"{g}total_pages"]) * rep[f"{g}total_pages"])
-            for g in ("", "win_"))
+            for g in ("", "win_")) or self._keep("") and self._keep_over(rep, e["gen"]) > 0)
         if not short:
             self.fail("lazy_eager", f"{rid} selected on gen rank {rank} while its room was not short: {rep}")
         last = self.sel_under.get(rank)
         n = last[1] + 1 if last is not None and last[0] is rep else 1
         self.sel_under[rank] = (rep, n)
-        want = self._lazy_want(rep)
+        want = self._lazy_want(rep, e["gen"])
         spared = self.left_under.get(rank)  # (keep_on_gen: chains left on the rank for younger ends count for none)
         spared = spared[1] if spared is not None and spared[0] is rep else 0
         if want is not None and n > want + spared:
@@ -1222,20 +1225,32 @@ class World:
         low = max(self.d.keep_low_water_gib * GIB / PAGE_BYTES, float(rep["need_pages"]))
         return low, low + self.d.keep_early_band_gib * GIB / PAGE_BYTES
 
-    def _lazy_want(self, rep: dict):
+    def _keep_over(self, rep: dict, key: str) -> float:
+        """keep_max_share (item 11d): the FA pages a rank's room says it keeps past keep_max_share of its pool (<=
+        0: under it, or no cap)."""
+        if self.d.keep_max_share <= 0 or rep["total_pages"] <= 0:
+            return 0.0
+        return rep["held_finished_pages"] - self.d.keep_max_share * rep["total_pages"]
+
+    def _lazy_want(self, rep: dict, key: str = ""):
         """The chains a room report asks for, from the report alone: per short group, its high mark's pages over the
-        rank's pages per held finished request; None when it names no held pages (every held chain)."""
+        rank's pages per held finished request -- keep_on_gen: and as many as bring it under its keep cap; None when
+        it names no held pages (every held chain)."""
         want = 0
         for g in ("", "win_"):
             total, free = rep[f"{g}total_pages"], rep[f"{g}free_pages"]
             if self._keep(g):  # keep_on_gen: back above the low water, or the band's top at most
                 low, top = self._keep_marks(rep)
-                if total <= 0 or free >= top:
+                over = self._keep_over(rep, key) if total > 0 else 0.0
+                if total <= 0 or free >= top and over <= 0:
                     continue
                 if not rep["held_finished"] or not rep[f"{g}held_finished_pages"]:
                     return None
                 per = rep[f"{g}held_finished_pages"] / rep["held_finished"]
-                want = max(want, math.ceil(((low if free < low else top) - free) / per))
+                if over > 0:
+                    want = max(want, math.ceil(over / per))
+                if free < top:
+                    want = max(want, math.ceil(((low if free < low else top) - free) / per))
                 continue
             low = max(self.d.lazy_low, rep[f"{g}need_pages"] / total) if total > 0 else 0.0
             if total <= 0 or free >= low * total:
@@ -2982,6 +2997,18 @@ def test_a_keep_world_demotes_young_held_chains_and_drops_old_ones(seed, band):
     assert all(st[k] for k in ("demoted_chains", "dropped_chains", "band_chains", "low_chains", "episodes")), st
     assert st["kept_segments"] + st["left_segments"], st
     assert w.d.stats()["lazy_held_bytes"] == {} and not st["held"] and not st["demoting"], st
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_keep_world_with_its_caps_keeps_every_check(seed):
+    """The keep world with the pool's default caps (items 11c, 11d): every check holds -- lazy_eager and lazy_count
+    count a rank past its keep cap as short --, the watermark still demotes and drops chains and the per-rank cap took
+    some (the world's 4.8 s never reach the age cap's 300)."""
+    w = World(seed, **dict(KEEP, options=dict(KEEP_OPTS, **KEEP_CAPS))).run()
+    st = w.d.keep_stats()
+    assert st["demoted_chains"] and st["dropped_chains"], st
+    assert w.d.stats()["lazy_held_bytes"] == {} and not st["held"] and not st["demoting"], st
+    assert st["cap_chains"], st  # (the cap took chains on every seed: a rank past 70 % of its FA pool)
 
 
 @pytest.mark.parametrize("invariant", sorted(KEEP_CAUGHT_BY))
