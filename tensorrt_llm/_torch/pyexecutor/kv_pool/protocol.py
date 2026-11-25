@@ -401,7 +401,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "max(plan_eta_s, time to the expected decode end), or plan_eta_s once the decode ended), tasks "
                   "[[task, version, first, count, machine, numa, runs], ...] (first "
                   "/ count in prompt blocks; runs cover the task's pages back to back; machine is always the "
-                  "generation rank's own: no write crosses machines, readers pull)",
+                  "generation rank's own: no write crosses machines, readers pull); keep_flow [E bytes/s, paused "
+                  "0 | 1] (status ok, keep_on_gen with the directory's keep_flow: the asking rank's E and whether "
+                  "its keep is paused, for its stats line)",
     },
     "copied": {
         "->dir": "rid, tasks [task, ...] (their copies ran), failed [task, ...] (their copies failed: grains "
@@ -476,7 +478,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "whole -- on Muse Spark this group binds first -- unless its rank gave them back at the decode's "
                       "end, TRTLLM_KV_POOL_GEN_RELEASE_WINDOW with a release_block_pages that takes window groups: "
                       "they are never the pool's, the next turn's window is the context rank's bind write); "
-                      "held_finished: its finished requests held now. "
+                      "held_finished: its finished requests held now. With keep_on_gen and keep_flow "
+                      "(TRTLLM_KV_POOL_KEEP_FLOW, on unless 0) also admit_bps -- D, the FA bytes this rank's "
+                      "admissions took a second, its own, an EWMA of TRTLLM_KV_POOL_KEEP_FLOW_TAU_S (45 s) -- and "
+                      "grow_bps -- its live decodes x tokens a second x FA bytes a token (the directory keeps H "
+                      "seconds of both free and pauses the rank's keep while D > rho x E). "
                       "Sent when a group's free share or need moved by >= 1 % of its total, a group's shortness "
                       "(free < need) flipped, or held_finished changed, since the last report; at least every 1 s; "
                       "never two within 0.1 s"},

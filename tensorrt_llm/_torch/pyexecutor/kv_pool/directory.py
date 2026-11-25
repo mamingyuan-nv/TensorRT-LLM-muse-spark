@@ -179,6 +179,21 @@ band and low-water chains, segments pulled or left on the rank for younger ends,
 waiting plan_due_s for room (still waiting, or dropped), forced drops (sibling_forced_drop: chains, blocks), shortness
 episodes and those that met a refused admission -- the hard floor).
 
+The keep's flow balance (`keep_flow`, on with keep_on_gen -- pool-full --, TRTLLM_KV_POOL_KEEP_FLOW=0: off, the
+watermark alone as before; the coordinator 11-24 on A02 S1 2221403: at 6.1 GiB/s of admissions a rank and 3-5 GB/s
+of demote egress, admissions queued behind the demotes whatever the band). Per rank, at every room report: D, the
+FA bytes its admissions took a second (the rank's own, an EWMA of keep_flow_tau_s, the room's `admit_bps`); E =
+min(P x (1 - quiet_s / quiet_period_s), the rank's measured write-back egress) -- the landed pull bytes of its
+chains a second (`_lazy_landed`), an EWMA of keep_flow_tau_s over the intervals its pull queue had work waiting
+(the egress, P, quiet or host room the bound), relaxing to the first term over the others (a rank that has nothing
+to demote shows its demand, not its egress). While D > keep_flow_rho x E its keep is paused until D <=
+keep_flow_rho x (1 - keep_flow_hyst) x E: a chain whose decode ends there is not kept -- selected at once, pulled
+as pull mode pulls at gen_end, its rank releasing it as it lands (counted keeps_refused; the paused seconds
+keep_paused_s); the chains it kept go on as the watermark takes them. Its FA band's top is max(the early band's,
+the low water + (D + G) x keep_flow_h_s), G the room's `grow_bps` (live decodes x tokens a second x FA bytes a
+token). A rank whose room has no D keeps as before. The stats line: lazy_room's D / E per rank, keep_on_gen's
+`flow`; the precopy_plan answers carry the rank's [E, paused] (`keep_flow`).
+
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
 then. With M4 they go as soon as the context rank's pages are the verified one copy: once its loads passed a
@@ -424,6 +439,9 @@ PULL_MODES = ("pull", "pull_lazy")
 #: pull_lazy: a generation rank's `room` (protocol.FIELDS room): its full-attention and window pool groups
 ROOM_FIELDS = ("total_pages", "free_pages", "need_pages", "held_finished_pages", "win_total_pages", "win_free_pages",
                "win_need_pages", "win_held_finished_pages", "held_finished")
+#: ... and with keep_flow (bytes/s, absent from an older rank): D, its admissions' FA bytes a second; G, its live
+#: decodes' growth
+ROOM_FLOW_FIELDS = ("admit_bps", "grow_bps")
 HB = HASH_BYTES
 CODE = {G_FREE: 0, G_WRITING: 1, G_OWNED: 2, G_READ: 3, G_RELEASED: 4, G_QUARANTINED: 5}
 RESERVED = 6  # grains an export keeps out of the free lists (rings, check areas)
@@ -530,6 +548,13 @@ DEFAULTS = {
     "keep_low_water_gib": 19.0,  # keep_on_gen: a rank's FA low water (the coordinator 11-23; perf worker's
     #                              gen_release.py on GL19-11b; TRTLLM_KV_POOL_GEN_LOW_WATER_GIB) ...
     "keep_early_band_gib": 7.8,  # ... and the early band above it: one chain a step (TRTLLM_KV_POOL_GEN_EARLY_BAND_GIB)
+    "keep_flow": True,  # keep_on_gen: the keep's flow balance -- a rank keeps only while D <= rho x E, its band's top
+    #                     at least low water + (D + G) x H (the module doc; TRTLLM_KV_POOL_KEEP_FLOW=0: off)
+    "keep_flow_rho": 0.8,  # ... rho (TRTLLM_KV_POOL_KEEP_FLOW_RHO)
+    "keep_flow_hyst": 0.1,  # ... a paused keep resumes at D <= rho x (1 - this) x E (TRTLLM_KV_POOL_KEEP_FLOW_HYST)
+    "keep_flow_h_s": 10.0,  # ... H, s (TRTLLM_KV_POOL_KEEP_FLOW_H_S)
+    "keep_flow_tau_s": 45.0,  # ... the measured egress's EWMA time constant, s; the gen ranks' D's too
+    #                           (TRTLLM_KV_POOL_KEEP_FLOW_TAU_S, read by both)
     "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
     #                              among the machines with free room for its chain, ahead of any eviction; when none
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
@@ -1099,6 +1124,9 @@ class Directory:
             raise ValueError(f"pull_source_rule {self.pull_source_rule!r}: room, evict or never")
         if self.pull_source_rule == "never" and self.pull_near:
             raise ValueError("pull_source_rule never with pull_near: pull_near puts pulls on their source machine first")
+        if not (self.keep_flow_rho > 0 and self.keep_flow_tau_s > 0 and self.keep_flow_h_s >= 0 and
+                0 <= self.keep_flow_hyst < 1):
+            raise ValueError("keep_flow: rho > 0, tau_s > 0, h_s >= 0, 0 <= hyst < 1")
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
@@ -1222,6 +1250,8 @@ class Directory:
         self._keep_at: Dict[str, float] = {}  # keep_on_gen: a demoted chain -> when it was (last) decided
         self._keep_left: Dict[str, Dict[str, float]] = {}  # keep_on_gen: gen -> a dropped chain whose segments a
         #                                                    younger end uses stay on it -> since when (no host tail)
+        self._flow: Dict[str, dict] = {}  # keep_flow: gen -> its D, E, measured egress and pause (`_keep_flow`)
+        self._flow_end: Dict[str, set] = {}  # keep_flow: gen -> the chains a paused keep pulls from their decode end
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
@@ -5352,8 +5382,10 @@ class Directory:
             quota_bytes = epoch = 0
             self._count("precopy_no_room")
         self._count("planned_pages", sum(t.count for t in made))
+        f = self._flow.get(f"{inst}/{rank}") if self._keep_flow_on() else None
         self._reply(msg, status, rid=rid, tasks=tasks, left=left, quota_bps=int(st["B"]), quota_bytes=quota_bytes,
-                    quota_epoch=epoch, quiet=quiet, due_s=round(due, 3), wait_s=round(wait_s, 3))
+                    quota_epoch=epoch, quiet=quiet, due_s=round(due, 3), wait_s=round(wait_s, 3),
+                    **({"keep_flow": [int(f["E"]), int(f["paused"])]} if f is not None else {}))
 
     def _on_copied(self, msg: dict, payload: bytes) -> None:
         peer = msg.get("peer")
@@ -6016,7 +6048,7 @@ class Directory:
             for cp in cps:
                 self._gen_unread(cp)
             if self.gen_writeback == "pull_lazy" and gen is not None:
-                self._lazy_landed(t.rid, f"{gen[0]}/{gen[1]}")
+                self._lazy_landed(t.rid, f"{gen[0]}/{gen[1]}", t.count * self.fa_page_bytes)
             return
         if how == "read":  # its bytes are not their signatures: why, before anything of it changes
             self._pull_bad_cause(t, msg, cps)
@@ -6109,7 +6141,8 @@ class Directory:
         for cp in cps:
             self._gen_unread(cp)
         if self.gen_writeback == "pull_lazy" and gen is not None:
-            self._lazy_landed(t.rid, f"{gen[0]}/{gen[1]}")
+            self._lazy_landed(t.rid, f"{gen[0]}/{gen[1]}",
+                              sum(o.n for o, _ in t.parts if id(o) in acc) * self.fa_page_bytes)
         req = self.reqs.get(t.rid)
         if req is not None:
             self._maybe_done(req)
@@ -6163,6 +6196,9 @@ class Directory:
             return  # nothing of it the movers could pull (no gen source, no puller): its rank pre-copies it, as d2h
         self._lazy_held.setdefault(key, {}).setdefault(req.rid, req.ended_at if req.ended_at is not None else
                                                        self.clock())
+        f = self._flow.get(key) if self._keep_flow_on() else None
+        if f is not None and f["paused"]:
+            self._keep_refuse(req, key, owned, f)
         if "I24" in self.ablate:  # its pages released at once, the rows kept
             for s in owned:
                 self._note(req.rid, 0, s.start, s.n, False, False)
@@ -6184,10 +6220,15 @@ class Directory:
             self._count("room_bad")
             return
         r["at"] = now = self.clock()
+        for f in ROOM_FLOW_FIELDS:  # (None: an older rank's room, or one without keep_flow)
+            v = msg.get(f)
+            r[f] = float(v) if isinstance(v, (int, float)) and v >= 0 else None
         key = f"{info['instance']}/{info['rank']}"
         self._room[key] = r
         self._count("room_reports")
         if self.gen_writeback == "pull_lazy":
+            if self._keep_flow_on():
+                self._keep_flow(key, r, now)
             self._lazy_check(key, now)
             self._plan_soon(now)
 
@@ -6208,6 +6249,7 @@ class Directory:
             held.pop(rid, None)
             self._keep_at.pop(rid, None)
             self._keep_left.get(key, {}).pop(rid, None)
+            self._flow_end.get(key, set()).discard(rid)
             freed.setdefault(rid, now)
         for rid in [x for x in sel if x not in held]:
             sel.pop(rid, None)
@@ -6311,11 +6353,93 @@ class Directory:
     def _keep_marks(self, r: dict) -> Optional[Tuple[float, float]]:
         """`keep_on_gen`: a rank's FA low water -- keep_low_water_gib at the pool's FA page bytes, at least what its
         refused admissions need -- and its early band's top (keep_early_band_gib above), in pages; None before the
-        FA page size is known."""
+        FA page size is known. With keep_flow the top is at least the low water + (D + G) x keep_flow_h_s: H seconds
+        of the rank's admissions and decode growth (its room's admit_bps, grow_bps)."""
         if self.fa_page_bytes <= 0:
             return None
         low = max(self.keep_low_water_gib * (1 << 30) / self.fa_page_bytes, float(r["need_pages"]))
-        return low, low + self.keep_early_band_gib * (1 << 30) / self.fa_page_bytes
+        top = low + self.keep_early_band_gib * (1 << 30) / self.fa_page_bytes
+        if self._keep_flow_on():
+            flow = (r.get("admit_bps") or 0.0) + (r.get("grow_bps") or 0.0)
+            top = max(top, low + flow * self.keep_flow_h_s / self.fa_page_bytes)
+        return low, top
+
+    def _keep_flow_on(self) -> bool:
+        return self.keep_flow and self._keep_on()
+
+    def _keep_flow_cap(self, key: str) -> float:
+        """keep_flow: P x (1 - quiet_s / quiet_period_s) of rank `key`'s instance, bytes/s -- what its pulls may
+        take on average over the quiet schedule."""
+        st = self._inst.get(key.rsplit("/", 1)[0])  # (never made here: an instance's state starts its quiet schedule)
+        p = st["B"] if st is not None else self._fixed_bps() or self.precopy_gibps * (1 << 30)
+        quiet = self.quiet_s / self.quiet_period_s if self.quiet_s > 0 and self.quiet_period_s > 0 else 0.0
+        return p * max(0.0, 1.0 - quiet)
+
+    def _keep_flow(self, key: str, r: dict, now: float) -> None:
+        """keep_flow, at rank `key`'s room report `r`: its measured egress -- the bytes of its chains' pulls landed
+        since the last report over that interval, into an EWMA of keep_flow_tau_s, when its pull queue had work
+        waiting at either end of it (the egress, P, quiet or host room bound the pulls), else relaxing to P x (1 -
+        quiet share) -- then E = min(that ceiling, the measured), D its room's admit_bps; pause the keep at D > rho x
+        E, resume at D <= rho x (1 - hyst) x E. A room without D resumes it (an older rank keeps as before)."""
+        cap = self._keep_flow_cap(key)
+        f = self._flow.get(key)
+        if f is None:
+            f = self._flow[key] = {"at": now, "out": 0, "busy": False, "meas": cap, "paused": False, "paused_s": 0.0,
+                                   "refused": 0, "D": None, "E": cap}
+        busy = bool(self._pull_queue.get(key))
+        dt = now - f["at"]
+        if dt > 0:
+            if f["paused"]:
+                f["paused_s"] += dt
+            sample = f["out"] / dt if busy or f["busy"] else cap
+            f["meas"] += (1.0 - math.exp(-dt / self.keep_flow_tau_s)) * (sample - f["meas"])
+            f["at"], f["out"] = now, 0
+        f["busy"] = busy
+        d, e = r.get("admit_bps"), min(cap, f["meas"])
+        f["D"], f["E"] = d, e
+        if not f["paused"] and d is not None and d > self.keep_flow_rho * e:
+            f["paused"] = True
+            self._count("keep_flow_pauses")
+            self._event("keep_flow_pause", gen=key, D=d, E=e)
+        elif f["paused"] and (d is None or d <= self.keep_flow_rho * (1.0 - self.keep_flow_hyst) * e):
+            f["paused"] = False
+            self._count("keep_flow_resumes")
+            self._event("keep_flow_resume", gen=key, D=d, E=e)
+
+    def _keep_refuse(self, req: _Req, key: str, owned: List[_Seg], f: dict) -> None:
+        """keep_flow: rank `key`'s keep is paused (D > rho x E) as `req`'s decode ended: its chain is not kept --
+        selected at once, its segments queued for their pulls as pull mode queues them at gen_end; its rank releases
+        them as they land (task-0 rows, cause pull). Counted keeps_refused."""
+        sel = self._lazy_sel.setdefault(key, {})
+        if req.rid in sel:
+            return
+        sel[req.rid] = self.clock()
+        self._flow_end.setdefault(key, set()).add(req.rid)
+        f["refused"] += 1
+        self._count("keeps_refused")
+        self._event("keep_refused", gen=key, rid=req.rid, D=f["D"], E=f["E"])
+        q = None
+        for x in sorted(owned, key=lambda y: y.start):
+            if self._pullable(x) and self._pull_only(x):
+                q = q if q is not None else self._pull_queue.setdefault(key, deque())
+                q.append(x)
+
+    def keep_flow_stats(self) -> dict:
+        """keep_flow's part of keep_on_gen on the stats line: its options, the paused seconds and the refused keeps
+        in all and per rank with its D, E (GiB/s) and whether its keep is paused now."""
+        now = self.clock()
+        gib = float(1 << 30)
+        ranks = {k: {"D_gibps": None if f["D"] is None else round(f["D"] / gib, 3), "E_gibps": round(f["E"] / gib, 3),
+                     "paused": f["paused"], "keep_paused_s": round(f["paused_s"] + (now - f["at"] if f["paused"]
+                                                                                   else 0.0), 3),
+                     "keeps_refused": f["refused"]}
+                 for k, f in sorted(self._flow.items())}
+        return {"on": self._keep_flow_on(), "rho": self.keep_flow_rho, "hyst": self.keep_flow_hyst,
+                "h_s": self.keep_flow_h_s, "tau_s": self.keep_flow_tau_s,
+                "keep_paused_s": round(sum(r["keep_paused_s"] for r in ranks.values()), 3),
+                "keeps_refused": self.counts.get("keeps_refused", 0), "pauses": self.counts.get("keep_flow_pauses", 0),
+                "resumes": self.counts.get("keep_flow_resumes", 0),
+                "landed_chains": self.counts.get("keep_flow_landed_chains", 0), "ranks": ranks}
 
     def _keep_band(self, key: str, now: float, inflight: int, cap: int) -> int:
         """The chains a rank in its early band may have taken now: those still counted (`inflight`: selected, or
@@ -6479,17 +6603,25 @@ class Directory:
                                                       "waiting_chains", "redropped_chains", "landed_kept_age",
                                                       "left_segments", "sibling_forced_drop",
                                                       "sibling_forced_drop_blocks", "episodes",
-                                                      "episodes_hard_floor")}}
+                                                      "episodes_hard_floor")},
+                **({"flow": self.keep_flow_stats()} if self.keep_flow else {})}
 
-    def _lazy_landed(self, rid: str, key: str) -> None:
-        """A pull of a chain held on rank `key` landed: once nothing of it is held any more (its request may be done
-        and gone already), its latency -- shortness began -> its last block landed -- is taken."""
+    def _lazy_landed(self, rid: str, key: str, nbytes: int = 0) -> None:
+        """A pull of `nbytes` of a chain held on rank `key` landed (keep_flow: the rank's measured egress): once
+        nothing of it is held any more (its request may be done and gone already), its latency -- shortness began ->
+        its last block landed -- is taken (not for a chain a paused keep pulled from its decode end)."""
+        f = self._flow.get(key)
+        if f is not None:
+            f["out"] += nbytes
         if self._lazy_holds(rid):
             return
         if self._lazy_held.get(key, {}).pop(rid, None) is not None:
             self._lazy_freed.setdefault(key, {}).setdefault(rid, self.clock())
         start = self._lazy_sel.get(key, {}).pop(rid, None)
-        if start is not None:
+        if rid in self._flow_end.get(key, ()):
+            self._flow_end[key].discard(rid)
+            self._count("keep_flow_landed_chains")
+        elif start is not None:
             self._lazy_lat.append(self.clock() - start)
             self._count("lazy_chains_landed")
 
@@ -6508,17 +6640,25 @@ class Directory:
             self._lazy_series_at = now
             self._lazy_series.append((round(now, 1), sum(self.lazy_held_bytes().values())))
 
+    def _room_flow(self, key: str) -> dict:
+        """keep_flow: a rank's lazy_room fields -- its D and E (GiB/s) and whether its keep is paused; {} off."""
+        f = self._flow.get(key) if self._keep_flow_on() else None
+        if f is None:
+            return {}
+        return {"D_gibps": None if f["D"] is None else round(f["D"] / (1 << 30), 3),
+                "E_gibps": round(f["E"] / (1 << 30), 3), "keep_paused": f["paused"]}
+
     def lazy_stats(self) -> dict:
         """pull_lazy's part of the stats line: what is held (now, and over time), the ranks' held finished requests
         and each rank's last room (per group free / total / need / held_finished pages, its held requests, the
-        report's age), the binding group of every chain selected, the pulls and their latency, the reads served from
-        held chains."""
+        report's age; keep_flow: its D, E and pause), the binding group of every chain selected, the pulls and their
+        latency, the reads served from held chains."""
         lat = sorted(self._lazy_lat)
         c = self.counts
         now = self.clock()
         fields = ("free", "total", "need", "held_finished")
         room = {k: {"fa": {f: r[f"{f}_pages"] for f in fields}, "win": {f: r[f"win_{f}_pages"] for f in fields},
-                    "held": r["held_finished"], "age_s": round(now - r["at"], 3)}
+                    "held": r["held_finished"], "age_s": round(now - r["at"], 3), **self._room_flow(k)}
                 for k, r in sorted(self._room.items())}
         return {"lazy_held_bytes": self.lazy_held_bytes(), "lazy_held_series": list(self._lazy_series),
                 "held_finished": {k: r["held_finished"] for k, r in sorted(self._room.items())}, "lazy_room": room,
@@ -8016,12 +8156,14 @@ def effective_line(d: "Directory") -> str:
     writeback (d2h | pull | pull_lazy), keep_on_gen (TRTLLM_KV_POOL_KEEP_ON_GEN=1), pull_gibps_fixed (P per generation
     GPU, GiB/s; null: not fixed), pool (TRTLLM_KV_POOL); then the directory's own: load_is_move, pull_source_rule,
     gen_move, the hold valve (hold_valve, hold_committed, hold_bind_per_rank, hold_share, hold_s), keep_on (keep_on_gen
-    in effect: pull_lazy) and its marks (keep_low_water_gib, keep_early_band_gib)."""
+    in effect: pull_lazy), its marks (keep_low_water_gib, keep_early_band_gib) and its flow balance (keep_flow_on: in
+    effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s)."""
     eff = {"component": "directory", "writeback": d.gen_writeback, "keep_on_gen": bool(d.keep_on_gen),
            "pull_gibps_fixed": float(d.pull_gibps_fixed) or None, "pool": os.environ.get("TRTLLM_KV_POOL", ""),
-           "keep_on": d._keep_on()}
+           "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on()}
     for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
-              "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib"):
+              "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
+              "keep_flow_h_s", "keep_flow_tau_s"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -8076,6 +8218,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         v = os.environ.get(env, "").strip()
         if v and key not in options:
             options[key] = float(v)  # keep_on_gen's watermark (the coordinator 11-23: 19.0 and 7.8; a variant 19.0)
+    if os.environ.get("TRTLLM_KV_POOL_KEEP_FLOW", "").strip() == "0" and "keep_flow" not in options:
+        options["keep_flow"] = False  # the keep's flow balance off: the watermark alone, as before
+    for key in ("keep_flow_rho", "keep_flow_hyst", "keep_flow_h_s", "keep_flow_tau_s"):
+        v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
+        if v and key not in options:
+            options[key] = float(v)  # the keep's flow balance (the coordinator 11-24: 0.8, 10 s, 45 s)
     if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
     if os.environ.get("TRTLLM_KV_POOL_ALLOC_EXTENTS", "").strip() == "1" and "alloc_extents" not in options:
