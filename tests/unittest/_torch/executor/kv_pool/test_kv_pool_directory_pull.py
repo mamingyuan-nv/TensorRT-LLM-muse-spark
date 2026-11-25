@@ -429,7 +429,9 @@ def test_the_stats_line_shows_the_time_and_every_arenas_fill():
     assert abs(st["t"] - time.time()) < 60 and set(st["arenas"]) == {"m0/0", "m1/0"}
     assert st["arenas"]["m0/0"] == {"free": 128, "total": 128, "reserved": 0, "fill": 0.0, "inflow_Bps": 0,
                                     "inflow_bytes": 0, "evict_p10_s": None, "evict_p50_s": None,
-                                    "evict_end_p10_s": None, "evict_end_p50_s": None}
+                                    "evict_end_p10_s": None, "evict_end_p50_s": None,
+                                    "largest_run": 64}  # (its longest free extent: an extent of 64 grains)
+    assert st["arena_largest_run"] == {"p50": 64, "p10": 64, "min": 64, "arenas": 2}
     assert st["machines"]["m0"] == {"fill": 0.0, "inflow_bytes": 0, "pull_bytes": 0, "loopback_bytes": 0,
                                     "loopback_share": None} and st["pull_loopback_share"] is None
     handed(p)
