@@ -220,6 +220,17 @@ The keep's age cap (`keep_max_age_s`, item 11c, 300 s, TRTLLM_KV_POOL_KEEP_MAX_A
 reached 1,264-1,581 s): a chain kept that long after its decode ended is taken as the watermark takes one, whatever
 the rank's room -- demoted, or dropped by the same age rule (`_keep_take`) -- counted keep_age_chains.
 
+The keep's timeout drop (`keep_timeout_drop`, TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP=1, off by default; kfreplay 2226414
+on A02 S1: every demote pull of the chains keep had selected timed out at its 30 s deadline, their landed queued 1-6
+minutes in the directory, and keep's rule for a selected chain -- younger than the host tail: wait -- never dropped,
+so 7-16 ranks stayed demoting for good; the root fix is the directory's (a)(b)(c), this is a backstop). On, a chain
+keep selected whose demote pulls time out keep_timeout_drop_n times in a row (3; one of its pulls landing in time
+starts the count again) leaves the keep set and is dropped: its segments without a pull or move in flight lost now
+(its rank told to release them), the ones still in flight lost when their pulls end other than by landing; the
+watermark takes other chains as it needs (counted keep_drop_after_timeouts, _bytes: chains, and the bytes lost so).
+POLICY: turning it on is a policy change -- dropping a kept chain younger than the host tail is the "last-resort
+drop" still waiting for the user's decision -- so E's recipe keeps it off until the user answers.
+
 The keep's per-rank cap (`keep_max_share`, item 11d, 0.7 of the rank's FA pool, TRTLLM_KV_POOL_KEEP_MAX_SHARE, 0:
 off; one full rank must not freeze its DEP16 group): a rank keeps at most that share of its room's total_pages --
 its kept pages are its room's held_finished_pages (`keep_kept_pages`, FA pages: every page its held finished
@@ -595,6 +606,10 @@ DEFAULTS = {
     #                           module doc; TRTLLM_KV_POOL_KEEP_MAX_AGE_S; 0: no cap)
     "keep_max_share": 0.7,  # keep_on_gen: a rank keeps at most this share of its FA pool, bridge copies included (the
     #                         module doc; TRTLLM_KV_POOL_KEEP_MAX_SHARE; 0: no cap)
+    "keep_timeout_drop": False,  # keep_on_gen: a selected chain whose demote pulls time out keep_timeout_drop_n times
+    #                              in a row is dropped (the module doc; a POLICY change: off in E's recipe until the
+    #                              user decides; TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP=1 on)
+    "keep_timeout_drop_n": 3,  # ... that many (TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP_N)
     "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
     #                              among the machines with free room for its chain, ahead of any eviction; when none
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
@@ -1167,6 +1182,8 @@ class Directory:
         if not (self.keep_flow_rho > 0 and self.keep_flow_tau_s > 0 and self.keep_flow_h_s >= 0 and
                 0 <= self.keep_flow_hyst < 1):
             raise ValueError("keep_flow: rho > 0, tau_s > 0, h_s >= 0, 0 <= hyst < 1")
+        if int(self.keep_timeout_drop_n) < 1:
+            raise ValueError("keep_timeout_drop_n: at least 1")
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
@@ -1297,6 +1314,8 @@ class Directory:
         self._pause_ctx: Dict[str, int] = {}  # keep_flow: context rank (its hello's name) -> FA bytes it wrote for it
         self._keep_age_q: Dict[str, list] = {}  # keep_max_age_s: gen -> heap of (decode end, rid) of its held chains
         self._bridge_freed: Dict[str, List[float]] = {}  # gen -> [bridge pages released, when]: not in a room yet
+        self._keep_timeouts: Dict[str, int] = {}  # keep_timeout_drop: a selected chain -> its pulls' timeouts in a row
+        self._keep_timeout_dead: set = set()  # ... a chain dropped so: its pulls in flight end in a loss, no retry
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
@@ -6150,6 +6169,8 @@ class Directory:
         self._count(f"pull_{why or (how if how in ('refused', 'failed', 'unsafe') else 'bad')}")
         for cp in cps:
             self._gen_unread(cp)
+        if why == "timeout" and self.keep_timeout_drop and self._keep_on():
+            self._keep_timed_out(t)
         req = self.reqs.get(t.rid)
         if req is not None:
             self._maybe_done(req)
@@ -6333,6 +6354,8 @@ class Directory:
             self._keep_at.pop(rid, None)
             self._keep_left.get(key, {}).pop(rid, None)
             self._flow_end.get(key, set()).discard(rid)
+            self._keep_timeouts.pop(rid, None)
+            self._keep_timeout_dead.discard(rid)
             freed.setdefault(rid, now)
         for rid in [x for x in sel if x not in held]:
             sel.pop(rid, None)
@@ -6694,6 +6717,38 @@ class Directory:
                     if self._pullable(x) and self._pull_only(x):
                         pq.append(x)
 
+    def _keep_timed_out(self, t: _Task) -> None:
+        """`keep_timeout_drop`: pull `t` of a chain keep selected timed out -- keep_timeout_drop_n in a row (no pull
+        of it landed between) drop the chain: out of the keep set, its segments with nothing in flight lost now (its
+        rank told to release them), those still in flight lost when their pulls end other than by landing
+        (`_requeue`). Counted keep_drop_after_timeouts (chains) and _bytes (the bytes lost so)."""
+        gen = next((o.gen for o, _ in t.parts if o.gen is not None), None)
+        key = f"{gen[0]}/{gen[1]}" if gen is not None else None
+        rid = t.rid
+        if key is None or rid not in self._lazy_sel.get(key, {}) or rid in self._keep_timeout_dead:
+            return
+        n = self._keep_timeouts[rid] = self._keep_timeouts.get(rid, 0) + 1
+        if n < self.keep_timeout_drop_n:
+            return
+        req = self.reqs.get(rid)
+        segs = self._gen_owned(req) if req is not None else []
+        self._count("keep_drop_after_timeouts")
+        self._event("keep_timeout_drop", gen=key, rid=rid, timeouts=n, blocks=sum(x.n for x in segs))
+        self._keep_timeouts.pop(rid, None)
+        self._keep_timeout_dead.add(rid)
+        for x in segs:
+            if x.task is None and x.move_by is None:
+                self._count("keep_drop_after_timeouts_bytes", x.n * self.fa_page_bytes)
+                self._lose(x, "keep_timeouts")
+        if not self._lazy_holds(rid):
+            held = self._lazy_held.get(key, {})
+            held.pop(rid, None)
+            self._lazy_sel.get(key, {}).pop(rid, None)
+            self._keep_at.pop(rid, None)
+            self._flow_end.get(key, set()).discard(rid)
+            self._keep_timeout_dead.discard(rid)
+            self._lazy_freed.setdefault(key, {}).setdefault(rid, self.clock())
+
     def _keep_pad(self, key: str, now: float) -> None:
         """`keep_pad_release`: rank `key`'s room says the attention-DP pad dummy does not fit (pad_short) -- its
         oldest kept chain by the pool's LRU with nothing in flight (no pull task, no move) is dropped whole now, its
@@ -6806,6 +6861,9 @@ class Directory:
                                                       "episodes_hard_floor", "pad_reports", "pad_drops",
                                                       "pad_drop_blocks", "pad_waits", "pad_none", "age_chains",
                                                       "cap_chains", "pad_bridged", "bridge_first_pages")},
+                **({"drop_after_timeouts": c.get("keep_drop_after_timeouts", 0),
+                    "drop_after_timeouts_bytes": c.get("keep_drop_after_timeouts_bytes", 0),
+                    "timeout_drop_n": self.keep_timeout_drop_n} if self.keep_timeout_drop else {}),
                 "max_age_s": self.keep_max_age_s, "max_share": self.keep_max_share,
                 "kept_pages": {k: self.keep_kept_pages(k) for k in sorted(self._room)},
                 **({"bridge_pages": {k: self.bridge_pages(k) for k in sorted(self._room)}}
@@ -6819,6 +6877,8 @@ class Directory:
         f = self._flow.get(key)
         if f is not None:
             f["out"] += nbytes
+        if self._keep_timeouts:
+            self._keep_timeouts.pop(rid, None)  # (keep_timeout_drop: a pull of it landed in time)
         if self._lazy_holds(rid):
             return
         if self._lazy_held.get(key, {}).pop(rid, None) is not None:
@@ -6895,7 +6955,10 @@ class Directory:
     def _requeue(self, s: _Seg) -> None:
         """A segment pulled again later -- once: its pulls failing `max_attempts` times (2: a retry), it is lost
         (pull_lost_after_retry; its next turn recomputes it), never written by its rank."""
-        if s.attempt >= self.max_attempts:
+        if self._keep_timeout_dead and s.rid in self._keep_timeout_dead:  # keep_timeout_drop: its chain was dropped
+            self._count("keep_drop_after_timeouts_bytes", s.n * self.fa_page_bytes)
+            self._lose(s, "keep_timeouts")
+        elif s.attempt >= self.max_attempts:
             self._count("pull_lost_after_retry")
             self._count("pull_lost_after_retry_blocks", s.n)
             self._lose(s, "pull_failed")
@@ -8366,13 +8429,14 @@ def effective_line(d: "Directory") -> str:
     gen_move, the hold valve (hold_valve, hold_committed, hold_bind_per_rank, hold_share, hold_s), keep_on (keep_on_gen
     in effect: pull_lazy), its marks (keep_low_water_gib, keep_early_band_gib), its flow balance (keep_flow_on: in
     effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s) and its backstops (keep_pad_release,
-    keep_max_age_s, keep_max_share)."""
+    keep_max_age_s, keep_max_share, keep_timeout_drop, keep_timeout_drop_n)."""
     eff = {"component": "directory", "writeback": d.gen_writeback, "keep_on_gen": bool(d.keep_on_gen),
            "pull_gibps_fixed": float(d.pull_gibps_fixed) or None, "pool": os.environ.get("TRTLLM_KV_POOL", ""),
            "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on()}
     for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
               "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
-              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s", "keep_max_share"):
+              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s", "keep_max_share",
+              "keep_timeout_drop", "keep_timeout_drop_n"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -8434,6 +8498,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     age = os.environ.get("TRTLLM_KV_POOL_KEEP_MAX_AGE_S", "").strip()
     if age and "keep_max_age_s" not in options:
         options["keep_max_age_s"] = float(age)  # the keep's age cap (item 11c: 300 s; 0: none)
+    if os.environ.get("TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP", "").strip() == "1" and "keep_timeout_drop" not in options:
+        options["keep_timeout_drop"] = True  # a POLICY change (the module doc): off in E's recipe until the user decides
+    tn = os.environ.get("TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP_N", "").strip()
+    if tn and "keep_timeout_drop_n" not in options:
+        options["keep_timeout_drop_n"] = int(tn)
     share = os.environ.get("TRTLLM_KV_POOL_KEEP_MAX_SHARE", "").strip()
     if share and "keep_max_share" not in options:
         options["keep_max_share"] = float(share)  # the keep's per-rank cap (item 11d: 0.7 of the FA pool; 0: none)
