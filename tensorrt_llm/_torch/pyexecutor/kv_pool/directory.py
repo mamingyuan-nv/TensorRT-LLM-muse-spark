@@ -817,7 +817,10 @@ class GrainArena:
         self.state = np.zeros(self.segments * self.gps, np.uint8)
         self._len: Dict[int, int] = {}
         self._end: Dict[int, int] = {}
-        self._bins: List[_OSet] = [_OSet() for _ in range(self.gps.bit_length() + 1)]
+        # (plain sets, not _OSet: an int's hash is itself, so their order is the same in every process; insertion
+        # order made take() hand out a bin's oldest extent first -- D's full record, dircore: from ~1.4 M inputs the
+        # host arenas splinter, 4.3 M grains free and no free run above 16 grains in most arenas at its end)
+        self._bins: List[set] = [set() for _ in range(self.gps.bit_length() + 1)]
         self.free = 0
         self.shape = {"one_run": 0, "paged": 0, "fragmented": 0}
         self.forward = [-1] * self.segments  # each segment's forwarding card (the export's), -1 if none
