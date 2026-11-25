@@ -2256,3 +2256,30 @@ def test_t17_a_first_bind_without_a_window_target_is_asked_again_and_gets_it():
         assert "win_abandoned" not in h and not w.pool.counts.get("win_abandoned_no_target")
     finally:
         w.close()
+
+
+def test_t17_with_both_switches_off_the_handoff_is_what_it_was():
+    """REBASED_HANDOFF and WIN_REASK off: a hand-off's fields are what they were before the two (2968aa8204) -- only
+    the keys the hand-off had then, and the same values whether or not the connector told rebased blocks (its window,
+    not saved here, given up either way)."""
+    def run(rebase):
+        w = World(tunables=tun())
+        try:
+            hashes = chain(10, 44)
+            w.store(hashes, 6)
+            result, _placed = second_turn(w, 44, hashes, 6, urid=544)
+            assert result.ok
+            note = getattr(w.pool, "note_rebased", None)
+            if rebase and note is not None:
+                note(44, [2, 3])
+            assert w.pool.handoff(44, [("g", 0, 544)], max_new=16)
+            w.pump()
+            (h,) = [f for f in w.sent("handoff") if f["rid"] == "544"]
+            return h
+        finally:
+            w.close()
+
+    plain, told = run(False), run(True)
+    assert plain == told
+    assert set(plain) <= {"rid", "gen", "blocks", "loaded", "signed_from", "used", "local", "max_new", "short_tail"}
+    assert plain["used"] == [[0, 6]] and plain["max_new"] == 16
