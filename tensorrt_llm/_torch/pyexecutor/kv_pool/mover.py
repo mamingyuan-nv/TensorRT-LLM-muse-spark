@@ -2275,7 +2275,7 @@ class Mover:
             h = task.header
             gen = bool(task.source) and task.source[0] != "victim"
             src = task.source[:3] if task.source else None
-            at = [task.source[3][i] for i in mismatch[:8]] if gen else None
+            at = [int(task.source[3][i]) for i in mismatch[:8]] if gen else None
             first = [[i, f"{want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:2]]
             _log(self.machine, f"pull task {h.get('task')} of {h.get('rid')} ({'land' if land else 'pad'}) from "
                  f"{src}: {len(mismatch)} of {len(task.want)} pages not their signatures (pages {list(mismatch[:8])}, "
