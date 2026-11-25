@@ -174,6 +174,23 @@ def route_held_pool() -> bool:
     return raw == "1"
 
 
+# Exact ties of the held-KV placement rotate (TLLM_ADP_ROUTE_TIE_ROTATE=1, default off; read identically on every
+# rank, generation server with TLLM_ADP_ROUTE_BY_HELD_KV=1 only). Without it a tie -- equal load, held KV and count,
+# as every idle rank is -- goes to the lowest rank, so a stretch of single requests that finish before the next one
+# comes all go to rank 0 (smoke 2203562 with the pool's holds outside the key: rank 0 held 88.5 % of its pool). With
+# it the tie goes to the rank that comes first from (request queue id mod ranks): the same on every rank (the id is
+# in the round's shared list), no state, and a stream of single requests goes round robin. Placement only.
+ROUTE_TIE_ROTATE_ENV = "TLLM_ADP_ROUTE_TIE_ROTATE"
+
+
+def route_tie_rotate() -> bool:
+    """Whether exact ties of the held-KV placement rotate by request id (TLLM_ADP_ROUTE_TIE_ROTATE=1)."""
+    raw = (os.environ.get(ROUTE_TIE_ROTATE_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{ROUTE_TIE_ROTATE_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
 def _pool_held_kv_tokens() -> int:
     """The KV tokens this rank holds for the unified pool (kv_pool gen_side), 0 without a generation pool."""
     from ..kv_pool import gen_side
@@ -780,6 +797,7 @@ class DefaultADPRouter(ADPRouter):
                 "DefaultADPRouter: held-KV placement (TLLM_ADP_ROUTE_BY_HELD_KV): longest new request first to the rank "
                 "of least max(held KV / (cap x mean KV per request), slots used / cap) below max_num_active_requests"
                 + ("; held KV counts the KV pool's held pages (TLLM_ADP_ROUTE_HELD_POOL)" if route_held_pool() else "")
+                + ("; exact ties rotate by request id (TLLM_ADP_ROUTE_TIE_ROTATE)" if route_tie_rotate() else "")
             )
         if self._knobs.by_remaining or self._knobs.count_cap:
             weight = (
@@ -935,6 +953,7 @@ class DefaultADPRouter(ADPRouter):
         room_left: Optional[List[int]] = None,
         fit: Optional["GenFitRound"] = None,
         pool_held: Optional[List[int]] = None,
+        tie_rotate: Optional[bool] = None,
     ) -> Tuple[Dict[int, List], int]:
         """Held-KV placement (TLLM_ADP_ROUTE_BY_HELD_KV) of the requests without an explicit rank: balance the binding one
         of a rank's two resources, its KV and its request slots.
@@ -959,7 +978,11 @@ class DefaultADPRouter(ADPRouter):
         ``pool_held`` (TLLM_ADP_ROUTE_HELD_POOL): per rank the KV tokens it holds for the unified pool (pull
         write-back). They count in each rank's held KV -- in the load and its tie-break -- but not in the mean KV per
         request (they are no request): an idle rank holding pool pages is no longer an empty rank.
+
+        ``tie_rotate`` (TLLM_ADP_ROUTE_TIE_ROTATE; None: the env): an exact tie of (load, held, count) goes to the rank
+        first from the request's queue id mod the ranks, not to the lowest rank.
         """
+        rotate = route_tie_rotate() if tie_rotate is None else bool(tie_rotate)
         counts = list(all_ranks_num_active_requests)
         held = list(all_ranks_num_active_tokens)
         pool = list(pool_held) if pool_held is not None else [0] * len(held)
@@ -977,6 +1000,7 @@ class DefaultADPRouter(ADPRouter):
             best = None
             open_ranks = False
             may_use_reserved = _item_id(req_item) in starving
+            first = _item_id(req_item) % len(counts) if rotate and counts else 0
             for rank, count in enumerate(counts):
                 if count >= cap or (room_left is not None and room_left[rank] <= 0):
                     continue
@@ -984,7 +1008,8 @@ class DefaultADPRouter(ADPRouter):
                 if fit is not None and (not fit.fits(rank, num_tokens) or (rank in reserved and not may_use_reserved)):
                     continue
                 kv = held[rank] + pool[rank]
-                key = (max((kv + num_tokens) / full_kv, (count + 1) / cap), kv, count, rank)
+                key = (max((kv + num_tokens) / full_kv, (count + 1) / cap), kv, count, (rank - first) % len(counts),
+                       rank)
                 if best is None or key < best:
                     best = key
             if best is None and fit is not None and open_ranks:
@@ -996,7 +1021,7 @@ class DefaultADPRouter(ADPRouter):
                     f"held-KV placement: no rank below max_num_active_requests ({max_num_active_requests}) for "
                     f"{len(new_requests)} new requests (counts {counts})"
                 )
-            rank = best[3]
+            rank = best[-1]
             all_ranks_new_requests[rank].append(req_item)
             counts[rank] += 1
             held[rank] += num_tokens
