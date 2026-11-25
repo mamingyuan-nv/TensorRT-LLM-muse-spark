@@ -248,6 +248,34 @@ def test_a_pull_that_times_out_twice_is_lost_and_its_grains_come_back_with_the_l
     assert sum(len(v) for v in p.d.quarantine.values()) == 0 and p.d.orphan_bytes() == 0
 
 
+@pytest.mark.parametrize("on_tick", [False, True])
+def test_a_landing_burst_plans_pulls_once_a_tick_with_pull_plan_on_tick(on_tick):
+    """D (53daddba60): a full pull plan from each landing (113,726 plans, 68 % of the landed handling). With
+    pull_plan_on_tick (TRTLLM_KV_POOL_PULL_PLAN_ON_TICK=1, off by default) a burst of landings plans nothing; the
+    next tick plans once for all of them, and the pulls go on (every chain lands)."""
+    p = pool(pull_plan_on_tick=on_tick, segments=8)
+    chains = [handed(p, rid=f"r{i}", n=4) for i in range(12)]
+    for i in range(12):
+        p.gen_end(f"r{i}", generation=3, pages={"1": list(range(8 * i, 8 * i + 4))})
+    p.tick(0.1)
+    done = set()
+    for _ in range(40):
+        orders = [m for m, _ in pulls(p) if m["task"] not in done and m["task"] in p.d.tasks]
+        if not orders:
+            break
+        before = p.d.counts.get("pull_plans", 0)
+        for m in orders:  # (the burst: every pull in flight lands before the next tick)
+            landed(p, m)
+            done.add(m["task"])
+        burst = p.d.counts.get("pull_plans", 0) - before
+        assert burst == (0 if on_tick else len(orders)), (burst, len(orders))
+        before = p.d.counts.get("pull_plans", 0)
+        p.tick(0.1)
+        assert p.d.counts.get("pull_plans", 0) - before == 1  # (a tick plans once)
+    assert all(p.seg(c, 0).owner == kp.HOST for c in chains)
+    assert bool(p.d.counts.get("pull_plans_deferred")) == on_tick
+
+
 def test_pulls_yield_to_reads_and_stay_under_the_destinations_cap():
     """A 4 MiB pull is taken only while the bucket keeps at least half of its 12 MiB: two go, the third waits for the
     bucket; and at most 6 MiB in flight per destination: one more waits for that."""

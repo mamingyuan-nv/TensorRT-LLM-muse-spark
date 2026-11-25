@@ -501,6 +501,9 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "pull_plan_on_tick": False,  # ... or (TRTLLM_KV_POOL_PULL_PLAN_ON_TICK=1) only at the tick: those inputs just
+    #                              ask for one (counted pull_plans_deferred). D (53daddba60): 113,726 plans from
+    #                              landings, 68 % of its landed handling -- each a scan of every pull candidate
     "pull_parts": False,  # item 7 (note 81): a pull task covers up to pull_parts_bytes of one chain -- consecutive
     #                       segments of one source rank into its reservation -- for a mover whose hello export says
     #                       pull_parts; it answers one landed with a verdict per part (TRTLLM_KV_POOL_PULL_PARTS=1).
@@ -5849,8 +5852,10 @@ class Directory:
         """M1b write-back: pull tasks for the gen-owned segments readable on their ranks, round-robin over the gen
         ranks: into the pulling mover's own machine (I15) with the most free grains and less than
         `pull_inflight_bytes` in flight; each takes its bytes from its gen GPU's egress only if the bucket stays at
-        least half full (a gen_reads grant, the next turn's first token, never waits for a pull)."""
+        least half full (a gen_reads grant, the next turn's first token, never waits for a pull). Counted
+        pull_plans."""
         self._plan_at = now
+        self._count("pull_plans")
         self._resv_trim()
         for rid in sorted(self._resv_grow_q):
             self._resv_grow(rid)
@@ -5993,7 +5998,11 @@ class Directory:
 
     def _plan_soon(self, now: float, cap: Optional[int] = None) -> None:
         """A landing, a hand-off, a gen_end or a room may let pulls go: planned now if the last plan is at least
-        `pull_plan_gap_s` old, else at the next of these after that or the next tick (0: now, as before)."""
+        `pull_plan_gap_s` old, else at the next of these after that or the next tick (0: now, as before);
+        `pull_plan_on_tick`: at the next tick, whatever comes meanwhile (pull_plans_deferred)."""
+        if self.pull_plan_on_tick:
+            self._count("pull_plans_deferred")
+            return
         if self.pull_plan_gap_s <= 0 or now - self._plan_at >= self.pull_plan_gap_s:
             self._plan_pulls(now, cap)
 
@@ -8619,6 +8628,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["early_demote"] = True  # an end readable whole demotes the one it continued (I53)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
+    if os.environ.get("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK", "").strip() == "1" and "pull_plan_on_tick" not in options:
+        options["pull_plan_on_tick"] = True  # pulls planned at the tick alone: landings and the rest ask for one
     if os.environ.get("TRTLLM_KV_POOL_HOLD_COMMITTED", "").strip() == "1" and "hold_committed" not in options:
         options["hold_committed"] = True  # a bind's valve by what is committed too
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
