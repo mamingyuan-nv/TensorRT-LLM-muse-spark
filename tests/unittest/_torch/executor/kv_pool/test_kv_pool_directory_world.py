@@ -65,7 +65,9 @@ Checked at the moment it happens:
   supersede an end is deleted for its successor only once that one has landed whole (I13) -- or, I53 ablated,
             readable whole: its window landed, each row landed or held on the pages its rank's gen_end named (the
             world's HBM holds them; or its rank lost them, the `lost` on its way: it must come), signed
-  demote    an end is demoted for its successor (early_demote) only once that one is readable whole, as above
+  demote    an end is demoted for its successor (early_demote) only once that one is readable whole, as above --
+            and at once: no successor still landing is readable whole without having demoted it (a row landing
+            on the host with the rest gen-held makes it so, as a gen_end or a signature does)
   recover   a successor that demoted the end it continued and went before it landed whole leaves that end an end
             again, unless that end went itself (evicted, lost, superseded by an end that landed whole): the next
             turn resumes there (I53)
@@ -2321,6 +2323,11 @@ class World:
             pinned = sum(1 for u in live if u.kids and u.win.state == kp.OWNED and u.win.host is not None and
                          not d._stranded(u) and not d._demoted(u))
             leaves = sum(1 for u in live if not u.kids)
+            late = [u.uid for u in live if u.pending and u.source is not None and u.early is None and
+                    "I53" not in d.ablate and d._readable_whole(u)] if d.early_demote else []
+            if late:
+                self.fail("demote", f"ends {late[:8]} are readable whole and still landing, their predecessors not "
+                                    "demoted")
             if pinned > leaves:
                 self.fail("pinned", f"{pinned} host windows pinned under ends that hang from them, {leaves} live leaf "
                                     "ends")

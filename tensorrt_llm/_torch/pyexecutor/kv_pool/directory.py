@@ -2923,19 +2923,21 @@ class Directory:
     def _set_owned(self, s: _Seg) -> None:
         if s.state != OWNED:
             s.state = OWNED
-            done = []
+            done, more = [], []
             for uid in s.units:
                 u = self.units.get(uid)
                 if u is not None:
                     u.pending -= 1
-                    if u.pending == 0:
-                        done.append(u)
+                    (done if u.pending == 0 else more).append(u)
             # ancestors first (I51): an end and its successor completing on this landing, the successor first would
             # delete the end it continued before that one could supersede the end it continued in turn
             done.sort(key=lambda u: (-u.end if "I51" in self.ablate else u.end, u.uid))
             for u in done:  # completing one may delete its predecessor, which uses this segment too
                 if u.live:
                     self._complete(u)
+            for u in more:  # landed here, the rest gen-held and signed: maybe readable whole now (early_demote)
+                if u.live:
+                    self._early(u)
 
     def _set_landing(self, s: _Seg) -> None:
         if s.state == OWNED:
