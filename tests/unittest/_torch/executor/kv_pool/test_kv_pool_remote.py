@@ -330,8 +330,32 @@ def test_a_context_rank_reads_one_card_at_the_card_budget_times_its_share(monkey
         return rates
 
     assert per_rank_rates({}) == pytest.approx([6.25e9, 12.5e9, 15e9])
+    assert kc.GEN_READ_BPS_ENV == "TRTLLM_KV_POOL_GEN_READ_BPS"
+    assert kr.bps_from_env(kc.GEN_READ_BPS_ENV, kc.GEN_READ_BPS, {}) == 24e9
     assert per_rank_rates({kr.CARD_BPS_ENV: "48e9", kr.MACHINE_BPS_ENV: "100e9"}) == pytest.approx([12e9, 24e9, 25e9])
     assert per_rank_rates({kr.CARD_BPS_ENV: "100e9", kr.MACHINE_BPS_ENV: "100e9"}) == pytest.approx([25e9] * 3)
+
+
+def test_a_context_rank_reads_a_generation_machine_at_the_gen_read_budget_times_its_share(monkeypatch):
+    """GEN_READ_BPS_ENV: a generation machine's arena (its export's machine_role "gen") is read at GEN_READ_BPS times
+    the share (6 GB/s per rank of 4 by default) on every card of it at once; the env lifts it like the others, and a
+    bad value raises."""
+    def rate(env):
+        monkeypatch.delenv(kc.GEN_READ_BPS_ENV, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        lim = kc.ReaderLimits("m0", gen_bps=kr.bps_from_env(kc.GEN_READ_BPS_ENV, kc.GEN_READ_BPS), card_bps=1e12,
+                              share=0.25, burst_s=0.0, clock=FakeClock())
+        lim.note_exports({"g1": {"machine_role": "gen"}})
+        for _ in range(4):
+            for card in range(4):
+                lim.reserve(("g1", card), 10**8)
+        return 16 * 10**8 / lim.reserve(("g1", 0), 1)
+
+    assert rate({}) == pytest.approx(6e9)
+    assert rate({kc.GEN_READ_BPS_ENV: "100e9"}) == pytest.approx(25e9)
+    with pytest.raises(ValueError, match=kc.GEN_READ_BPS_ENV):
+        rate({kc.GEN_READ_BPS_ENV: "fast"})
 
 
 def test_a_machine_with_a_budget_of_its_own_is_paced_at_it():

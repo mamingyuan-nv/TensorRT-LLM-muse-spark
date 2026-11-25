@@ -91,6 +91,7 @@ __all__ = [
     "SourceLimits",
     "Ticket",
     "TokenBucket",
+    "bps_from_env",
     "check_slot",
     "cuda_uuid",
     "fabric_of",
@@ -555,24 +556,25 @@ def check_slot(export: Mapping[str, Any], device_index: int, device_count: int, 
     return numa
 
 
-def source_bps(environ: Optional[Mapping[str, str]] = None) -> Tuple[float, float]:
-    """(card, machine) bytes per second: CARD_BPS_ENV and MACHINE_BPS_ENV, each its default when unset or empty.
-    A value that is not a finite number above 0 raises (a typo never lifts a budget)."""
+def bps_from_env(name: str, default: float, environ: Optional[Mapping[str, str]] = None) -> float:
+    """A budget in bytes per second from env `name`, `default` when unset or empty. A value that is not a finite number
+    above 0 raises (a typo never lifts a budget)."""
     env = os.environ if environ is None else environ
-    out = []
-    for name, default in ((CARD_BPS_ENV, CARD_BPS), (MACHINE_BPS_ENV, MACHINE_BPS)):
-        raw = str(env.get(name, "") or "").strip()
-        if not raw:
-            out.append(float(default))
-            continue
-        try:
-            value = float(raw)
-        except ValueError:
-            raise ValueError(f"{name}={raw!r}: bytes per second, e.g. 48e9") from None
-        if not (value > 0.0 and value != float("inf")):
-            raise ValueError(f"{name}={raw!r}: bytes per second above 0, e.g. 48e9")
-        out.append(value)
-    return out[0], out[1]
+    raw = str(env.get(name, "") or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r}: bytes per second, e.g. 48e9") from None
+    if not (value > 0.0 and value != float("inf")):
+        raise ValueError(f"{name}={raw!r}: bytes per second above 0, e.g. 48e9")
+    return value
+
+
+def source_bps(environ: Optional[Mapping[str, str]] = None) -> Tuple[float, float]:
+    """(card, machine) bytes per second: CARD_BPS_ENV and MACHINE_BPS_ENV (`bps_from_env`)."""
+    return (bps_from_env(CARD_BPS_ENV, CARD_BPS, environ), bps_from_env(MACHINE_BPS_ENV, MACHINE_BPS, environ))
 
 
 # ---------------------------------------------------------------------------------------------------------------

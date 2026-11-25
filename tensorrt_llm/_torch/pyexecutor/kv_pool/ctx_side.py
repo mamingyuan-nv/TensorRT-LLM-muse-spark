@@ -154,7 +154,7 @@ from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, HOST_PREFIX_BLOCKS, HOST_P
                        WAIT, Grains, grains_for, pack_u64, split_pages, unpack_u64)
 from . import victim_lender
 from .remote import (NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, plan_rows_table,
-                     region_table, slot_numa, source_bps)
+                     bps_from_env, region_table, slot_numa, source_bps)
 
 __all__ = [
     "BindAnswer",
@@ -290,8 +290,10 @@ GEN_LOAD_CPU_ENV = "TRTLLM_KV_POOL_GEN_LOAD_CPU"
 #: PAD_INFLIGHT_ENV's largest value (a load of 4 GiB in 32 MiB pieces waited on two at a time took about 0.27 s)
 PAD_INFLIGHT_MAX = 64
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
-#: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
+#: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range
+#: (times the reader's share). GEN_READ_BPS_ENV sets it (bytes per second, e.g. 48e9; unset or empty: GEN_READ_BPS).
 GEN_READ_BPS = 24e9
+GEN_READ_BPS_ENV = "TRTLLM_KV_POOL_GEN_READ_BPS"
 REPORT_INTERVAL_S = 60.0
 #: Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4): every DUP_EVERY_S the reuse-tree prefixes of up to
 #: DUP_CHAINS chains handed off just before are walked -- one a gap after a launch (`after_launch`) -- and their
@@ -5285,7 +5287,9 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     ring, check = rank_areas(export, slot)
     pad = rank_pad(export, slot)
     card_bps, machine_bps = source_bps()
-    limits = ReaderLimits(machine, card_bps=card_bps, machine_bps=machine_bps, share=1.0 / slots)
+    gen_read_bps = bps_from_env(GEN_READ_BPS_ENV, GEN_READ_BPS)
+    limits = ReaderLimits(machine, gen_bps=gen_read_bps, card_bps=card_bps, machine_bps=machine_bps,
+                          share=1.0 / slots)
     yield_s = load_yield_s()
     load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits, engine=load_copy_engine(device_index),
                                 yield_after_s=yield_s) for st in load_streams]
@@ -5336,7 +5340,7 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
          "keep_on_gen": keep_on(), "pull_gibps_fixed": _float_env(PULL_GIBPS_FIXED_ENV) or None,
          "pool": os.environ.get("TRTLLM_KV_POOL", ""), "load_is_move": bool(pool.load_is_move),
          "load_liveness": bool(pool.load_liveness), "card_bps": card_bps, "machine_bps": machine_bps,
-         "reader_share": 1.0 / slots,
+         "gen_read_bps": gen_read_bps, "reader_share": 1.0 / slots,
          "no_reuse": os.environ.get(CTX_NO_REUSE_ENV, "").strip() == "1", "readback": float(s.readback),
          "directory_writeback": (getattr(directory, "hello", None) or {}).get("gen_writeback")}, sort_keys=True))
     return pool.register()
