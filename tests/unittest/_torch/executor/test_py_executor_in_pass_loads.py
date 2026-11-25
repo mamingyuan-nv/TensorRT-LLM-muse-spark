@@ -63,6 +63,7 @@ class Connector:
         self.outcomes = outcomes  # request id -> True (landed) / False (failed)
         self.settled = []
         self.no_offer = []
+        self.offered_again = []
 
     def settle_landings(self, requests):
         self.settled.extend(r.py_request_id for r in requests)
@@ -74,6 +75,9 @@ class Connector:
 
     def mark_no_offer(self, request):
         self.no_offer.append(request.py_request_id)
+
+    def offer_once_more(self, request):
+        self.offered_again.append(request.py_request_id)
 
 
 def executor(outcomes, gate=True):
@@ -238,3 +242,96 @@ def test_a_forward_that_raised_hands_its_batch_and_the_dropped_previous_one_to_t
     assert "self._drop_landings(scheduled_batch, self.previous_batch)" in inspect.getsource(
         PyExecutor._executor_loop_overlap)
     assert "self._drop_landings(scheduled_batch, None)" in inspect.getsource(PyExecutor._executor_loop)
+
+
+def test_with_the_switch_a_failed_in_pass_load_restarts_with_the_pool(monkeypatch):
+    """Next sha 2(c), T6 (the executor's part): TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL=1. The failed request's
+    resources are freed as a restart -- `py_pool_restart` set while they go, so the pool's release keeps its id (no
+    `lost`, no tombstone: a fresh lookup is answered, not "gone") -- and the connector offers it a prefix again instead
+    of keeping it off; at most INPASS_RESTART_REUSE_MAX times, then it recomputes as before. A bad verdict's restart
+    is unchanged."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    monkeypatch.setenv(pe.INPASS_RESTART_KEEPS_POOL_ENV, "1")
+    failed = Request(2, ticket="t2")
+    ex = executor({2: False})
+    seen = []
+    ex._free_request_resources = lambda r: seen.append((r.py_request_id, r.py_pool_restart))
+    for _ in range(pe.INPASS_RESTART_REUSE_MAX):
+        ex._restart_failed_landings([failed])
+    assert seen == [(2, True)] * pe.INPASS_RESTART_REUSE_MAX and failed.py_pool_restart is False
+    assert ex.kv_connector_manager.offered_again == [2] * pe.INPASS_RESTART_REUSE_MAX
+    assert ex.kv_connector_manager.no_offer == [] and failed.py_pool_restarts == pe.INPASS_RESTART_REUSE_MAX
+    assert failed.state == LlmRequestState.CONTEXT_INIT and failed.py_num_connector_matched_tokens == 0
+    ex._restart_failed_landings([failed])  # past the bound: recomputes, as without the switch
+    assert seen[-1] == (2, False) and ex.kv_connector_manager.no_offer == [2]
+    verdict = Request(3)
+    ex._restart_failed_landings([verdict], "its pool load's read-back verdict was bad")
+    assert seen[-1] == (3, False) and ex.kv_connector_manager.no_offer == [2, 3]
+
+
+def test_t15_an_in_pass_load_that_failed_at_a_cut_keeps_the_pool_past_the_restart_bound(monkeypatch):
+    """Next sha, invariant 2 by cost (the pool's CUT_BY_COST_ENV): a request whose in-pass load failed at a cut --
+    `restart_makes_progress`: its restart resumes below the block it could not use, every later cut lower still --
+    keeps the pool past INPASS_RESTART_REUSE_MAX instead of recomputing its whole prompt; one whose failure was no
+    cut recomputes past the bound as before. The reverse run (426ad8678f: neither the switch nor the question; the
+    names here by their literal value) recomputes."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+    from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side
+
+    monkeypatch.setenv("TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL", "1")
+    reuse_max = getattr(pe, "INPASS_RESTART_REUSE_MAX", 2)
+    cuts = {2: True, 3: False}
+    monkeypatch.setattr(ctx_side, "active",
+                        lambda: SimpleNamespace(restart_makes_progress=lambda rid: cuts.get(rid, False)))
+    ex = executor({2: False, 3: False})
+    seen = []
+    ex._free_request_resources = lambda r: seen.append((r.py_request_id, getattr(r, "py_pool_restart", None)))
+    cut, plain = Request(2, ticket="t2"), Request(3, ticket="t3")
+    for _ in range(reuse_max + 2):
+        ex._restart_failed_landings([cut])
+        ex._restart_failed_landings([plain])
+    assert [k for r, k in seen if r == 2] == [True] * (reuse_max + 2)
+    assert 2 not in ex.kv_connector_manager.no_offer
+    assert [k for r, k in seen if r == 3] == [True] * reuse_max + [False, False]
+    assert 3 in ex.kv_connector_manager.no_offer
+
+
+def test_t16_a_restart_tells_the_connectors_ledger_why_its_run_is_thrown_away():
+    """`py_reset_cause` while the resources go (the connector's request_reset reads it): in_pass for an in-pass
+    load's failure, verdict for a bad read-back verdict; cleared after."""
+    ex = executor({2: False, 3: False})
+    seen = []
+    ex._free_request_resources = lambda r: seen.append((r.py_request_id, getattr(r, "py_reset_cause", None)))
+    inpass, verdict = Request(2, ticket="t2"), Request(3)
+    ex._restart_failed_landings([inpass])
+    ex._restart_failed_landings([verdict], "its pool load's read-back verdict was bad")
+    assert seen == [(2, "in_pass"), (3, "verdict")]
+    assert inpass.py_reset_cause is None and verdict.py_reset_cause is None
+
+
+def test_without_the_switch_a_failed_in_pass_load_still_recomputes(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    monkeypatch.delenv(pe.INPASS_RESTART_KEEPS_POOL_ENV, raising=False)
+    failed = Request(2, ticket="t2")
+    ex = executor({2: False})
+    seen = []
+    ex._free_request_resources = lambda r: seen.append(getattr(r, "py_pool_restart", None))
+    ex._restart_failed_landings([failed])
+    assert seen == [False] and ex.kv_connector_manager.no_offer == [2] and ex.kv_connector_manager.offered_again == []
+
+
+def test_the_pool_release_reads_a_restart_with_the_pool_as_a_restart_whatever_the_state():
+    """The pool's page-freeing reason (mooncake_store.scheduler._end_reason): an in-pass failure frees the request
+    after the sampler left it GENERATION_COMPLETE -- "freed" (a full release, its id tombstoned) unless the executor
+    marked it a restart with the pool; a cancellation or a transfer timeout stays what it is."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import _end_reason
+
+    req = SimpleNamespace(state=LlmRequestState.GENERATION_COMPLETE)
+    assert _end_reason(req) == "freed"
+    req.py_pool_restart = True
+    assert _end_reason(req) == "restart"
+    req.py_kv_transfer_timed_out = True
+    assert _end_reason(req) == "timeout"
+    assert _end_reason(SimpleNamespace(state=LlmRequestState.CONTEXT_INIT)) == "restart"

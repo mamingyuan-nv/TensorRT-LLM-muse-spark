@@ -103,7 +103,9 @@ own reuse tree), tokens_pool_<source> (the full-attention blocks its loads of th
 host_local / host_remote -- this machine's or another machine's host arena --, hbm -- a device arena --, gen -- a
 generation rank's HBM --, lent -- a lender's lent KV pages) and tokens_computed (the rest; tokens_unbalanced counts a
 hand-off whose tree and pool blocks exceed its prompt, 0 by construction). A request released before its hand-off is
-in none of them. load_hist_ms holds the load copy / read-back / check latencies as fixed log buckets (HIST_EDGES_MS:
+in none of them; a run thrown away after it computed (a restart: a bad verdict, a pause for recompute, an in-pass
+failure) is in tokens_computed_discarded (and tokens_computed_discarded_<cause>, `note_discarded`): what its passes
+computed and the next run computes again -- every context token computed is in tokens_computed or there. load_hist_ms holds the load copy / read-back / check latencies as fixed log buckets (HIST_EDGES_MS:
 a factor sqrt 2 apart, 0.125 ms .. 65.5 s, and one bucket above) with their sums; hist_quantile reads a quantile off
 one (or off two lines' difference).
 
@@ -152,7 +154,7 @@ from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, HOST_PREFIX_BLOCKS, HOST_P
                        WAIT, Grains, grains_for, pack_u64, split_pages, unpack_u64)
 from . import victim_lender
 from .remote import (NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, plan_rows_table,
-                     region_table, slot_numa)
+                     bps_from_env, region_table, slot_numa, source_bps)
 
 __all__ = [
     "BindAnswer",
@@ -185,6 +187,49 @@ ANSWER_TTL_S_ENV = "TRTLLM_KV_POOL_ANSWER_TTL_S"  # an answer older than this is
 REQUEST_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_REQUEST_TIMEOUT_S"  # one directory request (1 s)
 BIND_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_BIND_TIMEOUT_S"  # a bind the directory does not answer, at most (10 s)
 BIND_WAIT_S_ENV = "TRTLLM_KV_POOL_BIND_WAIT_S"  # segments still landing, waited for at most (2 s)
+#: Set to 1 (default off) for the bind answer's egress schedule (next sha 1'): a bind waits as long as the directory's
+#: `eta_s` says while that is below the request's recompute cost (EGRESS_WAIT_MAX_S_ENV only a liveness guard), and the reads of a
+#: generation rank's HBM follow the answer's `gen_read_at` rows (each row's pulls spread over [at_s, done_s]).
+EGRESS_SCHEDULE_ENV = "TRTLLM_KV_POOL_EGRESS_SCHEDULE"
+EGRESS_WAIT_MAX_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MAX_S"  # a liveness guard on a bind's wait (60 s: the load deadline)
+EGRESS_WAIT_MARGIN_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MARGIN_S"  # on top of eta_s (0.5 s)
+#: Set to 1 (default off; with EGRESS_SCHEDULE_ENV) for re-binding a waiting bind at the answer's eta_s instead of
+#: after its wait_s (`rebind_delay`; no eta_s: wait_s): at least retry_s (20 ms), at most the wait budget left. The
+#: directory's 1' (91a125ebdd) says eta_s == wait_s on a pure wait, and on a partial grant eta_s = max(wait_s, the gen
+#: reads' done_s): no re-bind before the granted reads can end. Counted as bind_rebind_at_eta.
+REBIND_AT_ETA_ENV = "TRTLLM_KV_POOL_EGRESS_REBIND_AT_ETA"
+#: The context's compute per prompt token, to price a recompute against a wait (11-24 A02 S1: a 680 k-token prompt in
+#: ~46 s on one DEP4 rank: 6.8e-5 s per token).
+RECOMPUTE_S_PER_TOKEN_ENV = "TRTLLM_KV_POOL_RECOMPUTE_S_PER_TOKEN"
+#: Set to 1 (default off) for the cost rule on what a bind waits for (the colleague's invariant 2, coordinator 11-24):
+#: a bind waits for a state with an ETA (the answer's eta_s, else -- the wait's fourth element no_eta false -- its
+#: wait_s) while that ETA is below the recompute of the blocks past the waited one; for a state without one (no_eta
+#: true, or no eta_s from a directory that does not say) at most as long as recomputing them would take, and at most
+#: NONETA_WAIT_S_ENV (bind_nonEta_wait: a shallow cut waits up to the cap, a deep one briefly, a trivial one not at
+#: all); once that ran out, a miss (bind_nonEta_miss): the request resumes below the block and computes the rest (a
+#: `cut`, never the whole request), its lookups resuming at most there (max_end) so the directory's answer ends at
+#: the cut. Short grants are cuts too, held there after CUT_RESTART_MAX restarts (no endless re-binding). The lookup's
+#: resume / ready choice follows the same rule (`CtxPool.resume_wait_budget`).
+CUT_BY_COST_ENV = "TRTLLM_KV_POOL_CUT_BY_COST"
+#: The cap on a wait without an ETA (2 s, today's bind budget: 11-24 cut_cost_table, D 2226008: 98.5 % of the binds that
+#: waited and loaded waited less, p50 0.12 s; 0: a miss at once)
+NONETA_WAIT_S_ENV = "TRTLLM_KV_POOL_NONETA_WAIT_S"
+#: A recompute's weight against a wait (1.0): above 1 prices the context capacity a recompute takes from every request
+#: (the context is the bottleneck), not only this request's time -- every wait rule here (the ETA's and the no-ETA one)
+RECOMPUTE_WEIGHT_ENV = "TRTLLM_KV_POOL_RECOMPUTE_WEIGHT"
+#: Restarts on short grants before the request's lookups are held below its last cut (max_end).
+CUT_RESTART_MAX = 2
+#: Set to 1 (default off) for the signature-cross fix (KVCM rebase, 11-24 2213994): the blocks a commit rebased onto
+#: another page of this rank's reuse tree after the pool's books named theirs (`note_rebased`, from the connector's
+#: page views) leave the hand-off's `used` and are named in its `rebased` [[first, count], ...] -- the pool keeps its
+#: host copy, the generation rank's copy (another byte version) is released as a duplicate, never pulled or attached
+#: under the pool's signature. Counted either way: loaded_but_rebased, saved_but_rebased.
+REBASED_HANDOFF_ENV = "TRTLLM_KV_POOL_REBASED_HANDOFF"
+#: Lost windows (11-24): N > 0 (default 0, off) -- a first bind answer without the new end's window write target is
+#: asked again (a write-only bind, hit 0) up to N times, TRTLLM_KV_POOL_RETRY_MAX-spaced, and a window that is not
+#: whole at the hand-off is named there (`win_abandoned`: its cause), so the directory registers no end it cannot
+#: resume. The causes are counted either way (win_given_up_<cause>, win_abandoned_<cause>).
+WIN_REASK_ENV = "TRTLLM_KV_POOL_WIN_REASK"
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
@@ -250,8 +295,10 @@ GEN_LOAD_CPU_ENV = "TRTLLM_KV_POOL_GEN_LOAD_CPU"
 #: PAD_INFLIGHT_ENV's largest value (a load of 4 GiB in 32 MiB pieces waited on two at a time took about 0.27 s)
 PAD_INFLIGHT_MAX = 64
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
-#: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
+#: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range
+#: (times the reader's share). GEN_READ_BPS_ENV sets it (bytes per second, e.g. 48e9; unset or empty: GEN_READ_BPS).
 GEN_READ_BPS = 24e9
+GEN_READ_BPS_ENV = "TRTLLM_KV_POOL_GEN_READ_BPS"
 REPORT_INTERVAL_S = 60.0
 #: Increment 2's duplicate counter (60_FINAL_CAPACITY_ARCH.md §4): every DUP_EVERY_S the reuse-tree prefixes of up to
 #: DUP_CHAINS chains handed off just before are walked -- one a gap after a launch (`after_launch`) -- and their
@@ -296,6 +343,47 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name}={raw!r} is not a number") from exc
 
 
+def rebind_delay(tun: "CtxTunables", wait_s: float, eta_s: Optional[float], remaining_s: float) -> float:
+    """When a waiting bind asks again: after the answer's wait_s -- with REBIND_AT_ETA_ENV under the egress schedule,
+    at the waited state's ETA when it has one -- at least retry_s (a remainder smaller than that, a float's rounding,
+    would spin; past the deadline, the next answer ends the wait), at most the wait budget left."""
+    step = float(eta_s) if tun.rebind_at_eta and tun.egress_schedule and eta_s is not None else float(wait_s)
+    return max(tun.retry_s, min(step, float(remaining_s)))
+
+
+def bind_wait_limit(tun: "CtxTunables", waited_s: float, eta_s: Optional[float], blocks: int,
+                    tokens_per_block: int) -> float:
+    """How long in all a bind may wait for its segments (EGRESS_SCHEDULE_ENV, next sha 1'): without the schedule or an
+    answer's `eta_s`, the fixed budget (bind_wait_s); with them (or CUT_BY_COST_ENV and an ETA), by cost (the
+    coordinator's rule): as long as the
+    directory says -- waited so far + eta_s + the margin -- while waiting is cheaper than recomputing the bound prefix
+    (blocks x tokens_per_block x recompute_s_per_token, itself proportional to the TTFT it would cost); an eta past
+    that cost stops the wait now. egress_wait_max_s (60 s, the load deadline) is only a liveness guard (the caller
+    counts egress_wait_capped when it binds). Never below the fixed budget otherwise. CUT_BY_COST_ENV, no eta_s: at
+    most as long as the recompute would take, and at most noneta_wait_s (no ETA to weigh: a wait never costs more than
+    the recompute it spares, nor more than the cap); shorter than one re-ask (retry_s), none -- a miss at once.
+    `blocks`: what giving the wait up recomputes (the bound prefix past the waited block); the recompute is weighted
+    by recompute_weight."""
+    recompute_s = (max(0, int(blocks)) * max(1, int(tokens_per_block)) * tun.recompute_s_per_token *
+                   tun.recompute_weight)
+    if eta_s is None and tun.cut_by_cost:
+        limit = min(tun.noneta_wait_s, recompute_s)
+        return limit if limit >= tun.retry_s else 0.0
+    if eta_s is None or not (tun.egress_schedule or tun.cut_by_cost):
+        return tun.bind_wait_s
+    if float(eta_s) > recompute_s:
+        return min(tun.bind_wait_s, max(0.0, float(waited_s)))  # recomputing is faster: give the wait up now
+    return min(tun.egress_wait_max_s, max(tun.bind_wait_s, float(waited_s) + float(eta_s) + tun.egress_wait_margin_s))
+
+
+def paced_start(row: "GenRead", k: int, now: float) -> float:
+    """When block k of a paced `gen_reads` row may be pulled: its share of the row's span [start, end] (the row's
+    bytes spread evenly, never faster); `now` for an unpaced row."""
+    if row.end <= 0.0 or row.count <= 0:
+        return now
+    return max(now, row.start + (row.end - row.start) * (int(k) / int(row.count)))
+
+
 @dataclasses.dataclass(frozen=True)
 class CtxTunables:
     admit_wait_s: float = 0.005
@@ -303,6 +391,16 @@ class CtxTunables:
     request_timeout_s: float = 1.0
     bind_timeout_s: float = 10.0
     bind_wait_s: float = 2.0
+    egress_schedule: bool = False  # EGRESS_SCHEDULE_ENV
+    egress_wait_max_s: float = 60.0
+    egress_wait_margin_s: float = 0.5
+    rebind_at_eta: bool = False  # REBIND_AT_ETA_ENV
+    recompute_s_per_token: float = 6.8e-5
+    cut_by_cost: bool = False  # CUT_BY_COST_ENV
+    noneta_wait_s: float = 2.0  # NONETA_WAIT_S_ENV
+    recompute_weight: float = 1.0  # RECOMPUTE_WEIGHT_ENV
+    rebased_handoff: bool = False  # REBASED_HANDOFF_ENV
+    win_reask: int = 0  # WIN_REASK_ENV
     verify_timeout_s: float = 30.0
     write_wait_s: float = 0.02
     retry_s: float = 0.02  # first retry delay of an unanswered request; doubled up to retry_max_s
@@ -327,6 +425,16 @@ class CtxTunables:
                    request_timeout_s=_env_float(REQUEST_TIMEOUT_S_ENV, 1.0),
                    bind_timeout_s=_env_float(BIND_TIMEOUT_S_ENV, 10.0),
                    bind_wait_s=_env_float(BIND_WAIT_S_ENV, 2.0),
+                   egress_schedule=os.environ.get(EGRESS_SCHEDULE_ENV, "0").strip() == "1",
+                   egress_wait_max_s=_env_float(EGRESS_WAIT_MAX_S_ENV, 60.0),
+                   egress_wait_margin_s=_env_float(EGRESS_WAIT_MARGIN_S_ENV, 0.5),
+                   rebind_at_eta=os.environ.get(REBIND_AT_ETA_ENV, "0").strip() == "1",
+                   recompute_s_per_token=_env_float(RECOMPUTE_S_PER_TOKEN_ENV, 6.8e-5),
+                   cut_by_cost=os.environ.get(CUT_BY_COST_ENV, "0").strip() == "1",
+                   noneta_wait_s=max(0.0, _env_float(NONETA_WAIT_S_ENV, 2.0)),
+                   recompute_weight=max(0.0, _env_float(RECOMPUTE_WEIGHT_ENV, 1.0)),
+                   rebased_handoff=os.environ.get(REBASED_HANDOFF_ENV, "0").strip() == "1",
+                   win_reask=max(0, int(_env_float(WIN_REASK_ENV, 0.0))),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
                    check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)),
@@ -473,6 +581,8 @@ class LookupAnswer:
     #: endpoint units with that tail); None: not declared -- the connector's
     resume_tail: Optional[int] = None
     ready_tail: Optional[int] = None
+    #: whether resume's parts past ready have no ETA (the answer's no_eta; None: the directory did not say)
+    wait_no_eta: Optional[bool] = None
 
     def end_unit(self, point: int) -> Tuple[Optional[int], int, Optional[int]]:
         """(the end whose window a resume at `point` reads, its end block, its own tail): the deeper end's when
@@ -503,8 +613,8 @@ def pool_resume(answer: LookupAnswer, last_block: int, *, rewind_blocks: int, fa
     with `fallback` ("recovered")."""
     fa_end = min(int(answer.fa_blocks), int(last_block))
     end = int(answer.resume)
-    if int(answer.ready) < end and float(answer.wait_s) > float(wait_budget_s):
-        end = int(answer.ready)
+    if int(answer.ready) < end and (float(answer.wait_s) > float(wait_budget_s) or float(wait_budget_s) <= 0.0):
+        end = int(answer.ready)  # (a budget of 0: no wait at all -- CUT_BY_COST_ENV's miss)
     if end <= 0 or end > int(last_block):
         return 0, ("fa_miss" if fa_end <= 0 else "window_miss")
     if end >= fa_end - int(rewind_blocks):
@@ -568,6 +678,10 @@ class GenRead:
     pages: Tuple[int, ...]
     sigs: Tuple[int, ...]
     grant: int = 0
+    #: the answer's `gen_read_at` row (EGRESS_SCHEDULE_ENV): its pulls not before `start`, spread to end no earlier
+    #: than `end` (this process's monotonic clock, from the answer's arrival); 0 / 0: unpaced
+    start: float = 0.0
+    end: float = 0.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -664,6 +778,12 @@ class _BindReply:
     gen: Tuple[GenRead, ...] = ()
     victim: Tuple[VictimRead, ...] = ()
     vwin: Optional[VictimRead] = None
+    eta_s: Optional[float] = None  # the directory's: every gen read of the grant covered (or the waited segment's)
+    eta_bytes: int = 0
+    gen_at: Tuple[Tuple[float, float], ...] = ()  # `gen_read_at`, aligned with `gen` (relative s from the answer)
+    wait_reason: str = ""  # what `wait`'s block waits for (its third element; "unknown" from an older directory)
+    #: `wait`'s fourth element: true -- the state has no ETA; false -- wait_s is its ETA; None: not said (older)
+    wait_no_eta: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -780,7 +900,8 @@ class DirectoryLink:
         return LookupAnswer(max(0, int(reply.get("fa") or 0)), max(0, int(reply.get("host") or 0)),
                             max(0, int(reply.get("resume") or 0)), max(0, int(reply.get("ready") or 0)),
                             max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs, opt("unit"),
-                            int(reply.get("unit_end") or 0), opt("resume_tail"), opt("ready_tail"))
+                            int(reply.get("unit_end") or 0), opt("resume_tail"), opt("ready_tail"),
+                            wait_no_eta=None if reply.get("no_eta") is None else bool(reply["no_eta"]))
 
     @staticmethod
     def parse_bind(reply: Mapping[str, Any], payload: bytes, groups: Tuple[int, int],
@@ -840,8 +961,16 @@ class DirectoryLink:
         wait = reply.get("wait")
         write = WriteTarget.of_window(reply["write"], win_gpp) if reply.get("write") else None
         fa_write = tuple(WriteTarget.of_blocks(row, fa_gpp) for row in reply.get("fa_write") or ())
+        at = reply.get("gen_read_at") or ()
+        if at and len(at) != len(gen):
+            raise ValueError(f"gen_read_at has {len(at)} rows for {len(gen)} gen_reads rows")
+        eta = reply.get("eta_s")
         return _BindReply(grant, int(reply.get("hit") or 0), fa, win, (int(wait[0]), float(wait[1])) if wait else None,
-                          write, fa_write, tuple(gen), tuple(victim), vwin)
+                          write, fa_write, tuple(gen), tuple(victim), vwin,
+                          eta_s=None if eta is None else float(eta), eta_bytes=int(reply.get("eta_bytes") or 0),
+                          gen_at=tuple((float(a), float(d)) for a, d in at),
+                          wait_reason=(str(wait[2]) if len(wait) > 2 else "unknown") if wait else "",
+                          wait_no_eta=bool(wait[3]) if wait and len(wait) > 3 else None)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -936,6 +1065,16 @@ class ReaderLimits(SourceLimits):
                     machine not in self.gen_machines:
                 self.gen_machines.add(machine)
                 self.set_machine_bps(machine, self.gen_bps)
+
+    def snapshot(self, top: int = 8) -> dict:
+        """SourceLimits.snapshot, plus what the generation machines' reads booked and waited, summed (gen_bps each)."""
+        snap = super().snapshot(top)
+        with self._lock:
+            rows = [r for m, r in self._by_machine.items() if m in self.gen_machines]
+        snap["gen"] = {"machines": len(self.gen_machines), "bytes": int(sum(r[0] for r in rows)),
+                       "waits": int(sum(r[1] for r in rows)), "wait_s": round(sum(r[2] for r in rows), 3),
+                       "bps": self.gen_bps * self._share}
+        return snap
 
 
 class GrainAllocator:
@@ -1161,10 +1300,12 @@ class Timeline:
     the loader's GPU stamps gpu_wait_ms (issue to the first byte: the wait for the pages' previous owner) and
     gpu_copy_ms; gen_s, its pages and bytes by source -- local (this machine's host arena), remote (another
     machine's), gen (a generation rank's HBM through the landing pad) -- ok and why not. `held`: passes the
-    scheduler held it, by its reason (page_refused, started_bound, token_budget, ...), and when first and last."""
+    scheduler held it, by its reason (page_refused, started_bound, token_budget, ...), and when first and last.
+    `cuts` (CUT_BY_COST_ENV, in the line only when any): each failed load's cut, [block, reason] -- where its restart
+    resumes at most."""
 
     __slots__ = ("t0", "wall", "marks", "loads", "held", "held_first", "held_last", "binds", "bind_waits",
-                 "bind_status", "passes", "restarts", "end", "isl")
+                 "bind_status", "passes", "restarts", "end", "isl", "cuts")
 
     def __init__(self, t0: float, wall: float):
         self.t0, self.wall = t0, wall
@@ -1176,6 +1317,7 @@ class Timeline:
         self.bind_status = ""
         self.end = ""
         self.isl: Optional[int] = None
+        self.cuts: List[List[Any]] = []
 
     def mark(self, name: str, now: float, first: bool = True) -> None:
         if not (first and name in self.marks):
@@ -1189,7 +1331,7 @@ class Timeline:
                 "binds": self.binds, "bind_waits": self.bind_waits, "bind_status": self.bind_status,
                 "loads": [{k: (r(v) if isinstance(v, float) else v) for k, v in load.items()} for load in self.loads],
                 "held": dict(self.held), "held_first": r(self.held_first), "held_last": r(self.held_last),
-                "passes": self.passes, "restarts": self.restarts}
+                "passes": self.passes, "restarts": self.restarts, **({"cuts": self.cuts} if self.cuts else {})}
 
 
 @dataclasses.dataclass(eq=False)
@@ -1205,6 +1347,17 @@ class _Req:
     queued: bool = False  # a lookup is queued or in flight
     asked_at: float = 0.0
     unknown: int = 0  # consecutive unanswered lookups
+    #: CUT_BY_COST_ENV (and the egress schedule's give-up): the current bind's cut (block, reason, held: this rank gave
+    #: the wait up -- its lookups resume at most at the block at once), taken by its failed load; the restarts after
+    #: cuts (kept across restarts, like max_end); `cut_last`: the last failed load was a cut (its restart progresses)
+    cut: Optional[Tuple[int, str, bool]] = None
+    cut_restarts: int = 0
+    cut_last: bool = False
+    noneta_waited: bool = False  # the current bind waited for a state without an ETA (counted once)
+    #: the full-attention blocks a commit rebased after the pool's books named their page (`note_rebased`; this run)
+    rebased: Set[int] = dataclasses.field(default_factory=set)
+    win_reasks: int = 0  # WIN_REASK_ENV: write-only binds sent for a missing window target (this run)
+    win_cause: str = ""  # why its window is not whole: the first give-up's cause (win_given_up_<cause>)
     # the new end (the chain's last block) and its window snapshot's blocks, in snapshot order (note_unit)
     end_block: Optional[int] = None
     win_blocks: Tuple[int, ...] = ()
@@ -1516,7 +1669,8 @@ class CtxPool:
             "rollback_resumes", "rollback_blocks",
             "dup_samples", "dup_queries", "dup_key_errors", "dup_walk_errors", "dup_query_failed",
             "dup_unsupported", "tokens_requests", "tokens_prompt", "tokens_tree", "tokens_computed",
-            "tokens_unbalanced", *(f"tokens_pool_{where}" for where in POOL_TOKEN_SOURCES)), 0)
+            "tokens_computed_discarded", "tokens_unbalanced", "loaded_but_rebased", "saved_but_rebased",
+            "rebased_after_handoff", *(f"tokens_pool_{where}" for where in POOL_TOKEN_SOURCES)), 0)
         if self.landed_after_h2d:  # LANDED_AFTER_H2D_ENV: its counters only with it
             self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
                                deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
@@ -1530,6 +1684,12 @@ class CtxPool:
                                copy_lowered_gone=0, copy_done_unknown=0,
                                copy_prio_errors=0, copy_source_errors=0)
             directory.on_copy_done = self._on_copy_done
+        if self.tun.egress_schedule:  # EGRESS_SCHEDULE_ENV: pulls held back to the answer's schedule
+            self.counts.update(egress_paced=0, egress_wait_capped=0, egress_gave_up=0)
+        if self.tun.egress_schedule or self.tun.cut_by_cost:  # a failed load's cut (CUT_BY_COST_ENV, the give-up)
+            self.counts.update(cut_restarts=0, cut_blocks=0, cut_held=0)
+        if self.tun.cut_by_cost:  # CUT_BY_COST_ENV: by reason too (bind_nonEta_miss_<reason>)
+            self.counts.update(bind_nonEta_wait=0, bind_nonEta_miss=0)
         if self.load_liveness:  # LOAD_LIVENESS_ENV: its counters only with it
             self.counts.update(load_deadline_recompute=0, load_deadline_recompute_blocks=0,
                                load_deadline_recompute_tokens=0, load_deadline_age=0, load_deadline_unanswered=0,
@@ -1938,6 +2098,7 @@ class CtxPool:
         st.load_started = st.loaded = False
         st.loaded_end, st.verdict, st.readbacks = 0, None, 0
         st.used_pass = ()
+        st.cut, st.cut_last, st.noneta_waited = None, False, False
         st.bind_started = self._clock()
         if st.write is None:
             st.write_final = False
@@ -1977,6 +2138,8 @@ class CtxPool:
                 self._write_timeline(job["st"])
             elif kind == "host_prefix":
                 self._run_host_prefix(job)
+            elif kind == "rewrite":
+                self._run_rewrite(rid, job)
             else:
                 self._run_bind(rid, job)
 
@@ -2041,13 +2204,19 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 st.fa_pages.update(got.fa)
-                st.gen_reads.extend(got.gen + got.victim)
+                gen_rows = got.gen
+                if self.tun.egress_schedule and got.gen_at:  # the rows' egress schedule, on this clock
+                    gen_rows = tuple(dataclasses.replace(r, start=now + a, end=now + d)
+                                     for r, (a, d) in zip(got.gen, got.gen_at))
+                st.gen_reads.extend(gen_rows + got.victim)
                 if got.win:
                     st.win_pages = got.win
                 if got.vwin is not None:
                     st.vwin = got.vwin
                 if got.hit < job["hit"]:
                     self.counts["bind_short"] += 1
+                    if self.tun.cut_by_cost:
+                        st.cut = (int(got.hit), "short", False)
                     self._finish_bind_locked(st, "short", f"granted end {got.hit} below {job['hit']}: gone since the "
                                              "lookup")
                     return
@@ -2055,18 +2224,45 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 first, wait_s = got.wait
-                if now - st.bind_started >= self.tun.bind_wait_s:
+                reason = got.wait_reason or "unknown"
+                blocks = max(0, int(job["hit"]) - int(first))  # what giving the wait up recomputes: [first, hit)
+                eta = got.eta_s  # the waited state's ETA: the wait's own when it says it has one, none when it says not
+                if got.wait_no_eta is not None and self.tun.cut_by_cost:
+                    eta = None if got.wait_no_eta else (eta if eta is not None else float(wait_s))
+                limit = bind_wait_limit(self.tun, now - st.bind_started, eta, blocks, self.tokens_per_block)
+                noneta = self.tun.cut_by_cost and eta is None
+                if now - st.bind_started >= limit:
+                    if noneta:  # no ETA: a miss now, or once a shallow cut's bounded wait ran out
+                        self._count_noneta_miss_locked(reason)
+                        st.cut = (int(first), reason, True)
+                        self._finish_bind_locked(st, "miss", f"block {first} has no ETA ({reason}): not readable "
+                                                 f"after {now - st.bind_started:.2f} s")
+                        return
                     self.counts["bind_wait_timeout"] += 1
+                    key = f"bind_wait_timeout_{reason}"  # a measurement: by what it waited for
+                    self.counts[key] = self.counts.get(key, 0) + 1
+                    if self.tun.egress_schedule and limit >= self.tun.egress_wait_max_s:
+                        self.counts["egress_wait_capped"] += 1  # the liveness guard, not the cost, ended the wait
+                    gave_up = (eta is not None and (self.tun.egress_schedule or self.tun.cut_by_cost) and float(eta) >
+                               blocks * self.tokens_per_block * self.tun.recompute_s_per_token *
+                               self.tun.recompute_weight)
+                    if gave_up:  # recomputing [first, hit) is faster: the same answer must not come back next time
+                        self.counts["egress_gave_up"] = self.counts.get("egress_gave_up", 0) + 1
+                    if gave_up or self.tun.cut_by_cost:
+                        st.cut = (int(first), "eta_over_recompute" if gave_up else reason, True)
                     self._finish_bind_locked(st, "wait_timeout", f"block {first} still landing after "
-                                             f"{now - st.bind_started:.2f} s")
+                                             f"{now - st.bind_started:.2f} s ({reason})")
                     return
+                if noneta and not st.noneta_waited:
+                    st.noneta_waited = True
+                    self.counts["bind_nonEta_wait"] += 1  # no ETA, but its cut costs more than a wait so far
                 self.counts["bind_waits"] += 1
                 if st.tl is not None:
                     st.tl.bind_waits += 1
                     st.tl.mark("bind_wait", now)
-                # At least retry_s later: a remainder of the budget smaller than that (a float's rounding) would
-                # spin; past the deadline, the next answer ends the wait.
-                delay = max(self.tun.retry_s, min(wait_s, st.bind_started + self.tun.bind_wait_s - now))
+                delay = rebind_delay(self.tun, wait_s, eta, st.bind_started + limit - now)
+                if self.tun.rebind_at_eta and self.tun.egress_schedule and eta is not None:
+                    self.counts["bind_rebind_at_eta"] = self.counts.get("bind_rebind_at_eta", 0) + 1
                 again = dict(job, **{"from": first})
             elif status == GONE and not job["chain"] and "chain" in str(reply.get("error", "")):
                 self.counts["bind_chain_again"] += 1  # the directory forgot the request: bind again with its chain
@@ -2083,6 +2279,43 @@ class CtxPool:
                 delay, again = self.tun.retry_s, dict(job)
             heapq.heappush(self._timed, (now + max(delay, 0.0), next(self._seq), "bind", rid, again, b""))
             self._lock.notify_all()
+
+    def _run_rewrite(self, rid: int, job: dict) -> None:
+        """WIN_REASK_ENV (the directory thread): a write-only bind (hit 0, from 0) for the new end's window target its
+        first bind answer did not carry -- no reads, the request's targets as the directory has them now (a grant
+        nobody asked for goes back at once). A target that comes is the request's (`_take_targets_locked`); none, and
+        it is asked again while re-asks are left."""
+        with self._lock:
+            st = self._state(rid)
+            if st is None or st.write is not None or st.win_done or st.lost_sent:
+                return  # gone, or it has one (or its window is over) meanwhile
+        fields = {"rid": job["rid"], "hit": 0, "from": 0, "win_pages": job["win_pages"], "mode": job["mode"],
+                  "blocks": job["blocks"]}
+        if job.get("max_new") is not None:
+            fields["max_new"] = job["max_new"]
+        if job.get("win_tail") is not None:
+            fields["win_tail"] = job["win_tail"]
+        reply, body = self.directory.request("bind", b"", **fields)
+        status = reply.get("status")
+        got = None
+        if status in (OK, WAIT):
+            try:
+                got = DirectoryLink.parse_bind(reply, body, (self.fa_group, self.win_group),
+                                               (self._gpp[self.fa_group], self._gpp[self.win_group]))
+            except (ValueError, TypeError, IndexError, KeyError):
+                got = None
+        with self._lock:
+            st = self._state(rid)
+            grant = int(reply.get("grant") or 0) if status in (OK, WAIT) else 0
+            if grant:  # a write-only bind reads nothing: back at once
+                self.counts["stale_grants"] += 1
+                self._send_locked(rid, "load_done", rid=job["rid"], grant=grant, used=[])
+            if st is None or got is None:
+                return
+            had = st.write
+            self._take_targets_locked(st, got, dict(job, **{"from": 0}), rid)
+            if had is None and st.write is not None:
+                self.counts["win_reask_got"] = self.counts.get("win_reask_got", 0) + 1
 
     def _take_targets_locked(self, st: Optional[_Req], got: _BindReply, job: dict, rid: int) -> None:
         """Under self._lock: the write targets of a bind answer -- the request's, not the bind's (a bind asked again
@@ -2137,6 +2370,14 @@ class CtxPool:
         if not dead and (st.write is not None or (job["from"] == 0 and job["win_pages"] > 0)):
             st.write_final = st.write is None  # a first-round answer without one: the directory had no room
             st.write_event.set()
+            if st.write is None and job["win_pages"] > 0 and st.win_reasks < self.tun.win_reask:
+                st.win_reasks += 1  # WIN_REASK_ENV: ask again for the target, a write-only bind, a little later
+                self.counts["win_reasks"] = self.counts.get("win_reasks", 0) + 1
+                again = {"rid": st.drid, "win_pages": job["win_pages"], "mode": job.get("mode", self.mode),
+                         "blocks": st.blocks, "max_new": st.max_new, "win_tail": st.win_tail}
+                heapq.heappush(self._timed, (self._clock() + self.tun.retry_max_s, next(self._seq), "rewrite",
+                                             st.rid, again, b""))
+                self._lock.notify_all()
 
     @staticmethod
     def _local_runs(st: _Req) -> Optional[Tuple[Tuple[int, int], ...]]:
@@ -2763,6 +3004,11 @@ class CtxPool:
                     c3, w3 = time.thread_time(), time.perf_counter()
                 numa, seg, first = self._pad_rows[region.index]
                 victim = key[0] == "victim"
+                if not victim and self.tun.egress_schedule:  # the answer's egress schedule: never ahead of it
+                    due = max(paced_start(row, k, time.monotonic()) for row, k, _r in piece)
+                    if due > time.monotonic():
+                        self.counts["egress_paced"] += 1
+                        time.sleep(due - time.monotonic())
                 group = key[3] if victim else self.fa_group
                 source = f"{key[1]}/{key[2]}" if victim else f"{key[0]}/{key[1]}"
                 p = {"piece": piece, "key": key, "region": region, "done": threading.Event(), "fields": None,
@@ -3056,6 +3302,28 @@ class CtxPool:
             out, st.loaded_sigs = st.loaded_sigs, None
             return out
 
+    def note_rebased(self, rid: int, blocks: Sequence[int]) -> None:
+        """The connector saw a commit rebase `blocks` (full attention) onto another page after the pool's books named
+        theirs -- KVCM's own reuse tree swapped in another byte version of the same tokens (11-24 2213994: the pool's
+        loaded or signed version is then not what goes to the generation rank). Kept for the hand-off (REBASED_HANDOFF_ENV:
+        out of `used`, into `rebased`; counted either way); one after the hand-off is only counted."""
+        with self._lock:
+            st = self._state(rid)
+            if st is None:
+                self.counts["rebased_after_handoff"] += len(blocks)
+                return
+            st.rebased.update(int(b) for b in blocks)
+
+    def note_discarded(self, tokens: int, cause: str) -> None:
+        """A run of a request thrown away after it computed `tokens` context tokens (the connector's request_reset:
+        `cause` verdict / paused / in_pass / restart): tokens_computed_discarded and tokens_computed_discarded_<cause>
+        -- context work no hand-off's tokens_computed holds (the run again computes them once more)."""
+        if tokens > 0:
+            with self._lock:
+                self.counts["tokens_computed_discarded"] += int(tokens)
+                key = f"tokens_computed_discarded_{cause}"
+                self.counts[key] = self.counts.get(key, 0) + int(tokens)
+
     def note_recomputed(self, blocks: int, reason: str, on_gen: int = 0) -> None:
         """Blocks the pool owned (host grains, or a generation rank's HBM: on gen and not landed counts) that a request
         computes anyway, and why -- the G1b readout's `recomputed_owned_blocks` by reason; `on_gen` of them were in a
@@ -3213,10 +3481,15 @@ class CtxPool:
         self.counts["load_failed"] += 1
         if reoffer and self.load_liveness and st is not None:
             reoffer = self._load_deadline(st, reason)
+        cut = st.cut if st is not None else None
         if st is not None and st.bind_job is not None:
             hit = int(st.bind_job["hit"])
-            gen = st.answer.on_gen(0, hit) if st.answer is not None else 0
-            self.note_recomputed(hit, "load_failed:" + reason.split(":")[0].split(" (")[0][:40], gen)
+            if cut is not None and self.tun.cut_by_cost:  # only past the cut: the restart loads [0, cut) again
+                gen = st.answer.on_gen(cut[0], hit) if st.answer is not None else 0
+                self.note_recomputed(max(0, hit - cut[0]), "cut:" + cut[1][:40], gen)
+            else:
+                gen = st.answer.on_gen(0, hit) if st.answer is not None else 0
+                self.note_recomputed(hit, "load_failed:" + reason.split(":")[0].split(" (")[0][:40], gen)
         _warn(self.counts["load_failed"], f"request {None if st is None else st.drid}: load failed ({reason}); the "
               "request restarts" + (" with a fresh lookup" if reoffer else " without the pool's prefix"))
         if st is not None:
@@ -3225,11 +3498,58 @@ class CtxPool:
                     st.tl.loads[-1] = dict(st.tl.loads[-1], done=self._clock() - st.tl.t0, ok=False,
                                            why=reason[:120])
                 st.end_reason = st.end_reason or "load_failed"
+                if cut is not None:
+                    self._take_cut_locked(st, cut)
                 if self._state(st.rid) is st:
                     self._return_grants_locked(st)
                     st.answer = None  # the restart asks again (the old answer was too optimistic)
                     st.queued = False
         return LoadResult(False, reoffer=reoffer, reason=reason)
+
+    def _take_cut_locked(self, st: _Req, cut: Tuple[int, str, bool]) -> None:
+        """Under self._lock: a failed load's cut (CUT_BY_COST_ENV; the egress schedule's give-up) -- its restart resumes
+        below `block` and computes the rest: its lookups resume at most there (max_end) at once when this rank gave the
+        wait up (`held`; the directory would answer the same again), else after CUT_RESTART_MAX restarts on cuts (the
+        directory's misses and short grants: a fresh lookup is its current word -- a bound on re-binding all the same).
+        Every later cut is below the one before, so the restarts end."""
+        block, why, held = cut
+        st.cut, st.cut_last = None, True
+        st.cut_restarts += 1
+        hit = int(st.bind_job["hit"]) if st.bind_job is not None else block
+        self.counts["cut_restarts"] = self.counts.get("cut_restarts", 0) + 1
+        self.counts["cut_blocks"] = self.counts.get("cut_blocks", 0) + max(0, hit - int(block))
+        if (held or st.cut_restarts > CUT_RESTART_MAX) and int(block) < st.max_end:
+            st.max_end = max(0, int(block))
+            self.counts["cut_held"] = self.counts.get("cut_held", 0) + 1
+        if st.tl is not None:
+            st.tl.cuts.append([int(block), str(why)])
+
+    def _count_noneta_miss_locked(self, why: str) -> None:
+        """Under self._lock: a bind that ended in a miss for a state without an ETA (CUT_BY_COST_ENV), by what the state
+        was (bind_nonEta_miss_<reason>)."""
+        self.counts["bind_nonEta_miss"] = self.counts.get("bind_nonEta_miss", 0) + 1
+        key = f"bind_nonEta_miss_{why}"
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+    def resume_wait_budget(self, answer: LookupAnswer) -> float:
+        """The lookup's side of the bind's wait rule (pool_resume's wait_budget_s, the scheduler's `_pool_hit`): with
+        neither CUT_BY_COST_ENV nor the egress schedule the fixed budget (bind_wait_s); with them bind_wait_limit for
+        resume's part past ready -- its wait_s an ETA only when the answer says it has one (no_eta false; not said: no
+        ETA under the cost rule, the fixed budget under the schedule alone) -- so a lookup never resumes where its
+        bind would give the wait up."""
+        if not (self.tun.cut_by_cost or self.tun.egress_schedule):
+            return self.tun.bind_wait_s
+        eta = float(answer.wait_s) if answer.wait_no_eta is False else None
+        blocks = max(0, int(answer.resume) - int(answer.ready))
+        return bind_wait_limit(self.tun, 0.0, eta, blocks, self.tokens_per_block)
+
+    def restart_makes_progress(self, rid: int) -> bool:
+        """CUT_BY_COST_ENV: whether `rid`'s last failed load was a cut -- its restart resumes below the block it could
+        not use, and every later cut is lower still -- so the executor keeps the pool for it past
+        INPASS_RESTART_REUSE_MAX (py_executor._restart_failed_landings) instead of recomputing the whole prompt."""
+        with self._lock:
+            st = self._state(rid)
+            return bool(self.tun.cut_by_cost and st is not None and st.cut_last)
 
     def _selected(self, n: int) -> List[int]:
         """Which of a load's n pages are read back: all at 1.0, evenly spaced at a share, none at 0."""
@@ -3619,7 +3939,7 @@ class CtxPool:
             if task.st.unsigned_top is None or top > task.st.unsigned_top:
                 task.st.unsigned_top = top
         for st in step.windows:
-            self._give_up_window_locked(st, why, force=True)
+            self._give_up_window_locked(st, why, force=True, cause="dropped_step")
         for st, task in step.fa_tasks:
             if not st.lost_sent:
                 self._send_locked(st.rid, "copied", rid=st.drid, failed=[task])
@@ -3835,7 +4155,8 @@ class CtxPool:
                         win_pages.add(slot)
                     except Exception as exc:  # noqa: BLE001 - the window cannot be whole: given up, never wrong
                         with self._lock:
-                            self._give_up_window_locked(st, f"{type(exc).__name__}: {exc}")
+                            self._give_up_window_locked(st, f"{type(exc).__name__}: {exc}",
+                                                        cause="no_target" if write is None else "save_error")
         finally:
             ring.sort(key=lambda x: x[0])
             for block, runs in ring:  # one sign task per contiguous block range (`sig` meta first)
@@ -3869,7 +4190,7 @@ class CtxPool:
         """Under self._lock: a pass whose pages were not all written (or may be wrong): every window and FA write it
         touched is given up -- failed now, drained once nothing of this rank writes them."""
         for st, targets in step.touched:
-            self._give_up_window_locked(st, why, force=True)
+            self._give_up_window_locked(st, why, force=True, cause="pass_abandoned")
             for target in targets:
                 st.fa_reported.add(target)
                 if not st.lost_sent:
@@ -4065,6 +4386,8 @@ class CtxPool:
                 self.counts["win_signed"] += int(ok)
                 if not posted:
                     task.st.win_given_up = True
+                    task.st.win_cause = task.st.win_cause or "sign_refused"
+                    self.counts["win_given_up_sign_refused"] = self.counts.get("win_given_up_sign_refused", 0) + 1
                     self._fail_window_locked(task.st)
                 self._drained_locked(task.st)
 
@@ -4082,15 +4405,18 @@ class CtxPool:
             above += 1
         return 0 < above < len(written) and all(written[above:])
 
-    def _give_up_window_locked(self, st: _Req, why: str, force: bool = False) -> None:
+    def _give_up_window_locked(self, st: _Req, why: str, force: bool = False, cause: str = "other") -> None:
         """Under self._lock: the new end's window snapshot cannot be whole -- the directory fails its write task now
         (`copied` failed) and gets its grains back once nothing of this rank writes them (`copied` drained, a
         message of its own: the directory reads drained before failed). The new end is then not registered.
-        `force`: also a window marked whole whose sign task has not gone out (its last pass failed)."""
+        `force`: also a window marked whole whose sign task has not gone out (its last pass failed). `cause`:
+        win_given_up_<cause> (no_target, save_error, short_tail, not_whole, dropped_step, pass_abandoned)."""
         if st.win_done and not force:
             return
         st.win_done = st.win_given_up = True
+        st.win_cause = st.win_cause or cause
         self.counts["win_given_up"] += 1
+        self.counts[f"win_given_up_{cause}"] = self.counts.get(f"win_given_up_{cause}", 0) + 1
         _warn(self.counts["win_given_up"], f"request {st.drid}: {why}; its new end is not registered")
         if st.write is not None:
             self._fail_window_locked(st)
@@ -4156,9 +4482,16 @@ class CtxPool:
             if short:  # (the directory counts it and what later turns recompute for it)
                 self.counts["short_tail_ends"] += 1
                 self._give_up_window_locked(st, "the bottom of its window snapshot's rewind tail was never this "
-                                            "request's (fewer new blocks than the tail past its resume point)")
+                                            "request's (fewer new blocks than the tail past its resume point)",
+                                            cause="short_tail")
             elif st.write is not None and not st.win_done:
-                self._give_up_window_locked(st, "its window snapshot was not whole at the hand-off")
+                self._give_up_window_locked(st, "its window snapshot was not whole at the hand-off",
+                                            cause="not_whole")
+            abandoned = ""  # why its new end's window is not whole here: the directory must not register that end
+            if st.win_blocks and (st.win_given_up or (st.write is None and not st.win_done)):
+                abandoned = st.win_cause or "no_target"
+                name = f"win_abandoned_{abandoned}"  # (not `key`: that is the chain key built above)
+                self.counts[name] = self.counts.get(name, 0) + 1
             self._settle_deferred_locked(st, "held back at the hand-off with its verdict or landing still pending")
             for i, target in enumerate(st.fa_writes):  # FA writes it did not write whole fail, then drain
                 if i not in st.fa_reported:
@@ -4175,9 +4508,20 @@ class CtxPool:
             loaded = st.loaded_end if st.loaded else 0
             signed = max(st.blocks if st.signed_low is None else st.signed_low,
                          0 if st.unsigned_top is None else st.unsigned_top + 1)  # every block from it on is signed
+            used = st.used
+            if st.rebased:  # a commit rebased them after the books named their page: another byte version goes to gen
+                used_blocks = {b for first, count in st.used for b in range(first, first + count)}
+                self.counts["loaded_but_rebased"] += len(st.rebased & used_blocks)
+                self.counts["saved_but_rebased"] += sum(1 for b in st.rebased if max(loaded, signed) <= b < st.blocks)
+                if self.tun.rebased_handoff:
+                    used = block_runs(used_blocks - st.rebased)
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
-                      "loaded": loaded, "signed_from": max(loaded, signed), "used": used_field(st.used),
+                      "loaded": loaded, "signed_from": max(loaded, signed), "used": used_field(used),
                       **({"short_tail": True} if short else {})}
+            if st.rebased and self.tun.rebased_handoff:
+                fields["rebased"] = used_field(block_runs(st.rebased))
+            if abandoned and self.tun.win_reask > 0:
+                fields["win_abandoned"] = abandoned
             local = self._local_runs(st)
             if local is not None:
                 fields["local"] = used_field(local)
@@ -4529,6 +4873,7 @@ class CtxPool:
                 self._send_locked(st.rid, "lost", rid=st.drid, why=str(reason or "restart"), side="ctx",
                                   drained=st.writes_inflight <= 0 and st.signs_inflight <= 0, scope="moved")
             st.move_blocks, st.computed, st.moved_sent = 0, False, False
+            st.rebased, st.win_reasks, st.win_cause = set(), 0, ""
             st.used_pass, st.used, st.local_first, st.computed_from = (), (), None, None
             st.pool_blocks = {}
             st.early_published = 0
@@ -4624,6 +4969,7 @@ class CtxPool:
                 "load_hist_ms": {"spec": HIST_SPEC, **{name: self.ms[k].histogram()
                                                        for k, name in HIST_LATENCIES.items()}},
                 "gen_read_pad_s": round(self.wait_s["gen_read"], 3), "gen_read_bad": self.counts["gen_read_bad"],
+                "source_limits": self.limits.snapshot() if self.limits is not None else None,
                 "gen_read_loads": self.counts["gen_read_loads"], "pad_retired": self.counts["pad_retired"],
                 "pad_recovered": self.counts["pad_recovered"],
                 "reference_compared": self.counts["reference_compared"], "reference_bad": self.counts["reference_bad"],
@@ -4955,7 +5301,10 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     check_slot(export, slot, slots)  # the export this rank's areas come from: one per GPU, on its GPU's node
     ring, check = rank_areas(export, slot)
     pad = rank_pad(export, slot)
-    limits = ReaderLimits(machine, share=1.0 / slots)
+    card_bps, machine_bps = source_bps()
+    gen_read_bps = bps_from_env(GEN_READ_BPS_ENV, GEN_READ_BPS)
+    limits = ReaderLimits(machine, gen_bps=gen_read_bps, card_bps=card_bps, machine_bps=machine_bps,
+                          share=1.0 / slots)
     yield_s = load_yield_s()
     load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits, engine=load_copy_engine(device_index),
                                 yield_after_s=yield_s) for st in load_streams]
@@ -5005,7 +5354,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
         {"component": "ctx", "rank": int(rank), "writeback": os.environ.get(GEN_WRITEBACK_ENV, "").strip() or "d2h",
          "keep_on_gen": keep_on(), "pull_gibps_fixed": _float_env(PULL_GIBPS_FIXED_ENV) or None,
          "pool": os.environ.get("TRTLLM_KV_POOL", ""), "load_is_move": bool(pool.load_is_move),
-         "load_liveness": bool(pool.load_liveness),
+         "load_liveness": bool(pool.load_liveness), "card_bps": card_bps, "machine_bps": machine_bps,
+         "gen_read_bps": gen_read_bps, "reader_share": 1.0 / slots,
          "no_reuse": os.environ.get(CTX_NO_REUSE_ENV, "").strip() == "1", "readback": float(s.readback),
          "directory_writeback": (getattr(directory, "hello", None) or {}).get("gen_writeback")}, sort_keys=True))
     return pool.register()

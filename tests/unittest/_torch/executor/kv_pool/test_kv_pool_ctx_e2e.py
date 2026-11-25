@@ -333,3 +333,47 @@ def test_a_directory_that_does_not_answer_the_lookups_is_never_a_miss(stack):
     s.recorder.mute.discard("lookup")
     assert wait_for(lambda: s.pool.pending(ask, wait_s=0.05) == set())
     assert s.pool.answer(2).resume == 12 and s.pool.counts["admit_unanswered"] == 0
+
+
+def test_a_restart_with_the_pool_binds_the_same_end_again_and_reaches_the_hand_off(stack):
+    """Next sha 2(c), T7 (the pool's end to end): a second turn's load is bound and landed, then its in-pass load is
+    taken as failed and the executor frees it as a restart with the pool (TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL:
+    the connector's release with reason "restart", keep=True). The directory is told no `lost` and the id is not
+    tombstoned, so the run again is answered (not "gone" -- 11-24 A02 S1: "lookup gone (released request id)",
+    680 k-token prompts recomputed whole), binds the first turn's end again, loads it byte for byte, is read back,
+    hands off its new end and lands it on the generation rank; a third turn then resumes from that new end."""
+    s = stack
+    hashes = chain(16, 21)
+    data = first_turn(s, hashes[:12])
+    new = {(FA, b): page_data(FA, 500 + b) for b in range(12, 16)}
+    new.update({(WIN, b): page_data(WIN, 550 + b) for b in snapshot_blocks(16)})
+    result, _placed = s.prefill(2, 1002, hashes, new, resume=12, max_new=32)
+    assert result.ok and result.pages == 16
+    assert wait_for(lambda: s.pool.verdict(2) is not None)
+    binds_before, lost_before = len(s.recorder.ops("bind")), len(s.recorder.ops("lost"))
+
+    # the in-pass load is taken as failed: the restart with the pool (what PyExecutor._restart_failed_landings frees)
+    assert s.pool.release(2, "restart", keep=True)
+    assert 2 not in s.pool._tombstones and s.pool._state(2) is not None
+    time.sleep(0.2)  # what the directory thread would send for it has gone out
+    assert len(s.recorder.ops("lost")) == lost_before  # no `lost`: the directory keeps the request's id
+
+    # it runs again with the pool: answered, bound again, loaded byte for byte, read back
+    answer = s.lookup(2, 1002, hashes)
+    assert answer.status == kc.OK and (answer.resume, answer.ready) == (12, 12)
+    result, placed = s.prefill(2, 1002, hashes, new, resume=12, max_new=32)
+    assert result.ok and result.pages == 16 and len(s.recorder.ops("bind")) == binds_before + 1
+    assert all(s.device.read(g, i) == data[(g, b)] for g, b, i in placed)
+    assert wait_for(lambda: s.pool.verdict(2) is not None) and s.pool.verdict(2) == kc.Verdict(True, "read back")
+
+    # the hand-off of its new end reaches the generation rank, which lands it; the next turn resumes from it
+    s.hand_off(2, 1002, 32)
+    handoff = s.recorder.ops("handoff")[-1]
+    assert (handoff["rid"], handoff["blocks"], handoff["loaded"]) == ("1002", 16, 12)
+    blocks = {b: data[(FA, b)] for b in range(12)}
+    blocks.update({b: new[(FA, b)] for b in range(12, 16)})
+    assert s.land(1002, blocks) > 0
+    answer = s.lookup(3, 1003, hashes + chain(20, 21)[16:])
+    assert (answer.resume, answer.ready) == (16, 16)
+    assert len(s.recorder.ops("lost")) == lost_before and s.d.counts.get("sig_conflict", 0) == 0
+    assert s.load_stream.violations == [] and s.save_stream.violations == []

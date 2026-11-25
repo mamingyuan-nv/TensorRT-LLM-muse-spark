@@ -138,7 +138,8 @@ from .scheduler.adp_router import (CTX_LATE_BIND_ENV, GEN_FIT_BIND_ENV,
                                    ADPRouter, ConversationAwareADPRouter,
                                    DefaultADPRouter, GenFitCost,
                                    count_retiring_requests,
-                                   ctx_late_bind_slots, gen_fit_bind,
+                                   ctx_late_bind_park, ctx_late_bind_slots,
+                                   gen_fit_bind,
                                    gen_fit_bind_max_rounds,
                                    gen_fit_room_of_gate, late_bind_room,
                                    unplaced_requests)
@@ -635,6 +636,19 @@ def _drop_verdict_hold(request) -> None:
         holds.discard(VERDICT_HOLD)
 
 
+#: The in-pass landing failure's restart reason (PyExecutor._restart_failed_landings' default).
+_IN_PASS_LOAD_FAILED = "its in-pass load failed (watchdog or loader)"
+#: Set to 1 (default off) for an in-pass load's failure to restart its request with the pool: released as a restart
+#: (the pool's keep=True, no `lost`, no tombstone) and offered a prefix once more instead of recomputing its prompt.
+INPASS_RESTART_KEEPS_POOL_ENV = "TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL"
+#: Restarts with the pool per request; past them, a further failure recomputes as before (no endless re-binding).
+INPASS_RESTART_REUSE_MAX = 2
+
+
+def _inpass_restart_keeps_pool() -> bool:
+    return os.environ.get(INPASS_RESTART_KEEPS_POOL_ENV, "0").strip() == "1"
+
+
 def _forget_pool_context_estimate(executor, request) -> None:
     """TRTLLM_KV_POOL: a request restarting from its prompt has the scheduler retake its memoized uncached-prompt
     estimate (KVCacheV2Scheduler.forget_pool_context_estimate: the whole prompt now; a no-op with the pool off)."""
@@ -930,7 +944,8 @@ class PyExecutor:
         self._pending_num_completed_requests = 0
         self.stream_interval = self.llm_args.stream_interval
         self.perf_manager = PerfMetricsManager(
-            enabled=getattr(self.llm_args, 'return_perf_metrics', False))
+            enabled=getattr(self.llm_args, 'return_perf_metrics', False),
+            dp_rank=self.dist.tp_rank if self.enable_attention_dp else None)
         self.attention_dp_enable_balance = (
             self.llm_args.attention_dp_config is not None
             and self.llm_args.attention_dp_config.enable_balance)
@@ -5386,25 +5401,54 @@ class PyExecutor:
     def _restart_failed_landings(
             self,
             failed: List[LlmRequest],
-            why: str = "its in-pass load failed (watchdog or loader)") -> None:
+            why: str = _IN_PASS_LOAD_FAILED) -> None:
         """Requests whose computed KV cannot be used -- an in-pass load that failed, a pool load whose read-back
         verdict came back bad (`_kv_pool_restart_bad_verdicts`) -- recompute from their prompt: their pages go back,
-        their pass outputs, KV and saves are discarded, and no connector load serves them again (`mark_no_offer`)."""
+        their pass outputs, KV and saves are discarded, and no connector load serves them again (`mark_no_offer`).
+
+        INPASS_RESTART_KEEPS_POOL_ENV (default off), an in-pass load's failure only (not a bad verdict): the request
+        runs again under the same id with the pool -- its pages are freed as a restart (`py_pool_restart`: the
+        pool's `release(keep=True)` returns its grants and keeps its write target, so the directory is told no `lost`
+        and a fresh lookup is answered, not "gone") and the connector offers it a prefix once more
+        (`offer_once_more`); at most INPASS_RESTART_REUSE_MAX times per request, then it recomputes as before -- unless
+        its load failed at a cut (the pool's CUT_BY_COST_ENV, `restart_makes_progress`): that restart resumes below
+        the block it could not use, every later cut lower still, so it keeps the pool. 11-24
+        (A02 S1): a bind wait that timed out failed an in-pass load, the restart was released in full (its state
+        was not CONTEXT_INIT any more), its id tombstoned, and every later lookup answered gone: 680 k-token
+        prompts recomputed whole, turn after turn."""
         from .llm_request import rewind_context_after_cache_drop
         connector = self.kv_connector_manager
+        keep_pool = why == _IN_PASS_LOAD_FAILED and _inpass_restart_keeps_pool()
+        pool = None
+        if keep_pool:
+            from .kv_pool.ctx_side import active
+            pool = active()
         for request in failed:
-            self._free_request_resources(request)  # (takes VERDICT_HOLD off: no verdict comes for that load now)
+            cut = pool is not None and pool.restart_makes_progress(request.request_id)
+            reuse = keep_pool and (getattr(request, "py_pool_restarts", 0) < INPASS_RESTART_REUSE_MAX or cut)
+            request.py_pool_restart = reuse  # read by the pool's release: a restart, not an end
+            # read by the connector's ledger: what this run computed is thrown away, and why
+            request.py_reset_cause = "in_pass" if why == _IN_PASS_LOAD_FAILED else "verdict"
+            try:
+                self._free_request_resources(request)  # (takes VERDICT_HOLD off: no verdict comes for that load now)
+            finally:
+                request.py_pool_restart = False
+                request.py_reset_cause = None
             # Nothing was handed off (the sampler skipped it, or the pool's send gate held it): back to the prompt,
             # at its first chunk.
             request.reset_for_recompute(request.prompt_len)
             rewind_context_after_cache_drop(
                 request, self.kv_cache_manager.tokens_per_block)
             request.py_num_connector_matched_tokens = 0
-            connector.mark_no_offer(request)
+            if reuse:
+                request.py_pool_restarts = getattr(request, "py_pool_restarts", 0) + 1
+                connector.offer_once_more(request)
+            else:
+                connector.mark_no_offer(request)
             _forget_pool_context_estimate(self, request)
             logger.warning(
                 f"request {request.py_request_id}: {why}: its pass outputs, KV and saves are discarded and it "
-                "recomputes")
+                + ("runs again with the pool's prefix (a fresh lookup)" if reuse else "recomputes"))
 
     def _kv_connector_l1_presave(self) -> None:
         """Mooncake store L1-exclusive pre-save (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE,
@@ -5572,7 +5616,11 @@ class PyExecutor:
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
-        self._free_request_resources(request)
+        request.py_reset_cause = "paused"  # (the connector's ledger: its prefill so far is thrown away)
+        try:
+            self._free_request_resources(request)
+        finally:
+            request.py_reset_cause = None
         self._pause_recompute_request(request)
         return True
 
@@ -7869,6 +7917,8 @@ class PyExecutor:
         """
         self._ctx_late_bind = (ctx_late_bind_slots()
                                if self.enable_attention_dp else 0)
+        #: TLLM_ADP_CTX_LATE_BIND_PARK: parked loads off the room, at most this many parked per rank (0: they count)
+        self._ctx_late_bind_park = ctx_late_bind_park() if self._ctx_late_bind else 0
         self._late_bind_held_iters = 0
         self._late_bind_iters = 0
         self._late_bind_requeued = 0
@@ -7882,6 +7932,7 @@ class PyExecutor:
                     f"{CTX_LATE_BIND_ENV}={self._ctx_late_bind} is set but "
                     "conversation-affinity routing is on; late binding is off")
             self._ctx_late_bind = 0
+            self._ctx_late_bind_park = 0
             return
         if self.dist.rank == 0:
             logger.info(
@@ -7889,7 +7940,10 @@ class PyExecutor:
                 "context admission on: new requests stay in the shared "
                 "waiting queue (arrival order) and are bound to a rank only "
                 f"while it holds fewer than {self._ctx_late_bind} unstarted "
-                f"context requests ({type(self.adp_router).__name__})")
+                f"context requests ({type(self.adp_router).__name__})"
+                + (f"; requests parked on a prefix load or bind take no room, a rank holding "
+                   f"{self._ctx_late_bind_park} parked takes none (TLLM_ADP_CTX_LATE_BIND_PARK)"
+                   if self._ctx_late_bind_park else ""))
 
     def _init_gen_fit_bind(self) -> None:
         """Fit-aware late binding on the generation server (TLLM_ADP_GEN_FIT_BIND=1, attention DP, default off).
@@ -8190,7 +8244,7 @@ class PyExecutor:
         # 3. Pop requests from waiting queue
         # (getattr: executors built without __init__, as in unit-test harnesses, have late binding off)
         late_slots = getattr(self, "_ctx_late_bind", 0)
-        late_room = (late_bind_room(all_rank_states, late_slots)
+        late_room = (late_bind_room(all_rank_states, late_slots, getattr(self, "_ctx_late_bind_park", 0))
                      if late_slots and all_rank_states is not None else None)
         num_waiting = len(waiting_queue)
         new_requests = self._pop_from_waiting_queue(
@@ -11372,7 +11426,11 @@ class PyExecutor:
                 self.inflight_req_ids.insert(request_id)
                 self._disagg_pp_termination_handler.terminate(req)
             else:
-                self._free_request_resources(req)
+                req.py_reset_cause = "paused"  # (the connector's ledger: its prefill so far is thrown away)
+                try:
+                    self._free_request_resources(req)
+                finally:
+                    req.py_reset_cause = None
 
     def _pause_recompute_paused_requests(
             self, scheduled_batch: ScheduledRequests) -> None:

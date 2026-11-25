@@ -148,3 +148,70 @@ def test_conversation_affinity_turns_late_binding_off(monkeypatch):
     peers = [None, _peer(1, 0, 0), _peer(2, 0, 0), _peer(3, 0, 0)]
     ex = _executor(peers, router_cls=ConversationAwareADPRouter, slots=2, monkeypatch=monkeypatch)
     assert ex._ctx_late_bind == 0 and any(KNOB in m for m in warnings)
+
+
+# U_park (TLLM_ADP_CTX_LATE_BIND_PARK=<P>): requests parked on a prefix load or bind take no late-bind room; P bounds
+# only the loads a rank holds parked. Built to run on the code before it too (the reverse check): the peers' parked
+# counts are set as plain attributes, the knob is an environment variable.
+
+PARK = "TLLM_ADP_CTX_LATE_BIND_PARK"
+
+
+def _parked(n):
+    """Rank 0's own requests parked on their asynchronous prefix loads (DISAGG_GENERATION_TRANS_IN_PROGRESS)."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    return [SimpleNamespace(state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS, is_first_context_chunk=True,
+                            py_orig_prompt_len=1_000) for _ in range(n)]
+
+
+def _busy_peers():
+    """Ranks 1-3 at the bound (U = 2 unstarted each, nothing parked) and busy with started work."""
+    peers = [None, _peer(1, 6, 2), _peer(2, 6, 2), _peer(3, 6, 2)]
+    for p in peers[1:]:
+        p.num_parked_ctx = 0
+    return peers
+
+
+@pytest.mark.parametrize("park", [0, 4])
+def test_u_park_requests_parked_on_their_loads_take_no_late_bind_room(monkeypatch, park):
+    """Rank 0 holds 2 requests parked on their prefix loads and nothing else unstarted; the other ranks are at the
+    bound (U = 2). Without the knob the parked pair fills rank 0's room and nothing is bound anywhere (D 2226008's
+    small steps); with it rank 0 is bound 2 -- ready work while its loads are in flight."""
+    if park:
+        monkeypatch.setenv(PARK, str(park))
+    else:
+        monkeypatch.delenv(PARK, raising=False)
+    ex = _executor(_busy_peers(), slots=2, monkeypatch=monkeypatch)
+    q = _queue(6)
+    mine = ex._fetch_new_requests(q, _parked(2))
+    assert len(mine) == (2 if park else 0)
+    assert len(q) == (4 if park else 6)
+
+
+def test_u_park_a_rank_holding_its_bound_of_parked_loads_takes_none(monkeypatch):
+    """With P = 4, a rank parking 4 takes nothing new however little else it holds; parking 3, it takes its room."""
+    monkeypatch.setenv(PARK, "4")
+    ex = _executor(_busy_peers(), slots=2, monkeypatch=monkeypatch)
+    assert ex._fetch_new_requests(_queue(6), _parked(4)) == []
+    ex = _executor(_busy_peers(), slots=2, monkeypatch=monkeypatch)
+    assert len(ex._fetch_new_requests(_queue(6), _parked(3))) == 2
+
+
+def test_u_park_the_rank_state_carries_the_parked_count_only_with_the_knob(monkeypatch):
+    """The parked count follows the unstarted one in the allgather payload under the knob, and only then."""
+    from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as ar
+
+    monkeypatch.setenv(KNOB, "2")
+    state = RankState(rank=1, num_active_requests=3, num_active_tokens=30)
+    state.num_unstarted_ctx, state.num_parked_ctx = 1, 3
+    monkeypatch.delenv(PARK, raising=False)
+    plain = state.serialize()
+    assert RankState.deserialize(plain).num_unstarted_ctx == 1
+    monkeypatch.setenv(PARK, "4")
+    payload = state.serialize()
+    assert len(payload) == len(plain) + 1
+    back = RankState.deserialize(payload)
+    assert (back.num_unstarted_ctx, back.num_parked_ctx) == (1, 3)
+    parked = _parked(1)[0]
+    assert ar.is_unstarted_context(parked) and not ar.is_unstarted_context(parked, parked_count=False)
+    assert ar.late_bind_room([back], 2, park=4) == [1] and ar.late_bind_room([back], 2, park=3) == [0]

@@ -78,9 +78,11 @@ from .protocol import GRAIN_BYTES, Grains
 __all__ = [
     "BatchCopier",
     "CARD_BPS",
+    "CARD_BPS_ENV",
     "CudaEvents",
     "DeviceGuard",
     "MACHINE_BPS",
+    "MACHINE_BPS_ENV",
     "MIN_BATCH_PAGES",
     "NotReady",
     "RegionPool",
@@ -89,6 +91,7 @@ __all__ = [
     "SourceLimits",
     "Ticket",
     "TokenBucket",
+    "bps_from_env",
     "check_slot",
     "cuda_uuid",
     "fabric_of",
@@ -96,10 +99,18 @@ __all__ = [
     "page_copies",
     "plan_copies",
     "slot_numa",
+    "source_bps",
 ]
 
 CARD_BPS = 25e9
 MACHINE_BPS = 60e9
+#: The source budgets in bytes per second (e.g. 48e9; unset or empty: CARD_BPS, MACHINE_BPS): one source forwarding
+#: card's and one source machine's, each before the reader's share (`SourceLimits` share; a context rank's is 1 / its
+#: machine's ranks, ctx_side.start_pool). A load's copies go by source one submit after another, each at its card's
+#: budget, so one load reads at most CARD_BPS times the share; loads in flight at once on other cards add up to the
+#: machine's. Copies of this machine's own host arena are never limited.
+CARD_BPS_ENV = "TRTLLM_KV_POOL_CARD_BPS"
+MACHINE_BPS_ENV = "TRTLLM_KV_POOL_MACHINE_BPS"
 #: The switch (off by default): the host arenas -- machines, this one included -- an engine imports at its pool's
 #: start, before it serves, and nothing after (`RemoteArenas.import_at_start`); and how long it waits for their
 #: exports at most (the movers make their arenas once their engines attached: the slowest machine's reclaim and
@@ -545,6 +556,27 @@ def check_slot(export: Mapping[str, Any], device_index: int, device_count: int, 
     return numa
 
 
+def bps_from_env(name: str, default: float, environ: Optional[Mapping[str, str]] = None) -> float:
+    """A budget in bytes per second from env `name`, `default` when unset or empty. A value that is not a finite number
+    above 0 raises (a typo never lifts a budget)."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get(name, "") or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r}: bytes per second, e.g. 48e9") from None
+    if not (value > 0.0 and value != float("inf")):
+        raise ValueError(f"{name}={raw!r}: bytes per second above 0, e.g. 48e9")
+    return value
+
+
+def source_bps(environ: Optional[Mapping[str, str]] = None) -> Tuple[float, float]:
+    """(card, machine) bytes per second: CARD_BPS_ENV and MACHINE_BPS_ENV (`bps_from_env`)."""
+    return (bps_from_env(CARD_BPS_ENV, CARD_BPS, environ), bps_from_env(MACHINE_BPS_ENV, MACHINE_BPS, environ))
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # token buckets
 
@@ -586,6 +618,8 @@ class SourceLimits:
         self._cards: Dict[Tuple[str, int], TokenBucket] = {}
         self._machines: Dict[str, TokenBucket] = {}
         self.stats = {"limited_bytes": 0, "local_bytes": 0, "waits": 0, "wait_s": 0.0}
+        #: per source machine: [bytes booked, waits, seconds waited] -- a measurement (`snapshot`), never a decision
+        self._by_machine: Dict[str, List[float]] = {}
 
     def set_machine_bps(self, machine: str, bps: float) -> None:
         """Copies to / from `machine`'s host memory at most `bps` (times this process's share) instead of the
@@ -615,10 +649,27 @@ class SourceLimits:
         wait = max(c.reserve(nbytes, now), m.reserve(nbytes, now))
         with self._lock:
             self.stats["limited_bytes"] += int(nbytes)
+            row = self._by_machine.get(machine)
+            if row is None:
+                row = self._by_machine[machine] = [0, 0, 0.0]
+            row[0] += int(nbytes)
             if wait > 0:
                 self.stats["waits"] += 1
                 self.stats["wait_s"] += wait
+                row[1] += 1
+                row[2] += wait
         return wait
+
+    def snapshot(self, top: int = 8) -> dict:
+        """The limits' measurement for a stats line: the totals, and per source machine (the `top` that waited the
+        longest) its bytes, waits and seconds waited, with its own budget when it has one (`set_machine_bps`)."""
+        with self._lock:
+            rows = sorted(self._by_machine.items(), key=lambda kv: (-kv[1][2], kv[0]))[:max(0, int(top))]
+            return {"limited_bytes": int(self.stats["limited_bytes"]), "local_bytes": int(self.stats["local_bytes"]),
+                    "waits": int(self.stats["waits"]), "wait_s": round(self.stats["wait_s"], 3),
+                    "machines": len(self._by_machine),
+                    "by_machine": {m: {"bytes": int(r[0]), "waits": int(r[1]), "wait_s": round(r[2], 3),
+                                       **({"bps": self._rates[m]} if m in self._rates else {})} for m, r in rows}}
 
 
 # ---------------------------------------------------------------------------------------------------------------

@@ -64,6 +64,51 @@ PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
 PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 
 
+def _unstarted_and_parked(active_requests) -> "tuple[int, int]":
+    """(unstarted context requests as the late-binding router counts them -- adp_router.is_unstarted_context --,
+    requests parked on a prefix load or bind -- DISAGG_GENERATION_TRANS_IN_PROGRESS on a context server): the
+    iteration log line's num_unstarted_ctx / num_parked_ctx, a count over the active requests."""
+    from .llm_request import LlmRequestState
+    from .scheduler.adp_router import is_unstarted_context
+
+    unstarted = parked = 0
+    for req in active_requests:
+        try:
+            parked += req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            unstarted += is_unstarted_context(req)
+        except Exception:  # noqa: BLE001 - a log field: a request without a state counts as neither
+            continue
+    return unstarted, parked
+
+
+def _pool_group_rows(kv_cache_manager):
+    """[(GPU pool group, available, total)] from the manager's storage statistics (KVCM V2: free plus evictable, the
+    storage allocation draws from), or None when it does not report them."""
+    try:
+        from .kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+
+        stats = kv_cache_manager._get_storage_statistics(GPU_LEVEL)
+        rows = stats.items() if isinstance(stats, dict) else enumerate(stats)
+        return [(pg, int(st.available), int(st.total)) for pg, st in rows]
+    except Exception:  # noqa: BLE001 - a log field: no pool groups
+        return None
+
+
+def _kv_room_fields(rows, pool_gen=None) -> str:
+    """The iteration log line's KV room fields (every arm): kv_avail_pages, per GPU pool group available / total
+    (`_pool_group_rows`: what the gen-init gate and fit-aware binding see); with the unified KV pool's generation side,
+    pool_held_pages, the full-attention pages its held finished requests keep (gen_side.held_kv_tokens). Empty
+    without rows (and without a pool)."""
+    out = ", kv_avail_pages = " + " ".join(f"{pg}:{a}/{t}" for pg, a, t in rows) if rows else ""
+    if pool_gen is not None:
+        try:
+            tpb = max(int(getattr(pool_gen, "tokens_per_block", 0) or 0), 1)
+            out += f", pool_held_pages = {int(pool_gen.held_kv_tokens()) // tpb}"
+        except Exception:  # noqa: BLE001 - a log field
+            pass
+    return out
+
+
 @functools.cache
 def load_iteration_indexes(env_var: str):
     """Parse an iteration-range environment variable.
@@ -741,12 +786,21 @@ class PyExecutorProfileManager:
                     else:
                         prev_device_step_time_str = f"{prev_device_step_time}ms"
                     kv_util_str = "N/A"
+                    pool_rows = None
                     if executor.kv_cache_manager is not None:
-                        kv_stats = executor.kv_cache_manager.get_kv_cache_stats()
-                        if kv_stats.max_num_blocks > 0:
-                            kv_util_str = (
-                                f"{1.0 - kv_stats.free_num_blocks / kv_stats.max_num_blocks:.3f}"
-                            )
+                        # One storage-statistics read for kv_cache_util and kv_avail_pages (KVCM V2's
+                        # get_kv_cache_stats sums the same rows); other managers keep get_kv_cache_stats.
+                        pool_rows = _pool_group_rows(executor.kv_cache_manager)
+                        if pool_rows:
+                            total = sum(t for _, _, t in pool_rows)
+                            if total > 0:
+                                kv_util_str = f"{1.0 - sum(a for _, a, _ in pool_rows) / total:.3f}"
+                        else:
+                            kv_stats = executor.kv_cache_manager.get_kv_cache_stats()
+                            if kv_stats.max_num_blocks > 0:
+                                kv_util_str = (
+                                    f"{1.0 - kv_stats.free_num_blocks / kv_stats.max_num_blocks:.3f}"
+                                )
                     import datetime
 
                     formatted_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -761,6 +815,10 @@ class PyExecutorProfileManager:
                         executor.num_fetch_requests_cur_rank - prev_fetch_requests_cur_rank
                     )
                     prev_fetch_requests_cur_rank = executor.num_fetch_requests_cur_rank
+                    # The rank's unstarted context requests as the late-binding router counts them
+                    # (adp_router.is_unstarted_context: queued or held first chunks and those parked on a prefix
+                    # load), and the parked ones among them -- every arm, a count over the active requests.
+                    num_unstarted, num_parked = _unstarted_and_parked(executor.active_requests)
                     logger.info(
                         f"iter = {executor.iter_counter}, "
                         f"global_rank = {executor.global_rank}, "
@@ -778,7 +836,10 @@ class PyExecutorProfileManager:
                         f"num_active = {len(executor.active_requests)}, "
                         f"num_fetched = {num_fetched}, "
                         f"num_dummy = {executor.num_dummy_requests}, "
-                        f"num_unscheduled = {executor.num_unscheduled_requests}"
+                        f"num_unscheduled = {executor.num_unscheduled_requests}, "
+                        f"num_unstarted_ctx = {num_unstarted}, "
+                        f"num_parked_ctx = {num_parked}"
+                        + _kv_room_fields(pool_rows, getattr(executor, "_kv_pool_gen", None))
                     )
 
             # profile_step runs at the start of each executor loop after

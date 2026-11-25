@@ -37,6 +37,7 @@ xxhash is required (the signatures are xxh3_64)."""
 __extra_import_path__ = ["."]
 
 import ctypes
+import dataclasses
 import random
 import threading
 import time
@@ -166,6 +167,31 @@ def test_a_later_turn_loads_the_bytes_an_earlier_turn_wrote_from_both_machines_a
     assert hist["spec"] == kc.HIST_SPEC and all(sum(hist[k]["n"]) == 1 for k in ("load_copy", "load_readback",
                                                                                  "load_check"))
     assert st.pool_blocks == {"host_remote": 10}  # the 10 FA blocks, from the other machine's host arena
+    limits = stats["source_limits"]  # T13: the reader's pacing, on the stats line
+    assert limits is not None and limits["limited_bytes"] > 0 and "m1" in limits["by_machine"]
+    assert limits["by_machine"]["m1"]["bytes"] == limits["limited_bytes"] and set(limits["gen"]) >= {"waits", "wait_s"}
+
+
+def test_the_reader_limits_snapshot_reports_waits_per_source_machine_and_the_gen_reads():
+    """T13 (next sha item 8, a measurement only): the snapshot a ctx rank's stats line carries -- totals, per source
+    machine its bytes / waits / seconds waited (the longest waiters first, its own budget shown), and the generation
+    machines' reads summed. Reserving is unchanged."""
+    clock = FakeClock()
+    limits = kc.ReaderLimits("m0", share=0.5, burst_s=0.0, clock=clock)
+    limits.note_exports({"m1": {"machine_role": "gen"}, "m2": {"machine_role": "ctx"}})
+    waits = [limits.reserve(("m1", 0), 12 * 10**6) for _ in range(3)] + [limits.reserve(("m2", 0), 10**6)]
+    assert waits[0] == 0.0 and waits[1] > 0 and waits[2] > waits[1] and waits[3] == 0.0
+    limits.reserve(("m0", 0), 5)  # this machine: never limited, counted local
+    snap = limits.snapshot()
+    m1 = snap["by_machine"]["m1"]
+    assert (m1["bytes"], m1["waits"]) == (36 * 10**6, 2) and m1["wait_s"] == round(waits[1] + waits[2], 3)
+    assert m1["bps"] == kc.GEN_READ_BPS * 0.5 and "bps" not in snap["by_machine"]["m2"]
+    assert snap["by_machine"]["m2"] == {"bytes": 10**6, "waits": 0, "wait_s": 0.0}
+    assert list(snap["by_machine"]) == ["m1", "m2"]  # the longest waiter first
+    assert (snap["waits"], snap["limited_bytes"], snap["local_bytes"], snap["machines"]) == (2, 37 * 10**6, 5, 2)
+    assert snap["gen"] == {"machines": 1, "bytes": 36 * 10**6, "waits": 2, "wait_s": m1["wait_s"],
+                           "bps": kc.GEN_READ_BPS * 0.5}
+    assert list(limits.snapshot(top=1)["by_machine"]) == ["m1"]
 
 
 def test_a_load_from_an_arena_this_rank_can_never_map_recomputes_and_never_restarts_into_it(world):
@@ -1749,3 +1775,579 @@ def test_a_bind_still_waiting_when_its_budget_is_a_rounding_away_is_asked_again_
         assert w.pool.counts["bind_wait_timeout"] == 1 and len(asked) == 3
     finally:
         w.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T6 (next sha 2(c)): in-pass failures while the pass's writes are in flight, restarted with the pool
+
+T6_SEEDS = range(6)
+T6_TURNS = 4
+T6_REUSE_MAX = 2  # PyExecutor.INPASS_RESTART_REUSE_MAX: restarts with the pool per request
+
+
+def _t6_world(w, seed, keep):
+    """A stored prefix of 10 blocks, then T6_TURNS requests continuing it. Each binds and loads the prefix and saves
+    two new blocks; with probability 0.6 (always on a request's first try, so every seed fails some) its in-pass
+    load is taken as failed right then -- the save's writes still in flight -- and the request is freed the way the
+    executor frees it: as a restart with the pool (`release(rid, "restart", keep=True)`, what
+    TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL makes of it) or, `keep` False, as 426ad8678f did (a full release:
+    reason freed). Returns the tallies."""
+    rng = random.Random(seed)
+    hashes = chain(14, 1)
+    w.store(hashes, 10)
+    out = dict(restarts=0, gone=0, recomputed=0, loaded=0, per_request=[])
+    for turn in range(T6_TURNS):
+        rid, urid, failures = 10 + turn, 600 + turn, 0
+        while True:
+            w.pool.lookup_ahead(rid, urid, hashes, 13)
+            assert wait_for(lambda: w.pool.answer(rid) is not None, pump=w.pump)
+            answer = w.pool.answer(rid)
+            if answer.status != kc.OK:
+                out["gone"] += 1  # the run again was answered gone: it runs without the pool's prefix
+                break
+            if answer.resume == 0:
+                out["recomputed"] += 1  # the pool had nothing for it: a whole recompute
+                break
+            result, _placed = second_turn(w, rid, hashes, answer.resume, urid=urid)
+            assert result.ok and result.pages == answer.resume + len(snapshot_blocks(answer.resume))
+            save_pass(w, rid, hashes, [10, 11], seed=20 + turn, base=20)  # its writes: in flight from here
+            if failures < T6_REUSE_MAX and (failures == 0 or rng.random() < 0.6):
+                failures += 1
+                out["restarts"] += 1
+                assert w.pool.release(rid, "restart" if keep else "freed", keep=keep)
+                w.pump()
+                continue
+            out["loaded"] += 1
+            break
+        out["per_request"].append(failures)
+    w.pump()
+    return out, hashes
+
+
+@pytest.mark.parametrize("seed", T6_SEEDS)
+def test_t6_in_pass_failures_while_writes_are_in_flight_restart_with_the_pool(world, seed):
+    """With the restart that keeps the pool: no run again is answered gone, none recomputes its prompt while the pool
+    holds its prefix, a request restarts at most T6_REUSE_MAX times, every request ends loading the prefix, and once
+    the writes drained nothing of the chain is left landing (a fresh lookup's ready is its resume, nothing to wait
+    for); no lost, no signature conflict, no stream violation."""
+    w = world
+    out, hashes = _t6_world(w, seed, keep=True)
+    assert out["gone"] == 0 and out["recomputed"] == 0 and out["loaded"] == T6_TURNS
+    assert out["restarts"] >= T6_TURNS and max(out["per_request"]) <= T6_REUSE_MAX
+    assert w.pool.counts["lost"] == 0 and w.pool.counts["lookup_gone"] == 0
+    w.pool.lookup_ahead(99, 699, hashes, 13)
+    assert wait_for(lambda: w.pool.answer(99) is not None, pump=w.pump)
+    fresh = w.pool.answer(99)
+    assert fresh.status == kc.OK and fresh.resume == 10 and fresh.ready == fresh.resume and fresh.wait_s == 0.0
+    assert w.d.counts.get("sig_conflict", 0) == 0 and w.violations() == []
+
+
+@pytest.mark.parametrize("seed", T6_SEEDS)
+def test_t6_reverse_the_full_release_of_426ad8678f_answers_the_run_again_gone(world, seed):
+    """The reverse check: freed in full (the in-pass failure's release before the fix), each request's run again is
+    answered gone -- it runs without the pool's prefix and recomputes its prompt (A02 S1's loop) -- although the
+    pool still holds the prefix, which a fresh request id loads."""
+    w = world
+    out, hashes = _t6_world(w, seed, keep=False)
+    assert out["gone"] == T6_TURNS and out["loaded"] == 0 and out["restarts"] == T6_TURNS
+    assert w.pool.counts["lost"] >= T6_TURNS
+    w.pool.lookup_ahead(99, 699, hashes, 13)
+    assert wait_for(lambda: w.pool.answer(99) is not None, pump=w.pump)
+    assert w.pool.answer(99).status == kc.OK and w.pool.answer(99).resume == 10
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T8 (next sha 1', the context side): the bind's wait by the directory's egress schedule
+
+
+def test_t8_the_bind_wait_limit_follows_the_eta_while_waiting_is_cheaper_than_recomputing():
+    """bind_wait_limit, by cost: off, or no eta_s in the answer -- the fixed budget (bind_wait_s, 2 s); on -- waited +
+    eta_s + the margin while that eta is below the recompute cost of the bound prefix (blocks x tokens_per_block x
+    recompute_s_per_token), never below the fixed budget, egress_wait_max_s (60 s) only a liveness guard; an eta past
+    the recompute cost gives the wait up now."""
+    off = kc.CtxTunables()
+    on = kc.CtxTunables(egress_schedule=True, egress_wait_margin_s=0.5, recompute_s_per_token=6.8e-5)
+    assert on.egress_wait_max_s == 60.0  # only a liveness guard (the load deadline)
+    blocks, tpb = 21275, 32  # A02 S1's 680 816-token prompt: recomputing it is ~46 s on one rank
+    assert kc.bind_wait_limit(off, 1.0, 3.0, blocks, tpb) == 2.0  # the switch off: as before
+    assert kc.bind_wait_limit(on, 1.0, None, blocks, tpb) == 2.0  # no eta (an old directory): as before
+    assert kc.bind_wait_limit(on, 0.0, 0.5, blocks, tpb) == 2.0  # a short eta: the fixed budget still holds
+    assert kc.bind_wait_limit(on, 1.0, 3.0, blocks, tpb) == pytest.approx(4.5)  # waited 1 + eta 3 + margin
+    # several requests on one gen rank's bucket: an eta of 15 s still beats recomputing 680 k tokens (~46 s): wait
+    assert kc.bind_wait_limit(on, 1.0, 15.0, blocks, tpb) == pytest.approx(16.5)
+    assert kc.bind_wait_limit(on, 30.0, 40.0, blocks, tpb) == 60.0  # past the liveness guard: capped (counted)
+    short = 10  # 10 blocks: recomputing 320 tokens is ~22 ms, far below any wait
+    assert kc.bind_wait_limit(on, 0.3, 1.0, short, tpb) == pytest.approx(0.3)  # recompute: give the wait up now
+
+
+def test_t8_a_paced_gen_read_row_spreads_its_blocks_over_its_span():
+    row = kc.GenRead(first=0, count=4, instance="g", rank=0, generation=1, pages=(1, 2, 3, 4), sigs=(0, 0, 0, 0))
+    assert kc.paced_start(row, 3, now=5.0) == 5.0  # unpaced (an answer without gen_read_at): now
+    paced = dataclasses.replace(row, start=10.0, end=14.0)
+    assert [kc.paced_start(paced, k, now=9.0) for k in range(4)] == [10.0, 11.0, 12.0, 13.0]
+    assert kc.paced_start(paced, 1, now=12.5) == 12.5  # late already: at once, never earlier than its share
+
+
+def test_t8_the_bind_answer_carries_its_egress_schedule():
+    """parse_bind reads eta_s / eta_bytes and gen_read_at (aligned with gen_reads); a misaligned schedule is refused."""
+    gen = [[0, 2, "g", 0, 7, {str(FA): [5, 6]}]]
+    reply = {"grant": 3, "hit": 2, "gen_reads": gen, "gen_read_at": [[0.1, 0.9]], "eta_s": 0.9, "eta_bytes": 4096}
+    got = kc.DirectoryLink.parse_bind(reply, kp.pack_u64([11, 12]), (FA, WIN), (2, 1))
+    assert got.eta_s == 0.9 and got.eta_bytes == 4096 and got.gen_at == ((0.1, 0.9),)
+    assert len(got.gen) == 1 and got.gen[0].pages == (5, 6) and (got.gen[0].start, got.gen[0].end) == (0.0, 0.0)
+    plain = kc.DirectoryLink.parse_bind({"grant": 3, "hit": 2, "gen_reads": gen}, kp.pack_u64([11, 12]), (FA, WIN),
+                                        (2, 1))
+    assert plain.eta_s is None and plain.eta_bytes == 0 and plain.gen_at == ()
+    with pytest.raises(ValueError, match="gen_read_at"):
+        kc.DirectoryLink.parse_bind(dict(reply, gen_read_at=[[0, 1], [1, 2]]), kp.pack_u64([11, 12]), (FA, WIN), (2, 1))
+
+
+def test_the_bind_answer_wait_carries_what_it_waits_for_and_an_older_one_still_parses():
+    """A measurement (next sha, with 1'): `wait` [first, wait_s, reason] -- landing_ctx | landing_gen | landing_host |
+    sig | window (| egress) -- is kept as the answer's wait_reason (a bind that times out counts bind_wait_timeout_<reason> and
+    names it in its why); an older directory's two-element wait reads as reason unknown, a ready answer as none."""
+    base = {"grant": 3, "hit": 0}
+    got = kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "landing_gen"]), b"", (FA, WIN), (2, 1))
+    assert got.wait == (7, 0.25) and got.wait_reason == "landing_gen"
+    old = kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25]), b"", (FA, WIN), (2, 1))
+    assert old.wait == (7, 0.25) and old.wait_reason == "unknown"
+    ready = kc.DirectoryLink.parse_bind(base, b"", (FA, WIN), (2, 1))
+    assert ready.wait is None and ready.wait_reason == ""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T15 (next sha, invariant 2 by cost: CUT_BY_COST_ENV): a bind waits only while waiting is worth it; else a cut -- the
+# request resumes below the block it could not use and computes the rest, once, never the whole request, never a loop.
+# Built so the reverse run on 426ad8678f (and db9625797f) makes the same world: tunables it lacks are left out, so it
+# runs its own rule and fails on behaviour, not on a missing name.
+
+
+def t15_tun(**kw):
+    names = {f.name for f in dataclasses.fields(kc.CtxTunables)}
+    return tun(**{k: v for k, v in kw.items() if k in names})
+
+
+def t15_edit_binds(w, edit):
+    """Every bind answer through `edit(answer, fields)` first: the directory side of the next sha, in this test."""
+    request = w.client.request
+
+    def wrapped(op, payload=b"", **kw):
+        got = request(op, payload, **kw)
+        if op == "bind":
+            edit(got, kw)
+        return got
+
+    w.client.request = wrapped
+
+
+def t15_no_eta(got, _fields):
+    """The next sha's wait: [first, wait_s, reason, no_eta] -- a gen rank's landing, no ETA."""
+    if got.get("wait"):
+        got["wait"] = list(got["wait"][:2]) + ["landing_gen", True]
+
+
+def t15_landing(w):
+    """[0, 6) landed (turn 1), [6, 10) still landing on its generation rank (turn 2): a request of 12 blocks resumes at
+    10 or, below the landing, at 6. Returns (hashes, turn 2's data, turn 2's urid)."""
+    hashes = chain(12, 15)
+    w.store(hashes, 6, seed=1)
+    data = w.store(hashes, 10, seed=2, first=6, land=False)
+    return hashes, data, 9002
+
+
+def t15_bind(w, rid, hashes, end):
+    w.pool.note_unit(rid, len(hashes), snapshot_blocks(len(hashes)), bind=False)
+    win = snapshot_blocks(end)
+    w.pool.bind(rid, 0, end, {WIN: win}, snapshot=win)
+    w.pump()
+
+
+def t15_load(w, rid, hashes, end):
+    placed = [(FA, b, b) for b in range(end)] + [(WIN, b, b) for b in snapshot_blocks(end)]
+    return w.pool.load(rid, [(g, hashes[b], i) for g, b, i in placed], w.load_copier)
+
+
+def t15_run_again(w, rid, urid):
+    """The restart (`release(keep=True)`, as the executor frees a failed load) and its fresh lookup at the gate: the
+    answer and the max_end its lookup carried."""
+    assert w.pool.release(rid, "restart", keep=True)
+    w.pump()
+    w.pool.lookup_ahead(rid, urid, ())
+    assert wait_for(lambda: w.pool.answer(rid) is not None, pump=w.pump)
+    return w.pool.answer(rid), [f for f in w.sent("lookup") if f["rid"] == str(urid)][-1]["max_end"]
+
+
+def test_t15a_a_no_eta_wait_on_a_deep_cut_misses_at_once_and_binds_again_below_it():
+    """A wait without an ETA (no_eta true) whose cut is deep -- recomputing [6, 10) costs less than one re-ask -- is a
+    miss at once: no wait, bind_nonEta_miss (by reason), the load fails "bind miss"; its restart's lookup carries
+    max_end 6, so the directory's answer ends at the cut (resume = ready = 6, nothing to wait for) and the bind there
+    loads [0, 6) and its window: one restart, the rest computed, nothing loaded twice."""
+    w = World(tunables=t15_tun(cut_by_cost=True, noneta_wait_s=2.0, recompute_s_per_token=1e-6, bind_wait_s=0.05,
+                               retry_s=0.005), timeline=True)
+    try:
+        hashes, _data, _urid = t15_landing(w)
+        t15_edit_binds(w, t15_no_eta)
+        w.pool.lookup_ahead(50, 550, hashes, 11)
+        w.pump()
+        assert (w.pool.answer(50).resume, w.pool.answer(50).ready) == (10, 6)
+        t15_bind(w, 50, hashes, 10)
+        assert wait_for(lambda: w.pool._state(50).bind_answer is not None, pump=w.pump)
+        result = t15_load(w, 50, hashes, 10)
+        assert not result.ok and result.reoffer and "bind miss: block 6 has no ETA (landing_gen)" in result.reason
+        assert w.pool.counts["bind_waits"] == 0 and w.pool.counts.get("bind_nonEta_wait", 0) == 0
+        assert w.pool.counts.get("bind_nonEta_miss") == 1 and w.pool.counts.get("bind_nonEta_miss_landing_gen") == 1
+        answer, max_end = t15_run_again(w, 50, 550)
+        assert max_end == 6 and (answer.resume, answer.ready, answer.wait_s) == (6, 6, 0.0)
+        assert w.reads_held() == 0  # the missed bind's grant went back with its load_done: nothing pinned by a miss
+        t15_bind(w, 50, hashes, 6)
+        result = t15_load(w, 50, hashes, 6)
+        assert result.ok and result.pages == 6 + len(snapshot_blocks(6)) and w.pool.counts["bind_waits"] == 0
+        # Until the outbox runs, the directory still counts this load's reads (its load_done is queued, as every
+        # load's): the grants holding reads are exactly this bind's -- nothing of the missed bind -- and none after.
+        held = {gid: len(g.reads) for gid, g in w.d.grants.items() if g.reads}
+        assert set(held) <= set(w.pool._state(50).grants) and sum(held.values()) == w.reads_held()
+        w.pump()
+        assert w.reads_held() == 0
+        assert [f["grant"] for f in w.sent("load_done") if f["rid"] == "550"][-len(w.pool._state(50).grants):] == \
+            list(w.pool._state(50).grants)
+        assert w.pool.counts.get("cut_restarts") == 1 and w.pool.counts.get("cut_held") == 1
+        assert w.pool._state(50).tl.cuts == [[6, "landing_gen"]]
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("lands", [False, True])
+def test_t15b_a_shallow_cut_without_an_eta_waits_up_to_its_cap_then_misses(lands):
+    """A shallow cut (recomputing [6, 10) costs more than NONETA_WAIT_S) waits for the state without an ETA, at most
+    noneta_wait_s (bind_nonEta_wait, once): the segment landing within it loads all of [0, 10); else a miss once the
+    cap ran out, the restart's lookups held at 6."""
+    w = World(tunables=t15_tun(cut_by_cost=True, noneta_wait_s=0.2, recompute_s_per_token=1.0, bind_wait_s=0.05,
+                               retry_s=0.005))
+    try:
+        hashes, data, urid = t15_landing(w)
+        t15_edit_binds(w, t15_no_eta)
+        w.pool.lookup_ahead(51, 551, hashes, 11)
+        w.pump()
+        started = time.monotonic()
+        t15_bind(w, 51, hashes, 10)
+        assert w.pool._state(51).bind_answer is None and w.pool.counts["bind_waits"] == 1  # waiting
+        if lands:
+            w.gen.land(str(urid), {b: data[(FA, b)] for b in range(6, 10)})
+        assert wait_for(lambda: w.pool._state(51).bind_answer is not None, pump=w.pump)
+        result = t15_load(w, 51, hashes, 10)
+        if lands:  # (the old code waits and loads too: this one tells the rule apart by its counters alone)
+            assert result.ok and result.pages == 10 + len(snapshot_blocks(10)) and w.pool._state(51).max_end == 11
+            assert w.pool.counts.get("bind_nonEta_miss", 0) == 0
+        else:  # behaviour first (the reverse run fails here), the counters last
+            assert time.monotonic() - started >= 0.2 and not result.ok and "bind miss: block 6" in result.reason
+            _answer, max_end = t15_run_again(w, 51, 551)
+            assert max_end == 6 and getattr(w.pool._state(51), "cut_restarts", 0) == 1 and w.reads_held() == 0
+            assert w.pool.counts.get("bind_nonEta_miss") == 1
+        assert w.pool.counts.get("bind_nonEta_wait") == 1
+    finally:
+        w.close()
+
+
+def test_t15c_the_egress_schedules_give_up_holds_the_restart_below_the_waited_block():
+    """1' alone (the egress schedule on, the cost rule off): a waited segment whose ETA (100 s) is past the recompute of
+    [6, 10) is given up at once -- and its restart's lookups resume at most at 6 (egress_gave_up, cut_held), so the same
+    answer does not come back: before this fix (db9625797f) the restart's lookup offered 10 again, bind, give up,
+    restart, until the egress cleared."""
+    w = World(tunables=t15_tun(egress_schedule=True, bind_wait_s=0.05, retry_s=0.005))
+    try:
+        hashes, _data, _urid = t15_landing(w)
+
+        def eta(got, _fields):
+            if got.get("wait"):
+                got["eta_s"] = 100.0
+
+        t15_edit_binds(w, eta)
+        w.pool.lookup_ahead(52, 552, hashes, 11)
+        w.pump()
+        t15_bind(w, 52, hashes, 10)
+        assert wait_for(lambda: w.pool._state(52).bind_answer is not None, pump=w.pump)
+        result = t15_load(w, 52, hashes, 10)
+        assert not result.ok and "wait_timeout" in result.reason and w.pool.counts["bind_waits"] == 0
+        answer, max_end = t15_run_again(w, 52, 552)
+        assert max_end == 6 and answer.resume == 6 and w.reads_held() == 0  # behaviour first: the loop is gone
+        assert w.pool.counts.get("egress_gave_up") == 1 and w.pool.counts.get("cut_held") == 1
+    finally:
+        w.close()
+
+
+def test_t15d_short_grants_are_cuts_held_after_cut_restart_max():
+    """A directory that keeps granting short (end 5 for 6) costs a fresh lookup per restart -- its current word -- but
+    no more than CUT_RESTART_MAX of them: the next restart's lookups resume at most at the granted end (cut_held)."""
+    restart_max = getattr(kc, "CUT_RESTART_MAX", 2)
+    w = World(tunables=t15_tun(cut_by_cost=True, retry_s=0.005))
+    try:
+        hashes = chain(12, 16)
+        w.store(hashes, 6, seed=3)
+
+        def short(got, fields):
+            if not got.get("wait") and int(got.get("hit") or 0) == int(fields.get("hit") or 0) == 6:
+                got["hit"] = 5
+
+        t15_edit_binds(w, short)
+        w.pool.lookup_ahead(53, 553, hashes, 11)
+        w.pump()
+        ends = []
+        for _ in range(restart_max + 1):
+            assert w.pool.answer(53).resume == 6
+            t15_bind(w, 53, hashes, 6)
+            result = t15_load(w, 53, hashes, 6)
+            assert not result.ok and "short" in result.reason
+            _answer, max_end = t15_run_again(w, 53, 553)
+            assert w.reads_held() == 0  # each short grant went back
+            ends.append(max_end)
+        assert ends == [11] * restart_max + [5] and w.pool.counts.get("cut_held") == 1
+        assert w.pool.answer(53).resume <= 5
+    finally:
+        w.close()
+
+
+def test_t15e_the_lookup_resumes_by_the_same_rule_as_the_bind():
+    """resume_wait_budget (the scheduler's pool_resume budget): the cost rule off -- the fixed budget; on -- a resume
+    past ready without an ETA is taken only when its recompute is worth the wait (deep: ready), one with an ETA
+    (no_eta false) by the ETA's rule; so a lookup never resumes where its bind would give the wait up."""
+    def budget(w, answer):
+        pool = w.pool
+        return getattr(pool, "resume_wait_budget", lambda a: pool.tun.bind_wait_s)(answer)
+
+    def ans(**kw):
+        names = {f.name for f in dataclasses.fields(kc.LookupAnswer)}
+        return kc.LookupAnswer(**{k: v for k, v in dict(fa_blocks=10, resume=10, ready=6, wait_s=0.5, **kw).items()
+                                  if k in names})
+
+    for cfg, no_eta, want in [
+        (dict(), None, 10),  # off: the fixed 2 s budget, a 0.5 s wait taken
+        (dict(cut_by_cost=True, recompute_s_per_token=1e-6), None, 6),  # deep, no ETA said: ready
+        (dict(cut_by_cost=True, recompute_s_per_token=1e-6), True, 6),
+        (dict(cut_by_cost=True, recompute_s_per_token=1.0), True, 10),  # shallow: worth up to 2 s, 0.5 s taken
+        (dict(cut_by_cost=True, recompute_s_per_token=1e-6), False, 6),  # an ETA past a cheap recompute: ready
+        (dict(cut_by_cost=True, recompute_s_per_token=1.0), False, 10),  # an ETA below the recompute: waited for
+    ]:
+        w = World(tunables=t15_tun(retry_s=0.005, **cfg))
+        try:
+            a = ans(wait_no_eta=no_eta)
+            got = kc.pool_resume(a, 11, rewind_blocks=0, wait_budget_s=budget(w, a))[0]
+            assert got == want, (cfg, no_eta, got)
+        finally:
+            w.close()
+
+
+def test_t15_the_wait_carries_no_eta_and_an_older_one_reads_as_not_said():
+    """parse_bind / parse_lookup: `wait`'s fourth element no_eta and the lookup's no_eta; absent: None (not said)."""
+    base = {"grant": 3, "hit": 0}
+    got = kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "landing_gen", True]), b"", (FA, WIN), (2, 1))
+    assert got.wait == (7, 0.25) and got.wait_reason == "landing_gen" and got.wait_no_eta is True
+    assert kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "egress", False]), b"", (FA, WIN),
+                                       (2, 1)).wait_no_eta is False
+    assert kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "sig"]), b"", (FA, WIN), (2, 1)).wait_no_eta is None
+    look = kc.DirectoryLink.parse_lookup({"fa": 10, "resume": 10, "ready": 6, "wait_s": 0.5, "no_eta": True}, 0.0)
+    assert look.wait_no_eta is True
+    assert kc.DirectoryLink.parse_lookup({"fa": 10, "resume": 10, "ready": 6}, 0.0).wait_no_eta is None
+
+
+def test_t15_the_no_eta_wait_limit_is_the_lesser_of_its_cap_and_the_recompute():
+    """bind_wait_limit without an ETA under the cost rule: min(noneta_wait_s, weighted recompute), none below one
+    re-ask; the weight scales every rule's recompute (k: the context capacity a recompute takes from the others)."""
+    on = kc.CtxTunables(cut_by_cost=True, noneta_wait_s=2.0, recompute_s_per_token=1e-3, retry_s=0.02)
+    tpb = 32
+    assert kc.bind_wait_limit(on, 0.0, None, 1000, tpb) == 2.0  # 32 s of recompute: the cap
+    assert kc.bind_wait_limit(on, 0.0, None, 10, tpb) == pytest.approx(0.32)  # 0.32 s of recompute: that long
+    assert kc.bind_wait_limit(on, 0.0, None, 0, tpb) == 0.0  # nothing to recompute: a miss at once
+    heavy = dataclasses.replace(on, recompute_weight=10.0)
+    assert kc.bind_wait_limit(heavy, 0.0, None, 10, tpb) == 2.0  # weighted: 3.2 s, the cap
+    eta_on = dataclasses.replace(on, recompute_weight=1.0)
+    assert kc.bind_wait_limit(eta_on, 0.0, 5.0, 1000, tpb) == pytest.approx(5.5)  # an ETA below 32 s: 5 + 0.5
+    assert kc.bind_wait_limit(eta_on, 0.3, 5.0, 10, tpb) == pytest.approx(0.3)  # ETA past 0.32 s: give up now
+    assert kc.bind_wait_limit(dataclasses.replace(eta_on, recompute_weight=100.0), 0.3, 5.0, 10, tpb) == \
+        pytest.approx(5.8)  # weighted 32 s: waited 0.3 + 5 + 0.5
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T17 (next sha): the signature cross (KVCM rebase) leaves the hand-off's `used`; lost windows asked again and named
+
+
+def test_t18_rebind_delay_is_the_eta_with_the_switch_and_wait_s_without():
+    """REBIND_AT_ETA_ENV (with the egress schedule): a waiting bind asks again at the waited state's ETA, at least
+    retry_s, at most the budget left; without an ETA, or off, or without the schedule, after the answer's wait_s."""
+    delay = getattr(kc, "rebind_delay", None) or (lambda t, wait_s, _eta, left: max(t.retry_s, min(wait_s, left)))
+    on = t15_tun(egress_schedule=True, rebind_at_eta=True, retry_s=0.02)
+    assert delay(on, 0.02, 1.5, 10.0) == 1.5
+    assert delay(on, 0.02, 1.5, 0.4) == 0.4  # the budget left caps it
+    assert delay(on, 0.02, 0.001, 10.0) == 0.02  # the floor
+    assert delay(on, 0.3, None, 10.0) == 0.3  # no ETA: the answer's wait_s
+    for off in (t15_tun(egress_schedule=True, retry_s=0.02), t15_tun(rebind_at_eta=True, retry_s=0.02)):
+        assert delay(off, 0.02, 1.5, 10.0) == 0.02  # today's cadence
+    assert getattr(kc, "REBIND_AT_ETA_ENV", "TRTLLM_KV_POOL_EGRESS_REBIND_AT_ETA") == \
+        "TRTLLM_KV_POOL_EGRESS_REBIND_AT_ETA"
+
+
+@pytest.mark.parametrize("cut_by_cost", [False, True])
+@pytest.mark.parametrize("shape", ["pure_wait", "partial_grant"])
+def test_t18_a_waiting_bind_asks_again_at_the_eta(shape, cut_by_cost):
+    """1' bind pacing, both shapes of the directory's (91a125ebdd) wait answer -- [0, 6) granted, block 6 still landing:
+      - a pure wait, eta_s == wait_s == 1.0 s (counting down): asked again once, at about 1.0 s;
+      - a partial grant, wait_s 0.2 s (block 6's ETA) and eta_s 1.5 s (the granted gen reads' done_s): asked again at
+        about 1.5 s, not at 0.2 s -- the segment lands by 0.1 s, so the reverse run (70380bb636: no switch, t15_tun
+        leaves it out) binds at 0.2 s and fails on when the answer came, not on a name.
+    Either way at most one re-bind more than the first, and all of [0, 10) loads."""
+    wait_at, eta_at = (1.0, 1.0) if shape == "pure_wait" else (0.2, 1.5)
+    w = World(tunables=t15_tun(egress_schedule=True, rebind_at_eta=True, cut_by_cost=cut_by_cost,
+                               recompute_s_per_token=1.0, bind_wait_s=0.05, retry_s=0.02))
+    try:
+        hashes, data, urid = t15_landing(w)
+        first_wait = []
+
+        def eta(got, _fields):
+            if got.get("wait"):
+                now = time.monotonic()
+                if not first_wait:
+                    first_wait.append(now)
+                left = first_wait[0] - now
+                wait = list(got["wait"])
+                wait[1] = max(0.0, left + wait_at)
+                if cut_by_cost:  # the next sha's wait says it has an ETA (no_eta false)
+                    wait = wait[:2] + [wait[2] if len(wait) > 2 else "landing_gen", False]
+                got["wait"] = wait
+                got["eta_s"] = max(wait[1], left + eta_at)
+
+        t15_edit_binds(w, eta)
+        w.pool.lookup_ahead(54, 554, hashes, 11)
+        w.pump()
+        t15_bind(w, 54, hashes, 10)
+        assert w.pool._state(54).bind_answer is None and first_wait  # waiting, with an ETA
+        land_at = wait_at - 0.1
+        landed, deadline = False, time.monotonic() + 10.0
+        while w.pool._state(54).bind_answer is None and time.monotonic() < deadline:
+            if not landed and time.monotonic() >= first_wait[0] + land_at:
+                w.gen.land(str(urid), {b: data[(FA, b)] for b in range(6, 10)})
+                landed = True
+            w.pump()
+            time.sleep(0.002)
+        answered_after = time.monotonic() - first_wait[0]
+        result = t15_load(w, 54, hashes, 10)
+        assert result.ok and result.pages == 10 + len(snapshot_blocks(10))
+        assert answered_after >= eta_at - 0.05, f"answered after {answered_after:.3f} s"
+        binds = [f for f in w.sent("bind") if str(f.get("rid")) == "554"]
+        assert len(binds) <= 3, f"{len(binds)} binds for one wait"  # the first, one at the ETA (one more on a race)
+        assert w.pool.counts.get("bind_rebind_at_eta", 0) >= 1
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_t17_rebased_blocks_leave_the_handoffs_used_and_are_named(switch):
+    """A second turn loads [0, 6); a commit then rebases blocks 2 and 3 onto other pages of the rank's own tree
+    (note_rebased, from the connector's page views). With REBASED_HANDOFF they leave `used` and the hand-off names
+    them in `rebased`; counted loaded_but_rebased either way; off, the hand-off is as before."""
+    w = World(tunables=tun(rebased_handoff=switch))
+    try:
+        hashes = chain(10, 41)
+        w.store(hashes, 6)
+        result, _placed = second_turn(w, 41, hashes, 6, urid=541)
+        assert result.ok
+        w.pool.note_rebased(41, [2, 3])
+        assert w.pool.handoff(41, [("g", 0, 541)])
+        w.pump()
+        (h,) = [f for f in w.sent("handoff") if f["rid"] == "541"]
+        if switch:
+            assert h["used"] == [[0, 2], [4, 2]] and h["rebased"] == [[2, 2]]
+        else:
+            assert h["used"] == [[0, 6]] and "rebased" not in h
+        assert w.pool.counts["loaded_but_rebased"] == 2 and w.pool.counts["saved_but_rebased"] == 0
+        w.pool.note_rebased(41, [5])  # after the hand-off: only counted
+        assert w.pool.counts["rebased_after_handoff"] == 1
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("switch", [0, 2])
+def test_t17_a_window_not_whole_at_the_handoff_is_counted_by_cause_and_named(switch):
+    """A window snapshot one page short at the hand-off is given up (win_given_up_not_whole) and, with WIN_REASK,
+    named in the hand-off (win_abandoned: not_whole) so the directory registers no end it cannot resume."""
+    w = World(tunables=tun(win_reask=switch))
+    try:
+        hashes = chain(8, 42)
+        w.pool.lookup_ahead(42, 1042, hashes, 7)
+        w.pump()
+        w.pool.note_unit(42, 8, snapshot_blocks(8))
+        w.pump()
+        save_pass(w, 42, hashes, range(8), seed=15)
+        save_pass(w, 42, hashes, snapshot_blocks(8)[:3], seed=16, group=WIN, base=32)  # one window page missing
+        w.pool.complete_saves()
+        assert w.pool.handoff(42, [("g", 0, 1042)])
+        w.pump()
+        (h,) = [f for f in w.sent("handoff") if f["rid"] == "1042"]
+        assert w.pool.counts.get("win_given_up_not_whole") == 1 and w.pool.counts.get("win_abandoned_not_whole") == 1
+        assert h.get("win_abandoned") == ("not_whole" if switch else None)
+        assert w.unit(hashes, 8) is None
+    finally:
+        w.close()
+
+
+def test_t17_a_first_bind_without_a_window_target_is_asked_again_and_gets_it():
+    """WIN_REASK: the first answer of a write bind carries no window target (taken out here: the directory had no
+    room then) -- a write-only bind asks again after retry_max_s and the target comes (win_reasks, win_reask_got);
+    its window is saved whole and the new end registered."""
+    w = World(tunables=tun(win_reask=2, retry_max_s=0.01, retry_s=0.005))
+    try:
+        request = w.client.request
+        stripped = []
+
+        def first_without_write(op, payload=b"", **kw):
+            got = request(op, payload, **kw)
+            if op == "bind" and not stripped and got.get("write"):
+                stripped.append(got.pop("write"))
+            return got
+
+        w.client.request = first_without_write
+        hashes = chain(8, 43)
+        w.pool.lookup_ahead(43, 1043, hashes, 7)
+        w.pump()
+        w.pool.note_unit(43, 8, snapshot_blocks(8))
+        w.pump()
+        assert stripped and w.pool._state(43).write is None and w.pool.counts.get("win_reasks") == 1
+        assert wait_for(lambda: w.pool._state(43).write is not None, pump=w.pump)
+        assert w.pool.counts.get("win_reask_got") == 1
+        rebinds = [f for f in w.sent("bind") if f["rid"] == "1043"]
+        assert len(rebinds) == 2 and (rebinds[1]["hit"], rebinds[1]["from"]) == (0, 0)
+        save_pass(w, 43, hashes, range(8), seed=17)
+        save_pass(w, 43, hashes, snapshot_blocks(8), seed=18, group=WIN, base=32)
+        w.pool.complete_saves()
+        w.pump()
+        assert w.pool.handoff(43, [("g", 0, 1043)])
+        w.pump()
+        (h,) = [f for f in w.sent("handoff") if f["rid"] == "1043"]
+        assert "win_abandoned" not in h and not w.pool.counts.get("win_abandoned_no_target")
+    finally:
+        w.close()
+
+
+def test_t17_with_both_switches_off_the_handoff_is_what_it_was():
+    """REBASED_HANDOFF and WIN_REASK off: a hand-off's fields are what they were before the two (2968aa8204) -- only
+    the keys the hand-off had then, and the same values whether or not the connector told rebased blocks (its window,
+    not saved here, given up either way)."""
+    def run(rebase):
+        w = World(tunables=tun())
+        try:
+            hashes = chain(10, 44)
+            w.store(hashes, 6)
+            result, _placed = second_turn(w, 44, hashes, 6, urid=544)
+            assert result.ok
+            note = getattr(w.pool, "note_rebased", None)
+            if rebase and note is not None:
+                note(44, [2, 3])
+            assert w.pool.handoff(44, [("g", 0, 544)], max_new=16)
+            w.pump()
+            (h,) = [f for f in w.sent("handoff") if f["rid"] == "544"]
+            return h
+        finally:
+            w.close()
+
+    plain, told = run(False), run(True)
+    assert plain == told
+    assert set(plain) <= {"rid", "gen", "blocks", "loaded", "signed_from", "used", "local", "max_new", "short_tail"}
+    assert plain["used"] == [[0, 6]] and plain["max_new"] == 16

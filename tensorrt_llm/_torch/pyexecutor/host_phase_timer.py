@@ -49,7 +49,8 @@ Environment (read once at executor construction):
 GC (also only with the timer on): a ``gc.callbacks`` hook times every collection of the process, whichever thread ran
 it (the executor waits on the GIL meanwhile), by generation; each pause is charged to the executor's current phase
 segment. The summary line reports per generation the collections, their total / max ms, gen-2 collections per minute
-and the gen-2 pause p99, and the GC ms per step by phase.
+and the gen-2 pause p99, the GC ms per step by phase, and per thread (the thread that ran the collection -- the one whose
+allocation triggered it -- by its name with trailing numbers dropped, the busiest eight) the same per generation.
 
 Sub-timers and thread CPU (also only with the timer on): the loop wraps named pieces of its phases in ``sub(name)``
 (one executor hook each: the KV connector's and the unified KV pool's per-step work), and the summary line adds each
@@ -65,6 +66,7 @@ waits on the previous step's sampler event that ``_update_requests`` waits on an
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -280,6 +282,10 @@ class HostPhaseTimer:
         self._gc_gen2: List[float] = []
         self._gc_phase: List[float] = [0.0] * len(PHASES)
         self._gc_t0: Optional[float] = None
+        #: per (the thread that ran the collection -- its name --, generation) [collections, seconds, max seconds] of
+        #: the window: who triggers the pauses the executor waits out (a pool thread's allocations, say)
+        self._gc_thread: Dict[Tuple[str, int], List[float]] = {}
+        self._gc_name: str = ""
         self._gc_pending = 0.0  # GC seconds of the current segment, charged to its phase at the next mark
         self._gc_window_start = clock()
         self.gc_installed = False  # from_env installs ``gc_callback`` in gc.callbacks
@@ -336,6 +342,7 @@ class HostPhaseTimer:
         now = self._clock()
         if phase == "start":
             self._gc_t0 = now
+            self._gc_name = _current_thread_name()  # the collecting thread: the one whose allocation triggered it
             return
         t0, self._gc_t0 = self._gc_t0, None
         if t0 is None:
@@ -349,6 +356,13 @@ class HostPhaseTimer:
             entry[0] += 1
             entry[1] += dt
             entry[2] = max(entry[2], dt)
+        by = self._gc_thread.get((self._gc_name, gen))
+        if by is None:
+            self._gc_thread[(self._gc_name, gen)] = [1, dt, dt]
+        else:
+            by[0] += 1
+            by[1] += dt
+            by[2] = max(by[2], dt)
         if gen == 2:
             self._gc_gen2.append(dt)
         if self._cur is not None:
@@ -563,12 +577,24 @@ class HostPhaseTimer:
         self._gc_window_start = now
         gc_, gen2, by_phase = self._gc, sorted(self._gc_gen2), self._gc_phase
         self._gc, self._gc_gen2, self._gc_phase = {}, [], [0.0] * len(PHASES)
+        by_thread, self._gc_thread = self._gc_thread, {}
         if not self.gc_installed and not gc_:
             return ""
         gens = ", ".join(f"gen{g} {int(v[0])}/{v[1] * 1e3:.1f}/{v[2] * 1e3:.1f}" for g, v in sorted(gc_.items()))
         phases = ", ".join(f"{name} {by_phase[i] / n * 1e3:.2f}" for i, name in enumerate(PHASES) if by_phase[i] > 0)
+        groups: Dict[str, Dict[int, List[float]]] = {}  # thread kind (trailing numbers dropped) -> gen -> sums
+        for (name, gen), v in by_thread.items():
+            g = groups.setdefault(_thread_group(name) or "?", {}).setdefault(gen, [0, 0.0, 0.0])
+            g[0] += v[0]
+            g[1] += v[1]
+            g[2] = max(g[2], v[2])
+        ranked = sorted(groups.items(), key=lambda kv: -sum(v[1] for v in kv[1].values()))
+        threads = " | ".join(f"{name} " + ", ".join(f"gen{gen} {int(v[0])}/{v[1] * 1e3:.1f}/{v[2] * 1e3:.1f}"
+                                                   for gen, v in sorted(gens_.items()))
+                            for name, gens_ in ranked[:8])
         return (f"gc n/ms/max: {gens or 'none'}; gc gen2 per min {len(gen2) / wall * 60:.2f}, pause p99 "
-                f"{_pct(gen2, .99) * 1e3:.1f} ms; gc ms/step by phase: {phases or 'none'}")
+                f"{_pct(gen2, .99) * 1e3:.1f} ms; gc ms/step by phase: {phases or 'none'}; "
+                f"gc by thread n/ms/max: {threads or 'none'}")
 
     def _thread_cpu_line(self) -> str:
         """CPU ms per wall second of this process's threads over the window, by thread name with its trailing numbers
@@ -657,6 +683,11 @@ class Laps:
             self._range.__exit__(None, None, None)
             self._range = None
         self._name = None
+
+
+def _current_thread_name() -> str:
+    """The running thread's Python name (a dict lookup; inside a gc callback: the thread that collects)."""
+    return threading.current_thread().name
 
 
 def _thread_group(name: str) -> str:
