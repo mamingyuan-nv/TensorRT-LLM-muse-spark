@@ -54,7 +54,9 @@ or read-back without the writer's signatures) is answered `ok: false` with `erro
 
 Tasks reach the mover from the engines of this machine through a shared-memory ring each (`TaskRing`, a memfd the
 mover makes per engine), posted only after the engine's copy events completed (remote.BatchCopier `then=`), and
-from the directory (`copied`, `MoverServer.on_directory`). Pages are split into jobs (`pages_per_job`) run by a
+from the directory (`copied`, `MoverServer.on_directory`). A task's pages come as JSON lists or as cols v1 columns
+(protocol.py; the mover says cols: 1 at its directory hello and in its attach answer, MoverLink.post_cols): the same
+task either way, answered alike, refused in the same words. Pages are split into jobs (`pages_per_job`) run by a
 thread pool per NUMA node, pinned to that node's cores (phase 1's SumThreads: xxh3 and numpy release the GIL);
 `stats()` reports bytes over busy seconds per node, i.e. per core.
 
@@ -120,7 +122,7 @@ from . import arena as pool_arena  # noqa: E402
 from . import fastpass  # noqa: E402
 from .keep_check import keep_on  # noqa: E402
 from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
-from .protocol import GRAIN_BYTES, Grains, encode  # noqa: E402
+from .protocol import COLS, GRAIN_BYTES, LANDED_COLS, MESSAGES, Grains, pack_cols, unpack_cols  # noqa: E402
 from .victim import read_usable  # noqa: E402
 
 __all__ = [
@@ -320,6 +322,57 @@ class PageRuns:
 
     def __iter__(self):
         return (self[i] for i in range(len(self)))
+
+
+def task_pages(header: Mapping) -> int:
+    """The pages a task names: its JSON `pages`, or cols v1's page_run_lo (pages + 1 entries)."""
+    for spec in header.get("cols") or ():
+        if spec[0] == "page_run_lo":
+            return max(0, int(spec[2]) - 1)
+    return len(header.get("pages") or ())
+
+
+def _col(cols: Mapping[str, np.ndarray], name: str) -> np.ndarray:
+    """A cols v1 task's array `name`, or MoverError naming it."""
+    if name not in cols:
+        raise MoverError(f"cols: a task without its {name}")
+    return cols[name]
+
+
+class ColsPages:
+    """A cols v1 task's pages (the protocol's module doc: page p is the runs [page_run_lo[p], page_run_lo[p + 1]) of
+    run_seg / run_off / run_cnt in the header's NUMA node `numa`): `rows()` gives them as the native path takes them,
+    indexing as the JSON task's lists -- the Python path's, and every refusal's words."""
+
+    def __init__(self, header: Mapping, cols: Mapping[str, np.ndarray]):
+        if header.get("numa") is None:
+            raise MoverError("cols: a task without its numa")
+        self.numa = int(header["numa"])
+        self.lo = _col(cols, "page_run_lo")
+        self.seg, self.off, self.cnt = (_col(cols, k) for k in ("run_seg", "run_off", "run_cnt"))
+        tiled = (len(self.lo) and int(self.lo[0]) == 0 and int(self.lo[-1]) == len(self.seg)
+                 and len(self.seg) == len(self.off) == len(self.cnt)
+                 and not (np.diff(self.lo.astype(np.int64)) < 0).any())
+        if not tiled:
+            raise MoverError("cols: page_run_lo and the run arrays do not tile one another")
+
+    def __len__(self) -> int:
+        return len(self.lo) - 1
+
+    def __getitem__(self, p: int) -> List[List[int]]:
+        a, b = int(self.lo[p]), int(self.lo[p + 1])
+        return [[self.numa, s, o, c] for s, o, c in zip(self.seg[a:b].tolist(), self.off[a:b].tolist(),
+                                                        self.cnt[a:b].tolist())]
+
+    def __iter__(self):
+        return (self[p] for p in range(len(self)))
+
+    def rows(self) -> Tuple[np.ndarray, np.ndarray]:
+        """(the runs as int64 rows [numa, segment, offset, count], each page's run count)."""
+        flat = np.empty((len(self.seg), 4), dtype=np.int64)
+        flat[:, 0] = self.numa
+        flat[:, 1], flat[:, 2], flat[:, 3] = self.seg, self.off, self.cnt
+        return flat, np.diff(self.lo.astype(np.int64))
 
 
 class _NativeSelftest:
@@ -1449,8 +1502,9 @@ class Mover:
         self._latency = {False: Latency(), True: Latency()}  # by land: arrival to answer (LATENCY_EDGES_MS)
         #: sign, land and read-back tasks: arrival to answer (stats `latency_ms`)
         self._latency_kind = {k: Latency() for k in TASK_KINDS if k != "pull"}
-        #: the process's CPU, its Python threads' and the bytes checked at the stats line before (stats `proc`, `verify`)
-        self._probe = _GilProbe(self._closing)
+        #: the process's CPU, its Python threads' and the bytes checked at the stats line before (stats `proc`,
+        #: `verify`); the GIL probe from the first stats line on (a mover nobody asks for its stats runs no probe)
+        self._probe: Optional[_GilProbe] = None
         self._last = {"t": time.monotonic(), "cpu": self._cpu_s(), "py": python_threads_cpu_s(),
                       "pass": self._pass_cpu_s(), "bytes": 0}
 
@@ -1569,7 +1623,7 @@ class Mover:
         try:
             self._core.submit(key, KIND_INDEX[task.kind], task.plan.group, runs.first, runs.addr, runs.len, runs.numa,
                               None if task.kind == "sign" else task.want, [(int(a), int(b)) for a, b in ranges])
-        except Exception as exc:  # noqa: BLE001 - the core did not take it (closed, a bug): answered here, never dropped
+        except Exception as exc:  # noqa: BLE001 - the core did not take it (closed, a bug): answered here
             with self._lock:
                 mine = self._native_tasks.pop(key, None) is not None
                 task.left = 0
@@ -1805,7 +1859,7 @@ class Mover:
                     self._pull_counts(task)["abandoned"] += 1
                 return  # nothing is said: the grains / the slice stay out
             fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
-                      "pages": len(h.get("pages") or ()), "mover": self.machine, "ok": False}
+                      "pages": task_pages(h), "mover": self.machine, "ok": False}
             if land:
                 op = "landed"
                 fields.update(pull="failed", land=True,
@@ -1867,7 +1921,8 @@ class Mover:
         if plan is None:
             raise MoverError(f"layer group {h['group']} is not in this layout")
         task.plan = plan
-        pages = h["pages"]
+        cols = unpack_cols(h, payload) if h.get("cols") is not None else None  # cols v1: the arrays (ValueError)
+        pages = ColsPages(h, cols) if cols is not None else h["pages"]
         if not pages:
             raise MoverError("no pages")
         flat = None  # a native mover's runs as rows [numa, segment, offset, count]
@@ -1876,7 +1931,10 @@ class Mover:
         else:
             task.pieces, task.numas = self._walk_pages(pages, plan)
         if task.kind in ("land", "readback", "pull"):
-            if self._core is None:
+            if cols is not None:
+                sigs = cols.get("sig", np.zeros(0, dtype=np.uint64))
+                task.want = sigs if self._core is not None else [int(x) for x in sigs.tolist()]
+            elif self._core is None:
                 task.want = unpack_sigs(payload)
             elif len(payload) % 8:
                 raise MoverError(f"{len(payload)} B of signatures is not whole 8 B words")
@@ -1890,7 +1948,8 @@ class Mover:
                 raise MoverError("this mover reads no generation HBM (no gen_source in its config)")
             src = h["source"]
             if src.get("kind") == "victim":  # victim pages: a lender's lent slots into a rank's pad (victim.py)
-                slots = [(int(a), int(b)) for a, b in src["slots"]]
+                slots = (list(zip(_col(cols, "src_slot").tolist(), _col(cols, "src_gen").tolist()))
+                         if cols is not None else [(int(a), int(b)) for a, b in src["slots"]])
                 if len(slots) != len(pages):
                     raise MoverError(f"a pull of {len(slots)} lent slots into {len(pages)} pad pages")
                 if int(src["group"]) != int(h["group"]):
@@ -1899,7 +1958,11 @@ class Mover:
                     raise MoverError("a victim pull writes only into a rank's landing pad")
                 task.source = ("victim", str(src["instance"]), int(src["rank"]), int(src["group"]), slots)
                 return
-            gen_pages = [int(x) for x in src["pages"]]
+            if cols is None:
+                gen_pages = [int(x) for x in src["pages"]]
+            else:  # (the native path's descriptors take the array as it is)
+                src_page = _col(cols, "src_page")
+                gen_pages = src_page.astype(np.int64) if self._core is not None else src_page.tolist()
             if len(gen_pages) != len(pages):
                 raise MoverError(f"a pull of {len(gen_pages)} generation pages into {len(pages)} pad pages")
             if h.get("land"):  # a write-back: grains the directory reserved for it, never a rank area
@@ -1932,18 +1995,23 @@ class Mover:
             numas.append(int(runs[0][0]))  # the job runs on the pool of the node the page starts on
         return pieces, numas
 
-    def _page_runs(self, pages: Sequence[Sequence[Sequence[int]]], plan: PagePlan
-                   ) -> Tuple[PageRuns, Optional[np.ndarray]]:
+    def _page_runs(self, pages, plan: PagePlan) -> Tuple[PageRuns, Optional[np.ndarray]]:
         """A task's grain runs as arrays (the native path): (its PageRuns, its runs as int64 rows [numa, segment,
-        offset, count]) -- resolved and checked in one numpy pass over the task; anything that pass does not take as
-        it is goes through _walk_pages, which refuses it in its words (or takes it: rows None then)."""
+        offset, count]) -- resolved and checked in one numpy pass over the task (cols v1's arrays as they came, a
+        JSON task's lists flattened once); anything that pass does not take as it is goes through _walk_pages, which
+        refuses it in its words (or takes it: rows None then)."""
         n = len(pages)
-        try:
-            per = np.fromiter(map(len, pages), dtype=np.int64, count=n)
-            flat = np.array(list(itertools.chain.from_iterable(pages)), dtype=np.int64)
-            fits = flat.ndim == 2 and flat.shape[1] == 4 and flat.shape[0] == int(per.sum()) and bool((per > 0).all())
-        except (TypeError, ValueError, OverflowError):
-            fits = False
+        if isinstance(pages, ColsPages):
+            flat, per = pages.rows()
+            fits = True
+        else:
+            try:
+                per = np.fromiter(map(len, pages), dtype=np.int64, count=n)
+                flat = np.array(list(itertools.chain.from_iterable(pages)), dtype=np.int64)
+                fits = flat.ndim == 2 and flat.shape[1] == 4 and flat.shape[0] == int(per.sum())
+            except (TypeError, ValueError, OverflowError):
+                fits = False
+        fits = fits and bool((per > 0).all())
         if fits:
             num, seg, off, cnt = flat[:, 0], flat[:, 1], flat[:, 2], flat[:, 3]
             good = (cnt > 0) & (off >= 0) & (off + cnt <= self.arena.grains_per_segment) & (seg >= 0)
@@ -2038,7 +2106,7 @@ class Mover:
         as far as known (refused: not attempted; unsafe stays unsafe, its follow-up kept; else failed)."""
         h = task.header
         fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
-                  "pages": len(h.get("pages") or ()), "mover": self.machine, "ok": False,
+                  "pages": task_pages(h), "mover": self.machine, "ok": False,
                   "error": f"{task.error}; {why}" if task.error else why}
         if "meta" in h:
             fields["meta"] = h["meta"]
@@ -2055,7 +2123,7 @@ class Mover:
 
     def _answer_of(self, task: _Task) -> Tuple[str, dict, bytes]:
         h = task.header
-        n = len(h.get("pages") or ())
+        n = task_pages(h)
         fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
                   "pages": n, "mover": self.machine}
         if "meta" in h:
@@ -2225,6 +2293,8 @@ class Mover:
         native = self._core.stats() if self._core is not None else None
         now_m, cpu, py, cpass = time.monotonic(), self._cpu_s(), python_threads_cpu_s(), self._pass_cpu_s()
         with self._lock:
+            if self._probe is None and not self._closing.is_set():
+                self._probe = _GilProbe(self._closing)
             if native is None:
                 nodes = {n: dict(s) for n, s in self._node_stats.items()}
             else:
@@ -2246,7 +2316,7 @@ class Mover:
             self._last = {"t": now_m, "cpu": cpu, "py": py, "pass": cpass, "bytes": checked}
             proc = {"cpu_s": round(cpu, 3), "cpu_per_s": round((cpu - last["cpu"]) / dt, 3),
                     "python_cpu_per_s": round(max(0.0, (py - last["py"]) - (cpass - last["pass"])) / dt, 3),
-                    "interval_s": round(dt, 3), "gil_probe": self._probe.stats()}
+                    "interval_s": round(dt, 3), "gil_probe": self._probe.stats() if self._probe is not None else None}
             out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
                    "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
                    "pull_mismatch": dict(self._mismatch),
@@ -2515,13 +2585,17 @@ class _OkLandings:
     name, said once -- sent once FLUSH_N gathered or FLUSH_S after the first (the server's poll loop flushes, and its
     close). The directory takes each row as the landing it is (Directory._on_landed). Anything else -- a refusal, a
     mismatch, an error, a payload, a pull's unsafe end -- goes at once as before (D, 53daddba60: ~40,000 landed in
-    300 s, one message each, ~210 us of the directory's thread apiece)."""
+    300 s, one message each, ~210 us of the directory's thread apiece). With `cols` (a directory that said cols: 1
+    in its hello answer) the rows of one layer group go as cols v1 columns instead (protocol.LANDED_COLS: the header
+    names the group and its regions once; protocol.expand_cols gives the rows back), a row the columns do not hold
+    as it is -- `parts`, a non-finite count, a value past its column's width -- still in a JSON batch."""
 
     FLUSH_N = 128
     FLUSH_S = 0.02
 
-    def __init__(self, send: Reply):
+    def __init__(self, send: Reply, cols: bool = False):
         self._send = send
+        self.cols = bool(cols)
         self._lock = threading.Lock()
         self._rows: List[dict] = []
         self._first = 0.0
@@ -2552,11 +2626,45 @@ class _OkLandings:
                 return
             rows, self._rows = self._rows, []
         self.counts["merged_landings"] += len(rows)
-        self.counts["merged_landing_messages"] += 1
-        fields = {"batch": rows, "ok": True}
-        if self._mover is not None:
-            fields["mover"] = self._mover
-        self._send("landed", fields, b"")
+        groups: Dict[tuple, List[dict]] = {}
+        if self.cols:
+            keep = []
+            for row in rows:
+                if self._columnar(row):
+                    groups.setdefault((row.get("group"), tuple(str(r[0]) for r in row.get("regions") or ())),
+                                      []).append(row)
+                else:
+                    keep.append(row)
+            rows = keep
+        mover = {"mover": self._mover} if self._mover is not None else {}
+        if rows:
+            self.counts["merged_landing_messages"] += 1
+            self._send("landed", {"batch": rows, "ok": True, **mover}, b"")
+        for (group, elements), batch in groups.items():
+            self.counts["merged_landing_messages"] += 1
+            self._send("landed", *pack_cols({"ok": True, "group": group, "regions": [[el, 0] for el in elements],
+                                             **mover}, self._columns(batch)))
+
+    @staticmethod
+    def _columnar(row: dict) -> bool:
+        """Whether LANDED_COLS hold `row` as it is: no parts, nothing non-finite in any region, its task and page
+        count inside their columns' widths (the times are saturated at the u32's 71 minutes)."""
+        try:
+            return ("parts" not in row and not row.get("nonfinite") and 0 <= int(row.get("task") or 0) < 1 << 64
+                    and 0 <= int(row.get("pages") or 0) < 1 << 32
+                    and not any(int(r[1]) for r in row.get("regions") or ()))
+        except (TypeError, ValueError, IndexError):
+            return False
+
+    @staticmethod
+    def _columns(rows: Sequence[dict]) -> List[Tuple[str, str, List[int]]]:
+        us = lambda x: min(0xFFFFFFFF, max(0, round(float(x or 0.0) * 1e6)))  # noqa: E731
+        values = {"task": [int(r.get("task") or 0) for r in rows], "ok": [1] * len(rows)}
+        for name in ("nonfinite", "bad_pages", "mismatch_pages", "pages"):
+            values[name] = [int(r.get(name) or 0) for r in rows]
+        for name, key in (("elapsed_us", "elapsed_s"), ("read_us", "read_s"), ("busy_us", "busy_s")):
+            values[name] = [us(r.get(key)) for r in rows]
+        return [(name, dtype, values[name]) for name, dtype in LANDED_COLS]
 
 
 class MoverServer:
@@ -2582,7 +2690,8 @@ class MoverServer:
         self._ok = _OkVerdicts(lambda op, f, p: self._directory(op, f, p) if self._directory is not None else None)
         # (TRTLLM_KV_POOL_MOVER_LANDED_BATCH=1; off by default: each landing its own message, as before)
         self._landed_ok = _OkLandings(lambda op, f, p: self._directory(op, f, p) if self._directory is not None
-                                      else None) if os.environ.get(LANDED_BATCH_ENV, "").strip() == "1" else None
+                                      else None, cols=self._directory_cols(directory)
+                                      ) if os.environ.get(LANDED_BATCH_ENV, "").strip() == "1" else None
         self._ring_bytes = int(ring_bytes)
         self._stuck_s = float(stuck_s)
         self._conns: List[_Conn] = []
@@ -2602,6 +2711,11 @@ class MoverServer:
                          threading.Thread(target=self._poll_loop, name="kvpool-mover-poll", daemon=True)]
         for t in self._threads:
             t.start()
+
+    @staticmethod
+    def _directory_cols(directory: Optional[Reply]) -> bool:
+        """Whether the directory takes cols v1 (its hello answer said cols: 1): its landed batches go as columns."""
+        return int((getattr(directory, "hello", None) or {}).get("cols") or 0) >= COLS
 
     def _accept_loop(self) -> None:
         while not self._closed:
@@ -2639,6 +2753,7 @@ class MoverServer:
         try:
             export, fds = _export_frame(self.mover.arena.export())
             send_frame(sock, {"op": "attached", "export": export, "ring_fd": len(fds), "machine": self.mover.machine,
+                              "cols": COLS,
                               "fingerprint": self.fingerprint}, fds=fds + [ring.fd])
         except BaseException:
             ring.close()
@@ -2672,6 +2787,8 @@ class MoverServer:
             self.mover = mover
             if directory is not None:
                 self._directory = directory
+                if self._landed_ok is not None:
+                    self._landed_ok.cols = self._directory_cols(directory)
             attaches, self._held_attaches = self._held_attaches, []
             messages, self._held_messages = self._held_messages, []
             self._open = True
@@ -2958,6 +3075,8 @@ class MoverLink:
                 if isinstance(row, dict) and row.get("fd") is not None:
                     row["fd"] = fds[int(row["fd"])]
         self.ring = TaskRing(fd=fds[int(header["ring_fd"])])
+        #: the cols v1 version this engine's mover takes tasks in (0: JSON pages only; protocol.pack_cols)
+        self.cols = int(header.get("cols") or 0)
         self._ids = 0
         self._lock = threading.Lock()
         self._waiting: Dict[int, Callable[[str, dict, bytes], None]] = {}
@@ -3017,6 +3136,22 @@ class MoverLink:
                 self._waiting.pop(task_id, None)
             raise MoverError(f"the mover's ring stayed full for {timeout} s")
         return task_id
+
+    def post_cols(self, header: dict, *, numa: int, page_run_lo, run_seg, run_off, run_cnt, sig=None, src_page=None,
+                  on_result: Optional[Reply] = None, timeout: float = 5.0) -> int:
+        """`post` of a task whose pages go as cols v1 columns (this mover takes them: `cols`): page p is the grain runs
+        [page_run_lo[p], page_run_lo[p + 1]) of run_seg / run_off / run_cnt in NUMA node `numa`; `sig` the writers'
+        signatures (a check's), `src_page` a pull's generation pages (its `source` then names no pages). Any
+        sequence of ints or numpy array; no per-page object made here."""
+        if self.cols < COLS:
+            raise MoverError("this engine's mover takes no cols tasks (it said no cols at attach)")
+        arrays = [] if sig is None else [("sig", "u64", sig)]
+        arrays += [("page_run_lo", "u32", page_run_lo), ("run_seg", "u32", run_seg), ("run_off", "u32", run_off),
+                   ("run_cnt", "u32", run_cnt)]
+        if src_page is not None:
+            arrays.append(("src_page", "i32", src_page))
+        fields, payload = pack_cols(dict(header, numa=int(numa)), arrays)
+        return self.post(fields, payload, on_result, timeout)
 
     def _read_loop(self) -> None:
         try:
@@ -3260,15 +3395,17 @@ def _directory_link(address: str, machine: str, on_message: Callable[[dict, byte
                     fingerprint: str) -> Reply:
     """The directory connection: client.py's `connect(address, role, machine, on_message, **hello)` returning an
     object with `send(op, payload=b"", **fields)` (the integration contract with the directory client). The hello
-    carries this machine's arena export -- without it the directory has no free list for the machine -- and the
-    layout fingerprint. The returned `send` keeps the hello's answer as `send.hello` (its gen_sources)."""
+    carries this machine's arena export -- without it the directory has no free list for the machine --, the
+    layout fingerprint and `cols` (cols v1: this mover takes its tasks' pages as columns). The returned `send` keeps
+    the hello's answer as `send.hello` (its gen_sources, and its `cols`: the mover's landed batches as columns)."""
     from . import client  # written with the directory; not part of the data plane
 
     link = client.connect(address, role="mover", machine=machine, on_message=on_message, export=export,
-                          fingerprint=fingerprint)
+                          fingerprint=fingerprint, cols=COLS)
 
     def send(op: str, fields: dict, payload: bytes) -> None:
-        encode(op, payload, **fields)  # the op must be in the protocol's catalog
+        if op not in MESSAGES:  # (the client's catalog check: a message is encoded once, by the link)
+            raise ValueError(f"unknown pool message {op!r}")
         link.send(op, payload, **fields)
 
     send.hello = dict(getattr(link, "hello", None) or {})

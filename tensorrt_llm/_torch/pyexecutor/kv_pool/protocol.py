@@ -71,8 +71,14 @@ The messages that carry cols (see FIELDS: "cols"):
 - the directory's pull / copied to a mover and a context rank's sign / readback / pull tasks to its mover: pages
   [first page run, ...] -> page_run_lo u32[pages + 1] (page p is runs [page_run_lo[p], page_run_lo[p + 1])) over
   run_seg / run_off / run_cnt, with the task's numa in the header.
-- landed / verified batches from a mover: batch rows -> columns task u64, ok u8, nonfinite u8, bad_pages u32,
-  mismatch_pages u32 (a failed landing still goes alone, as JSON, with its details).
+- a mover's ok landings merged (`landed` batch, to a directory that said cols: 1 in its hello answer): the rows of
+  one layer group a message, as the columns `LANDED_COLS` -- task u64, ok u8, nonfinite u8, bad_pages u32,
+  mismatch_pages u32, pages u32, elapsed_us u32, read_us u32, busy_us u32 --, the header saying ok, mover, group and
+  its regions [[element, 0], ...] once; `expand_cols` gives the rows back. A row with `parts` stays in a JSON batch,
+  and a failed landing still goes alone, as JSON, with its details. (A mover's ok read-backs are merged per request
+  already -- `verified` {rid, tasks, pages} --: no columns.)
+A mover says `cols: 1` at its hello to the directory and in its attach answer to its engines (MoverLink.cols); a peer
+that did not say it -- a directory or a mover of before cols v1 -- gets and sends everything as JSON, as before.
 
 The directory's stats line (`[kv-pool directory] {json}` every stats_every_s, and a full one at the end): its timing
 - `msg_us` {type: {p99, max, max_iv, n, s}}, per message type and the directory's own work: `tick`, `stats` (the
@@ -273,6 +279,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "check area the mover carved for each context rank of this machine, inside `reserved`; "
                  "writeback true: this mover takes M1b write-back pulls into its arena), name, batch_frames "
                  "(true: this peer takes several messages in one frame, BATCH_OP -- the client always says so), "
+                 "cols (COLS: this peer takes cols v1, module doc -- a mover its tasks' pages as columns; a "
+                 "directory that says it in its hello answer takes a mover's landed batches as columns), "
                  "gen_source (a generation rank whose KV pool other machines may read, the data-path seam: kind "
                  "nixl -- its own NIXL agent over rc, not the cache transceiver's --, name, desc (hex agent "
                  "description), spans [[base, bytes, device], ...], regions {fa group: [[base, stride, size], "
@@ -478,7 +486,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "quarantined, I11), drained [task, ...] (no write of these can still land: frees their "
                  "quarantine; a context rank names its window write task here after a `lost` without drained)",
         "dir->": "to the slot machine's mover: task, rid, version, group, pages [[[numa, segment, offset, count], "
-                 "...] per page], machine; payload: the writer's signatures, 8 B per page",
+                 "...] per page], machine; payload: the writer's signatures, 8 B per page (to a mover that said "
+                 "cols: numa and the columns sig, page_run_lo, run_seg, run_off, run_cnt instead, module doc)",
     },
     "landed": {
         "->dir": "the mover's result of a landing check: task, rid, version, ok, nonfinite, bad_pages, regions, "
@@ -489,7 +498,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "(an unsafe answer keeps them until that mover's next answer on the same task -- it sends one "
                  "more landed, pull failed, once the read really ended -- or until its link closes); or a mover's "
                  "ok ones merged: batch [{the fields of one landing but mover}, ...], mover -- each row taken as "
-                 "the landing it is, in its order (only ok rows, no payload: a failed one goes alone, at once)",
+                 "the landing it is, in its order (only ok rows, no payload: a failed one goes alone, at once); "
+                 "to a directory that said cols, the rows of one group as columns (module doc, `expand_cols`)",
         "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry(, cause)], ...] (cause, task-0 "
                  "rows only, optional: pull -- a pull of them landed --, moved -- a next turn's load took them "
                  "along (gen_move) --, lost -- the pool gave them up): ok -> the host owns "
@@ -530,7 +540,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                        "void, recomputed). Sent once per bind"},
     "pull": {"dir->": "task, rid, version, group, machine, land true, pages [per-block grain runs], source "
                       "{instance, rank, generation, pages}, timeout_s (shorter than the task's due time: the mover "
-                      "still checks after the read); payload: the writer signatures, 8 B per page; sent only to a "
+                      "still checks after the read); payload: the writer signatures, 8 B per page (to a mover that "
+                      "said cols: as copied's, the source's pages the column src_page i32); sent only to a "
                       "mover whose hello export says writeback, planned here from free space, paced at the "
                       "instance's pull budget P and drawn from the gen rank's egress bucket only while it stays "
                       "at least half full (reads first)"},
@@ -673,6 +684,36 @@ def unpack_cols(header: Dict[str, Any], payload: bytes) -> Dict[str, Any]:
     if off != len(payload):
         raise ValueError(f"cols: the arrays end at {off} B, the payload has {len(payload)}")
     return out
+
+
+#: cols v1's landed batch (the module doc): each ok landing a row of these columns, in this order; the *_us columns
+#: carry the answer's *_s fields in microseconds
+LANDED_COLS = (("task", "u64"), ("ok", "u8"), ("nonfinite", "u8"), ("bad_pages", "u32"), ("mismatch_pages", "u32"),
+               ("pages", "u32"), ("elapsed_us", "u32"), ("read_us", "u32"), ("busy_us", "u32"))
+
+
+def expand_cols(header: Dict[str, Any], payload: bytes) -> List[Dict[str, Any]]:
+    """A landed batch in columns (cols v1, LANDED_COLS) as the rows of its JSON form, each with the fields a directory
+    reads of a landing: task, ok, nonfinite, bad_pages, mismatch_pages, pages, elapsed_s / read_s / busy_s (from the
+    microsecond columns), and the header's group and regions. ValueError if the columns are not LANDED_COLS or not all
+    of one length."""
+    cols = unpack_cols(header, payload)
+    if [(str(c[0]), str(c[1])) for c in header.get("cols") or ()] != list(LANDED_COLS):
+        raise ValueError(f"cols: a landed batch's columns are {[n for n, _ in LANDED_COLS]}, not "
+                         f"{[c[0] for c in header.get('cols') or ()]}")
+    n = len(cols["task"])
+    if any(len(v) != n for v in cols.values()):
+        raise ValueError(f"cols: a landed batch's columns of {sorted({len(v) for v in cols.values()})} rows")
+    values = {name: cols[name].tolist() for name, _ in LANDED_COLS}
+    group, regions = header.get("group"), [list(r) for r in header.get("regions") or ()]
+    rows = []
+    for i in range(n):
+        row = {name: values[name][i] for name in ("task", "nonfinite", "bad_pages", "mismatch_pages", "pages")}
+        row.update(ok=bool(values["ok"][i]), elapsed_s=values["elapsed_us"][i] / 1e6,
+                   read_s=values["read_us"][i] / 1e6, busy_s=values["busy_us"][i] / 1e6, group=group,
+                   regions=[list(r) for r in regions])
+        rows.append(row)
+    return rows
 
 
 def split_pages(runs: Sequence[Sequence[int]], pages: int, grains_per_page: int) -> List[List[List[int]]]:
