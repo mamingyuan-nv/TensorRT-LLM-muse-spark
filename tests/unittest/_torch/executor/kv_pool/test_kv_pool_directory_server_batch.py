@@ -99,6 +99,40 @@ def test_one_handlings_output_goes_a_link_at_a_time_its_own_runs_in_one_frame():
         server.close()
 
 
+class _Broadcast(_Peers):
+    """A stand-in directory whose peer_gone tells every other peer (as the directory's own does: releases, notes)."""
+
+    def peer_gone(self, peer):
+        self.peers.pop(peer, None)
+        return [(other, {"op": "gone", "peer": peer}, b"") for other in sorted(self.peers)]
+
+
+def test_links_closing_in_a_cascade_inside_one_route_leave_the_rest_delivered():
+    """s42 (E, 11-25 03:00): a write that failed closed its link, the peer_gone it routed closed another inside that
+    route, and the outer loop's next link was gone from `_conns` -- a KeyError killed the directory at the run's end.
+    Three links broken at once in one handling's output: the directory lives, the closed links' messages are counted
+    undeliverable, the live one gets its own and every gone notice."""
+    d = _Broadcast({p: {} for p in ("a", "b", "c", "d")})
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, batch_frames=True)
+    try:
+        ends = {}
+        for peer in ("a", "b", "c", "d"):
+            mine, theirs = socket.socketpair()
+            mine.setblocking(False)
+            server._conns[peer] = kd._Conn(mine, peer)
+            ends[peer] = theirs
+        for peer in ("a", "b", "c"):
+            ends[peer].close()  # (their writes fail: EPIPE)
+        server._route([(p, {"op": "landed", "rid": f"r-{p}", "tasks": []}, b"") for p in ("a", "b", "c", "d")])
+        assert set(server._conns) == {"d"} and server.counts["closed"] == 3
+        got = frames(ends["d"])
+        assert [h.get("op") for h, _ in got].count("gone") == 3 and ("landed", "r-d") in [
+            (h.get("op"), h.get("rid")) for h, _ in got]
+        assert server.counts["undeliverable"] >= 1
+    finally:
+        server.close()
+
+
 def test_the_client_takes_a_batch_frame_apart_in_order():
     pushes = []
     cl = kc.DirectoryClient.__new__(kc.DirectoryClient)

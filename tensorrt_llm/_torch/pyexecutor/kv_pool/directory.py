@@ -9687,7 +9687,10 @@ class DirectoryServer:
             packed[id(msg)] = (msg, payload, frame)
             items.append(frame)
         for dest, items in runs.items():
-            c = self._conns[dest]
+            c = self._conns.get(dest)
+            if c is None or c.closed:  # (closed since its items were queued: a write above failed, and that link's
+                self.counts["undeliverable"] += sum(len(i) if isinstance(i, list) else 1 for i in items)  # peer_gone
+                continue  # routed messages that closed this one too -- skipped, never a KeyError)
             for item in items:
                 if isinstance(item, list):
                     t0 = time.perf_counter()
