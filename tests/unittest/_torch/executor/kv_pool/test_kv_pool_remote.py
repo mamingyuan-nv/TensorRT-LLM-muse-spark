@@ -294,6 +294,46 @@ def test_token_buckets_per_source_card_and_per_source_machine():
         kr.SourceLimits("m0", share=0)
 
 
+def test_source_budgets_come_from_the_env_and_default_to_the_constants():
+    """CARD_BPS_ENV / MACHINE_BPS_ENV: bytes per second, unset or empty the defaults; a value that is not a finite
+    number above 0 raises instead of lifting a budget."""
+    assert kr.source_bps({}) == (kr.CARD_BPS, kr.MACHINE_BPS) == (25e9, 60e9)
+    assert kr.source_bps({kr.CARD_BPS_ENV: " ", kr.MACHINE_BPS_ENV: ""}) == (25e9, 60e9)
+    assert kr.source_bps({kr.CARD_BPS_ENV: "48e9", kr.MACHINE_BPS_ENV: "100e9"}) == (48e9, 100e9)
+    assert kr.source_bps({kr.MACHINE_BPS_ENV: "1.2e11"}) == (25e9, 1.2e11)
+    assert (kr.CARD_BPS_ENV, kr.MACHINE_BPS_ENV) == ("TRTLLM_KV_POOL_CARD_BPS", "TRTLLM_KV_POOL_MACHINE_BPS")
+    for bad in ("48 GB/s", "0", "-1e9", "nan", "inf"):
+        with pytest.raises(ValueError, match=kr.CARD_BPS_ENV):
+            kr.source_bps({kr.CARD_BPS_ENV: bad})
+        with pytest.raises(ValueError, match=kr.MACHINE_BPS_ENV):
+            kr.source_bps({kr.MACHINE_BPS_ENV: bad})
+
+
+def test_a_context_rank_reads_one_card_at_the_card_budget_times_its_share(monkeypatch):
+    """The share rule a readout renders: a context rank's ReaderLimits (share 1 / its machine's 4 ranks) at the env's
+    budgets drains copies from 1, 2 or 4 cards of one source machine at once at min(cards x CARD_BPS, MACHINE_BPS) / 4
+    -- one load (its sources one submit after another) at the 1-card rate; without the env 6.25 / 12.5 / 15 GB/s."""
+    def per_rank_rates(env):
+        for name in (kr.CARD_BPS_ENV, kr.MACHINE_BPS_ENV):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        card_bps, machine_bps = kr.source_bps()
+        lim = kc.ReaderLimits("m0", card_bps=card_bps, machine_bps=machine_bps, share=0.25, burst_s=0.0,
+                              clock=FakeClock())
+        rates = []
+        for machine, cards in (("m1", (0,)), ("m2", (0, 1)), ("m4", (0, 1, 2, 3))):
+            for _ in range(4):
+                for card in cards:
+                    lim.reserve((machine, card), 10**8)
+            rates.append(4 * len(cards) * 10**8 / lim.reserve((machine, 0), 1))  # when the last byte may go
+        return rates
+
+    assert per_rank_rates({}) == pytest.approx([6.25e9, 12.5e9, 15e9])
+    assert per_rank_rates({kr.CARD_BPS_ENV: "48e9", kr.MACHINE_BPS_ENV: "100e9"}) == pytest.approx([12e9, 24e9, 25e9])
+    assert per_rank_rates({kr.CARD_BPS_ENV: "100e9", kr.MACHINE_BPS_ENV: "100e9"}) == pytest.approx([25e9] * 3)
+
+
 def test_a_machine_with_a_budget_of_its_own_is_paced_at_it():
     """set_machine_bps: one machine's bucket at its own rate (times this process's share), made anew -- also one
     made at the default before -- while the other machines keep the default."""

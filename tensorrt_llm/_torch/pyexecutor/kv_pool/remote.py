@@ -78,9 +78,11 @@ from .protocol import GRAIN_BYTES, Grains
 __all__ = [
     "BatchCopier",
     "CARD_BPS",
+    "CARD_BPS_ENV",
     "CudaEvents",
     "DeviceGuard",
     "MACHINE_BPS",
+    "MACHINE_BPS_ENV",
     "MIN_BATCH_PAGES",
     "NotReady",
     "RegionPool",
@@ -96,10 +98,18 @@ __all__ = [
     "page_copies",
     "plan_copies",
     "slot_numa",
+    "source_bps",
 ]
 
 CARD_BPS = 25e9
 MACHINE_BPS = 60e9
+#: The source budgets in bytes per second (e.g. 48e9; unset or empty: CARD_BPS, MACHINE_BPS): one source forwarding
+#: card's and one source machine's, each before the reader's share (`SourceLimits` share; a context rank's is 1 / its
+#: machine's ranks, ctx_side.start_pool). A load's copies go by source one submit after another, each at its card's
+#: budget, so one load reads at most CARD_BPS times the share; loads in flight at once on other cards add up to the
+#: machine's. Copies of this machine's own host arena are never limited.
+CARD_BPS_ENV = "TRTLLM_KV_POOL_CARD_BPS"
+MACHINE_BPS_ENV = "TRTLLM_KV_POOL_MACHINE_BPS"
 #: The switch (off by default): the host arenas -- machines, this one included -- an engine imports at its pool's
 #: start, before it serves, and nothing after (`RemoteArenas.import_at_start`); and how long it waits for their
 #: exports at most (the movers make their arenas once their engines attached: the slowest machine's reclaim and
@@ -543,6 +553,26 @@ def check_slot(export: Mapping[str, Any], device_index: int, device_count: int, 
                            f"node {host} (CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID) -- {SLOT_CAUSES}, or the mover's "
                            "devices_by_numa is not this machine's; the pool does not start")
     return numa
+
+
+def source_bps(environ: Optional[Mapping[str, str]] = None) -> Tuple[float, float]:
+    """(card, machine) bytes per second: CARD_BPS_ENV and MACHINE_BPS_ENV, each its default when unset or empty.
+    A value that is not a finite number above 0 raises (a typo never lifts a budget)."""
+    env = os.environ if environ is None else environ
+    out = []
+    for name, default in ((CARD_BPS_ENV, CARD_BPS), (MACHINE_BPS_ENV, MACHINE_BPS)):
+        raw = str(env.get(name, "") or "").strip()
+        if not raw:
+            out.append(float(default))
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"{name}={raw!r}: bytes per second, e.g. 48e9") from None
+        if not (value > 0.0 and value != float("inf")):
+            raise ValueError(f"{name}={raw!r}: bytes per second above 0, e.g. 48e9")
+        out.append(value)
+    return out[0], out[1]
 
 
 # ---------------------------------------------------------------------------------------------------------------
