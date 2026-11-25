@@ -505,6 +505,9 @@ DEMAND_HIGH, DEMAND_LOW = 0.9, 0.8
 #: (`miss_<reason>`; `miss_other_unsigned` is the part of `other` whose writer signature never came). short_tail: a
 #: turn's new blocks the pool never registered -- its end's snapshot lacked the bottom of its rewind tail (the turn
 #: computed fewer blocks than the tail past its resume point; the hand-off's `short_tail`).
+#: Owners whose rows are the pool's own copy (the host's arenas, a lender's lent pages): a generation rank's copy of
+#: such a row is a duplicate (dup_gen_*)
+POOL_OWNED = (HOST, VICTIM)
 MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "failed_load", "stale_delete", "other",
                 "short_tail")
 #: Why a host segment a bind read stays on the host while its request is in flight (load-is-move: dup_ctx_inflight's
@@ -1450,6 +1453,10 @@ class Directory:
         self._sup: Dict[Tuple[str, int], "OrderedDict[int, _Unit]"] = {}
         self._sup_room: Dict[Tuple[str, int], int] = {}
         self._sup_of: Dict[int, Dict[Tuple[str, int], int]] = {}
+        #: dup_gen_held: the new ends of requests that decoded to their end and whose ranks still hold their chains
+        #: for the pool -> [their rank, the blocks of their path the pool owns too]; and per rank, the sum
+        self._dup_held: Dict[int, list] = {}
+        self._dup_held_rank: Dict[Tuple[str, int], int] = {}
         #: the tick's deadlines judged as of this (monotonic, the clock's base), not now: when the oldest frame still
         #: queued in the server was read (`DirectoryServer._run_tick`, recorded as the tick's j); None: now
         self._judge_at: Optional[float] = None
@@ -3087,6 +3094,61 @@ class Directory:
                                      "oldest_s": round(max(waiting), 3) if waiting else None},
                 "pull_old": dict(sorted(old.items()))}
 
+    def dup_gen_held_bytes(self) -> Dict[str, int]:
+        """What a generation rank holds for the pool past its decode that the pool owns too, per rank
+        ("instance/rank"): the pool-owned blocks (host, or a lender's) on the path of each new end whose request
+        decoded to its end and is not done -- the rank keeps that whole chain until the pool released it (a pull
+        lands, keep_on_gen holds or drops it, the request is done). dup_gen_inclusive / exclusive count a chain only
+        while it decodes. Event-maintained (`_dup_held_*`, O(1) an owner change; `_dup_held_walk` is the slow walk
+        check_invariants holds it to)."""
+        return {f"{k[0]}/{k[1]}": n * self.fa_page_bytes for k, n in sorted(self._dup_held_rank.items()) if n}
+
+    def _dup_held_track(self, req: _Req) -> None:
+        """`req` decoded to its end and handed off with a new end: from now on that end's pool-owned blocks count
+        in dup_gen_held_bytes on its rank (once, O(its path))."""
+        u = req.unit
+        if u is None or not u.live or u.uid in self._dup_held or req.gen is None or u.rid != req.rid:
+            return
+        key = (str(req.gen[0]), int(req.gen[1]))
+        n = sum(s.n for s in u.path if s.owner in POOL_OWNED and self.segs.get(s.key) is s)
+        self._dup_held[u.uid] = [key, n]
+        self._dup_held_add(key, n)
+
+    def _dup_held_untrack(self, uid: int) -> None:
+        """The end `uid` is no chain a rank holds past its decode any more (it went, or its request is done)."""
+        got = self._dup_held.pop(uid, None)
+        if got is not None:
+            self._dup_held_add(got[0], -got[1])
+
+    def _dup_held_add(self, key: Tuple[str, int], n: int) -> None:
+        left = self._dup_held_rank.get(key, 0) + n
+        if left:
+            self._dup_held_rank[key] = left
+        else:
+            self._dup_held_rank.pop(key, None)
+
+    def _dup_held_owner(self, s: _Seg, delta: int) -> None:
+        """Row `s` became pool-owned (+1) or stopped being so (-1, or it leaves the tables): every tracked end on it
+        holds s.n pool-owned blocks more / fewer. O(the tracked ends on it)."""
+        if not self._dup_held:
+            return
+        for uid in s.units if len(s.units) <= len(self._dup_held) else [x for x in self._dup_held if x in s.units]:
+            got = self._dup_held.get(uid)
+            if got is not None:
+                got[1] += delta * s.n
+                self._dup_held_add(got[0], delta * s.n)
+
+    def _dup_held_walk(self) -> Dict[str, int]:
+        """dup_gen_held_bytes the slow way -- every request's new end walked (the tests' check of the events)."""
+        out: Dict[Tuple[str, int], int] = {}
+        for req in self.reqs.values():
+            u = req.unit
+            if not req.handed or not req.ended or req.gen is None or u is None or not u.live or u.rid != req.rid:
+                continue
+            key = (str(req.gen[0]), int(req.gen[1]))
+            out[key] = out.get(key, 0) + sum(s.n for s in u.path if s.owner in POOL_OWNED and self.segs.get(s.key) is s)
+        return {f"{k[0]}/{k[1]}": n * self.fa_page_bytes for k, n in sorted(out.items()) if n}
+
     def dup_gen_gen_bytes(self) -> Dict[str, int]:
         """Blocks a decoding rank holds (its whole chain, from its hand-off to its gen_end) that another generation
         rank owns -- that rank's own copy, not landed yet --, per holding rank ("instance/rank")."""
@@ -3421,6 +3483,8 @@ class Directory:
         if not u.live:
             return
         u.live = False
+        if self._dup_held:
+            self._dup_held_untrack(u.uid)
         kept = u.superseded is not None
         if kept:
             self._unsupersede(u)
@@ -3521,6 +3585,8 @@ class Directory:
         if s.owner == CTX and s.task is None and s.move_by is not None and s.state != LEAVING:
             self._move_bytes -= s.n * self.fa_page_bytes  # a load-is-move segment's one copy is given up
         if self.segs.get(s.key) is s:
+            if s.owner in POOL_OWNED:
+                self._dup_held_owner(s, -1)
             del self.segs[s.key]
             if why:
                 self._remember(self._gone, s.key, (self._bucket(why), s.n))
@@ -4037,7 +4103,10 @@ class Directory:
             self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n,
                         load_move=load_moved)
         h = s.host
+        pooled = s.owner in POOL_OWNED
         s.owner, s.rid, s.gen, s.host, s.task, s.attempt = GEN, req.rid, req.gen, None, None, 0
+        if pooled:
+            self._dup_held_owner(s, -1)
         s.gencopy, s.since = None, self.clock()
         self._backlog_add(s, s.n)
         self._bump(s)
@@ -4057,7 +4126,10 @@ class Directory:
         moves, from now to its hand-off. Its host copy `h` is released and the bind's pin of it dropped (I3: free
         once no other reader holds it); the segment lands again only through the generation rank (landing, no
         task, still the request's move)."""
+        pooled = s.owner in POOL_OWNED
         s.owner, s.rid, s.host, s.task, s.since = CTX, req.rid, None, None, self.clock()
+        if pooled:
+            self._dup_held_owner(s, -1)
         self._bump(s)
         self._set_landing(s)
         g.ctx.add(id(h))
@@ -4100,6 +4172,8 @@ class Directory:
             self._uncommit(req)
             self._kb_unbind(req)
             self._kb_unlive(req)
+            if req.unit is not None and self._dup_held:
+                self._dup_held_untrack(req.unit.uid)
         self._resv_free(rid)  # nothing of it is pulled any more
         self._by_segment.discard(rid)
         self._urgent_rids.discard(rid)
@@ -4320,7 +4394,10 @@ class Directory:
                 self._count("owner_overwritten")  # only an ablated I1 gets here
             if o.owner == GEN and o.state != LEAVING:
                 self._backlog_add(o, -o.n)  # landed: off its generation rank's backlog
+            pooled = o.owner in POOL_OWNED
             o.owner, o.host, o.task, o.gen, o.attempt, o.last_use, o.since = HOST, h, None, None, 0, now, now
+            if not pooled:
+                self._dup_held_owner(o, 1)
             for uid in o.units:
                 if uid in self.units:
                     if "I6" in self.ablate:  # (else its touch below pushes it into every arena it has grains in,
@@ -6036,6 +6113,7 @@ class Directory:
         self._plan_hand(now)
         if req.ended:
             self._unhold(req)
+            self._dup_held_track(req)
         local = self._ranges(msg.get("local"))
         if local is None:
             self._count("handoff_without_local")  # (its misses count what its context rank served itself too)
@@ -6440,6 +6518,8 @@ class Directory:
             req.ended = True
             self._kb_unlive(req)
             self._hold_start(req)
+            if req.handed:
+                self._dup_held_track(req)
             if self.gen_writeback == "pull":
                 self._sig_q.append((now, rid))
         if req.ended_at is None:
@@ -8440,6 +8520,8 @@ class Directory:
             (no continued end, or a reason that should not occur: private) -- summing to dup_gen_exclusive_bytes.
           - dup_gen_gen_bytes {gen rank}: blocks a decoding rank holds that another generation rank owns (its copy,
             not landed yet): two gen HBM copies of one block.
+          - dup_gen_held_bytes {gen rank}: pool-owned blocks of chains whose decode ended and whose rank still holds
+            them for the pool (pull, keep_on_gen) -- the dup_gen_* of a chain past its decode (event-maintained).
           - dup_old_end_win_bytes {bytes, ends}: windows on the host of ends a registered successor continues while it
             still lands -- each goes once its successor landed whole (I13); meanwhile the chain has two windows.
           - dup_ctx_inflight_bytes {context rank, total, by_reason}: host-owned blocks a request's binds served (and
@@ -8529,7 +8611,8 @@ class Directory:
                 "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
                 "dup_gen_exclusive_by_reason": dup["exclusive_by_reason"],
-                "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_old_end_win_bytes": old_win,
+                "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_gen_held_bytes": self.dup_gen_held_bytes(),
+                "dup_old_end_win_bytes": old_win,
                 "dup_ctx_inflight_bytes": walks["dup_ctx"], "pull_inflow_Bps": pull_in,
                 "machines": dict(sorted(machines.items())),
                 "pull_loopback_share": round(sum(self._pull_loop.values()) / pulled, 4) if pulled else None,
@@ -8812,6 +8895,8 @@ class Directory:
                 assert self._sup[key].get(uid) is self.units[uid], f"superseded end {uid} not kept in arena {key}"
         assert room == self._sup_room and sum(map(len, self._sup.values())) == sum(map(len, self._sup_of.values())), \
             f"superseded room {self._sup_room} / {room}"
+        held = self.dup_gen_held_bytes()
+        assert held == self._dup_held_walk(), f"dup_gen_held_bytes {held} / its walk {self._dup_held_walk()}"
         if not self.ablate:  # the generation ranks' backlog is their registered pages that did not land
             want: Dict[Tuple[str, int], int] = {}
             for x in self.segs.values():

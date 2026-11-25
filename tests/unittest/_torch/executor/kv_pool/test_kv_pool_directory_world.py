@@ -3319,6 +3319,26 @@ def test_a_keep_world_past_its_cap_alone_selects_by_the_cap(seed):
     assert w.d.stats()["lazy_held_bytes"] == {} and not st["held"] and not st["demoting"], st
 
 
+@pytest.mark.parametrize("kind", ["keep", "lazy", "chase"])
+def test_a_world_counts_the_chains_its_ranks_hold_past_their_decodes(kind):
+    """dup_gen_held_bytes in the keep, lazy and chase worlds (seed 0): the directory's debug mode holds it to its
+    slow walk after every message (check_invariants), it counts chains held past their decodes at some point (pulls
+    and moves of rows on them meanwhile: chase's next turns take chains along) and none once the drain is over."""
+    world = {"keep": KEEP, "lazy": dict(lazy=True), "chase": CHASE}[kind]
+    w = World(0, **world)
+    most = [0]
+    tick = w.d.tick
+
+    def watch(*a, **kw):
+        out = tick(*a, **kw)
+        most[0] = max(most[0], sum(w.d.dup_gen_held_bytes().values()))
+        return out
+
+    w.d.tick = watch
+    w.run()
+    assert most[0] > 0 and w.d.dup_gen_held_bytes() == {}, (most, w.d.dup_gen_held_bytes())
+
+
 def test_without_its_cap_the_cap_only_world_selects_nothing_before_the_drain(monkeypatch):
     """The reverse: with no rank ever past its cap (`_keep_over` 0), KEEP_CAP_ONLY selects no chain before its drain
     -- the cap is the only path there."""
