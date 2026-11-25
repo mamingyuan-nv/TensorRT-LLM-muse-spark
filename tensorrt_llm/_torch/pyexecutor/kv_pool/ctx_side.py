@@ -150,8 +150,8 @@ from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since, is_device_location
 from .keep_check import keep_on
 from .layout import PoolLayout
-from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, OK, REFUSED, UNKNOWN,
-                       WAIT, Grains, grains_for, pack_u64, split_pages, unpack_u64)
+from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, OK, REFUSED,
+                       SEGMENT_BLOCKS, UNKNOWN, WAIT, Grains, grains_for, pack_u64, split_pages, unpack_u64)
 from . import victim_lender
 from .remote import (NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, plan_rows_table,
                      bps_from_env, region_table, slot_numa, source_bps)
@@ -225,6 +225,16 @@ CUT_RESTART_MAX = 2
 #: host copy, the generation rank's copy (another byte version) is released as a duplicate, never pulled or attached
 #: under the pool's signature. Counted either way: loaded_but_rebased, saved_but_rebased.
 REBASED_HANDOFF_ENV = "TRTLLM_KV_POOL_REBASED_HANDOFF"
+#: K > 0 (default 0, off; design 102 section 4): FA write ahead. A chain the directory predicts inclusive has its
+#: context rank write its new FA blocks into host grains; off, the bind plans all of them at once -- held from the bind
+#: through the whole prefill (s55: 0.8-1.05 TiB, bind to written p50 32 s, p99 21 min, by segment). On, the bind plans
+#: the first K segments (the bind's `fa_ahead`) and, as the passes write, the directory thread asks for the next ones
+#: (`fa_more`: up to K segments past the first block not written yet) -- off the executor thread, one round trip per
+#: pass of such a request. A segment without room, an answer that never comes (timeout, a lost link) or one that comes
+#: after its blocks were computed: those blocks are not written to the host (nothing waits for them), and from the
+#: first row not written the chain's new blocks are its generation rank's at the hand-off, pulled after the decode.
+#: K must cover a pass: a pass of max_num_tokens 8192 at 32 tokens a block writes 8 segments.
+FA_AHEAD_ENV = "TRTLLM_KV_POOL_FA_AHEAD"
 #: Lost windows (11-24): N > 0 (default 0, off) -- a first bind answer without the new end's window write target is
 #: asked again (a write-only bind, hit 0) up to N times, TRTLLM_KV_POOL_RETRY_MAX-spaced, and a window that is not
 #: whole at the hand-off is named there (`win_abandoned`: its cause), so the directory registers no end it cannot
@@ -407,6 +417,7 @@ class CtxTunables:
     noneta_wait_s: float = 2.0  # NONETA_WAIT_S_ENV
     recompute_weight: float = 1.0  # RECOMPUTE_WEIGHT_ENV
     rebased_handoff: bool = False  # REBASED_HANDOFF_ENV
+    fa_ahead: int = 0  # FA_AHEAD_ENV (segments)
     win_reask: int = 0  # WIN_REASK_ENV
     verify_timeout_s: float = 30.0
     write_wait_s: float = 0.02
@@ -441,6 +452,7 @@ class CtxTunables:
                    noneta_wait_s=max(0.0, _env_float(NONETA_WAIT_S_ENV, 2.0)),
                    recompute_weight=max(0.0, _env_float(RECOMPUTE_WEIGHT_ENV, 1.0)),
                    rebased_handoff=os.environ.get(REBASED_HANDOFF_ENV, "0").strip() == "1",
+                   fa_ahead=max(0, int(_env_float(FA_AHEAD_ENV, 0.0))),
                    win_reask=max(0, int(_env_float(WIN_REASK_ENV, 0.0))),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
@@ -1365,6 +1377,11 @@ class _Req:
     noneta_waited: bool = False  # the current bind waited for a state without an ETA (counted once)
     #: the full-attention blocks a commit rebased after the pool's books named their page (`note_rebased`; this run)
     rebased: Set[int] = dataclasses.field(default_factory=set)
+    #: FA_AHEAD_ENV: the end of the FA write targets it has (planned), an ask for more in flight, and no more asks
+    #: (the directory said done, or an ask failed: the rest is its generation rank's)
+    fa_planned_end: int = 0
+    fa_more_inflight: bool = False
+    fa_more_stop: bool = False
     win_reasks: int = 0  # WIN_REASK_ENV: write-only binds sent for a missing window target (this run)
     win_cause: str = ""  # why its window is not whole: the first give-up's cause (win_given_up_<cause>)
     # the new end (the chain's last block) and its window snapshot's blocks, in snapshot order (note_unit)
@@ -2230,6 +2247,8 @@ class CtxPool:
                 self._run_host_prefix(job)
             elif kind == "rewrite":
                 self._run_rewrite(rid, job)
+            elif kind == "fa_more":
+                self._run_fa_more(rid, job)
             else:
                 self._run_bind(rid, job)
 
@@ -2257,6 +2276,8 @@ class CtxPool:
             fields["unit"] = job["unit"]
         if job.get("win_tail") is not None and job["win_pages"]:
             fields["win_tail"] = job["win_tail"]
+        if self.tun.fa_ahead > 0:
+            fields["fa_ahead"] = self.tun.fa_ahead  # (FA_AHEAD_ENV: a chain predicted inclusive -- K segments now)
         started = time.perf_counter()
         reply, body = self.directory.request("bind", payload, **fields)
         self.ms["bind"].add((time.perf_counter() - started) * 1e3)  # (send to answer: G1b-7b's bind round trip)
@@ -2453,6 +2474,7 @@ class CtxPool:
         if fresh:
             st.fa_writes = tuple(fresh)
             st.fa_slot = {t.first + k: (i, k) for i, t in enumerate(st.fa_writes) for k in range(len(t.pages))}
+            st.fa_planned_end = max(t.first + len(t.pages) for t in st.fa_writes)
         for t in unused:
             self.counts["targets_returned"] += 1
             self._send_locked(rid, "copied", rid=job["rid"], failed=[t.task])
@@ -4263,6 +4285,8 @@ class CtxPool:
                     if len(have) == len(st.fa_writes[target].pages) and target not in st.fa_reported:
                         st.fa_reported.add(target)
                         step.fa_tasks.append((st, st.fa_writes[target].task))
+                if self.tun.fa_ahead > 0 and st.fa_writes and (ring or dropped):
+                    self._fa_ask_locked(st, max([b for b, _ in ring] + dropped) + 1)
 
     def _abandon_locked(self, step: "_Pass", why: str) -> None:
         """Under self._lock: a pass whose pages were not all written (or may be wrong): every window and FA write it
@@ -4513,6 +4537,72 @@ class CtxPool:
             self.counts["drained_late"] += 1
             self._send_locked(st.rid, "copied", rid=st.drid, drained=tasks)
 
+    # ---- FA_AHEAD_ENV: the write targets of a chain predicted inclusive, as its passes write ----
+
+    def _fa_ask_locked(self, st: _Req, frontier: int) -> None:
+        """Under self._lock (a pass's snapshot, any thread): the request wrote up to `frontier`; if its targets end
+        less than fa_ahead segments past it, the directory thread asks for the next ones (one ask at a time; none
+        once the directory said done or an ask failed). O(1); the executor thread never waits for the answer."""
+        if st.fa_more_stop or st.fa_more_inflight or st.lost_sent or st.handed or st.fa_planned_end >= st.blocks:
+            return
+        sb = SEGMENT_BLOCKS
+        if st.fa_planned_end >= min(st.blocks, (frontier // sb + self.tun.fa_ahead) * sb):
+            return
+        st.fa_more_inflight = True
+        self.counts["fa_more_asked"] = self.counts.get("fa_more_asked", 0) + 1
+        self._outbox.append(("fa_more", st.rid, {"st": st, "frontier": int(frontier)}, b""))
+        self._lock.notify_all()
+
+    def _run_fa_more(self, rid: int, job: dict) -> None:
+        """The directory thread: one `fa_more` round trip. New targets join the request's (its later passes write
+        them); for a request gone or handed off meanwhile they are given up and drained at once (nothing of this
+        rank writes them). Any answer but ok -- gone, refused, unknown (a timeout, a lost link) -- stops the asks: the
+        blocks past its targets are not written, its generation rank's at the hand-off."""
+        st: _Req = job["st"]
+        started = time.perf_counter()
+        try:
+            reply, _body = self.directory.request("fa_more", rid=st.drid, frontier=job["frontier"])
+        except Exception as exc:  # noqa: BLE001 - the asks stop; nothing waits for them
+            reply = {"status": UNKNOWN, "error": f"{type(exc).__name__}: {exc}"}
+        self.ms.setdefault("fa_more", Samples()).add((time.perf_counter() - started) * 1e3)
+        rows = []
+        if reply.get("status") == OK:
+            try:
+                rows = [WriteTarget.of_blocks(row, self._gpp[self.fa_group]) for row in reply.get("fa_write") or ()]
+            except (ValueError, TypeError, IndexError, KeyError):
+                reply = {"status": UNKNOWN, "error": "unreadable fa_more answer"}
+                rows = []
+        with self._lock:
+            st.fa_more_inflight = False
+            dead = st.lost_sent or st.handed or self._refused_locked(st) or self._state(rid) is not st
+            unused = []
+            if reply.get("status") != OK:
+                st.fa_more_stop = True
+                self.counts["fa_more_failed"] = self.counts.get("fa_more_failed", 0) + 1
+            elif reply.get("done"):
+                st.fa_more_stop = True
+            fresh = []
+            known = {t.task for t in st.fa_writes}
+            for t in rows:
+                if t.task in known:
+                    continue
+                if dead or t.machine != self.machine:
+                    unused.append(t)
+                else:
+                    fresh.append(t)
+            if fresh:
+                base = len(st.fa_writes)
+                st.fa_writes = tuple(st.fa_writes) + tuple(fresh)
+                for i, t in enumerate(fresh):
+                    for k in range(len(t.pages)):
+                        st.fa_slot[t.first + k] = (base + i, k)
+                st.fa_planned_end = max(st.fa_planned_end, max(t.first + len(t.pages) for t in fresh))
+                self.counts["fa_more_targets"] = self.counts.get("fa_more_targets", 0) + len(fresh)
+            for t in unused:
+                self.counts["targets_returned"] += 1
+                self._send_locked(rid, "copied", rid=st.drid, failed=[t.task])
+                self._send_locked(rid, "copied", rid=st.drid, drained=[t.task])
+
     # ---- 5. hand-off, and the page-freeing paths ----
 
     @_hook("handoff")
@@ -4596,6 +4686,8 @@ class CtxPool:
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
                       "loaded": loaded, "signed_from": max(loaded, signed), "used": used_field(used),
                       **({"short_tail": True} if short else {})}
+            if self.tun.fa_ahead > 0:  # FA_AHEAD_ENV: the end of the targets it had (0: none) -- past it they go
+                fields["fa_end"] = int(st.fa_planned_end)
             if st.rebased and self.tun.rebased_handoff:
                 fields["rebased"] = used_field(block_runs(st.rebased))
             if abandoned and self.tun.win_reask > 0:

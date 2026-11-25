@@ -1253,7 +1253,7 @@ class _Req:
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
                  "tail_resume", "book", "gen_moves", "gone_why", "handed_at", "committed", "ctx_dirty", "ctx_clean",
-                 "live_on", "live_pages")
+                 "live_on", "live_pages", "fa_ahead", "fa_end", "fa_tail")
 
     def __setattr__(self, name: str, value) -> None:
         if name in _REQ_REST_FIELDS:
@@ -4246,6 +4246,11 @@ class Directory:
         r.committed = 0  # a candidate bound and not handed off: its predicted private bytes (`hold_committed`)
         r.ctx_dirty = r.ctx_clean = 0  # keep_budget: its bytes in its context rank's book (`_kb_bind_ctx`)
         r.live_on, r.live_pages = None, 0  # keep_budget: the rank it decodes on, its pages there (handed, not ended)
+        #: FA write ahead (the bind's `fa_ahead` K > 0, unique mode): its context rank's FA write targets are planned K
+        #: segments ahead of what it wrote (`fa_more`), not all at the bind; fa_end: the end of the rows planned so far;
+        #: fa_tail: a segment found no room, nothing more is planned -- the blocks from the first row not written are
+        #: its generation rank's at the hand-off, pulled after its decode
+        r.fa_ahead, r.fa_end, r.fa_tail = 0, 0, False
         self.reqs[rid] = r
         return r
 
@@ -5295,6 +5300,8 @@ class Directory:
                 req.predicted = "capped"  # blocks are its rank's at the hand-off (not "inclusive": its rows are made
                 self._count("landing_cap_fa_skipped")  # there, `news`), pulled after its decode
             else:
+                if req.mode != "copy" and int(msg.get("fa_ahead") or 0) > 0:
+                    req.fa_ahead = int(msg["fa_ahead"])  # (FA write ahead: the first fa_ahead segments now)
                 fa_write = self._fa_writes(req, peer, now)
         g.span = (frm, served)
         if g.reads or g.moves or g.gen_reads or vpages:
@@ -5482,6 +5489,8 @@ class Directory:
         if walk and walk[-1][1] < walk[-1][0].n:
             self._split(walk[-1][0], walk[-1][1])
         start = walk[-1][0].start + walk[-1][1] if walk else 0
+        if req.fa_ahead > 0:  # FA write ahead: the first fa_ahead segments now, the rest as the rank writes (`fa_more`)
+            return self._fa_plan(req, peer, now, start, self._fa_ahead_end(req, start))
         cands = self._writer_arenas(peer, device=self.device_fa)  # lever D: device arenas too
         out = []
         fresh = self._new_run(req, start, CTX, now)
@@ -5527,11 +5536,83 @@ class Directory:
                 self._pause_ctx[ctx] = self._pause_ctx.get(ctx, 0) + s.n * self.fa_page_bytes
         return out
 
-    def _new_run(self, req: _Req, start: int, owner: str, now: float) -> List[_Seg]:
-        """New rows for blocks [start, n) of the request's chain, cut at `segment_blocks` boundaries. A row already
-        registered at one of those blocks is behind a hole (rows before it went: no walk reaches it) and gives way --
-        one row per block."""
-        for b in range(start, req.n):
+    def _fa_ahead_end(self, req: _Req, frontier: int) -> int:
+        """FA write ahead: the end of the rows to have planned once the rank wrote up to `frontier` -- its segment's
+        end plus fa_ahead - 1 more segments, at most the chain's end."""
+        sb = self.segment_blocks
+        return min(req.n, (frontier // sb + req.fa_ahead) * sb)
+
+    def _fa_plan(self, req: _Req, peer: str, now: float, start: int, end: int, more: bool = False) -> List[list]:
+        """FA write ahead: rows [start, end) of the request's new blocks written by its context rank, each segment a
+        task with its own machine's grains now (as `_fa_writes` does for the whole run); req.fa_end follows. A
+        segment that finds no room is not planned, nor anything after it (fa_tail: those blocks are the generation
+        rank's at the hand-off, pulled after its decode -- never a prefill held for room). `more` (`fa_more`, after
+        the bind): a row another request registered there since is left standing -- planning stops before it (its
+        hand-off walks through it). Returns the tasks' rows."""
+        if end <= start or req.fa_tail:
+            return []
+        if more and self._landing_over():  # landing_cap_share: no more host writes now -- the rest is the rank's
+            self._count("fa_ahead_capped")
+            req.fa_tail = True
+            return []
+        if more:
+            for b in range(start, end):
+                if self.segs.get(req.chain[b * HB:(b + 1) * HB]) is not None:
+                    self._count("fa_ahead_rows_there")
+                    end = b
+                    req.fa_tail = True
+                    break
+            if end <= start:
+                return []
+        cands = self._writer_arenas(peer, device=self.device_fa)
+        out = []
+        fresh = self._new_run(req, start, CTX, now, end=end)
+        for i, s in enumerate(fresh):
+            got = self._alloc(cands, s.n, self.fa_grains, valve=self._ctx_valve(req), kind="ctx_fa", keep=req.chain)
+            if got is None:
+                self._count("fa_ahead_no_room")
+                self._count("fa_ahead_no_room_blocks", req.n - s.start)
+                req.fa_tail = True
+                for x in fresh[i:]:  # none of the rest is written either: no rows left behind
+                    self._drop_seg(x)
+                break
+            arena, runs = got
+            h = self._new_host(arena, runs, s.n, self.fa_grains, peer)
+            h.obj = s
+            t = self._new_task("fa", req, peer, arena, s.start, self._write_deadline(now))
+            t.parts.append((s, h))
+            self._landing_add(t, h)
+            t.count = s.n
+            s.task = t
+            req.owned.append(s)
+            req.fa_end = s.start + s.n
+            out.append(self._fa_info(t))
+            self._count("fa_ahead_planned_blocks", s.n)
+        return out
+
+    def _on_fa_more(self, msg: dict, payload: bytes) -> None:
+        """FA write ahead (the context rank, as it writes): plan its write targets up to fa_ahead segments past
+        `frontier` (the first block it has not written). Answer: fa_write rows (as a bind's), end (the planned end),
+        done (nothing more will be planned: the chain's end, or a segment found no room)."""
+        rid, peer = str(msg.get("rid")), msg.get("peer")
+        req = self.reqs.get(rid)
+        if self._tombstoned(rid) or req is None or req.handed:
+            self._reply(msg, GONE, rid=rid)
+            return
+        if req.fa_ahead <= 0 or req.predicted != "inclusive" or req.mode == "copy":
+            self._reply(msg, REFUSED, rid=rid, error="no FA write ahead for this request")
+            return
+        frontier = max(0, min(int(msg.get("frontier") or 0), req.n))
+        rows = self._fa_plan(req, peer, self.clock(), req.fa_end, self._fa_ahead_end(req, frontier), more=True)
+        self._count("fa_more")
+        self._reply(msg, OK, rid=rid, fa_write=rows, end=req.fa_end, done=req.fa_tail or req.fa_end >= req.n)
+
+    def _new_run(self, req: _Req, start: int, owner: str, now: float, end: Optional[int] = None) -> List[_Seg]:
+        """New rows for blocks [start, n) of the request's chain (to `end` if given), cut at `segment_blocks`
+        boundaries. A row already registered at one of those blocks is behind a hole (rows before it went: no walk
+        reaches it) and gives way -- one row per block."""
+        n = req.n if end is None else min(req.n, int(end))
+        for b in range(start, n):
             old = self.segs.get(req.chain[b * HB:(b + 1) * HB])
             if old is not None and old.start == b:
                 self._count("rows_replaced")
@@ -5539,8 +5620,8 @@ class Directory:
         out = []
         b = start
         sb = self.segment_blocks
-        while b < req.n:
-            e = min(req.n, (b // sb + 1) * sb)
+        while b < n:
+            e = min(n, (b // sb + 1) * sb)
             out.append(self._new_seg(req.chain, b, e - b, owner, req, now))
             b = e
         return out
@@ -6060,6 +6141,16 @@ class Directory:
             self._no_end("refused", self._no_end_blocks(req, req.n))
             self._kill(req, "handoff_refused", True, req.peer)
             return
+        if req.fa_ahead > 0 and msg.get("fa_end") is not None:
+            # FA write ahead: targets planned past the last one its context rank had when it handed off (`fa_end`: an
+            # answer to its `fa_more` still on its way) are never written -- given up now, so its rows end there and
+            # the blocks from there on are its generation rank's (the rank drains their grains when the answer comes)
+            known = int(msg["fa_end"])
+            for t in [t for t in req.tasks.values() if t.kind == "fa" and t.state == "planned" and t.first >= known]:
+                self._count("fa_ahead_unknown_at_handoff")
+                hosts = [h for _, h in t.parts] + list(t.dropped)
+                self._fail(t, "copy_failed", req.peer)
+                self._unquarantine(req.peer, hosts)  # (the rank never had it: nothing of it writes those grains)
         now = self.clock()
         self._writes_due(req, now)
         self._uncommit(req)  # (its private bytes are the rank's backlog now, or nobody's: inclusive)
@@ -6106,7 +6197,15 @@ class Directory:
                 self._kept_unloaded(s)
         walk = self._walk(req.chain, n) if req.mode != "copy" else []
         start = walk[-1][0].start + walk[-1][1] if walk else 0
-        news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
+        # FA write ahead: an inclusive chain whose context rank's rows end before its end (a segment without room, a
+        # target it could not write, one it never asked for) has its new blocks from there on as its rank's, pulled
+        # after the decode, as a chain the bind did not predict inclusive (counted fa_ahead_tail_*)
+        tail = req.fa_ahead > 0 and req.predicted == "inclusive" and req.mode != "copy" and start < n
+        if tail:
+            self._count("fa_ahead_tail")
+            self._count("fa_ahead_tail_blocks", n - start)
+        news = req.mode != "copy" and req.win is not None and not req.sig_bad and (req.predicted != "inclusive" or
+                                                                                     tail)
         unsigned = news and start < signed_from and "I22" not in self.ablate
         if unsigned:
             # Rows of [start, signed_from) went since its lookup, and its writer does not sign those blocks (it loaded
