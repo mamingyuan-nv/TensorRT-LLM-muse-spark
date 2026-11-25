@@ -9035,24 +9035,68 @@ class Directory:
 # the server
 
 
+#: _Recorder: a recording is written as consecutive gzip members of about this many seconds each (the writer's clock),
+#: each member compressed in memory and appended whole -- a writer killed (SIGKILL, a node going) leaves only complete
+#: members, gzip -t passes and `read_recording` reads to the last one; 0: one member, as before
+#: (TRTLLM_KV_POOL_DIR_RECORD_MEMBER_S). The coordinator 11-25: E' s52 / s55 and E''-alpha s60 were cut short.
+RECORD_MEMBER_S = 30.0
+
+
 class _Recorder:
     """Every input of the directory -- frames (header and payload), ticks, departures -- with the server's clocks, to
     a gzip file from a writer thread of its own (blocker #2 on Grace: the replay tool, `replay`, drives a recording
     through a fresh directory on any CPU node, timed and profiled). The serving thread only queues: a full queue or a
-    file past `max_bytes` drops the input (counted: the stats line's record), never waits."""
+    file past `max_bytes` drops the input (counted: the stats line's record), never waits.
 
-    def __init__(self, path: str, header: dict, max_bytes: int = 4 << 30, queue_len: int = 1 << 16):
+    With `member_s` > 0 (RECORD_MEMBER_S by default, TRTLLM_KV_POOL_DIR_RECORD_MEMBER_S): the header alone in the first
+    gzip member, then a member every `member_s` seconds of the writer's clock (and when idle that long), each compressed
+    in memory and appended to the file in one write, records never split across members -- so a writer killed
+    between two appends leaves a file of complete members (gzip -t passes; `read_recording` reads all of them and
+    says what is missing: no `end` record, the last `member_s` seconds at most). `close` (the server's SIGTERM path)
+    writes the `end` record and the last member. `member_s` 0: one member streamed to the file, as before."""
+
+    def __init__(self, path: str, header: dict, max_bytes: int = 4 << 30, queue_len: int = 1 << 16,
+                 member_s: Optional[float] = None, clock: Callable[[], float] = time.monotonic):
         import gzip
+        import io
         import queue
         import threading
+        self._gzip, self._io = gzip, io
         self.path, self.max_bytes = path, int(max_bytes)
+        if member_s is None:
+            member_s = float(os.environ.get("TRTLLM_KV_POOL_DIR_RECORD_MEMBER_S", "") or RECORD_MEMBER_S)
+        self.member_s = max(0.0, float(member_s))
+        self._clock = clock
         self.q: "queue.Queue" = queue.Queue(maxsize=queue_len)
+        self._empty = queue.Empty
         self.counts = {"records": 0, "dropped_full": 0, "dropped_size": 0, "bytes": 0, "write_s": 0.0,
-                       "write_max_s": 0.0}
-        self._f = gzip.open(path, "wb", compresslevel=1)
-        self._write({"k": "header", **header}, b"")
+                       "write_max_s": 0.0, "members": 0}
+        self._raw = open(path, "wb")
+        self._member_records = 0
+        self._open_member()
+        self._write({"k": "header", **header, "member_s": self.member_s}, b"")
+        if self.member_s > 0:
+            self._end_member()  # (the header alone in the first member: a writer killed early still left it)
+            self._open_member()
         self._t = threading.Thread(target=self._run, name="kv-pool-dir-record", daemon=True)
         self._t.start()
+
+    def _open_member(self) -> None:
+        if self.member_s > 0:
+            self._buf = self._io.BytesIO()
+            self._f = self._gzip.GzipFile(fileobj=self._buf, mode="wb", compresslevel=1, mtime=0)
+        else:
+            self._f = self._gzip.GzipFile(fileobj=self._raw, mode="wb", compresslevel=1, mtime=0)
+        self._member_at = self._clock()
+        self._member_records = 0
+
+    def _end_member(self) -> None:
+        """The member's trailer, then the whole member appended to the file in one write (multi-member mode)."""
+        self._f.close()
+        if self.member_s > 0:
+            self._raw.write(self._buf.getvalue())
+            self._raw.flush()
+        self.counts["members"] += 1
 
     def put_msg(self, at: Sequence[float], raw: bytes, peer: str, payload: bytes = b"") -> None:
         """A frame as it came: its header's JSON bytes and the peer the server set, handled at `at` -- the writer
@@ -9061,11 +9105,12 @@ class _Recorder:
 
     def stats(self) -> dict:
         """The stats line's `record`: what was written, what was dropped (record_dropped: a full queue or the size
-        cap), the queue now, and the writer thread's time (compressing and writing: off the serving thread)."""
+        cap), the queue now, the writer thread's time (compressing and writing: off the serving thread) and the gzip
+        members written."""
         c = dict(self.counts)
         return {"records": c["records"], "bytes": c["bytes"], "record_dropped": c["dropped_full"] + c["dropped_size"],
                 "dropped_full": c["dropped_full"], "dropped_size": c["dropped_size"], "queue": self.q.qsize(),
-                "write_s": round(c["write_s"], 3), "write_max_s": round(c["write_max_s"], 6)}
+                "write_s": round(c["write_s"], 3), "write_max_s": round(c["write_max_s"], 6), "members": c["members"]}
 
     def put(self, rec, payload: bytes = b"") -> None:
         if self.counts["bytes"] >= self.max_bytes:
@@ -9088,6 +9133,7 @@ class _Recorder:
             self._f.write(payload)
         self.counts["records"] += 1
         self.counts["bytes"] += len(line) + len(payload)
+        self._member_records += 1
 
     def _write(self, rec: dict, payload: bytes) -> None:
         line = json.dumps(dict(rec, plen=len(payload)), separators=(",", ":")).encode() + b"\n"
@@ -9096,23 +9142,32 @@ class _Recorder:
             self._f.write(payload)
         self.counts["records"] += 1
         self.counts["bytes"] += len(line) + len(payload)
+        self._member_records += 1
 
     def _run(self) -> None:
         while True:
-            item = self.q.get()
+            try:
+                item = self.q.get(timeout=self.member_s if self.member_s > 0 else None)
+            except self._empty:
+                item = False  # (idle a member's length: the member so far goes out)
             if item is None:
                 break
-            t0 = time.perf_counter()
-            rec, payload = item
-            if isinstance(rec, tuple):
-                self._write_raw(*rec[1:], payload)
-            else:
-                self._write(rec, payload)
-            dt = time.perf_counter() - t0
-            self.counts["write_s"] += dt
-            if dt > self.counts["write_max_s"]:
-                self.counts["write_max_s"] = dt
-        self._f.close()
+            if item is not False:
+                t0 = time.perf_counter()
+                rec, payload = item
+                if isinstance(rec, tuple):
+                    self._write_raw(*rec[1:], payload)
+                else:
+                    self._write(rec, payload)
+                dt = time.perf_counter() - t0
+                self.counts["write_s"] += dt
+                if dt > self.counts["write_max_s"]:
+                    self.counts["write_max_s"] = dt
+            if self.member_s > 0 and self._member_records and self._clock() - self._member_at >= self.member_s:
+                self._end_member()
+                self._open_member()
+        self._end_member()
+        self._raw.close()
 
     def close(self) -> None:
         self.q.put(({"k": "end", "counts": dict(self.counts)}, b""))  # (its drops: a replay knows it diverges)
@@ -9127,16 +9182,87 @@ def code_digest() -> str:
 
 
 def read_recording(path: str):
-    """The records of a `_Recorder` file: (record dict, payload bytes), header first."""
-    import gzip
-    with gzip.open(path, "rb") as f:
+    """The records of a `_Recorder` file: (record dict, payload bytes), header first. A multi-member recording (its
+    header names member_s > 0) is read member by member, each member's records yielded once the member is whole: a
+    last member cut short (a writer killed while appending it) is not read, and the reading ends in EOFError naming
+    it; a recording whose members are all whole but that has no `end` record (its writer was killed between two
+    members) ends in EOFError too, saying at most member_s seconds after its last record are missing -- a replay
+    reports either as `truncated`, never as the whole run. One-member recordings (member_s 0, or before it) are read as
+    a stream, as before (a cut one ends in the gzip module's EOFError)."""
+    import zlib
+    with open(path, "rb") as raw:
+        buf = bytearray()
+        pos = 0
+        member: List[Tuple[dict, bytes]] = []  # (multi-member: the current member's records, held till it is whole)
+        multi = None  # (unknown till the header: True when it names member_s > 0)
+        member_s = 0.0
+        last_t, seen_end, members = None, False, 0
+        d = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        started = False  # (bytes fed to the current member's decompressor)
+        pending = b""
+
+        def parse():
+            """The whole records in buf from pos on: (record, payload) each."""
+            nonlocal pos
+            out = []
+            while True:
+                nl = buf.find(b"\n", pos)
+                if nl < 0:
+                    break
+                n = 0
+                rec = json.loads(bytes(buf[pos:nl]))
+                n = int(rec.pop("plen", 0))
+                if len(buf) < nl + 1 + n:
+                    break
+                out.append((rec, bytes(buf[nl + 1:nl + 1 + n]) if n else b""))
+                pos = nl + 1 + n
+            if pos > (1 << 20):
+                del buf[:pos]
+                pos = 0
+            return out
+
         while True:
-            line = f.readline()
-            if not line:
-                return
-            rec = json.loads(line)
-            n = int(rec.pop("plen", 0))
-            yield rec, (f.read(n) if n else b"")
+            if not pending:
+                pending = raw.read(1 << 20)
+                if not pending:
+                    break
+            started = True
+            buf.extend(d.decompress(pending))
+            pending = b""
+            for rec, payload in parse():
+                if multi is None:
+                    multi = rec.get("k") == "header" and float(rec.get("member_s") or 0) > 0
+                    member_s = float(rec.get("member_s") or 0) if multi else 0.0
+                if multi:
+                    member.append((rec, payload))
+                    continue
+                if rec.get("k") == "end":
+                    seen_end = True
+                yield rec, payload
+            if d.eof:
+                members += 1
+                if multi:
+                    if len(buf) > pos:
+                        raise ValueError(f"{path}: gzip member {members} ends inside a record")
+                    for rec, payload in member:
+                        if rec.get("t") is not None:
+                            last_t = float(rec["t"])
+                        if rec.get("k") == "end":
+                            seen_end = True
+                        yield rec, payload
+                    member = []
+                pending = d.unused_data
+                d = zlib.decompressobj(zlib.MAX_WBITS | 16)
+                started = False
+        if started and not d.eof:
+            if multi:
+                raise EOFError(f"{path}: the last gzip member (after {members} whole ones) is cut short -- the writer "
+                               f"was killed while appending it; its {len(member)} records parsed so far are not read: "
+                               f"at most {member_s:g} s after t={last_t} are missing")
+            raise EOFError("Compressed file ended before the end-of-stream marker was reached")
+        if multi and not seen_end:
+            raise EOFError(f"{path}: {members} whole gzip members and no end record -- the writer was killed between "
+                           f"two members: at most {member_s:g} s after its last record (t={last_t}) are missing")
 
 
 def replay(path: str, profile: Optional[str] = None, top: int = 40, stats_s: Optional[float] = None,
