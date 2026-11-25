@@ -424,7 +424,8 @@ class World:
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
                  pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
                  pull=None, numas=None, chase: int = 0, long_prefill=(), local_reuse: float = 0.0,
-                 local_field: bool = True, forced_sig_drops: bool = False, orphans: int = 0, unreadable=None):
+                 local_field: bool = True, forced_sig_drops: bool = False, orphans: int = 0, unreadable=None,
+                 lazy_fa: int = LAZY_FA, lazy_win: int = LAZY_WIN):
         """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
         (NUMAS by default); `chase`: sessions of their own whose next turn starts at its last one's decode end, on
         the other generation rank (`Session.probe` "chase"); `long_prefill`: per value a session of its own whose
@@ -437,8 +438,11 @@ class World:
         `forced_sig_drops`: FORCED_SIG_DROPS; `orphans`: that many "orphan" sessions, each forking a "sibling" at its
         hand-off (`Session.probe`); `unreadable`: (rank, first step, last step) -- that generation rank's HBM cannot
         be read in those steps (a dead NIC path): a load reading it recomputes and reports it in its load_done
-        (`unreadable`, TRTLLM_KV_POOL_LOAD_LIVENESS's rows), and no bind may name a quarantined source (I84)."""
+        (`unreadable`, TRTLLM_KV_POOL_LOAD_LIVENESS's rows), and no bind may name a quarantined source (I84);
+        `lazy_fa` / `lazy_win`: each generation rank's full-attention / window pages in the lazy worlds (LAZY_FA,
+        LAZY_WIN)."""
         self.unreadable = unreadable
+        self.lazy_fa, self.lazy_win = int(lazy_fa), int(lazy_win)
         self.rng = random.Random(seed)
         self.local_reuse = float(local_reuse)
         self.local_rng = random.Random(seed * 7 + 1)  # (its own dice: the other faults fall as without it)
@@ -1785,7 +1789,7 @@ class World:
 
     def _admit(self, rank: int, r: Req) -> bool:
         fa, win = r.n + 1, LAZY_WIN_REQ
-        if LAZY_FA - self.fa_used[rank] < fa or LAZY_WIN - self.win_used[rank] < win:
+        if self.lazy_fa - self.fa_used[rank] < fa or self.lazy_win - self.win_used[rank] < win:
             return False
         self.fa_used[rank] += fa
         self.win_used[rank] += win
@@ -1794,8 +1798,8 @@ class World:
 
     def _refused(self, rank: int, r: Req) -> None:
         """An admission refused: per group short of its pages, the free pages it needed in all (keep.py's need)."""
-        for g, want, free in (("fa", r.n + 1, LAZY_FA - self.fa_used[rank]),
-                              ("win", LAZY_WIN_REQ, LAZY_WIN - self.win_used[rank])):
+        for g, want, free in (("fa", r.n + 1, self.lazy_fa - self.fa_used[rank]),
+                              ("win", LAZY_WIN_REQ, self.lazy_win - self.win_used[rank])):
             if free >= want:
                 continue
             need = self.need[rank][g]
@@ -1837,18 +1841,19 @@ class World:
                 continue  # its reports held back a while (the cadence goes on after)
             held = [r for r in self.reqs.values() if r.gen == peer and r.alloc is not None and r.ended]
             need = {}
-            for g, total in (("fa", LAZY_FA), ("win", LAZY_WIN)):
+            for g, total in (("fa", self.lazy_fa), ("win", self.lazy_win)):
                 need[g] = total if drain else int(max(self.need[rank][g][0], self._decayed(self.need[rank][g])))
-            rep = {"total_pages": LAZY_FA, "free_pages": LAZY_FA - self.fa_used[rank], "need_pages": need["fa"],
-                   "held_finished_pages": sum(r.alloc[0] for r in held), "win_total_pages": LAZY_WIN,
-                   "win_free_pages": LAZY_WIN - self.win_used[rank], "win_need_pages": need["win"],
+            rep = {"total_pages": self.lazy_fa, "free_pages": self.lazy_fa - self.fa_used[rank],
+                   "need_pages": need["fa"],
+                   "held_finished_pages": sum(r.alloc[0] for r in held), "win_total_pages": self.lazy_win,
+                   "win_free_pages": self.lazy_win - self.win_used[rank], "win_need_pages": need["win"],
                    "win_held_finished_pages": sum(r.alloc[1] for r in held), "held_finished": len(held)}
             last = self.room_sent[rank]
             if last is not None:
                 age, was = self.t - last[0], last[1]
                 moved = any(abs(rep[k] - was[k]) >= 0.01 * total for k, total in (
-                    ("free_pages", LAZY_FA), ("need_pages", LAZY_FA), ("win_free_pages", LAZY_WIN),
-                    ("win_need_pages", LAZY_WIN)))
+                    ("free_pages", self.lazy_fa), ("need_pages", self.lazy_fa), ("win_free_pages", self.lazy_win),
+                    ("win_need_pages", self.lazy_win)))
                 flipped = any((rep[f"{g}free_pages"] < rep[f"{g}need_pages"]) != (was[f"{g}free_pages"] <
                                                                                 was[f"{g}need_pages"])
                               for g in ("", "win_"))
@@ -3274,13 +3279,58 @@ def test_a_keep_world_demotes_young_held_chains_and_drops_old_ones(seed, band):
 @pytest.mark.parametrize("seed", SEEDS)
 def test_a_keep_world_with_its_caps_keeps_every_check(seed):
     """The keep world with the pool's default caps (items 11c, 11d): every check holds -- lazy_eager and lazy_count
-    count a rank past its keep cap as short --, the watermark still demotes and drops chains and the per-rank cap took
-    some (the world's 4.8 s never reach the age cap's 300)."""
+    count a rank past its keep cap as short --, the watermark still demotes and drops chains (the world's 4.8 s never
+    reach the age cap's 300). Whether a rank is past its cap while above its band -- the cap's own path -- depends on
+    the seed here (on 2 and 3 every such check also found it under its low water): KEEP_CAP_ONLY reaches it on
+    every seed by construction."""
     w = World(seed, **dict(KEEP, options=dict(KEEP_OPTS, **KEEP_CAPS))).run()
     st = w.d.keep_stats()
     assert st["demoted_chains"] and st["dropped_chains"], st
     assert w.d.stats()["lazy_held_bytes"] == {} and not st["held"] and not st["demoting"], st
-    assert st["cap_chains"], st  # (the cap took chains on every seed: a rank past 70 % of its FA pool)
+
+
+#: The keep world built to reach the per-rank cap alone (item 11d: `_lazy_check`'s cap_only): ranks whose pools no
+#: admission ever finds short (2^20 FA and window pages: never under a low water or band, both 0, nor a window mark)
+#: and a cap one held finished chain is past (a 2^-20 share: one page) -- every selection before the drain, where
+#: every admission needs a whole pool, is the cap's.
+KEEP_CAP_ONLY = dict(KEEP, lazy_fa=1 << 20, lazy_win=1 << 20,
+                     options=dict(KEEP_OPTS, keep_low_water_gib=0.0, keep_early_band_gib=0.0, keep_max_age_s=0.0,
+                                  keep_max_share=1.0 / (1 << 20)))
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_keep_world_past_its_cap_alone_selects_by_the_cap(seed):
+    """KEEP_CAP_ONLY: every check holds, the cap took chains on every seed (keep_cap_chains) and nothing else did
+    before the drain -- no low water, band or window selection -- and the drain pulled every held chain."""
+    w = World(seed, **KEEP_CAP_ONLY)
+    caps = []
+    count = w.d._count
+
+    def watch(name, n=1, count=count):
+        if name in ("keep_cap_chains", "keep_low_chains", "keep_band_chains"):
+            caps.append((name, w.t < w.steps * STEP))
+        return count(name, n)
+
+    w.d._count = watch
+    w.run()
+    st = w.d.keep_stats()
+    assert st["cap_chains"] > 0 and st["band_chains"] == 0, st
+    assert {name for name, before_drain in caps if before_drain} == {"keep_cap_chains"}, caps
+    assert w.d.stats()["lazy_held_bytes"] == {} and not st["held"] and not st["demoting"], st
+
+
+def test_without_its_cap_the_cap_only_world_selects_nothing_before_the_drain(monkeypatch):
+    """The reverse: with no rank ever past its cap (`_keep_over` 0), KEEP_CAP_ONLY selects no chain before its drain
+    -- the cap is the only path there."""
+    monkeypatch.setattr(kd.Directory, "_keep_over", lambda self, key, r: 0.0)
+    w = World(0, **KEEP_CAP_ONLY)
+    run_until = w.steps * STEP
+    seen = []
+    count = w.d._count
+    w.d._count = lambda name, n=1: (seen.append(name) if name.startswith("keep_") and name.endswith("_chains")
+                                    and w.t < run_until else None, count(name, n))[1]
+    w.run()
+    assert not seen and not w.d.keep_stats()["cap_chains"], seen
 
 
 @pytest.mark.parametrize("invariant", sorted(KEEP_CAUGHT_BY))
