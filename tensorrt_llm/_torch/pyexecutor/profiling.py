@@ -64,6 +64,23 @@ PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
 PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 
 
+def _unstarted_and_parked(active_requests) -> "tuple[int, int]":
+    """(unstarted context requests as the late-binding router counts them -- adp_router.is_unstarted_context --,
+    requests parked on a prefix load or bind -- DISAGG_GENERATION_TRANS_IN_PROGRESS on a context server): the
+    iteration log line's num_unstarted_ctx / num_parked_ctx, a count over the active requests."""
+    from .llm_request import LlmRequestState
+    from .scheduler.adp_router import is_unstarted_context
+
+    unstarted = parked = 0
+    for req in active_requests:
+        try:
+            parked += req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            unstarted += is_unstarted_context(req)
+        except Exception:  # noqa: BLE001 - a log field: a request without a state counts as neither
+            continue
+    return unstarted, parked
+
+
 @functools.cache
 def load_iteration_indexes(env_var: str):
     """Parse an iteration-range environment variable.
@@ -761,6 +778,10 @@ class PyExecutorProfileManager:
                         executor.num_fetch_requests_cur_rank - prev_fetch_requests_cur_rank
                     )
                     prev_fetch_requests_cur_rank = executor.num_fetch_requests_cur_rank
+                    # The rank's unstarted context requests as the late-binding router counts them
+                    # (adp_router.is_unstarted_context: queued or held first chunks and those parked on a prefix
+                    # load), and the parked ones among them -- every arm, a count over the active requests.
+                    num_unstarted, num_parked = _unstarted_and_parked(executor.active_requests)
                     logger.info(
                         f"iter = {executor.iter_counter}, "
                         f"global_rank = {executor.global_rank}, "
@@ -778,7 +799,9 @@ class PyExecutorProfileManager:
                         f"num_active = {len(executor.active_requests)}, "
                         f"num_fetched = {num_fetched}, "
                         f"num_dummy = {executor.num_dummy_requests}, "
-                        f"num_unscheduled = {executor.num_unscheduled_requests}"
+                        f"num_unscheduled = {executor.num_unscheduled_requests}, "
+                        f"num_unstarted_ctx = {num_unstarted}, "
+                        f"num_parked_ctx = {num_parked}"
                     )
 
             # profile_step runs at the start of each executor loop after
