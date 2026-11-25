@@ -709,6 +709,20 @@ ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
 #: asynchronous KV prefix loads. The connector takes those requests out of the batch after the fleet agreed to forward,
 #: which used to leave the rank empty and veto every rank's forward. Default off.
 ADP_PAD_PENDING_LOAD_ENV = "TLLM_ADP_PAD_PENDING_LOAD"
+#: ``TLLM_ADP_SKIP_IDLE_FORWARD=1`` (default off; the non-overlap loop only): when no rank's final batch holds a real
+#: request -- every rank forwards only padding dummies, e.g. each one's requests all park on asynchronous prefix loads
+#: and TLLM_ADP_PAD_PENDING_LOAD padded every rank (D 2226008: 11 % of the context ranks' time in such forwards) --
+#: the fleet skips the forward: ``_can_queue``'s allgather carries each rank's real rows (no other collective), and the
+#: veto paths every skipped iteration takes already roll the pads back. Counted as "all idle" on the verdict line.
+ADP_SKIP_IDLE_FORWARD_ENV = "TLLM_ADP_SKIP_IDLE_FORWARD"
+
+
+def adp_skip_idle_forward(enable_attention_dp: bool) -> bool:
+    """ADP_SKIP_IDLE_FORWARD_ENV: on only with attention DP (read identically on every rank)."""
+    raw = (os.environ.get(ADP_SKIP_IDLE_FORWARD_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{ADP_SKIP_IDLE_FORWARD_ENV} must be 0 or 1, got {raw!r}")
+    return bool(enable_attention_dp) and raw == "1"
 #: Seconds between the per-rank ``ADP forward verdicts`` INFO lines (attention DP only; default 0 = off).
 ADP_VERDICT_REPORT_ENV = "TLLM_ADP_VERDICT_REPORT_S"
 #: ``TLLM_KV_STEP_GUARD=1``: before ``_can_queue``'s allgather, take out of the batch every generation row whose KV
@@ -848,6 +862,7 @@ class PyExecutor:
         self.enable_attention_dp = model_engine.enable_attention_dp
         # ROUND2 section 1: pad a rank whose whole batch waits on async KV loads; per-rank forward-verdict counters.
         self._adp_pad_pending_load = (self.enable_attention_dp and os.environ.get(ADP_PAD_PENDING_LOAD_ENV, "0") == "1")
+        self._adp_skip_idle_forward = adp_skip_idle_forward(self.enable_attention_dp)
         self._adp_verdict_report_s = (float(os.environ.get(ADP_VERDICT_REPORT_ENV, DEFAULT_ADP_VERDICT_REPORT_S))
                                       if self.enable_attention_dp else 0.0)
         self._kv_step_guard = os.environ.get(KV_STEP_GUARD_ENV, "0") == "1"
@@ -4555,15 +4570,22 @@ class PyExecutor:
                 key="f3_veto_drain")
         return due
 
-    def _can_queue(self, scheduled_batch):
+    def _can_queue(self, scheduled_batch, idle_skip: bool = False):
+        """``(can_queue, can_queue_this_rank)``. ``idle_skip`` (ADP_SKIP_IDLE_FORWARD_ENV, the non-overlap loop's two
+        checks): the allgathered row also carries this rank's real rows (``_real_rows``), and a fleet whose ranks
+        hold none -- only padding dummies everywhere -- does not queue (``_last_all_idle``)."""
 
         # can_queue_this_rank is for case that the batch is not empty on this rank, but empty on other ranks
         # For bs == 1, we cannot pad dummy request to make the batch non-empty since it will cause the batch size to be 2.
         # 1 for dummy request, 1 for the yet-to-complete but not-yet-updated request.
+        self._last_all_idle = False
         if self.enable_attention_dp:
             # getattr: minimal executors (test stubs, subclasses built without __init__) have no sink
             head_split = getattr(self, "_head_split", None)
             row = [scheduled_batch.batch_size]
+            if idle_skip:
+                row.append(PyExecutor._real_rows(scheduled_batch))
+            first_split_column = len(row)
             if head_split is not None:
                 # The batch this rank forwards if every rank can queue (the last call before the forward runs after the
                 # KV connector took out the chunks that wait on a prefix load).
@@ -4576,15 +4598,28 @@ class PyExecutor:
             gathered = self.dist.tp_allgather_int64(row)
             tp_batch_sizes = gathered[:, 0].tolist()
             if head_split is not None:
-                self._head_split_rows = gathered[:, 1:].tolist()
+                self._head_split_rows = gathered[:, first_split_column:].tolist()
             # Kept for the forward-verdict counters (_note_forward_verdict): no second gather.
             self._last_tp_batch_sizes = tp_batch_sizes
             can_queue = 0 not in tp_batch_sizes
+            if idle_skip and can_queue and max(gathered[:, 1].tolist()) == 0:
+                # Every rank would forward only padding dummies: nothing real anywhere, so no forward (the veto
+                # paths roll the pads back; parked loads come back through the request queue, not the forward).
+                can_queue = False
+                self._last_all_idle = True
             can_queue_this_rank = scheduled_batch.batch_size > 0
         else:
             can_queue = can_queue_this_rank = scheduled_batch.batch_size > 0
 
         return can_queue, can_queue_this_rank
+
+    @staticmethod
+    def _real_rows(scheduled_batch) -> int:
+        """The requests of this rank's batch that are not padding dummies (attention-DP dummies, the padding
+        reserve's, CUDA graph padding): what a forward would compute for anyone."""
+        return sum(1 for r in scheduled_batch.all_requests()
+                   if not any(getattr(r, name, False) is True
+                              for name in ("is_dummy", "is_attention_dp_dummy", "py_from_adp_pad_reserve")))
 
     def _revert_gen_alloc(self, scheduled_batch):
         """Revert KV cache capacity growth when the batch is skipped.
@@ -6013,7 +6048,8 @@ class PyExecutor:
                 gpu_forward_end = None
                 gpu_forward_events_from_perf_pool = False
 
-                can_queue, _ = self._can_queue(scheduled_batch)
+                idle_skip = getattr(self, "_adp_skip_idle_forward", False)
+                can_queue, _ = self._can_queue(scheduled_batch, idle_skip)
                 first_can_queue = can_queue
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
@@ -6040,7 +6076,7 @@ class PyExecutor:
 
                 # if using a kv connector, we need to call can_queue again since scheduled_batch might have changed
                 if self._kv_connector_moves_kv:
-                    can_queue, _ = self._can_queue(scheduled_batch)
+                    can_queue, _ = self._can_queue(scheduled_batch, idle_skip)
                     if not can_queue:
                         # The metadata bound above will not be saved: undo its save listing (ROOT_CAUSE_NEU F1).
                         self.kv_connector_manager.revert_unforwarded_saves()
@@ -9799,8 +9835,11 @@ class PyExecutor:
         st["last"] = now
         st["iters"] = st.get("iters", 0) + 1
         sizes = getattr(self, "_last_tp_batch_sizes", None) or []
-        work = bool(sizes) and max(sizes) > 0
+        all_idle = getattr(self, "_last_all_idle", False) is True and not can_queue
+        work = bool(sizes) and max(sizes) > 0 and not all_idle  # an all-idle skip: only pads anywhere, no work
         st["last_wasted"] = (not can_queue) and work
+        if all_idle:
+            st["veto_all_idle"] = st.get("veto_all_idle", 0) + 1
         real = ([r for r in self.active_requests if not r.is_attention_dp_dummy]
                 if not can_queue or scheduled_batch.num_context_requests else [])
         if not can_queue:
@@ -9839,7 +9878,8 @@ class PyExecutor:
         logger.info(
             f"ADP forward verdicts over {now - st['since']:.0f} s: {g('iters')} iterations; vetoed "
             f"{g('veto_first') + g('veto_second')} (first check {g('veto_first')}, after the async-load removal "
-            f"{g('veto_second')}; {g('veto_work')} while a rank had work, {st.get('veto_wall', 0.0):.1f} s of "
+            f"{g('veto_second')}; all idle {g('veto_all_idle')}; {g('veto_work')} while a rank had work, "
+            f"{st.get('veto_wall', 0.0):.1f} s of "
             f"{st.get('wall', 0.0):.1f} s wall); pending-load pads {pads}; empty here at a veto: idle {g('empty_idle')}, "
             f"async-load admission {g('empty_async_load_admission')}, all parked {g('empty_all_parked')}, nothing fitted "
             f"{g('empty_nothing_fitted')}, dummy not scheduled {g('empty_dummy_not_scheduled')}; ctx steps {steps}, {g('ctx_tokens')} tokens "
