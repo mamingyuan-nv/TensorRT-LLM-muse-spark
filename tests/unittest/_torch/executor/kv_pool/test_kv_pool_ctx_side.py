@@ -1774,3 +1774,82 @@ def test_a_bind_still_waiting_when_its_budget_is_a_rounding_away_is_asked_again_
         assert w.pool.counts["bind_wait_timeout"] == 1 and len(asked) == 3
     finally:
         w.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T6 (next sha 2(c)): in-pass failures while the pass's writes are in flight, restarted with the pool
+
+T6_SEEDS = range(6)
+T6_TURNS = 4
+T6_REUSE_MAX = 2  # PyExecutor.INPASS_RESTART_REUSE_MAX: restarts with the pool per request
+
+
+def _t6_world(w, seed, keep):
+    """A stored prefix of 10 blocks, then T6_TURNS requests continuing it. Each binds and loads the prefix and saves
+    two new blocks; with probability 0.6 (always on a request's first try, so every seed fails some) its in-pass
+    load is taken as failed right then -- the save's writes still in flight -- and the request is freed the way the
+    executor frees it: as a restart with the pool (`release(rid, "restart", keep=True)`, what
+    TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL makes of it) or, `keep` False, as 426ad8678f did (a full release:
+    reason freed). Returns the tallies."""
+    rng = random.Random(seed)
+    hashes = chain(14, 1)
+    w.store(hashes, 10)
+    out = dict(restarts=0, gone=0, recomputed=0, loaded=0, per_request=[])
+    for turn in range(T6_TURNS):
+        rid, urid, failures = 10 + turn, 600 + turn, 0
+        while True:
+            w.pool.lookup_ahead(rid, urid, hashes, 13)
+            assert wait_for(lambda: w.pool.answer(rid) is not None, pump=w.pump)
+            answer = w.pool.answer(rid)
+            if answer.status != kc.OK:
+                out["gone"] += 1  # the run again was answered gone: it runs without the pool's prefix
+                break
+            if answer.resume == 0:
+                out["recomputed"] += 1  # the pool had nothing for it: a whole recompute
+                break
+            result, _placed = second_turn(w, rid, hashes, answer.resume, urid=urid)
+            assert result.ok and result.pages == answer.resume + len(snapshot_blocks(answer.resume))
+            save_pass(w, rid, hashes, [10, 11], seed=20 + turn, base=60)  # its writes: in flight from here
+            if failures < T6_REUSE_MAX and (failures == 0 or rng.random() < 0.6):
+                failures += 1
+                out["restarts"] += 1
+                assert w.pool.release(rid, "restart" if keep else "freed", keep=keep)
+                w.pump()
+                continue
+            out["loaded"] += 1
+            break
+        out["per_request"].append(failures)
+    w.pump()
+    return out, hashes
+
+
+@pytest.mark.parametrize("seed", T6_SEEDS)
+def test_t6_in_pass_failures_while_writes_are_in_flight_restart_with_the_pool(world, seed):
+    """With the restart that keeps the pool: no run again is answered gone, none recomputes its prompt while the pool
+    holds its prefix, a request restarts at most T6_REUSE_MAX times, every request ends loading the prefix, and once
+    the writes drained nothing of the chain is left landing (a fresh lookup's ready is its resume, nothing to wait
+    for); no lost, no signature conflict, no stream violation."""
+    w = world
+    out, hashes = _t6_world(w, seed, keep=True)
+    assert out["gone"] == 0 and out["recomputed"] == 0 and out["loaded"] == T6_TURNS
+    assert out["restarts"] >= T6_TURNS and max(out["per_request"]) <= T6_REUSE_MAX
+    assert w.pool.counts["lost"] == 0 and w.pool.counts["lookup_gone"] == 0
+    w.pool.lookup_ahead(99, 699, hashes, 13)
+    assert wait_for(lambda: w.pool.answer(99) is not None, pump=w.pump)
+    fresh = w.pool.answer(99)
+    assert fresh.status == kc.OK and fresh.resume == 10 and fresh.ready == fresh.resume and fresh.wait_s == 0.0
+    assert w.d.counts.get("sig_conflict", 0) == 0 and w.violations() == []
+
+
+@pytest.mark.parametrize("seed", T6_SEEDS)
+def test_t6_reverse_the_full_release_of_426ad8678f_answers_the_run_again_gone(world, seed):
+    """The reverse check: freed in full (the in-pass failure's release before the fix), each request's run again is
+    answered gone -- it runs without the pool's prefix and recomputes its prompt (A02 S1's loop) -- although the
+    pool still holds the prefix, which a fresh request id loads."""
+    w = world
+    out, hashes = _t6_world(w, seed, keep=False)
+    assert out["gone"] == T6_TURNS and out["loaded"] == 0 and out["restarts"] == T6_TURNS
+    assert w.pool.counts["lost"] >= T6_TURNS
+    w.pool.lookup_ahead(99, 699, hashes, 13)
+    assert wait_for(lambda: w.pool.answer(99) is not None, pump=w.pump)
+    assert w.pool.answer(99).status == kc.OK and w.pool.answer(99).resume == 10
