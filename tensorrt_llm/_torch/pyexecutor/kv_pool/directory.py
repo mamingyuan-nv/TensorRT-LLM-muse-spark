@@ -1290,6 +1290,12 @@ class Directory:
         self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
         self._revoking: Dict[Tuple[str, int], str] = {}  # lever D: device arenas given back -> their owner
         self._pull_landed_by: Dict[str, List[int]] = {}  # destination machine -> [verified pull landings, bytes]
+        #: measurement (the stats line's pull_cap, pull_by_gen; each line an interval): destination machine ->
+        #: [planning passes that left it out at its in-flight cap, the most in flight then, the sum then]; gen rank ->
+        #: [pull bytes issued, passes it had pulls queued, passes they waited at the end]; the interval's start
+        self._cap_iv: Dict[str, List[int]] = {}
+        self._gen_iv: Dict[str, List[int]] = {}
+        self._pull_iv_at: Optional[float] = None
         #: pull mismatches: the last few failed reads' evidence (`pull_bad` on the stats line), when each segment last
         #: moved off its rank (a gen move or a load-is-move), by key, the last PULL_BAD_MOVES of them, and when a
         #: segment last moved off each generation rank, by (instance, rank)
@@ -1436,6 +1442,25 @@ class Directory:
         lat[0].append(dt)
         if dt > lat[1]:
             lat[1] = dt
+
+    def _pull_iv_stats(self, line: bool) -> dict:
+        """Measurement for E's readout -- cap-bound or demand-bound pulls: pull_cap {destination: passes that left it
+        out at its in-flight cap (pull_inflight_bytes), the most and the mean in flight then}, pull_by_gen {gen rank:
+        bps (pull bytes issued per second of the interval), p_bps (its instance's P), passes with its pulls queued,
+        waiting (passes they still waited at the end)} since the last stats line (`line`: a new interval starts)."""
+        now = self.clock()
+        at = self._pull_iv_at if self._pull_iv_at is not None else now
+        dt = max(now - at, 1e-9)
+        cap = {m: {"passes": c[0], "inflight_max": c[1], "inflight_mean": int(c[2] / max(1, c[0]))}
+               for m, c in sorted(self._cap_iv.items())}
+        gens = {}
+        for key, (b, passes, waiting) in sorted(self._gen_iv.items()):
+            gens[key] = {"bps": round(b / dt) if self._pull_iv_at is not None else None,
+                         "p_bps": round(self._state(key.rsplit("/", 1)[0])["B"]), "passes": passes,
+                         "waiting": waiting}
+        if line:
+            self._cap_iv, self._gen_iv, self._pull_iv_at = {}, {}, now
+        return {"pull_cap": cap, "pull_by_gen": gens}
 
     def _waited(self, key: str, dt: float) -> None:
         """A frame of class `key` waited `dt` s in the server's queue before it was handled (queue_us)."""
@@ -5946,7 +5971,10 @@ class Directory:
         self._pull_rr = (self._pull_rr + 1) % len(keys)
         keys = keys[self._pull_rr:] + keys[:self._pull_rr]
         busy = set()
+        capped: set = set()  # (the destinations this pass left out at their in-flight cap: pull_cap)
         waiting: Dict[str, set] = {}  # gen -> chains that wait whole now (the ones behind them go first)
+        for key in keys:
+            self._gen_iv.setdefault(key, [0, 0, 0])[1] += 1  # (pull_by_gen: a pass with its pulls queued)
         while len(busy) < len(keys):
             for key in keys:
                 if key in busy:
@@ -5996,6 +6024,11 @@ class Directory:
                 near = self._pull_near(s) if self.pull_near else None
                 src = self._pull_source(s)
                 offered = [m for m in sorted(pullers) if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes]
+                for m in pullers if len(offered) < len(pullers) else ():  # (measurement: pull_cap)
+                    if m not in offered and m not in capped:
+                        capped.add(m)
+                        c = self._cap_iv.setdefault(m, [0, 0, 0])
+                        c[0], c[1], c[2] = c[0] + 1, max(c[1], inflight.get(m, 0)), c[2] + inflight.get(m, 0)
                 cands = [(a, near.get(m, 1.0) if near else 1.0) for m in offered
                          for a in self._arenas_of(m) if a.owner is None]
                 # its source rank's machine last (I41): room -- after the others' free room, before any eviction;
@@ -6054,9 +6087,13 @@ class Directory:
                     if arena.machine == src:
                         self._pull_loop[src] = self._pull_loop.get(src, 0) + nbytes
                 self._pull_in[arena.machine] = self._pull_in.get(arena.machine, 0) + nbytes
+                self._gen_iv[key][0] += nbytes
                 self._pull_task(s, arena, runs, pullers[arena.machine], now, more)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
                 issued += 1
+        for key in keys:
+            if queues.get(key):
+                self._gen_iv[key][2] += 1  # (its pulls still queued at the pass's end: waiting)
         setattr(self, which, {k: q for k, q in queues.items() if q})
         return issued
 
@@ -7595,6 +7632,7 @@ class Directory:
                 "pull_near": {t: counts.get(f"pull_near_{t}", 0) for t in ("own", "domain", "elsewhere")}
                 if self.pull_near else None,
                 "pull_landed_by": {m: {"tasks": n, "bytes": b} for m, (n, b) in sorted(self._pull_landed_by.items())},
+                **self._pull_iv_stats(line),
                 "pull_bad": {"by_cause": {k[len("pull_bad_"):]: v for k, v in sorted(counts.items())
                                           if k.startswith("pull_bad_")}, "recent": list(self._pull_bad)},
                 "pull_reserved_pages": sum(h.pages for h in self._resv.values()),

@@ -276,6 +276,25 @@ def test_a_landing_burst_plans_pulls_once_a_tick_with_pull_plan_on_tick(on_tick)
     assert bool(p.d.counts.get("pull_plans_deferred")) == on_tick
 
 
+def test_the_stats_line_says_when_a_destinations_in_flight_cap_held_pulls_back_and_each_ranks_pull_rate():
+    """Measurement for E (P 12 GB/s, pull_inflight_bytes 2 GiB -- D at 7.45 sat at its 1 GiB at p99): pull_cap counts
+    the planning passes that left a destination out at its in-flight cap (and its bytes in flight then), pull_by_gen
+    each gen rank's pull bytes issued per second against its P, and the passes its pulls still waited -- cap-bound
+    or demand-bound, from the readout. Each stats line an interval."""
+    p = pool(pull_inflight_bytes=4 << 20, segments=8)  # (one 4-block task in flight a destination)
+    for i in range(3):
+        handed(p, rid=f"r{i}", n=4)
+        p.gen_end(f"r{i}", generation=3, pages={"1": list(range(8 * i, 8 * i + 4))})
+    st = p.d.stats()
+    cap, gens = st["pull_cap"], st["pull_by_gen"]
+    assert cap["m0"]["passes"] >= 1 and cap["m0"]["inflight_max"] == 4 << 20, cap
+    assert gens["g/0"]["passes"] >= 1 and gens["g/0"]["waiting"] >= 1 and gens["g/0"]["p_bps"] > 0, gens
+    p.d.stats_line()  # (an interval ends: the next starts from it)
+    p.tick(1.0)
+    st = p.d.stats()
+    assert st["pull_by_gen"]["g/0"]["bps"] is not None
+
+
 def test_pulls_yield_to_reads_and_stay_under_the_destinations_cap():
     """A 4 MiB pull is taken only while the bucket keeps at least half of its 12 MiB: two go, the third waits for the
     bucket; and at most 6 MiB in flight per destination: one more waits for that."""
