@@ -1913,3 +1913,245 @@ def test_the_bind_answer_wait_carries_what_it_waits_for_and_an_older_one_still_p
     assert old.wait == (7, 0.25) and old.wait_reason == "unknown"
     ready = kc.DirectoryLink.parse_bind(base, b"", (FA, WIN), (2, 1))
     assert ready.wait is None and ready.wait_reason == ""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T15 (next sha, invariant 2 by cost: CUT_BY_COST_ENV): a bind waits only while waiting is worth it; else a cut -- the
+# request resumes below the block it could not use and computes the rest, once, never the whole request, never a loop.
+# Built so the reverse run on 426ad8678f (and db9625797f) makes the same world: tunables it lacks are left out, so it
+# runs its own rule and fails on behaviour, not on a missing name.
+
+
+def t15_tun(**kw):
+    names = {f.name for f in dataclasses.fields(kc.CtxTunables)}
+    return tun(**{k: v for k, v in kw.items() if k in names})
+
+
+def t15_edit_binds(w, edit):
+    """Every bind answer through `edit(answer, fields)` first: the directory side of the next sha, in this test."""
+    request = w.client.request
+
+    def wrapped(op, payload=b"", **kw):
+        got = request(op, payload, **kw)
+        if op == "bind":
+            edit(got, kw)
+        return got
+
+    w.client.request = wrapped
+
+
+def t15_no_eta(got, _fields):
+    """The next sha's wait: [first, wait_s, reason, no_eta] -- a gen rank's landing, no ETA."""
+    if got.get("wait"):
+        got["wait"] = list(got["wait"][:2]) + ["landing_gen", True]
+
+
+def t15_landing(w):
+    """[0, 6) landed (turn 1), [6, 10) still landing on its generation rank (turn 2): a request of 12 blocks resumes at
+    10 or, below the landing, at 6. Returns (hashes, turn 2's data, turn 2's urid)."""
+    hashes = chain(12, 15)
+    w.store(hashes, 6, seed=1)
+    data = w.store(hashes, 10, seed=2, first=6, land=False)
+    return hashes, data, 9002
+
+
+def t15_bind(w, rid, hashes, end):
+    w.pool.note_unit(rid, len(hashes), snapshot_blocks(len(hashes)), bind=False)
+    win = snapshot_blocks(end)
+    w.pool.bind(rid, 0, end, {WIN: win}, snapshot=win)
+    w.pump()
+
+
+def t15_load(w, rid, hashes, end):
+    placed = [(FA, b, b) for b in range(end)] + [(WIN, b, b) for b in snapshot_blocks(end)]
+    return w.pool.load(rid, [(g, hashes[b], i) for g, b, i in placed], w.load_copier)
+
+
+def t15_run_again(w, rid, urid):
+    """The restart (`release(keep=True)`, as the executor frees a failed load) and its fresh lookup at the gate: the
+    answer and the max_end its lookup carried."""
+    assert w.pool.release(rid, "restart", keep=True)
+    w.pump()
+    w.pool.lookup_ahead(rid, urid, ())
+    assert wait_for(lambda: w.pool.answer(rid) is not None, pump=w.pump)
+    return w.pool.answer(rid), [f for f in w.sent("lookup") if f["rid"] == str(urid)][-1]["max_end"]
+
+
+def test_t15a_a_no_eta_wait_on_a_deep_cut_misses_at_once_and_binds_again_below_it():
+    """A wait without an ETA (no_eta true) whose cut is deep -- recomputing [6, 10) costs less than one re-ask -- is a
+    miss at once: no wait, bind_nonEta_miss (by reason), the load fails "bind miss"; its restart's lookup carries
+    max_end 6, so the directory's answer ends at the cut (resume = ready = 6, nothing to wait for) and the bind there
+    loads [0, 6) and its window: one restart, the rest computed, nothing loaded twice."""
+    w = World(tunables=t15_tun(cut_by_cost=True, noneta_wait_s=2.0, recompute_s_per_token=1e-6, bind_wait_s=0.05,
+                               retry_s=0.005), timeline=True)
+    try:
+        hashes, _data, _urid = t15_landing(w)
+        t15_edit_binds(w, t15_no_eta)
+        w.pool.lookup_ahead(50, 550, hashes, 11)
+        w.pump()
+        assert (w.pool.answer(50).resume, w.pool.answer(50).ready) == (10, 6)
+        t15_bind(w, 50, hashes, 10)
+        assert wait_for(lambda: w.pool._state(50).bind_answer is not None, pump=w.pump)
+        result = t15_load(w, 50, hashes, 10)
+        assert not result.ok and result.reoffer and "bind miss: block 6 has no ETA (landing_gen)" in result.reason
+        assert w.pool.counts["bind_waits"] == 0 and w.pool.counts.get("bind_nonEta_wait", 0) == 0
+        assert w.pool.counts.get("bind_nonEta_miss") == 1 and w.pool.counts.get("bind_nonEta_miss_landing_gen") == 1
+        answer, max_end = t15_run_again(w, 50, 550)
+        assert max_end == 6 and (answer.resume, answer.ready, answer.wait_s) == (6, 6, 0.0)
+        t15_bind(w, 50, hashes, 6)
+        result = t15_load(w, 50, hashes, 6)
+        assert result.ok and result.pages == 6 + len(snapshot_blocks(6))
+        assert w.pool.counts.get("cut_restarts") == 1 and w.pool.counts.get("cut_held") == 1
+        assert w.pool.counts["bind_waits"] == 0 and w.reads_held() == 0
+        assert w.pool._state(50).tl.cuts == [[6, "landing_gen"]]
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("lands", [False, True])
+def test_t15b_a_shallow_cut_without_an_eta_waits_up_to_its_cap_then_misses(lands):
+    """A shallow cut (recomputing [6, 10) costs more than NONETA_WAIT_S) waits for the state without an ETA, at most
+    noneta_wait_s (bind_nonEta_wait, once): the segment landing within it loads all of [0, 10); else a miss once the
+    cap ran out, the restart's lookups held at 6."""
+    w = World(tunables=t15_tun(cut_by_cost=True, noneta_wait_s=0.2, recompute_s_per_token=1.0, bind_wait_s=0.05,
+                               retry_s=0.005))
+    try:
+        hashes, data, urid = t15_landing(w)
+        t15_edit_binds(w, t15_no_eta)
+        w.pool.lookup_ahead(51, 551, hashes, 11)
+        w.pump()
+        started = time.monotonic()
+        t15_bind(w, 51, hashes, 10)
+        assert w.pool._state(51).bind_answer is None and w.pool.counts["bind_waits"] == 1  # waiting, past 0.05 s
+        assert w.pool.counts.get("bind_nonEta_wait") == 1
+        if lands:
+            w.gen.land(str(urid), {b: data[(FA, b)] for b in range(6, 10)})
+        assert wait_for(lambda: w.pool._state(51).bind_answer is not None, pump=w.pump)
+        result = t15_load(w, 51, hashes, 10)
+        if lands:
+            assert result.ok and result.pages == 10 + len(snapshot_blocks(10))
+            assert w.pool.counts.get("bind_nonEta_miss", 0) == 0 and w.pool._state(51).max_end == 11
+        else:
+            assert time.monotonic() - started >= 0.2 and not result.ok and "bind miss: block 6" in result.reason
+            assert w.pool.counts.get("bind_nonEta_miss") == 1 and w.pool.counts.get("bind_nonEta_wait") == 1
+            _answer, max_end = t15_run_again(w, 51, 551)
+            assert max_end == 6
+    finally:
+        w.close()
+
+
+def test_t15c_the_egress_schedules_give_up_holds_the_restart_below_the_waited_block():
+    """1' alone (the egress schedule on, the cost rule off): a waited segment whose ETA (100 s) is past the recompute of
+    [6, 10) is given up at once -- and its restart's lookups resume at most at 6 (egress_gave_up, cut_held), so the same
+    answer does not come back: before this fix (db9625797f) the restart's lookup offered 10 again, bind, give up,
+    restart, until the egress cleared."""
+    w = World(tunables=t15_tun(egress_schedule=True, bind_wait_s=0.05, retry_s=0.005))
+    try:
+        hashes, _data, _urid = t15_landing(w)
+
+        def eta(got, _fields):
+            if got.get("wait"):
+                got["eta_s"] = 100.0
+
+        t15_edit_binds(w, eta)
+        w.pool.lookup_ahead(52, 552, hashes, 11)
+        w.pump()
+        t15_bind(w, 52, hashes, 10)
+        assert wait_for(lambda: w.pool._state(52).bind_answer is not None, pump=w.pump)
+        result = t15_load(w, 52, hashes, 10)
+        assert not result.ok and "wait_timeout" in result.reason and w.pool.counts["bind_waits"] == 0
+        assert w.pool.counts.get("egress_gave_up") == 1 and w.pool.counts.get("cut_held") == 1
+        answer, max_end = t15_run_again(w, 52, 552)
+        assert max_end == 6 and answer.resume == 6
+    finally:
+        w.close()
+
+
+def test_t15d_short_grants_are_cuts_held_after_cut_restart_max():
+    """A directory that keeps granting short (end 5 for 6) costs a fresh lookup per restart -- its current word -- but
+    no more than CUT_RESTART_MAX of them: the next restart's lookups resume at most at the granted end (cut_held)."""
+    restart_max = getattr(kc, "CUT_RESTART_MAX", 2)
+    w = World(tunables=t15_tun(cut_by_cost=True, retry_s=0.005))
+    try:
+        hashes = chain(12, 16)
+        w.store(hashes, 6, seed=3)
+
+        def short(got, fields):
+            if not got.get("wait") and int(got.get("hit") or 0) == int(fields.get("hit") or 0) == 6:
+                got["hit"] = 5
+
+        t15_edit_binds(w, short)
+        w.pool.lookup_ahead(53, 553, hashes, 11)
+        w.pump()
+        ends = []
+        for _ in range(restart_max + 1):
+            assert w.pool.answer(53).resume == 6
+            t15_bind(w, 53, hashes, 6)
+            result = t15_load(w, 53, hashes, 6)
+            assert not result.ok and "short" in result.reason
+            _answer, max_end = t15_run_again(w, 53, 553)
+            ends.append(max_end)
+        assert ends == [11] * restart_max + [5] and w.pool.counts.get("cut_held") == 1
+        assert w.pool.answer(53).resume <= 5
+    finally:
+        w.close()
+
+
+def test_t15e_the_lookup_resumes_by_the_same_rule_as_the_bind():
+    """resume_wait_budget (the scheduler's pool_resume budget): the cost rule off -- the fixed budget; on -- a resume
+    past ready without an ETA is taken only when its recompute is worth the wait (deep: ready), one with an ETA
+    (no_eta false) by the ETA's rule; so a lookup never resumes where its bind would give the wait up."""
+    def budget(w, answer):
+        pool = w.pool
+        return getattr(pool, "resume_wait_budget", lambda a: pool.tun.bind_wait_s)(answer)
+
+    def ans(**kw):
+        names = {f.name for f in dataclasses.fields(kc.LookupAnswer)}
+        return kc.LookupAnswer(**{k: v for k, v in dict(fa_blocks=10, resume=10, ready=6, wait_s=0.5, **kw).items()
+                                  if k in names})
+
+    for cfg, no_eta, want in [
+        (dict(), None, 10),  # off: the fixed 2 s budget, a 0.5 s wait taken
+        (dict(cut_by_cost=True, recompute_s_per_token=1e-6), None, 6),  # deep, no ETA said: ready
+        (dict(cut_by_cost=True, recompute_s_per_token=1e-6), True, 6),
+        (dict(cut_by_cost=True, recompute_s_per_token=1.0), True, 10),  # shallow: worth up to 2 s, 0.5 s taken
+        (dict(cut_by_cost=True, recompute_s_per_token=1e-6), False, 6),  # an ETA past a cheap recompute: ready
+        (dict(cut_by_cost=True, recompute_s_per_token=1.0), False, 10),  # an ETA below the recompute: waited for
+    ]:
+        w = World(tunables=t15_tun(retry_s=0.005, **cfg))
+        try:
+            a = ans(wait_no_eta=no_eta)
+            got = kc.pool_resume(a, 11, rewind_blocks=0, wait_budget_s=budget(w, a))[0]
+            assert got == want, (cfg, no_eta, got)
+        finally:
+            w.close()
+
+
+def test_t15_the_wait_carries_no_eta_and_an_older_one_reads_as_not_said():
+    """parse_bind / parse_lookup: `wait`'s fourth element no_eta and the lookup's no_eta; absent: None (not said)."""
+    base = {"grant": 3, "hit": 0}
+    got = kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "landing_gen", True]), b"", (FA, WIN), (2, 1))
+    assert got.wait == (7, 0.25) and got.wait_reason == "landing_gen" and got.wait_no_eta is True
+    assert kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "egress", False]), b"", (FA, WIN),
+                                       (2, 1)).wait_no_eta is False
+    assert kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "sig"]), b"", (FA, WIN), (2, 1)).wait_no_eta is None
+    look = kc.DirectoryLink.parse_lookup({"fa": 10, "resume": 10, "ready": 6, "wait_s": 0.5, "no_eta": True}, 0.0)
+    assert look.wait_no_eta is True
+    assert kc.DirectoryLink.parse_lookup({"fa": 10, "resume": 10, "ready": 6}, 0.0).wait_no_eta is None
+
+
+def test_t15_the_no_eta_wait_limit_is_the_lesser_of_its_cap_and_the_recompute():
+    """bind_wait_limit without an ETA under the cost rule: min(noneta_wait_s, weighted recompute), none below one
+    re-ask; the weight scales every rule's recompute (k: the context capacity a recompute takes from the others)."""
+    on = kc.CtxTunables(cut_by_cost=True, noneta_wait_s=2.0, recompute_s_per_token=1e-3, retry_s=0.02)
+    tpb = 32
+    assert kc.bind_wait_limit(on, 0.0, None, 1000, tpb) == 2.0  # 32 s of recompute: the cap
+    assert kc.bind_wait_limit(on, 0.0, None, 10, tpb) == pytest.approx(0.32)  # 0.32 s of recompute: that long
+    assert kc.bind_wait_limit(on, 0.0, None, 0, tpb) == 0.0  # nothing to recompute: a miss at once
+    heavy = dataclasses.replace(on, recompute_weight=10.0)
+    assert kc.bind_wait_limit(heavy, 0.0, None, 10, tpb) == 2.0  # weighted: 3.2 s, the cap
+    eta_on = dataclasses.replace(on, recompute_weight=1.0)
+    assert kc.bind_wait_limit(eta_on, 0.0, 5.0, 1000, tpb) == pytest.approx(5.5)  # an ETA below 32 s: 5 + 0.5
+    assert kc.bind_wait_limit(eta_on, 0.3, 5.0, 10, tpb) == pytest.approx(0.3)  # ETA past 0.32 s: give up now
+    assert kc.bind_wait_limit(dataclasses.replace(eta_on, recompute_weight=100.0), 0.3, 5.0, 10, tpb) == \
+        pytest.approx(5.8)  # weighted 32 s: waited 0.3 + 5 + 0.5

@@ -194,6 +194,24 @@ EGRESS_WAIT_MARGIN_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MARGIN_S"  # on top of et
 #: The context's compute per prompt token, to price a recompute against a wait (11-24 A02 S1: a 680 k-token prompt in
 #: ~46 s on one DEP4 rank: 6.8e-5 s per token).
 RECOMPUTE_S_PER_TOKEN_ENV = "TRTLLM_KV_POOL_RECOMPUTE_S_PER_TOKEN"
+#: Set to 1 (default off) for the cost rule on what a bind waits for (the colleague's invariant 2, coordinator 11-24):
+#: a bind waits for a state with an ETA (the answer's eta_s, else -- the wait's fourth element no_eta false -- its
+#: wait_s) while that ETA is below the recompute of the blocks past the waited one; for a state without one (no_eta
+#: true, or no eta_s from a directory that does not say) at most as long as recomputing them would take, and at most
+#: NONETA_WAIT_S_ENV (bind_nonEta_wait: a shallow cut waits up to the cap, a deep one briefly, a trivial one not at
+#: all); once that ran out, a miss (bind_nonEta_miss): the request resumes below the block and computes the rest (a
+#: `cut`, never the whole request), its lookups resuming at most there (max_end) so the directory's answer ends at
+#: the cut. Short grants are cuts too, held there after CUT_RESTART_MAX restarts (no endless re-binding). The lookup's
+#: resume / ready choice follows the same rule (`CtxPool.resume_wait_budget`).
+CUT_BY_COST_ENV = "TRTLLM_KV_POOL_CUT_BY_COST"
+#: The cap on a wait without an ETA (2 s, today's bind budget: 11-24 cut_cost_table, D 2226008: 98.5 % of the binds that
+#: waited and loaded waited less, p50 0.12 s; 0: a miss at once)
+NONETA_WAIT_S_ENV = "TRTLLM_KV_POOL_NONETA_WAIT_S"
+#: A recompute's weight against a wait (1.0): above 1 prices the context capacity a recompute takes from every request
+#: (the context is the bottleneck), not only this request's time -- every wait rule here (the ETA's and the no-ETA one)
+RECOMPUTE_WEIGHT_ENV = "TRTLLM_KV_POOL_RECOMPUTE_WEIGHT"
+#: Restarts on short grants before the request's lookups are held below its last cut (max_end).
+CUT_RESTART_MAX = 2
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
@@ -308,14 +326,23 @@ def _env_float(name: str, default: float) -> float:
 def bind_wait_limit(tun: "CtxTunables", waited_s: float, eta_s: Optional[float], blocks: int,
                     tokens_per_block: int) -> float:
     """How long in all a bind may wait for its segments (EGRESS_SCHEDULE_ENV, next sha 1'): without the schedule or an
-    answer's `eta_s`, the fixed budget (bind_wait_s); with them, by cost (the coordinator's rule): as long as the
+    answer's `eta_s`, the fixed budget (bind_wait_s); with them (or CUT_BY_COST_ENV and an ETA), by cost (the
+    coordinator's rule): as long as the
     directory says -- waited so far + eta_s + the margin -- while waiting is cheaper than recomputing the bound prefix
     (blocks x tokens_per_block x recompute_s_per_token, itself proportional to the TTFT it would cost); an eta past
     that cost stops the wait now. egress_wait_max_s (60 s, the load deadline) is only a liveness guard (the caller
-    counts egress_wait_capped when it binds). Never below the fixed budget otherwise."""
-    if not tun.egress_schedule or eta_s is None:
+    counts egress_wait_capped when it binds). Never below the fixed budget otherwise. CUT_BY_COST_ENV, no eta_s: at
+    most as long as the recompute would take, and at most noneta_wait_s (no ETA to weigh: a wait never costs more than
+    the recompute it spares, nor more than the cap); shorter than one re-ask (retry_s), none -- a miss at once.
+    `blocks`: what giving the wait up recomputes (the bound prefix past the waited block); the recompute is weighted
+    by recompute_weight."""
+    recompute_s = (max(0, int(blocks)) * max(1, int(tokens_per_block)) * tun.recompute_s_per_token *
+                   tun.recompute_weight)
+    if eta_s is None and tun.cut_by_cost:
+        limit = min(tun.noneta_wait_s, recompute_s)
+        return limit if limit >= tun.retry_s else 0.0
+    if eta_s is None or not (tun.egress_schedule or tun.cut_by_cost):
         return tun.bind_wait_s
-    recompute_s = max(0, int(blocks)) * max(1, int(tokens_per_block)) * tun.recompute_s_per_token
     if float(eta_s) > recompute_s:
         return min(tun.bind_wait_s, max(0.0, float(waited_s)))  # recomputing is faster: give the wait up now
     return min(tun.egress_wait_max_s, max(tun.bind_wait_s, float(waited_s) + float(eta_s) + tun.egress_wait_margin_s))
@@ -340,6 +367,9 @@ class CtxTunables:
     egress_wait_max_s: float = 60.0
     egress_wait_margin_s: float = 0.5
     recompute_s_per_token: float = 6.8e-5
+    cut_by_cost: bool = False  # CUT_BY_COST_ENV
+    noneta_wait_s: float = 2.0  # NONETA_WAIT_S_ENV
+    recompute_weight: float = 1.0  # RECOMPUTE_WEIGHT_ENV
     verify_timeout_s: float = 30.0
     write_wait_s: float = 0.02
     retry_s: float = 0.02  # first retry delay of an unanswered request; doubled up to retry_max_s
@@ -368,6 +398,9 @@ class CtxTunables:
                    egress_wait_max_s=_env_float(EGRESS_WAIT_MAX_S_ENV, 60.0),
                    egress_wait_margin_s=_env_float(EGRESS_WAIT_MARGIN_S_ENV, 0.5),
                    recompute_s_per_token=_env_float(RECOMPUTE_S_PER_TOKEN_ENV, 6.8e-5),
+                   cut_by_cost=os.environ.get(CUT_BY_COST_ENV, "0").strip() == "1",
+                   noneta_wait_s=max(0.0, _env_float(NONETA_WAIT_S_ENV, 2.0)),
+                   recompute_weight=max(0.0, _env_float(RECOMPUTE_WEIGHT_ENV, 1.0)),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
                    check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)),
@@ -514,6 +547,8 @@ class LookupAnswer:
     #: endpoint units with that tail); None: not declared -- the connector's
     resume_tail: Optional[int] = None
     ready_tail: Optional[int] = None
+    #: whether resume's parts past ready have no ETA (the answer's no_eta; None: the directory did not say)
+    wait_no_eta: Optional[bool] = None
 
     def end_unit(self, point: int) -> Tuple[Optional[int], int, Optional[int]]:
         """(the end whose window a resume at `point` reads, its end block, its own tail): the deeper end's when
@@ -544,8 +579,8 @@ def pool_resume(answer: LookupAnswer, last_block: int, *, rewind_blocks: int, fa
     with `fallback` ("recovered")."""
     fa_end = min(int(answer.fa_blocks), int(last_block))
     end = int(answer.resume)
-    if int(answer.ready) < end and float(answer.wait_s) > float(wait_budget_s):
-        end = int(answer.ready)
+    if int(answer.ready) < end and (float(answer.wait_s) > float(wait_budget_s) or float(wait_budget_s) <= 0.0):
+        end = int(answer.ready)  # (a budget of 0: no wait at all -- CUT_BY_COST_ENV's miss)
     if end <= 0 or end > int(last_block):
         return 0, ("fa_miss" if fa_end <= 0 else "window_miss")
     if end >= fa_end - int(rewind_blocks):
@@ -713,6 +748,8 @@ class _BindReply:
     eta_bytes: int = 0
     gen_at: Tuple[Tuple[float, float], ...] = ()  # `gen_read_at`, aligned with `gen` (relative s from the answer)
     wait_reason: str = ""  # what `wait`'s block waits for (its third element; "unknown" from an older directory)
+    #: `wait`'s fourth element: true -- the state has no ETA; false -- wait_s is its ETA; None: not said (older)
+    wait_no_eta: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -829,7 +866,8 @@ class DirectoryLink:
         return LookupAnswer(max(0, int(reply.get("fa") or 0)), max(0, int(reply.get("host") or 0)),
                             max(0, int(reply.get("resume") or 0)), max(0, int(reply.get("ready") or 0)),
                             max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs, opt("unit"),
-                            int(reply.get("unit_end") or 0), opt("resume_tail"), opt("ready_tail"))
+                            int(reply.get("unit_end") or 0), opt("resume_tail"), opt("ready_tail"),
+                            wait_no_eta=None if reply.get("no_eta") is None else bool(reply["no_eta"]))
 
     @staticmethod
     def parse_bind(reply: Mapping[str, Any], payload: bytes, groups: Tuple[int, int],
@@ -897,7 +935,8 @@ class DirectoryLink:
                           write, fa_write, tuple(gen), tuple(victim), vwin,
                           eta_s=None if eta is None else float(eta), eta_bytes=int(reply.get("eta_bytes") or 0),
                           gen_at=tuple((float(a), float(d)) for a, d in at),
-                          wait_reason=(str(wait[2]) if len(wait) > 2 else "unknown") if wait else "")
+                          wait_reason=(str(wait[2]) if len(wait) > 2 else "unknown") if wait else "",
+                          wait_no_eta=bool(wait[3]) if wait and len(wait) > 3 else None)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1227,10 +1266,12 @@ class Timeline:
     the loader's GPU stamps gpu_wait_ms (issue to the first byte: the wait for the pages' previous owner) and
     gpu_copy_ms; gen_s, its pages and bytes by source -- local (this machine's host arena), remote (another
     machine's), gen (a generation rank's HBM through the landing pad) -- ok and why not. `held`: passes the
-    scheduler held it, by its reason (page_refused, started_bound, token_budget, ...), and when first and last."""
+    scheduler held it, by its reason (page_refused, started_bound, token_budget, ...), and when first and last.
+    `cuts` (CUT_BY_COST_ENV, in the line only when any): each failed load's cut, [block, reason] -- where its restart
+    resumes at most."""
 
     __slots__ = ("t0", "wall", "marks", "loads", "held", "held_first", "held_last", "binds", "bind_waits",
-                 "bind_status", "passes", "restarts", "end", "isl")
+                 "bind_status", "passes", "restarts", "end", "isl", "cuts")
 
     def __init__(self, t0: float, wall: float):
         self.t0, self.wall = t0, wall
@@ -1242,6 +1283,7 @@ class Timeline:
         self.bind_status = ""
         self.end = ""
         self.isl: Optional[int] = None
+        self.cuts: List[List[Any]] = []
 
     def mark(self, name: str, now: float, first: bool = True) -> None:
         if not (first and name in self.marks):
@@ -1255,7 +1297,7 @@ class Timeline:
                 "binds": self.binds, "bind_waits": self.bind_waits, "bind_status": self.bind_status,
                 "loads": [{k: (r(v) if isinstance(v, float) else v) for k, v in load.items()} for load in self.loads],
                 "held": dict(self.held), "held_first": r(self.held_first), "held_last": r(self.held_last),
-                "passes": self.passes, "restarts": self.restarts}
+                "passes": self.passes, "restarts": self.restarts, **({"cuts": self.cuts} if self.cuts else {})}
 
 
 @dataclasses.dataclass(eq=False)
@@ -1271,6 +1313,13 @@ class _Req:
     queued: bool = False  # a lookup is queued or in flight
     asked_at: float = 0.0
     unknown: int = 0  # consecutive unanswered lookups
+    #: CUT_BY_COST_ENV (and the egress schedule's give-up): the current bind's cut (block, reason, held: this rank gave
+    #: the wait up -- its lookups resume at most at the block at once), taken by its failed load; the restarts after
+    #: cuts (kept across restarts, like max_end); `cut_last`: the last failed load was a cut (its restart progresses)
+    cut: Optional[Tuple[int, str, bool]] = None
+    cut_restarts: int = 0
+    cut_last: bool = False
+    noneta_waited: bool = False  # the current bind waited for a state without an ETA (counted once)
     # the new end (the chain's last block) and its window snapshot's blocks, in snapshot order (note_unit)
     end_block: Optional[int] = None
     win_blocks: Tuple[int, ...] = ()
@@ -1597,7 +1646,11 @@ class CtxPool:
                                copy_prio_errors=0, copy_source_errors=0)
             directory.on_copy_done = self._on_copy_done
         if self.tun.egress_schedule:  # EGRESS_SCHEDULE_ENV: pulls held back to the answer's schedule
-            self.counts.update(egress_paced=0, egress_wait_capped=0)
+            self.counts.update(egress_paced=0, egress_wait_capped=0, egress_gave_up=0)
+        if self.tun.egress_schedule or self.tun.cut_by_cost:  # a failed load's cut (CUT_BY_COST_ENV, the give-up)
+            self.counts.update(cut_restarts=0, cut_blocks=0, cut_held=0)
+        if self.tun.cut_by_cost:  # CUT_BY_COST_ENV: by reason too (bind_nonEta_miss_<reason>)
+            self.counts.update(bind_nonEta_wait=0, bind_nonEta_miss=0)
         if self.load_liveness:  # LOAD_LIVENESS_ENV: its counters only with it
             self.counts.update(load_deadline_recompute=0, load_deadline_recompute_blocks=0,
                                load_deadline_recompute_tokens=0, load_deadline_age=0, load_deadline_unanswered=0,
@@ -2006,6 +2059,7 @@ class CtxPool:
         st.load_started = st.loaded = False
         st.loaded_end, st.verdict, st.readbacks = 0, None, 0
         st.used_pass = ()
+        st.cut, st.cut_last, st.noneta_waited = None, False, False
         st.bind_started = self._clock()
         if st.write is None:
             st.write_final = False
@@ -2120,6 +2174,8 @@ class CtxPool:
                     st.vwin = got.vwin
                 if got.hit < job["hit"]:
                     self.counts["bind_short"] += 1
+                    if self.tun.cut_by_cost:
+                        st.cut = (int(got.hit), "short", False)
                     self._finish_bind_locked(st, "short", f"granted end {got.hit} below {job['hit']}: gone since the "
                                              "lookup")
                     return
@@ -2127,17 +2183,38 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 first, wait_s = got.wait
-                limit = bind_wait_limit(self.tun, now - st.bind_started, got.eta_s, int(job["hit"]),
-                                        self.tokens_per_block)
+                reason = got.wait_reason or "unknown"
+                blocks = max(0, int(job["hit"]) - int(first))  # what giving the wait up recomputes: [first, hit)
+                eta = got.eta_s  # the waited state's ETA: the wait's own when it says it has one, none when it says not
+                if got.wait_no_eta is not None and self.tun.cut_by_cost:
+                    eta = None if got.wait_no_eta else (eta if eta is not None else float(wait_s))
+                limit = bind_wait_limit(self.tun, now - st.bind_started, eta, blocks, self.tokens_per_block)
+                noneta = self.tun.cut_by_cost and eta is None
                 if now - st.bind_started >= limit:
+                    if noneta:  # no ETA: a miss now, or once a shallow cut's bounded wait ran out
+                        self._count_noneta_miss_locked(reason)
+                        st.cut = (int(first), reason, True)
+                        self._finish_bind_locked(st, "miss", f"block {first} has no ETA ({reason}): not readable "
+                                                 f"after {now - st.bind_started:.2f} s")
+                        return
                     self.counts["bind_wait_timeout"] += 1
-                    key = f"bind_wait_timeout_{got.wait_reason or 'unknown'}"  # a measurement: by what it waited for
+                    key = f"bind_wait_timeout_{reason}"  # a measurement: by what it waited for
                     self.counts[key] = self.counts.get(key, 0) + 1
                     if self.tun.egress_schedule and limit >= self.tun.egress_wait_max_s:
                         self.counts["egress_wait_capped"] += 1  # the liveness guard, not the cost, ended the wait
+                    gave_up = (eta is not None and (self.tun.egress_schedule or self.tun.cut_by_cost) and float(eta) >
+                               blocks * self.tokens_per_block * self.tun.recompute_s_per_token *
+                               self.tun.recompute_weight)
+                    if gave_up:  # recomputing [first, hit) is faster: the same answer must not come back next time
+                        self.counts["egress_gave_up"] = self.counts.get("egress_gave_up", 0) + 1
+                    if gave_up or self.tun.cut_by_cost:
+                        st.cut = (int(first), "eta_over_recompute" if gave_up else reason, True)
                     self._finish_bind_locked(st, "wait_timeout", f"block {first} still landing after "
-                                             f"{now - st.bind_started:.2f} s ({got.wait_reason or 'unknown'})")
+                                             f"{now - st.bind_started:.2f} s ({reason})")
                     return
+                if noneta and not st.noneta_waited:
+                    st.noneta_waited = True
+                    self.counts["bind_nonEta_wait"] += 1  # no ETA, but its cut costs more than a wait so far
                 self.counts["bind_waits"] += 1
                 if st.tl is not None:
                     st.tl.bind_waits += 1
@@ -3296,10 +3373,15 @@ class CtxPool:
         self.counts["load_failed"] += 1
         if reoffer and self.load_liveness and st is not None:
             reoffer = self._load_deadline(st, reason)
+        cut = st.cut if st is not None else None
         if st is not None and st.bind_job is not None:
             hit = int(st.bind_job["hit"])
-            gen = st.answer.on_gen(0, hit) if st.answer is not None else 0
-            self.note_recomputed(hit, "load_failed:" + reason.split(":")[0].split(" (")[0][:40], gen)
+            if cut is not None and self.tun.cut_by_cost:  # only past the cut: the restart loads [0, cut) again
+                gen = st.answer.on_gen(cut[0], hit) if st.answer is not None else 0
+                self.note_recomputed(max(0, hit - cut[0]), "cut:" + cut[1][:40], gen)
+            else:
+                gen = st.answer.on_gen(0, hit) if st.answer is not None else 0
+                self.note_recomputed(hit, "load_failed:" + reason.split(":")[0].split(" (")[0][:40], gen)
         _warn(self.counts["load_failed"], f"request {None if st is None else st.drid}: load failed ({reason}); the "
               "request restarts" + (" with a fresh lookup" if reoffer else " without the pool's prefix"))
         if st is not None:
@@ -3308,11 +3390,58 @@ class CtxPool:
                     st.tl.loads[-1] = dict(st.tl.loads[-1], done=self._clock() - st.tl.t0, ok=False,
                                            why=reason[:120])
                 st.end_reason = st.end_reason or "load_failed"
+                if cut is not None:
+                    self._take_cut_locked(st, cut)
                 if self._state(st.rid) is st:
                     self._return_grants_locked(st)
                     st.answer = None  # the restart asks again (the old answer was too optimistic)
                     st.queued = False
         return LoadResult(False, reoffer=reoffer, reason=reason)
+
+    def _take_cut_locked(self, st: _Req, cut: Tuple[int, str, bool]) -> None:
+        """Under self._lock: a failed load's cut (CUT_BY_COST_ENV; the egress schedule's give-up) -- its restart resumes
+        below `block` and computes the rest: its lookups resume at most there (max_end) at once when this rank gave the
+        wait up (`held`; the directory would answer the same again), else after CUT_RESTART_MAX restarts on cuts (the
+        directory's misses and short grants: a fresh lookup is its current word -- a bound on re-binding all the same).
+        Every later cut is below the one before, so the restarts end."""
+        block, why, held = cut
+        st.cut, st.cut_last = None, True
+        st.cut_restarts += 1
+        hit = int(st.bind_job["hit"]) if st.bind_job is not None else block
+        self.counts["cut_restarts"] = self.counts.get("cut_restarts", 0) + 1
+        self.counts["cut_blocks"] = self.counts.get("cut_blocks", 0) + max(0, hit - int(block))
+        if (held or st.cut_restarts > CUT_RESTART_MAX) and int(block) < st.max_end:
+            st.max_end = max(0, int(block))
+            self.counts["cut_held"] = self.counts.get("cut_held", 0) + 1
+        if st.tl is not None:
+            st.tl.cuts.append([int(block), str(why)])
+
+    def _count_noneta_miss_locked(self, why: str) -> None:
+        """Under self._lock: a bind that ended in a miss for a state without an ETA (CUT_BY_COST_ENV), by what the state
+        was (bind_nonEta_miss_<reason>)."""
+        self.counts["bind_nonEta_miss"] = self.counts.get("bind_nonEta_miss", 0) + 1
+        key = f"bind_nonEta_miss_{why}"
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+    def resume_wait_budget(self, answer: LookupAnswer) -> float:
+        """The lookup's side of the bind's wait rule (pool_resume's wait_budget_s, the scheduler's `_pool_hit`): with
+        neither CUT_BY_COST_ENV nor the egress schedule the fixed budget (bind_wait_s); with them bind_wait_limit for
+        resume's part past ready -- its wait_s an ETA only when the answer says it has one (no_eta false; not said: no
+        ETA under the cost rule, the fixed budget under the schedule alone) -- so a lookup never resumes where its
+        bind would give the wait up."""
+        if not (self.tun.cut_by_cost or self.tun.egress_schedule):
+            return self.tun.bind_wait_s
+        eta = float(answer.wait_s) if answer.wait_no_eta is False else None
+        blocks = max(0, int(answer.resume) - int(answer.ready))
+        return bind_wait_limit(self.tun, 0.0, eta, blocks, self.tokens_per_block)
+
+    def restart_makes_progress(self, rid: int) -> bool:
+        """CUT_BY_COST_ENV: whether `rid`'s last failed load was a cut -- its restart resumes below the block it could
+        not use, and every later cut is lower still -- so the executor keeps the pool for it past
+        INPASS_RESTART_REUSE_MAX (py_executor._restart_failed_landings) instead of recomputing the whole prompt."""
+        with self._lock:
+            st = self._state(rid)
+            return bool(self.tun.cut_by_cost and st is not None and st.cut_last)
 
     def _selected(self, n: int) -> List[int]:
         """Which of a load's n pages are read back: all at 1.0, evenly spaced at a share, none at 0."""
