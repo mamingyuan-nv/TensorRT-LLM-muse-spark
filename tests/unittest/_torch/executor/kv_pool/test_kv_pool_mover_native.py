@@ -614,3 +614,84 @@ def test_the_native_switch_takes_0_or_1_and_a_native_mover_that_cannot_load_its_
         assert "does not serve" in refusal and info["why"] == "ImportError: not built"
     finally:
         arena.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# a native mover's lifetime: never kept alive by its own thread, its core stopped before the interpreter finalizes
+
+
+def done_threads():
+    return [t for t in threading.enumerate() if t.name == "kvpool-mover-done"]
+
+
+@native
+def test_a_native_mover_dropped_unclosed_is_collected_and_its_core_and_thread_stopped():
+    import gc
+    import weakref
+    arena = ka.AnonArena.create("m0", {0: 2 * BIG_SEG}, segment_bytes=BIG_SEG, lock=False)
+    try:
+        before = len(done_threads())
+        mover = km.Mover(arena, muse_layout(), threads=2, native=True)
+        assert mover.run(task("sign", MFA, [[[0, 0, 0, 2]]], task=1), b"", timeout=30)[1]["ok"]
+        assert len(done_threads()) == before + 1
+        ref, stop = weakref.ref(mover), mover._native_stop
+        del mover
+        gc.collect()
+        assert ref() is None and not stop.alive  # (its completion thread held no reference to it)
+        deadline = time.monotonic() + 10
+        while len(done_threads()) > before and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(done_threads()) == before
+    finally:
+        arena.close()
+
+
+@native
+def test_a_native_mover_alive_at_exit_has_its_core_stopped_by_the_exit_hook_and_the_process_exits_cleanly():
+    import os
+    import subprocess
+    arena = ka.AnonArena.create("m0", {0: 2 * BIG_SEG}, segment_bytes=BIG_SEG, lock=False)
+    mover = km.Mover(arena, muse_layout(), threads=2, native=True)
+    try:
+        assert mover._native_stop.atexit  # (weakref.finalize: run at the interpreter's exit if still alive)
+        thread = mover._done_thread
+        mover._native_stop()  # what the exit hook runs
+        assert not thread.is_alive() and not mover._native_stop.alive
+    finally:
+        mover.close()  # (once stopped, close stops nothing twice)
+        arena.close()
+    # a process that leaves a native mover open with work queued exits 0, not through std::terminate
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = ("import sys; sys.path.insert(0, %r)\n"
+            "from dataplane_fakes import load_kv_pool; load_kv_pool()\n"
+            "from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka, mover as km\n"
+            "import test_kv_pool_mover_native as t\n"
+            "a = ka.AnonArena.create('m0', {0: 2 * t.BIG_SEG}, segment_bytes=t.BIG_SEG, lock=False)\n"
+            "m = km.Mover(a, t.muse_layout(), threads=2, native=True)\n"
+            "for i in range(32):\n"
+            "    m.submit(t.task('sign', t.MFA, [[[0, 0, 2 * (i %% 60), 2]]], task=i), b'')\n"
+            "print('left open', flush=True)\n") % here
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=here)
+    assert out.returncode == 0 and "left open" in out.stdout, (out.returncode, out.stderr[-2000:])
+    assert "terminate called" not in out.stderr
+
+
+@native
+def test_a_second_copy_of_the_package_in_one_process_uses_the_native_library_already_loaded():
+    import os
+    import subprocess
+    pkg = os.path.dirname(km.__file__)
+    code = ("import importlib.util, os, sys\n"
+            "def load(name):\n"
+            "    spec = importlib.util.spec_from_file_location(name, os.path.join(%r, '__init__.py'),\n"
+            "                                                  submodule_search_locations=[%r])\n"
+            "    mod = importlib.util.module_from_spec(spec); sys.modules[name] = mod; spec.loader.exec_module(mod)\n"
+            "    return importlib.import_module(name + '.mover')\n"
+            "first, second = load('kv_pool_a'), load('kv_pool_b')\n"
+            "na, ia = first.native_module()\n"
+            "nb, ib = second.native_module()\n"
+            "print(na is not None, nb is not None, nb is na, ia.get('sha256') == ib.get('sha256'), ib.get('why'))\n"
+            ) % (pkg, pkg)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.split()[:4] == ["True", "True", "True", "True"], out.stdout

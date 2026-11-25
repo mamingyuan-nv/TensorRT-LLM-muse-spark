@@ -98,6 +98,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -414,17 +415,43 @@ def native_module() -> Tuple[Optional[Any], dict]:
         if "result" not in _NATIVE:
             try:
                 from . import _kvpool_native as nat
+                sha = _sha256_of(nat.__file__)
                 if not hasattr(nat, "MoverCore"):
-                    raise ImportError("this _kvpool_native has no MoverCore (built without the mover's core)")
+                    nat = _loaded_twin(nat, sha)
                 table, lib = fastpass.xxh3_functions()
                 fastpass.selftest(_NativeSelftest(nat, table))
-                with open(nat.__file__, "rb") as f:
-                    sha = hashlib.sha256(f.read()).hexdigest()
                 _NATIVE["xxh3"] = (table, lib)  # (the MoverCores copy the table; the library stays loaded)
                 _NATIVE["result"] = (nat, {"impl": "native", "lib": nat.__file__, "sha256": sha})
             except Exception as exc:  # noqa: BLE001 - not to be had: said by whoever asked for it
                 _NATIVE["result"] = (None, {"impl": "native", "why": f"{type(exc).__name__}: {exc}"})
         return _NATIVE["result"]
+
+
+def _stop_native(core, closed: threading.Event, thread: threading.Thread) -> None:
+    """A native mover's core closed -- every queued job run -- and its completion thread out of it: at close, when
+    the mover is dropped unclosed, or at the interpreter's exit (Mover._native_stop)."""
+    core.close()
+    closed.set()
+    if thread is not threading.current_thread():
+        thread.join()
+
+
+def _sha256_of(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def _loaded_twin(nat, sha: str):
+    """The module of the same library (sha256) another copy of this package loaded first in this process -- nanobind
+    binds a library's types once a process, so a second copy's module comes without them (a by-path kv_pool beside
+    the installed one: kv_pool_loopback_check) -- or ImportError."""
+    for name, mod in list(sys.modules.items()):
+        path = getattr(mod, "__file__", None)
+        if (mod is not nat and name.rsplit(".", 1)[-1] == "_kvpool_native" and hasattr(mod, "MoverCore") and path
+                and _sha256_of(path) == sha):
+            return mod
+    raise ImportError("this _kvpool_native has no MoverCore (built without the mover's core, or a copy of a library "
+                      "this process loaded first from elsewhere)")
 
 
 def native_xxh3_table() -> int:
@@ -1470,8 +1497,15 @@ class Mover:
                       for gid, plan in self.plans.items()}
             self._core = nat.MoverCore(groups, native_xxh3_table(), workers, self.pages_per_job, fastpass.CHUNK_BYTES,
                                        len(TASK_KINDS))
-            self._done_thread = threading.Thread(target=self._native_loop, name="kvpool-mover-done", daemon=True)
+            self._done_thread = threading.Thread(target=Mover._native_loop, args=(weakref.ref(self),
+                                                                                  self._core_closed),
+                                                 name="kvpool-mover-done", daemon=True)
             self._done_thread.start()
+            #: a mover never closed -- dropped, or alive at the interpreter's exit (weakref.finalize runs at exit) --
+            #: has its core stopped and its completion thread out of the core before the interpreter finalizes: a
+            #: daemon thread woken in the core then would be ended inside C++ (pthread_exit through noexcept frames:
+            #: std::terminate, the process aborted -- 11-24, a world test's movers left open)
+            self._native_stop = weakref.finalize(self, _stop_native, self._core, self._core_closed, self._done_thread)
         self._kind_stats = {k: {"tasks": 0, "pages": 0, "refused": 0, "nonfinite_pages": 0, "mismatch_pages": 0}
                             for k in TASK_KINDS}
         #: pulls whose bytes were not their signatures (mismatch_evidence), by what the mover can tell: tasks, pages,
@@ -1631,28 +1665,44 @@ class Mover:
                 task.error = task.error or self.internal_error("start", task.header, exc)
                 self._finish(task)
 
-    def _native_loop(self) -> None:
+    @staticmethod
+    def _native_loop(ref: "weakref.ReferenceType[Mover]", closed: threading.Event) -> None:
         """The native core's finished tasks, each answered here -- every answer of a native mover is made and sent on
         this one thread -- until the mover closed and the core handed back all it took; a task it never handed back
-        is answered then (internal_error), never dropped."""
+        is answered then (internal_error), never dropped. The mover is held only while rows are answered (`ref`), never
+        while the core is waited on: this thread keeps no mover alive that nobody else holds."""
         while True:
+            mover = ref()
+            if mover is None:  # (dropped unclosed: its finalizer stops the core; nobody is left to answer)
+                return
+            core = mover._core
+            del mover
             try:
-                rows = self._core.wait(NATIVE_WAIT_S, 256)
+                rows = core.wait(NATIVE_WAIT_S, 256)
             except Exception as exc:  # noqa: BLE001 - the loop lives; its tasks are answered at the latest at close
-                self.internal_error("native wait", {}, exc)
+                mover = ref()
+                if mover is None:
+                    return
+                mover.internal_error("native wait", {}, exc)
+                del mover
                 time.sleep(NATIVE_WAIT_S)
                 continue
+            del core
+            mover = ref()
+            if mover is None:
+                return
             for row in rows:
-                self._native_done(row)
-            if not rows and self._core_closed.is_set():
-                with self._lock:
-                    left, self._native_tasks = list(self._native_tasks.values()), {}
+                mover._native_done(row)
+            if not rows and closed.is_set():
+                with mover._lock:
+                    left, mover._native_tasks = list(mover._native_tasks.values()), {}
                 for task in left:
                     task.left = 0
-                    task.error = task.error or self.internal_error(
+                    task.error = task.error or mover.internal_error(
                         "native", task.header, MoverError("the native core closed without handing this task back"))
-                    self._finish(task)
+                    mover._finish(task)
                 return
+            del mover
 
     def _native_done(self, row: tuple) -> None:
         key, error, busy, hashes, mismatch, bad, per_region, checked = row
@@ -2340,9 +2390,7 @@ class Mover:
         for pool in self._pools.values():
             pool.shutdown(wait=True)
         if self._core is not None:
-            self._core.close()
-            self._core_closed.set()
-            self._done_thread.join()
+            self._native_stop()  # (the core closed, its last tasks answered on the completion thread)
         if self.gen_source is not None:
             self.gen_source.close()
 
