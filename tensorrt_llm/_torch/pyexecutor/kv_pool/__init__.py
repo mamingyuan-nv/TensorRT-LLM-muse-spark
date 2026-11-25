@@ -32,6 +32,8 @@ Every switch is off by default; `settings()` reads them once per process.
 
 import dataclasses
 import os
+import threading
+from typing import Dict
 
 #: off | copy | unique. `copy`: the pool replaces the store but keeps write-through (the context rank writes new
 #: full-attention blocks into the arena, no move at hand-off, no pre-copy) -- an attribution arm only. `unique`: the
@@ -165,6 +167,28 @@ def settings() -> PoolSettings:
 #: (connectors/mooncake_store/config._resolve_indirect_address). Pool-only (`pool_only`): both stay 0, which
 #: `check_pool_only` asserts when a rank's pool starts.
 MOONCAKE_USE = {"store_clients": 0, "master_address_reads": 0}
+
+#: Device-to-host bytes this process queued on the copy engine for the KV connector, by purpose -- measurement only,
+#: every arm (the executor's iteration line: profiling._d2h_fields): "save", a pass's pages copied into host memory
+#: (the pool's copy-on-save into its arena, ctx_side.CtxPool._snapshot_now, and the Mooncake connector's copy-on-save
+#: into its ring, connectors/mooncake_store/worker._queue_snapshot); "readback", the pool's read-back of loaded pages
+#: into its check area (ctx_side.CtxPool._queue_read_back); "precopy", a generation rank's pre-copies into its arena
+#: (gen_side.D2HPush). Counted when the copies are queued, one add a batch (never a page).
+D2H_KINDS = ("save", "readback", "precopy")
+_D2H = dict.fromkeys(D2H_KINDS, 0)
+_D2H_LOCK = threading.Lock()
+
+
+def note_d2h(kind: str, nbytes: int) -> None:
+    """`nbytes` of device-to-host copies queued for `kind` (one of D2H_KINDS)."""
+    with _D2H_LOCK:
+        _D2H[kind] += int(nbytes)
+
+
+def d2h_bytes() -> Dict[str, int]:
+    """The device-to-host bytes queued so far, by D2H_KINDS."""
+    with _D2H_LOCK:
+        return dict(_D2H)
 
 
 def pool_only() -> bool:

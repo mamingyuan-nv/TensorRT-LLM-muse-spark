@@ -4444,6 +4444,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if not _memcpy_batch(dsts, srcs, lens, handle):
                     for dst, src, size in zip(dsts, srcs, lens):
                         _memcpy_async(dst, src, size, _DEVICE_TO_HOST, handle)
+                from ...kv_pool import note_d2h  # (here: no line above this file's Triton kernel moves)
+
+                note_d2h("save", sum(lens))
                 snapshot.finished.record(copy_stream)
                 for i in picked:
                     snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
@@ -4948,6 +4951,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 continue
             source_addresses = [batch_addresses[i] for i in pending]
             source_sizes = [batch_sizes[i] for i in pending]
+            from ...kv_pool import note_d2h  # (here: no line above this file's Triton kernel moves)
+
+            note_d2h("save", sum(sum(int(z) for z in page_sizes) for page_sizes in source_sizes))
             if staging is not None:
                 # Gathered after the existence filter, so a page already in the
                 # pool costs no copy.
@@ -5051,6 +5057,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         _memcpy_async(base + position, int(address), int(size), _DEVICE_TO_HOST, handle)
                         position += int(size)
                     position += trailer
+                from ...kv_pool import note_d2h  # (here: no line above this file's Triton kernel moves)
+
+                note_d2h("save", sum(totals))
                 for i in picked:
                     snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
             stream.synchronize()

@@ -242,7 +242,7 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
-from . import check_pool_only
+from . import check_pool_only, note_d2h
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
@@ -1288,6 +1288,7 @@ class D2HPush:
             once = _Once()
             ticket = self._submit(self.copier, (d, s, z, ends),
                                   then=lambda ticket: once.claim() and pool._pieces_ran(pieces))
+            note_d2h("precopy", int(z.sum()))
         except Exception as exc:  # noqa: BLE001 - whether the copier could drain the stream: `_drained_after`
             pool._pieces_failed(pieces, exc, drained=self._drained_after(exc, unconfirmed))
             return None

@@ -275,6 +275,23 @@ def test_a_pass_that_does_not_fit_waits_for_the_save_thread_and_goes_out_whole(s
 
 
 @cuda
+def test_a_copy_on_save_pass_counts_its_pages_as_device_to_host_save_bytes(store, monkeypatch):
+    """The iteration line's d2h fields (profiling._d2h_fields) read kv_pool.d2h_bytes in every arm: the off arm's
+    copy-on-save counts the pass's page bytes as "save" when it queues their copy into the ring, as the pool's
+    copy-on-save does into its arena."""
+    from tensorrt_llm._torch.pyexecutor import kv_pool
+
+    set_ring(monkeypatch, 4)
+    pages = device_pages()
+    with make_worker(store, pages) as worker:
+        before = kv_pool.d2h_bytes()
+        save_pass(worker, 1, [0, 1, 2])
+        after = kv_pool.d2h_bytes()
+        assert after["save"] - before["save"] == 3 * PAGE
+        assert after["readback"] == before["readback"] and after["precopy"] == before["precopy"]
+
+
+@cuda
 def test_a_pass_that_fits_does_not_wait(store, monkeypatch):
     set_ring(monkeypatch, 4)
     monkeypatch.setenv(W.COPY_ON_SAVE_WAIT_ENV, "1")

@@ -145,7 +145,7 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence
 import numpy as np
 
 from . import (CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, LOAD_LIVENESS_ENV, PAD_INFLIGHT_ENV, REWIND_TAIL_ENV,
-               TIMELINE_ENV, check_pool_only)
+               TIMELINE_ENV, check_pool_only, note_d2h)
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since, is_device_location
 from .keep_check import keep_on
@@ -3615,6 +3615,7 @@ class CtxPool:
                             then=lambda _t, h=header, sg=sigs, r=region: self._readback_ran(rb, st, h, sg, r,
                                                                                             bind_id)))
                         rb["queued"] += 1
+                        note_d2h("readback", int(sum(plan[2])))
                     except BaseException:
                         # No task will answer for this slice (the copier drained the stream before it raised, and a
                         # failed ticket runs no `then`): it is free again here, and not awaited.
@@ -4064,6 +4065,7 @@ class CtxPool:
             plan = plan_copies(rows, to_host=True)
             step.nbytes, step.queued_at = sum(plan[2]), time.perf_counter()
             ticket = self._submit(self.save_copier, plan, then=lambda _t, s=step: self._saved(s))
+            note_d2h("save", step.nbytes)
         except Exception as exc:  # noqa: BLE001 - the pass's saves are lost, never half-registered
             # Nothing of the pass was queued, or the copier drained the stream before it raised: no sign task of the
             # pass goes out, and every window and FA write it touched is given up (signed later, a snapshot would
