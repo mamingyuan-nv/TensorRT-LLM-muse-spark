@@ -138,7 +138,8 @@ from .scheduler.adp_router import (CTX_LATE_BIND_ENV, GEN_FIT_BIND_ENV,
                                    ADPRouter, ConversationAwareADPRouter,
                                    DefaultADPRouter, GenFitCost,
                                    count_retiring_requests,
-                                   ctx_late_bind_slots, gen_fit_bind,
+                                   ctx_late_bind_park, ctx_late_bind_slots,
+                                   gen_fit_bind,
                                    gen_fit_bind_max_rounds,
                                    gen_fit_room_of_gate, late_bind_room,
                                    unplaced_requests)
@@ -7915,6 +7916,8 @@ class PyExecutor:
         """
         self._ctx_late_bind = (ctx_late_bind_slots()
                                if self.enable_attention_dp else 0)
+        #: TLLM_ADP_CTX_LATE_BIND_PARK: parked loads off the room, at most this many parked per rank (0: they count)
+        self._ctx_late_bind_park = ctx_late_bind_park() if self._ctx_late_bind else 0
         self._late_bind_held_iters = 0
         self._late_bind_iters = 0
         self._late_bind_requeued = 0
@@ -7928,6 +7931,7 @@ class PyExecutor:
                     f"{CTX_LATE_BIND_ENV}={self._ctx_late_bind} is set but "
                     "conversation-affinity routing is on; late binding is off")
             self._ctx_late_bind = 0
+            self._ctx_late_bind_park = 0
             return
         if self.dist.rank == 0:
             logger.info(
@@ -7935,7 +7939,10 @@ class PyExecutor:
                 "context admission on: new requests stay in the shared "
                 "waiting queue (arrival order) and are bound to a rank only "
                 f"while it holds fewer than {self._ctx_late_bind} unstarted "
-                f"context requests ({type(self.adp_router).__name__})")
+                f"context requests ({type(self.adp_router).__name__})"
+                + (f"; requests parked on a prefix load or bind take no room, a rank holding "
+                   f"{self._ctx_late_bind_park} parked takes none (TLLM_ADP_CTX_LATE_BIND_PARK)"
+                   if self._ctx_late_bind_park else ""))
 
     def _init_gen_fit_bind(self) -> None:
         """Fit-aware late binding on the generation server (TLLM_ADP_GEN_FIT_BIND=1, attention DP, default off).
@@ -8236,7 +8243,7 @@ class PyExecutor:
         # 3. Pop requests from waiting queue
         # (getattr: executors built without __init__, as in unit-test harnesses, have late binding off)
         late_slots = getattr(self, "_ctx_late_bind", 0)
-        late_room = (late_bind_room(all_rank_states, late_slots)
+        late_room = (late_bind_room(all_rank_states, late_slots, getattr(self, "_ctx_late_bind_park", 0))
                      if late_slots and all_rank_states is not None else None)
         num_waiting = len(waiting_queue)
         new_requests = self._pop_from_waiting_queue(

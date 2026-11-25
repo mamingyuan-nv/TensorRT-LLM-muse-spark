@@ -74,22 +74,51 @@ def ctx_late_bind_slots() -> int:
         raise ValueError(f"{CTX_LATE_BIND_ENV} must be a non-negative integer, got {raw!r}") from exc
 
 
-def is_unstarted_context(request) -> bool:
+# Parked requests off the late-bind room (TLLM_ADP_CTX_LATE_BIND_PARK=<P>, default 0 = off; read identically on every
+# rank, with TLLM_ADP_CTX_LATE_BIND only): a context request parked on its prefix load or bind
+# (DISAGG_GENERATION_TRANS_IN_PROGRESS) takes no late-bind room -- a rank's room is U less its unstarted requests that
+# are not parked -- and P bounds only the loads a rank holds parked at once: a rank parking P takes nothing new. So a
+# rank whose loads are in flight keeps being bound ready work and each step takes all of it up to the budget (D 2226008
+# with in-pass loads off: ranks with U requests parked took nothing, the pool's ctx steps 12.4k tokens against off's
+# 18.4k). Placement only: which rank computes a request and when it is bound; no request's tokens or numerics change.
+CTX_LATE_BIND_PARK_ENV = "TLLM_ADP_CTX_LATE_BIND_PARK"
+
+
+def ctx_late_bind_park() -> int:
+    """Loads a rank may hold parked under late binding with parked requests off the room; 0 = off (they count)."""
+    raw = (os.environ.get(CTX_LATE_BIND_PARK_ENV, "0") or "0").strip()
+    try:
+        return max(int(raw), 0)
+    except ValueError as exc:
+        raise ValueError(f"{CTX_LATE_BIND_PARK_ENV} must be a non-negative integer, got {raw!r}") from exc
+
+
+def is_parked_context(request) -> bool:
+    """A context request parked on an asynchronous prefix load or its bind (DISAGG_GENERATION_TRANS_IN_PROGRESS)."""
+    return request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+
+
+def is_unstarted_context(request, parked_count: bool = True) -> bool:
     """A context request that has not run a chunk yet (it may hold a claim, an allocation or a parked prefix load).
 
     A request parked on an asynchronous prefix load is in DISAGG_GENERATION_TRANS_IN_PROGRESS until its load lands
     (KvCacheConnectorManager parks it there and returns it to CONTEXT_INIT), so that state counts too: otherwise a
     rank whose loads are in flight reports no unstarted work and is bound U more (AUDIT_L2 BUG-LOW-1). Only a context
-    server uses late binding, where nothing else enters that state.
+    server uses late binding, where nothing else enters that state. `parked_count` False (CTX_LATE_BIND_PARK_ENV):
+    a parked request is not counted here -- `late_bind_room` bounds parked loads on their own.
     """
-    if request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS:
-        return True
+    if is_parked_context(request):
+        return parked_count
     return request.state == LlmRequestState.CONTEXT_INIT and request.is_first_context_chunk
 
 
-def late_bind_room(all_rank_states: "list[RankState]", slots: int) -> List[int]:
-    """Per rank, how many new requests it may be bound this round: ``slots`` minus its unstarted context requests."""
-    return [max(slots - state.num_unstarted_ctx, 0) for state in all_rank_states]
+def late_bind_room(all_rank_states: "list[RankState]", slots: int, park: int = 0) -> List[int]:
+    """Per rank, how many new requests it may be bound this round: ``slots`` minus its unstarted context requests;
+    with ``park`` (CTX_LATE_BIND_PARK_ENV) those are the unparked ones and a rank holding ``park`` parked takes none."""
+    if not park:
+        return [max(slots - state.num_unstarted_ctx, 0) for state in all_rank_states]
+    return [0 if state.num_parked_ctx >= park else max(slots - state.num_unstarted_ctx, 0)
+            for state in all_rank_states]
 
 
 def unplaced_requests(new_requests: List, placement: Dict[int, List]) -> List:
@@ -386,6 +415,8 @@ class RankState:
     iter_stats: RankIterStatsPayload = field(default_factory=RankIterStatsPayload)
     # Unstarted context requests (is_unstarted_context); exchanged only under TLLM_ADP_CTX_LATE_BIND.
     num_unstarted_ctx: int = 0
+    # Parked context requests (is_parked_context); exchanged only under TLLM_ADP_CTX_LATE_BIND_PARK (with late binding).
+    num_parked_ctx: int = 0
     # Fit-aware late binding (TLLM_ADP_GEN_FIT_BIND): full-attention pages a new request may still take on this rank,
     # and new requests its sliding-window pools may still take (``gen_fit_room_of_gate``); -1 = unknown (no filter).
     # Exchanged only under the knob.
@@ -402,7 +433,8 @@ class RankState:
 
     def serialize(self) -> list[int]:
         """Serialize to a flat list for allgather transport."""
-        late = [self.num_unstarted_ctx] if ctx_late_bind_slots() else []
+        late = ([self.num_unstarted_ctx] + ([self.num_parked_ctx] if ctx_late_bind_park() else [])
+                if ctx_late_bind_slots() else [])
         fit = [self.kv_room_pages, self.kv_room_slots] if gen_fit_bind() else []
         pool = [self.pool_held_tokens] if route_held_pool() else []
         return [
@@ -428,6 +460,12 @@ class RankState:
             if len(values) <= rank_state_prefix_field_count:
                 raise ValueError("RankState payload is missing num_unstarted_ctx (TLLM_ADP_CTX_LATE_BIND is set)")
             num_unstarted_ctx = values.pop(rank_state_prefix_field_count)
+        num_parked_ctx = 0
+        if ctx_late_bind_slots() and ctx_late_bind_park():
+            # Every rank reads the same knobs: the parked count follows the unstarted one.
+            if len(values) <= rank_state_prefix_field_count:
+                raise ValueError("RankState payload is missing num_parked_ctx (TLLM_ADP_CTX_LATE_BIND_PARK is set)")
+            num_parked_ctx = values.pop(rank_state_prefix_field_count)
         kv_room_pages = kv_room_slots = -1
         if gen_fit_bind():
             # Every rank reads the same knob: the two room fields follow the prefix (and the unstarted count).
@@ -465,6 +503,7 @@ class RankState:
             num_retiring_requests=rank_values[3],
             iter_stats=RankIterStatsPayload.deserialize(values[rank_state_prefix_field_count:]),
             num_unstarted_ctx=num_unstarted_ctx,
+            num_parked_ctx=num_parked_ctx,
             kv_room_pages=kv_room_pages,
             kv_room_slots=kv_room_slots,
             pool_held_tokens=pool_held_tokens,
@@ -610,9 +649,12 @@ class ADPRouter(ABC):
             # Fit-aware late binding: this rank's KV room (every request on it counts, retiring ones still hold pages).
             local_state.kv_room_pages, local_state.kv_room_slots = room_fn(active_requests)
         if ctx_late_bind_slots():
+            park = ctx_late_bind_park()
             local_state.num_unstarted_ctx = sum(
-                1 for req in active_requests_for_overlap if is_unstarted_context(req)
+                1 for req in active_requests_for_overlap if is_unstarted_context(req, parked_count=not park)
             )
+            if park:
+                local_state.num_parked_ctx = sum(1 for req in active_requests_for_overlap if is_parked_context(req))
         local_state.copy_iter_stats_from(iter_stats_payload)
         responses = self.dist.tp_allgather(local_state.serialize())
         return [RankState.deserialize(data=resp) for resp in responses]
