@@ -1903,8 +1903,8 @@ def test_t8_the_bind_answer_carries_its_egress_schedule():
 
 
 def test_the_bind_answer_wait_carries_what_it_waits_for_and_an_older_one_still_parses():
-    """A measurement (next sha, with 1'): `wait` [first, wait_s, reason] -- landing_ctx | landing_gen | sig | window
-    (| egress) -- is kept as the answer's wait_reason (a bind that times out counts bind_wait_timeout_<reason> and
+    """A measurement (next sha, with 1'): `wait` [first, wait_s, reason] -- landing_ctx | landing_gen | landing_host |
+    sig | window (| egress) -- is kept as the answer's wait_reason (a bind that times out counts bind_wait_timeout_<reason> and
     names it in its why); an older directory's two-element wait reads as reason unknown, a ready answer as none."""
     base = {"grant": 3, "hit": 0}
     got = kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "landing_gen"]), b"", (FA, WIN), (2, 1))
