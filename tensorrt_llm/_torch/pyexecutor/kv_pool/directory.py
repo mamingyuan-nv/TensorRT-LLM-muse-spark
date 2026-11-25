@@ -270,7 +270,7 @@ waits for (kb_hold_leaks_<in_flight | taken | sig | queued | gen_read>), and max
 later its blocks with nothing in flight are dropped -- their units void, the rank told to release them -- counted
 kb_hold_timeout_drops, _bytes, _tokens (layer 3 in pull mode: in-flight blocks end with their pull, lost after
 max_attempts). Every room (pull_lazy's, and pull mode's with the budget on) is answered `room_eta`: the rank's pulls
-in flight, [rid, first block, pages, seconds to its expected landing], for its fit check. Counted kb_bind_inclusive_
+in flight, [rid, first block, pages, seconds to its expected landing, negative once overdue], for its fit check. Counted kb_bind_inclusive_
 <paused | budget>_chains / _bytes, kb_handoff_inclusive_<paused | budget>_chains / _bytes, kb_pauses, kb_resumes,
 kb_room_etas; the stats line's keep_budget has every rank's dirty bytes against its budget, K, Q, D, E and pause.
 
@@ -2577,7 +2577,8 @@ class Directory:
 
     def _kb_room(self, key: Tuple[str, int], peer: str, now: float) -> None:
         """A room of rank `key`: its layer 1 now, and its pulls in flight answered (`room_eta`): [rid, first block,
-        pages, seconds to its expected landing with its check] each, in the order they went out."""
+        pages, seconds to its expected landing with its check -- negative once it is overdue] each, in the order they
+        went out."""
         if key not in self.gen_peers:
             return
         b = self._kb_get(key)
@@ -2585,7 +2586,7 @@ class Directory:
         for tid in [x for x in b.eta if x not in self.tasks]:
             del b.eta[tid]  # (a task that ended without an answer: its mover left)
         self._send(peer, {"op": "room_eta", "eta": [
-            [e[0], e[1], e[2], round(max(0.0, e[3] + self.keep_budget_check_s - now), 4)] for e in b.eta.values()]})
+            [e[0], e[1], e[2], round(e[3] + self.keep_budget_check_s - now, 4)] for e in b.eta.values()]})
         self._count("kb_room_etas")
 
     def _kb_hold(self, key: Tuple[str, int], rid: str) -> None:

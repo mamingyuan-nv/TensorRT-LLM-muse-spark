@@ -49,17 +49,16 @@ def ended(w, rid: int, blocks: int):
 
 
 def test_in_pull_mode_with_the_budget_rooms_go_and_each_is_answered_with_the_pulls_in_flight(world):
-    """A held request's pulls in flight: the rank's rooms go (pull mode sends none without the budget), the
-    directory answers each with them, and within a horizon past their expected landing their pages count as coming
-    back; within none, nothing does."""
+    """A held request's pulls in flight: the rank's rooms go (pull mode sends none without the budget) and the
+    directory answers each with them. Expected within a step (P 80 pages/s here) and still not landed 1.2 s later
+    (the mover holds them), they are overdue: however long the horizon, they count no more."""
     w = world(keep_budget=True)
     ended(w, 1, 8)
     w.step(int(1.2 / STEP_S))
     assert w.rooms() and w.pool.counts["room_etas"] >= 1
     st = w.pool.stats()["keep_budget"]
     assert st["on"] and st["pulls_in_flight"] >= 1 and st["room"] is not None
-    flying = sum(pages for pages, _ in w.pool._eta)
-    assert flying == 8 and w.pool.fit_reclaim_pages(3600.0) == 8 and w.pool.fit_reclaim_pages(0.0) <= 8
+    assert sum(pages for pages, _ in w.pool._eta) == 8 and w.pool.fit_reclaim_pages(3600.0) == 0
     assert w.d.counts["kb_room_etas"] >= 1
 
 
@@ -67,7 +66,7 @@ def test_a_pull_that_lands_leaves_the_next_answer(world):
     w = world(keep_budget=True)
     ended(w, 1, 8)
     w.step(int(1.2 / STEP_S))
-    assert w.pool.fit_reclaim_pages(3600.0) == 8
+    assert sum(pages for pages, _ in w.pool._eta) == 8
     w.movers[GEN_MACHINE].hold = False
     w.movers[GEN_MACHINE].release()  # (the pulls land; the next room's answer has none in flight)
     w.step(int(2.5 / STEP_S))

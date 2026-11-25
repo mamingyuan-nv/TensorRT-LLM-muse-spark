@@ -240,7 +240,8 @@ def test_e_is_the_landed_egress_while_the_rank_s_pulls_have_work_and_a_starved_r
 
 def test_a_room_is_answered_with_the_rank_s_pulls_in_flight_and_their_expected_landings():
     """Two 4-page pulls in flight from rank 0 at 1 MiB/s: expected 4 s and 8 s after they went, each with its 0.05 s
-    check; 1 s later a room is answered with 3.05 and 7.05 s. Off, a room is never answered."""
+    check; 1 s later a room is answered with 3.05 and 7.05 s, 9 s later with -4.95 and -0.95 (overdue, not landed).
+    Off, a room is never answered."""
     p = pool()
     handed(p, "r0", 8)
     p.gen_end("r0", generation=3, pages={"1": list(range(50, 58))})
@@ -249,6 +250,9 @@ def test_a_room_is_answered_with_the_rank_s_pulls_in_flight_and_their_expected_l
     eta = [m for d, m, _ in out if d == "gen0" and m["op"] == "room_eta"]
     assert len(eta) == 1 and [e[0] for e in eta[0]["eta"]] == ["r0", "r0"]
     assert [e[2] for e in eta[0]["eta"]] == [4, 4] and [e[3] for e in eta[0]["eta"]] == [3.05, 7.05]
+    p.t += 8.0
+    eta = [m for d, m, _ in room(p) if d == "gen0" and m["op"] == "room_eta"]
+    assert [e[3] for e in eta[0]["eta"]] == [-4.95, -0.95]
     q = pool(keep_budget=False)
     handed(q, "r0", 8)
     assert not [m for _, m, _ in room(q) if m["op"] == "room_eta"] and not q.d._kb

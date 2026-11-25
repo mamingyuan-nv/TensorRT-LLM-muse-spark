@@ -3293,12 +3293,13 @@ class GenPool:
 
     def _on_room_eta(self, msg: Mapping[str, Any]) -> None:
         """KEEP_BUDGET_ENV: the directory's answer to a room -- this rank's pulls in flight, [rid, first block, pages,
-        seconds to its expected landing] each: the table `fit_reclaim_pages` reads, replaced whole by every answer."""
+        seconds to its expected landing, negative once overdue] each: the table `fit_reclaim_pages` reads, replaced
+        whole by every answer."""
         now = self._clock()
         rows = []
         for row in msg.get("eta") or ():
             try:
-                rows.append((int(row[2]), now + max(0.0, float(row[3]))))
+                rows.append((int(row[2]), now + float(row[3])))
             except (TypeError, ValueError, IndexError):
                 self._count("room_eta_bad")
         with self._lock:
@@ -3308,14 +3309,18 @@ class GenPool:
     def fit_reclaim_pages(self, horizon_s: float) -> int:
         """KEEP_BUDGET_ENV (0 off): the full-attention pages that come back to this rank within `horizon_s` without
         any admission or pull of its own -- the requests whose holds ended, still to close (clean: the host has
-        them), and the pulls in flight the directory expects to land by then (its last `room_eta`; a pull's pages go
-        at its landing rows) -- for py_executor's fit check (TLLM_ADP_GEN_FIT_BIND). O(pulls in flight)."""
+        them), and the pulls in flight the directory expects to land from now to then (its last `room_eta`; a pull's
+        pages go at its landing rows) -- for py_executor's fit check (TLLM_ADP_GEN_FIT_BIND). A pull past its expected
+        landing counts no more: late or failed, its pages are not promised. The directory expects a rank's pulls one
+        after the other at its P x (1 - quiet share), so what counts is at most that x `horizon_s` and one pull task
+        more, besides the pages already closing. O(pulls in flight)."""
         if not self.keep_budget or self.groups is None:
             return 0
-        until = self._clock() + max(0.0, float(horizon_s))
+        now = self._clock()
+        until = now + max(0.0, float(horizon_s))
         with self._lock:
             soon, _ = self._ready_frees_locked()
-            flying = sum(pages for pages, at in self._eta if at <= until)
+            flying = sum(pages for pages, at in self._eta if now <= at <= until)
         return int(soon.get(self.groups.fa, 0)) + int(flying)
 
     def _on_landed(self, msg: Mapping[str, Any]) -> None:

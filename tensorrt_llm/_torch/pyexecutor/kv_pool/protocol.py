@@ -502,7 +502,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "mover whose hello export says writeback, planned here from free space, paced at the "
                       "instance's pull budget P and drawn from the gen rank's egress bucket only while it stays "
                       "at least half full (reads first)"},
-    "room_eta": {"dir->": "eta [[rid, first block, pages, seconds until its expected landing with its check], "
+    "room_eta": {"dir->": "eta [[rid, first block, pages, seconds until its expected landing with its check, "
+                          "negative once overdue], "
                           "...]: every pull of the rank's HBM in flight, in the order they went out (expected "
                           "landing: after the rank's pulls before it, at its P x (1 - quiet share)); sent after "
                           "each room of the rank while keep_budget is on"},
