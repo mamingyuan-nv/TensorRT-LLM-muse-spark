@@ -3071,3 +3071,34 @@ def test_an_unreadable_world_fails_with_the_quarantine_ablated():
     seen = _caught("I84", **UNREADABLE)
     assert set(seen.values()) == {"quarantine"}, seen
 
+
+def test_the_host_tail_found_once_a_tick_decides_as_found_at_every_rank():
+    """ddd2b0408a (`_host_tail` found once a tick for every rank it checks): the keep world -- held chains dropped and
+    demoted against the host LRU's oldest end -- sends the very same messages as with the tail found anew at every
+    use, on all 8 seeds (no switch: the same decisions)."""
+    import hashlib
+
+    def plain(self):
+        tops = [u for u in (self._heap_top(a) for m in self._pullers() for a in self._arenas_of(m)
+                            if a.owner is None) if u is not None]
+        return min((u.order for u in tops), default=None)
+
+    def digest(seed):
+        h = hashlib.sha256()
+        msgs = _plans(seed=seed, **KEEP)
+        for dest, msg, payload in msgs:
+            h.update(dest.encode())
+            h.update(msg.encode())
+            h.update(payload)
+        return len(msgs), h.hexdigest()
+
+    once = kd.Directory._host_tail
+    for seed in SEEDS:
+        kd.Directory._host_tail = once
+        a = digest(seed)
+        kd.Directory._host_tail = plain
+        try:
+            b = digest(seed)
+        finally:
+            kd.Directory._host_tail = once
+        assert a == b, seed
