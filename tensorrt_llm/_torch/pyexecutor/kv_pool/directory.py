@@ -194,6 +194,14 @@ the low water + (D + G) x keep_flow_h_s), G the room's `grow_bps` (live decodes 
 token). A rank whose room has no D keeps as before. The stats line: lazy_room's D / E per rank, keep_on_gen's
 `flow`; the precopy_plan answers carry the rank's [E, paused] (`keep_flow`).
 
+The pad dummy's backstop (`keep_pad_release`, item 11b, TRTLLM_KV_POOL_KEEP_PAD_RELEASE=0: off; A02 S1 2221403:
+25,273 "Cannot allocate ADP pad dummy" while kept chains filled 7 ranks and nothing was demoted for minutes, so the
+DEP16 group scheduled empty batches). A keep rank whose room says pad_short -- no live request, held chains, and a
+pool group without room for the attention-DP pad dummy -- gets its oldest kept chain by the pool's LRU with nothing
+in flight (no pull, no move) released at once: dropped whole, its segments lost, its rank told to release them
+(keep_pad_drops, _blocks; as keep_sibling_forced_drop does), one chain a report and none while a chain that left
+it is not in a report yet (keep_pad_waits; keep_pad_none: no such chain).
+
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
 then. With M4 they go as soon as the context rank's pages are the verified one copy: once its loads passed a
@@ -555,6 +563,8 @@ DEFAULTS = {
     "keep_flow_h_s": 10.0,  # ... H, s (TRTLLM_KV_POOL_KEEP_FLOW_H_S)
     "keep_flow_tau_s": 45.0,  # ... the measured egress's EWMA time constant, s; the gen ranks' D's too
     #                           (TRTLLM_KV_POOL_KEEP_FLOW_TAU_S, read by both)
+    "keep_pad_release": True,  # keep_on_gen: a room's pad_short releases the rank's oldest kept chain at once (the
+    #                            module doc; TRTLLM_KV_POOL_KEEP_PAD_RELEASE=0: off, read by the gen ranks too)
     "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
     #                              among the machines with free room for its chain, ahead of any eviction; when none
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
@@ -6223,6 +6233,7 @@ class Directory:
         for f in ROOM_FLOW_FIELDS:  # (None: an older rank's room, or one without keep_flow)
             v = msg.get(f)
             r[f] = float(v) if isinstance(v, (int, float)) and v >= 0 else None
+        r["pad_short"] = msg.get("pad_short") is True or msg.get("pad_short") == 1
         key = f"{info['instance']}/{info['rank']}"
         self._room[key] = r
         self._count("room_reports")
@@ -6230,6 +6241,8 @@ class Directory:
             if self._keep_flow_on():
                 self._keep_flow(key, r, now)
             self._lazy_check(key, now)
+            if r["pad_short"] and self.keep_pad_release and self._keep_on():
+                self._keep_pad(key, now)
             self._plan_soon(now)
 
     def _lazy_check(self, key: str, now: float) -> None:
@@ -6531,6 +6544,37 @@ class Directory:
             freed.setdefault(rid, now)
         return False
 
+    def _keep_pad(self, key: str, now: float) -> None:
+        """`keep_pad_release`: rank `key`'s room says the attention-DP pad dummy does not fit (pad_short) -- its
+        oldest kept chain by the pool's LRU with nothing in flight (no pull task, no move) is dropped whole now, its
+        segments lost, its rank told to release them; none while a chain that left the rank is not in a report yet
+        (its pages are on their way)."""
+        self._count("keep_pad_reports")
+        held = self._lazy_held.get(key, {})
+        freed = self._lazy_freed.setdefault(key, {})
+        if freed:
+            self._count("keep_pad_waits")
+            return
+        for rid in sorted(held, key=lambda x: (self._chain_order(x, held), x)):
+            req = self.reqs.get(rid)
+            segs = self._gen_owned(req) if req is not None else []
+            if not segs or any(x.task is not None or x.move_by is not None for x in segs):
+                continue
+            self._event("keep_pad", gen=key, rid=rid, blocks=sum(x.n for x in segs))
+            self._count("keep_pad_drops")
+            for x in list(segs):
+                self._count("keep_pad_drop_blocks", x.n)
+                self._lose(x, "keep_pad")
+            if not self._lazy_holds(rid):
+                held.pop(rid, None)
+                self._lazy_sel.get(key, {}).pop(rid, None)
+                self._keep_left.get(key, {}).pop(rid, None)
+                self._keep_at.pop(rid, None)
+                self._flow_end.get(key, set()).discard(rid)
+                freed.setdefault(rid, now)
+            return
+        self._count("keep_pad_none")
+
     def _keep_young(self, x: _Seg, own: Optional[int], than: float) -> bool:
         """A live end other than `own` uses `x` and is younger than `than` (its place in the pool's one LRU)."""
         return any(u is not None and u.live and self._order(u) > than
@@ -6603,7 +6647,8 @@ class Directory:
                                                       "waiting_chains", "redropped_chains", "landed_kept_age",
                                                       "left_segments", "sibling_forced_drop",
                                                       "sibling_forced_drop_blocks", "episodes",
-                                                      "episodes_hard_floor")},
+                                                      "episodes_hard_floor", "pad_reports", "pad_drops",
+                                                      "pad_drop_blocks", "pad_waits", "pad_none")},
                 **({"flow": self.keep_flow_stats()} if self.keep_flow else {})}
 
     def _lazy_landed(self, rid: str, key: str, nbytes: int = 0) -> None:
@@ -8156,14 +8201,14 @@ def effective_line(d: "Directory") -> str:
     writeback (d2h | pull | pull_lazy), keep_on_gen (TRTLLM_KV_POOL_KEEP_ON_GEN=1), pull_gibps_fixed (P per generation
     GPU, GiB/s; null: not fixed), pool (TRTLLM_KV_POOL); then the directory's own: load_is_move, pull_source_rule,
     gen_move, the hold valve (hold_valve, hold_committed, hold_bind_per_rank, hold_share, hold_s), keep_on (keep_on_gen
-    in effect: pull_lazy), its marks (keep_low_water_gib, keep_early_band_gib) and its flow balance (keep_flow_on: in
-    effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s)."""
+    in effect: pull_lazy), its marks (keep_low_water_gib, keep_early_band_gib), its flow balance (keep_flow_on: in
+    effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s) and its backstops (keep_pad_release)."""
     eff = {"component": "directory", "writeback": d.gen_writeback, "keep_on_gen": bool(d.keep_on_gen),
            "pull_gibps_fixed": float(d.pull_gibps_fixed) or None, "pool": os.environ.get("TRTLLM_KV_POOL", ""),
            "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on()}
     for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
               "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
-              "keep_flow_h_s", "keep_flow_tau_s"):
+              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -8220,6 +8265,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             options[key] = float(v)  # keep_on_gen's watermark (the coordinator 11-23: 19.0 and 7.8; a variant 19.0)
     if os.environ.get("TRTLLM_KV_POOL_KEEP_FLOW", "").strip() == "0" and "keep_flow" not in options:
         options["keep_flow"] = False  # the keep's flow balance off: the watermark alone, as before
+    if os.environ.get("TRTLLM_KV_POOL_KEEP_PAD_RELEASE", "").strip() == "0" and "keep_pad_release" not in options:
+        options["keep_pad_release"] = False  # the pad dummy's backstop off
     for key in ("keep_flow_rho", "keep_flow_hyst", "keep_flow_h_s", "keep_flow_tau_s"):
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:

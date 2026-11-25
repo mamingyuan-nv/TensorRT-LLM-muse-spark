@@ -482,7 +482,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "(TRTLLM_KV_POOL_KEEP_FLOW, on unless 0) also admit_bps -- D, the FA bytes this rank's "
                       "admissions took a second, its own, an EWMA of TRTLLM_KV_POOL_KEEP_FLOW_TAU_S (45 s) -- and "
                       "grow_bps -- its live decodes x tokens a second x FA bytes a token (the directory keeps H "
-                      "seconds of both free and pauses the rank's keep while D > rho x E). "
+                      "seconds of both free and pauses the rank's keep while D > rho x E). With keep_on_gen and "
+                      "TRTLLM_KV_POOL_KEEP_PAD_RELEASE (on unless 0) also pad_short: 1 when the rank has no live "
+                      "request, holds finished chains and some pool group has no room for the attention-DP pad "
+                      "dummy (its pages are that group's need then): the directory releases its oldest kept chain. "
                       "Sent when a group's free share or need moved by >= 1 % of its total, a group's shortness "
                       "(free < need) flipped, or held_finished changed, since the last report; at least every 1 s; "
                       "never two within 0.1 s"},
