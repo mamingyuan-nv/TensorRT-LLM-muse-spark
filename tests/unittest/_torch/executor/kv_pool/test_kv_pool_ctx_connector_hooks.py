@@ -893,6 +893,78 @@ def test_owned_blocks_a_request_computes_anyway_are_counted_by_why(store_config,
         w.close()
 
 
+def test_t16_a_first_chunk_held_for_passes_counts_its_owned_blocks_computed_anyway_once(store_config, monkeypatch):
+    """A first chunk the pass had no room for is freed between its tries (request_reset: its state goes, its lookup
+    answer stays) and looked up again on each: what it recomputes of the pool's blocks is counted once for the run,
+    not once per try (D 2226008: no_end_unit was 2,140 tokens a request with every held pass counted again)."""
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args())
+        scheduler._worker = PoolWorker(w.pool)
+        tokens = list(range(13 * TPB + 2))
+        request = make_request(1, tokens, urid=611)
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        st = w.pool._state(1)
+        st.answer = kc.LookupAnswer(12, 4, 8, 4, 5.0, segs=((0, 4, "host"), (4, 4, "gen")), at=st.answer.at)
+        for k in range(3):  # held twice (its claim freed unstarted), admitted the third time
+            assert scheduler.reserve_prefix(request, 0, 7 + k)[0] == 4 * TPB
+            if k < 2:
+                scheduler.request_reset(request)
+        stats = w.pool.stats()
+        assert stats["recomputed_owned_by_reason"] == {"landing_late": 4, "no_end_unit": 4}
+        assert stats["counts"]["tokens_computed_discarded"] == 0  # a claim freed before its first chunk: nothing
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("offered", [False, True])
+def test_t16_a_restarted_requests_thrown_away_prefill_is_in_computed_discarded_and_in_its_total(
+        store_config, monkeypatch, offered):
+    """A request whose first run computed 8 blocks and was then reset (a bad verdict) logs a `ledger discard` line,
+    counts tokens_computed_discarded(_verdict) on the pool's stats line, and its final ledger line -- the run again
+    with the connector (offered) or off it (no offer: no state, reason=no_offer) -- carries computed_discarded=, so its
+    ctx work is computed + computed_discarded: every context token it computed, the thrown-away ones included."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
+
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args())
+        scheduler._worker = PoolWorker(w.pool)
+        tokens = list(range(13 * TPB + 2))
+        request = make_request(1, tokens, urid=701)
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        scheduler.reserve_prefix(request, 0, 7)
+        scheduler._requests[1].resume_tokens = 0  # its first chunk started at 0 (build_connector_meta's mark)
+        request.context_current_position = 8 * TPB  # its prefill had got 8 blocks far
+        request.py_reset_cause = "verdict"
+        lines = []
+        monkeypatch.setattr(scheduler_module.logger, "info", lambda msg, *a, **k: lines.append(msg))
+        scheduler.request_reset(request)
+        (line,) = [m for m in lines if "ledger discard" in m]
+        fields = dict(part.split("=", 1) for part in line.split(": ", 1)[1].split() if "=" in part)
+        assert (fields["computed_discarded"], fields["cause"], fields["resume"]) == (str(8 * TPB), "verdict", "0")
+        counts = w.pool.counts
+        assert counts["tokens_computed_discarded"] == 8 * TPB and counts["tokens_computed_discarded_verdict"] == 8 * TPB
+        request.py_reset_cause, request.context_current_position = None, 0
+        if offered:  # the run again with the connector: a fresh lookup and a state, its first chunk at 0 again
+            w.pump()
+            scheduler.pool_pending_answers([request])
+            w.pump()
+            scheduler.reserve_prefix(request, 0, 8)
+            scheduler._requests[1].resume_tokens = 0
+        scheduler.request_finished(request, [])
+        (line,) = [m for m in lines if "ledger req" in m]
+        fields = dict(part.split("=", 1) for part in line.split(": ", 1)[1].split() if "=" in part)
+        assert fields["reason"] != "no_offer" if offered else fields["reason"] == "no_offer"
+        assert fields["computed"] == str(len(tokens))  # this run: the whole prompt from 0
+        assert (fields["computed_discarded"], fields["discard_causes"]) == (str(8 * TPB), f"verdict:{8 * TPB}")
+        assert int(fields["computed"]) + int(fields["computed_discarded"]) == len(tokens) + 8 * TPB
+    finally:
+        w.close()
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the reference arm (TRTLLM_KV_POOL_REFERENCE): the store written through, every pool load compared with it
 

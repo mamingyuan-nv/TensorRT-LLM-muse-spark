@@ -103,7 +103,9 @@ own reuse tree), tokens_pool_<source> (the full-attention blocks its loads of th
 host_local / host_remote -- this machine's or another machine's host arena --, hbm -- a device arena --, gen -- a
 generation rank's HBM --, lent -- a lender's lent KV pages) and tokens_computed (the rest; tokens_unbalanced counts a
 hand-off whose tree and pool blocks exceed its prompt, 0 by construction). A request released before its hand-off is
-in none of them. load_hist_ms holds the load copy / read-back / check latencies as fixed log buckets (HIST_EDGES_MS:
+in none of them; a run thrown away after it computed (a restart: a bad verdict, a pause for recompute, an in-pass
+failure) is in tokens_computed_discarded (and tokens_computed_discarded_<cause>, `note_discarded`): what its passes
+computed and the next run computes again -- every context token computed is in tokens_computed or there. load_hist_ms holds the load copy / read-back / check latencies as fixed log buckets (HIST_EDGES_MS:
 a factor sqrt 2 apart, 0.125 ms .. 65.5 s, and one bucket above) with their sums; hist_quantile reads a quantile off
 one (or off two lines' difference).
 
@@ -1631,7 +1633,7 @@ class CtxPool:
             "rollback_resumes", "rollback_blocks",
             "dup_samples", "dup_queries", "dup_key_errors", "dup_walk_errors", "dup_query_failed",
             "dup_unsupported", "tokens_requests", "tokens_prompt", "tokens_tree", "tokens_computed",
-            "tokens_unbalanced", *(f"tokens_pool_{where}" for where in POOL_TOKEN_SOURCES)), 0)
+            "tokens_computed_discarded", "tokens_unbalanced", *(f"tokens_pool_{where}" for where in POOL_TOKEN_SOURCES)), 0)
         if self.landed_after_h2d:  # LANDED_AFTER_H2D_ENV: its counters only with it
             self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
                                deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
@@ -3215,6 +3217,16 @@ class CtxPool:
                 return None
             out, st.loaded_sigs = st.loaded_sigs, None
             return out
+
+    def note_discarded(self, tokens: int, cause: str) -> None:
+        """A run of a request thrown away after it computed `tokens` context tokens (the connector's request_reset:
+        `cause` verdict / paused / in_pass / restart): tokens_computed_discarded and tokens_computed_discarded_<cause>
+        -- context work no hand-off's tokens_computed holds (the run again computes them once more)."""
+        if tokens > 0:
+            with self._lock:
+                self.counts["tokens_computed_discarded"] += int(tokens)
+                key = f"tokens_computed_discarded_{cause}"
+                self.counts[key] = self.counts.get(key, 0) + int(tokens)
 
     def note_recomputed(self, blocks: int, reason: str, on_gen: int = 0) -> None:
         """Blocks the pool owned (host grains, or a generation rank's HBM: on gen and not landed counts) that a request

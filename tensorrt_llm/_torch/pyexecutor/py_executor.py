@@ -5425,10 +5425,13 @@ class PyExecutor:
             cut = pool is not None and pool.restart_makes_progress(request.request_id)
             reuse = keep_pool and (getattr(request, "py_pool_restarts", 0) < INPASS_RESTART_REUSE_MAX or cut)
             request.py_pool_restart = reuse  # read by the pool's release: a restart, not an end
+            # read by the connector's ledger: what this run computed is thrown away, and why
+            request.py_reset_cause = "in_pass" if why == _IN_PASS_LOAD_FAILED else "verdict"
             try:
                 self._free_request_resources(request)  # (takes VERDICT_HOLD off: no verdict comes for that load now)
             finally:
                 request.py_pool_restart = False
+                request.py_reset_cause = None
             # Nothing was handed off (the sampler skipped it, or the pool's send gate held it): back to the prompt,
             # at its first chunk.
             request.reset_for_recompute(request.prompt_len)
@@ -5611,7 +5614,11 @@ class PyExecutor:
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
-        self._free_request_resources(request)
+        request.py_reset_cause = "paused"  # (the connector's ledger: its prefill so far is thrown away)
+        try:
+            self._free_request_resources(request)
+        finally:
+            request.py_reset_cause = None
         self._pause_recompute_request(request)
         return True
 
@@ -11411,7 +11418,11 @@ class PyExecutor:
                 self.inflight_req_ids.insert(request_id)
                 self._disagg_pp_termination_handler.terminate(req)
             else:
-                self._free_request_resources(req)
+                req.py_reset_cause = "paused"  # (the connector's ledger: its prefill so far is thrown away)
+                try:
+                    self._free_request_resources(req)
+                finally:
+                    req.py_reset_cause = None
 
     def _pause_recompute_paused_requests(
             self, scheduled_batch: ScheduledRequests) -> None:

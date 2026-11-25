@@ -34,7 +34,7 @@ longest full-attention hit. Full-attention groups are saved block by block.
 import os
 import time
 import dataclasses
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -446,6 +446,29 @@ class _RequestState:
         self.bind_at: Optional[Tuple[float, int]] = None
 
 
+#: Ledger discards kept for requests still to finish (the oldest dropped first).
+DISCARDED_CAP = 65536
+
+
+def _discarded_fields(discarded: Optional[Tuple[int, Dict[str, int]]]) -> str:
+    """A ledger line's computed_discarded= (and discard_causes=cause:tokens,...) -- 0 when no run was thrown away."""
+    if not discarded:
+        return " computed_discarded=0"
+    total, causes = discarded
+    return f" computed_discarded={int(total)} discard_causes=" + ",".join(f"{k}:{v}" for k, v in sorted(causes.items()))
+
+
+def _context_reached(request: LlmRequest, prompt_len: int) -> int:
+    """Where a request's prefill had got to (its context cursor; the end of its last chunk once it left the context
+    phase, the cursor then unreadable), at most its prompt."""
+    try:
+        reached = int(request.context_current_position)
+    except (RuntimeError, AttributeError, TypeError, ValueError):
+        last = getattr(request, "py_last_context_chunk", None)
+        reached = int(last[1]) if last and last[1] is not None else 0
+    return max(0, min(reached, int(prompt_len)))
+
+
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     """Chooses which pages the Mooncake pool serves and which it receives.
 
@@ -526,6 +549,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._gc_exact_reported = time.monotonic()
         self._gc_exact_kept_logged = False
         self._ledger = os.environ.get(LEDGER_ENV, "1") != "0"
+        #: Per request id, the context tokens its thrown-away runs computed and by cause (request_reset), until its
+        #: final ledger line (computed_discarded=): every context token computed is in computed= or there.
+        self._discarded: "OrderedDict[int, Tuple[int, Dict[str, int]]]" = OrderedDict()
+        #: TRTLLM_KV_POOL: the request ids whose owned-but-computed blocks this run were counted (note_recomputed), until
+        #: the run ends -- its finish, or a reset that threw computed tokens away (a held claim's reset does not)
+        self._recompute_noted: "OrderedDict[int, None]" = OrderedDict()
         self._save_dedupe = os.environ.get(SAVE_DEDUPE_ENV, "0") == "1"
         #: Whether the first dedupe that left pages out was logged (engagement).
         self._dedupe_logged = False
@@ -833,7 +862,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         end = max(first_block + hit, first_block)
         unit, unit_end, unit_tail = answer.end_unit(end) if hit else (None, end, None)
         state.pool_unit = (unit, unit_end, end, unit_tail)  # the end whose snapshot its resume reads, its own tail
-        if fa_end > end:  # owned blocks it computes anyway, by why (G1b): no end unit there, a late landing, the rule
+        if fa_end > end and request.request_id not in self._recompute_noted:  # owned blocks it computes anyway, by
+            # why (G1b): no end unit there, a late landing, the rule -- once per run, not per lookup (a first chunk held
+            # N passes is looked up N times, its state reset between them: `_recompute_noted` outlives that)
+            self._remember_id(self._recompute_noted, request.request_id, None)
             resume = min(int(answer.resume), last_block)
             if end < resume:
                 reason = "landing_late" if outcome != "window_miss" else "window_rule"
@@ -1476,6 +1508,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
         probes = self._probes.pop(request.request_id, 0)
+        discarded = self._discarded.pop(request.request_id, None)
+        self._recompute_noted.pop(request.request_id, None)
         if self._l1_peer_on:
             service = get_l1_peer_service()
             if service is not None:
@@ -1485,7 +1519,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if l1x is not None:
             l1x.release(request.request_id)
         if state is not None and self._ledger:
-            self._log_ledger(state, probes)
+            self._log_ledger(state, probes, discarded)
+        elif discarded is not None and self._ledger:
+            self._log_stateless_ledger(request, probes, discarded)
         if self._copy_on_save:
             # Copy-on-save: every page a save reads was copied in its pass, before the pass committed, and anything that
             # reuses a page is ordered after that copy on the GPU. So no page waits for a put: finishing and preemption
@@ -1499,7 +1535,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             return False
         return bool(state is not None and state.emitted_saves)
 
-    def _log_ledger(self, state: _RequestState, probes: int) -> None:
+    def _log_ledger(self, state: _RequestState, probes: int,
+                    discarded: Optional[Tuple[int, Dict[str, int]]] = None) -> None:
         """Pool ledger: one line per finished request (tools/pool_ledger.py joins it with the save and GC lines).
 
         Tokens: isl (prompt), local (the device cache's match at the last lookup), resume (where the first chunk
@@ -1511,7 +1548,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         none (no probe: a partial-block local match, nothing beyond it, or a role that does not load). end_window:
         window pages stored / needed at fa_end_block, beyond the local match. probes: master probes this rank made for
         the request (its own lookups and, under the pool-aware router, its routing probe; a seeded answer is none).
-        skipped: full-attention pages the save dedupe left out (SAVE_DEDUPE_ENV). With TRTLLM_KV_L1_PEER, a request
+        skipped: full-attention pages the save dedupe left out (SAVE_DEDUPE_ENV). computed_discarded (after t=): the
+        context tokens its earlier runs computed and threw away (request_reset: a bad verdict, a pause for recompute, an
+        in-pass failure; discard_causes by cause, `ledger discard` lines one each) -- computed= keeps its meaning, this
+        run's; the request's ctx work is their sum. With TRTLLM_KV_L1_PEER, a request
         whose prefix came from another rank of the worker has reason=peer, peer= its tokens from that rank and donor=
         the rank (pool= then counts only what the store supplied: resume - local - peer); the store lookup's
         fa_end_block / end_window are kept.
@@ -1538,7 +1578,56 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             f"skipped={state.skipped}"
             + (f" peer={peer_tokens} donor={state.peer_donor}" if peer_tokens else "")
             + f" t={time.time():.3f}"
+            + _discarded_fields(discarded)
         )
+
+    def _log_stateless_ledger(self, request: LlmRequest, probes: int, discarded: Tuple[int, Dict[str, int]]) -> None:
+        """The ledger line of a request's final run that had no state here: it ran again off the connector (no offer
+        after a bad verdict, an in-pass failure or a load that cannot be offered again: no lookup, no saves), so it
+        computed its prompt from its own reuse match (cached_tokens) -- reason=no_offer, with what its thrown-away runs
+        computed."""
+        isl = int(getattr(request, "prompt_len", 0) or len(request.get_tokens(0)))
+        local = max(0, min(isl, int(getattr(request, "cached_tokens", 0) or 0)))
+        logger.info(
+            f"mooncake-store ledger req: rank={mpi_rank()} req={request.request_id} root=- isl={isl} local={local} "
+            f"resume={local} pool=0 computed={isl - local} end_block=-1 end_hash=- resume_hash=- reason=no_offer "
+            f"fa_end_block=-1 end_window=- probes={probes} skipped=0 t={time.time():.3f}" + _discarded_fields(discarded)
+        )
+
+    def _note_discarded(self, request: LlmRequest, state: _RequestState) -> Optional[Tuple[int, str]]:
+        """request_reset of a run whose first chunk ran: the context tokens it computed -- from where that chunk
+        started (resume) to where its prefill got -- are thrown away (it runs again), by `py_reset_cause` (the
+        executor's: verdict / paused / in_pass; else restart). Kept per request for its final ledger line, logged as a
+        `ledger discard` line; (tokens, cause), None when it computed nothing. A reset before its first chunk (a claim
+        that did not fit the pass, a parked load) computed nothing and does not end the run."""
+        if state.resume_tokens is None:
+            return None
+        self._recompute_noted.pop(request.request_id, None)  # the run ended: the next one counts its own
+        reached = _context_reached(request, state.prompt_len)
+        tokens = reached - int(state.resume_tokens)
+        if tokens <= 0:
+            return None
+        cause = str(getattr(request, "py_reset_cause", None) or "restart")
+        total, causes = self._discarded.pop(request.request_id, (0, {}))
+        causes = dict(causes)
+        causes[cause] = causes.get(cause, 0) + tokens
+        self._remember_id(self._discarded, request.request_id, (total + tokens, causes))
+        if self._ledger:
+            logger.info(
+                f"mooncake-store ledger discard: rank={mpi_rank()} req={request.request_id} isl={state.prompt_len} "
+                f"resume={state.resume_tokens} reached={reached} computed_discarded={tokens} cause={cause} "
+                f"t={time.time():.3f}"
+            )
+        return tokens, cause
+
+    @staticmethod
+    def _remember_id(table: "OrderedDict", key: int, value) -> None:
+        """table[key] = value, the newest last; past DISCARDED_CAP entries the oldest goes (a request that never
+        finished)."""
+        table.pop(key, None)
+        table[key] = value
+        while len(table) > DISCARDED_CAP:
+            table.popitem(last=False)
 
     def request_finished_by_layer_group(
         self, request: LlmRequest, cache_block_ids_by_layer_group: List[List[int]]
@@ -1566,6 +1655,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """
         state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
+        discarded = self._note_discarded(request, state) if state is not None else None
         l1x = self._l1x()
         if l1x is not None:
             l1x.release(request.request_id)
@@ -1576,6 +1666,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # One freed before the pool started (warmup) holds nothing of it (`_pool_to_release`).
             pool = self._pool_to_release()
             if pool is not None:
+                if discarded is not None and callable(getattr(pool, "note_discarded", None)):
+                    pool.note_discarded(*discarded)  # tokens_computed_discarded_<cause> on the stats line
                 reason = _end_reason(request)
                 pool.release(request.request_id, reason, keep=reason == "restart")
 

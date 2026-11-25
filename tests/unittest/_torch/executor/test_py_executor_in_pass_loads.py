@@ -297,6 +297,19 @@ def test_t15_an_in_pass_load_that_failed_at_a_cut_keeps_the_pool_past_the_restar
     assert 3 in ex.kv_connector_manager.no_offer
 
 
+def test_t16_a_restart_tells_the_connectors_ledger_why_its_run_is_thrown_away():
+    """`py_reset_cause` while the resources go (the connector's request_reset reads it): in_pass for an in-pass
+    load's failure, verdict for a bad read-back verdict; cleared after."""
+    ex = executor({2: False, 3: False})
+    seen = []
+    ex._free_request_resources = lambda r: seen.append((r.py_request_id, getattr(r, "py_reset_cause", None)))
+    inpass, verdict = Request(2, ticket="t2"), Request(3)
+    ex._restart_failed_landings([inpass])
+    ex._restart_failed_landings([verdict], "its pool load's read-back verdict was bad")
+    assert seen == [(2, "in_pass"), (3, "verdict")]
+    assert inpass.py_reset_cause is None and verdict.py_reset_cause is None
+
+
 def test_without_the_switch_a_failed_in_pass_load_still_recomputes(monkeypatch):
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
 
