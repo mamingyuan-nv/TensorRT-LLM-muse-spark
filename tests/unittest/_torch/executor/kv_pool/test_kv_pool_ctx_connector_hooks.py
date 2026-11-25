@@ -965,6 +965,32 @@ def test_t16_a_restarted_requests_thrown_away_prefill_is_in_computed_discarded_a
         w.close()
 
 
+def test_t16_an_in_pass_failure_counts_the_chunk_its_failed_pass_computed(store_config, monkeypatch):
+    """A pass that computed and was reset before its update and copy-on-save (an in-pass load's failure: the update
+    keeps the cursor at the failed chunk's start) discards that chunk too: cursor 4 blocks + its 3-block chunk."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
+
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args())
+        scheduler._worker = PoolWorker(w.pool)
+        request = make_request(1, list(range(13 * TPB + 2)), urid=702)
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        scheduler.reserve_prefix(request, 0, 7)
+        scheduler._requests[1].resume_tokens = 0
+        request.context_current_position, request.context_chunk_size = 4 * TPB, 3 * TPB
+        request.py_reset_cause = "in_pass"
+        lines = []
+        monkeypatch.setattr(scheduler_module.logger, "info", lambda msg, *a, **k: lines.append(msg))
+        scheduler.request_reset(request)
+        (line,) = [m for m in lines if "ledger discard" in m]
+        assert " computed_discarded=%d cause=in_pass " % (7 * TPB) in line
+        assert w.pool.counts["tokens_computed_discarded_in_pass"] == 7 * TPB
+    finally:
+        w.close()
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the reference arm (TRTLLM_KV_POOL_REFERENCE): the store written through, every pool load compared with it
 

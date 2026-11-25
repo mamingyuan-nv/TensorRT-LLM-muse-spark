@@ -1596,18 +1596,22 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     def _note_discarded(self, request: LlmRequest, state: _RequestState) -> Optional[Tuple[int, str]]:
         """request_reset of a run whose first chunk ran: the context tokens it computed -- from where that chunk
-        started (resume) to where its prefill got -- are thrown away (it runs again), by `py_reset_cause` (the
-        executor's: verdict / paused / in_pass; else restart). Kept per request for its final ledger line, logged as a
+        started (resume) to where its prefill got (for in_pass, the failed pass's chunk too: a pass that computed and
+        was reset before its update and copy-on-save, the cursor kept) -- are thrown away (it runs again), by
+        `py_reset_cause` (the executor's: verdict / paused / in_pass; else restart: any other reset after a chunk ran). Kept per request for its final ledger line, logged as a
         `ledger discard` line; (tokens, cause), None when it computed nothing. A reset before its first chunk (a claim
         that did not fit the pass, a parked load) computed nothing and does not end the run."""
         if state.resume_tokens is None:
             return None
         self._recompute_noted.pop(request.request_id, None)  # the run ended: the next one counts its own
+        cause = str(getattr(request, "py_reset_cause", None) or "restart")
         reached = _context_reached(request, state.prompt_len)
+        if cause == "in_pass":  # the failed pass computed its chunk but its update kept the cursor (positions kept)
+            chunk = getattr(request, "context_chunk_size", 0)
+            reached = min(int(state.prompt_len), reached + max(0, int(chunk or 0)))
         tokens = reached - int(state.resume_tokens)
         if tokens <= 0:
             return None
-        cause = str(getattr(request, "py_reset_cause", None) or "restart")
         total, causes = self._discarded.pop(request.request_id, (0, {}))
         causes = dict(causes)
         causes[cause] = causes.get(cause, 0) + tokens
