@@ -7865,7 +7865,9 @@ class Directory:
           there -- their window or own rows: the pool's one LRU keeps them close across arenas), evict_end_p10_s /
           evict_end_p50_s (the same by the client's clock: since the unit's last lookup, bind, load_done or decode
           end -- landings left out; the M1x3 target is every arena's p10 >= 305 s), inflow_Bps (bytes
-          allocated there per second since the last line: every object), inflow_bytes (since the start)}};
+          allocated there per second since the last line: every object), inflow_bytes (since the start),
+          largest_run (its longest free extent, grains)}}; arena_largest_run {p50, p10, min, arenas}: the host
+          arenas' longest free extents (fragmentation: free grains no allocation of a page can use);
           pull_inflow_Bps {machine: pull bytes ordered into
           it per second since then}; machines {machine: {fill (its host arenas'), inflow_bytes, pull_bytes (pulls
           ordered into it), loopback_bytes (... from its own gen ranks: NIC loopback), loopback_share}} and
@@ -7957,6 +7959,7 @@ class Directory:
         dt = max(now - t0, 1e-9)
         self._inflow_at = (now, dict(self._inflow), dict(self._pull_in))
         machines: Dict[str, Dict[str, float]] = {}
+        runs: List[int] = []  # each host arena's longest free extent (fragmentation: arena_largest_run)
         fill: Dict[str, Dict[str, int]] = {}  # grains per arena -- "<machine>/<numa>", or "<machine>/gpu<d>" for a
         for a in arenas:  # device arena: the readout's minimum fill over arenas
             f = fill.setdefault(a.arena_id if a.owner is not None else f"{a.machine}/{a.numa}",
@@ -7980,6 +7983,11 @@ class Directory:
             ends = sorted(self._evict_end_by.get(a.key) or ())  # (by the client's clock: since its last lookup, bind,
             f["evict_end_p10_s"] = round(ends[len(ends) // 10], 3) if ends else None  # load_done or decode end)
             f["evict_end_p50_s"] = round(ends[len(ends) // 2], 3) if ends else None
+            # its longest free extent (grains): the highest non-empty bin's longest -- read only
+            run = next((max(a._len[x] for x in b) for b in reversed(a._bins) if b), 0)
+            f["largest_run"] = max(f.get("largest_run", 0), run)
+            if a.owner is None:
+                runs.append(run)
             yield
         pull_in = {m: round((n - pull0.get(m, 0)) / dt) for m, n in sorted(self._pull_in.items())}
         for m, mf in machines.items():
@@ -8015,6 +8023,7 @@ class Directory:
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "quarantined_now": self._quarantined_now(),
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
+                "arena_largest_run": self._run_summary(runs),
                 "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
                 "dup_gen_exclusive_by_reason": dup["exclusive_by_reason"],
@@ -8099,6 +8108,15 @@ class Directory:
                        "max_iv": round(top * 1e6, 1), "n": n, "s": sec}
             yield
         return out
+
+    @staticmethod
+    def _run_summary(runs: List[int]) -> Optional[Dict[str, int]]:
+        """arena_largest_run: over the host arenas, their longest free extents (grains) -- p50, p10, min, and how
+        many arenas (the fragmentation gate's readout, beside grains_free; None without a host arena)."""
+        if not runs:
+            return None
+        v = sorted(runs)
+        return {"p50": v[len(v) // 2], "p10": v[len(v) // 10], "min": v[0], "arenas": len(v)}
 
     def evict_age_hist(self) -> Dict[str, int]:
         """Every LRU eviction since the start by its age (s since the unit's last real use): 0-30, 30-120, 120-240,

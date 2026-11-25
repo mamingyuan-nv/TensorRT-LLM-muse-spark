@@ -2889,19 +2889,30 @@ def test_a_world_with_the_hold_valve_keeps_every_invariant(seed):
     assert set(w.d.stats()["hold"]) == {f"{GEN_INSTANCE}/{r}" for r in range(len(GEN_PEERS))}, w.d.stats()["hold"]
 
 
-def _plans(counts: "dict | None" = None, **world) -> list:
+def _plans(counts: "dict | None" = None, stats_every: int = 0, **world) -> list:
     """Every message the directory sent in a world run, in order (its plans, answers and notices); `counts`: a dict
-    the directory's counters go into."""
+    the directory's counters go into; `stats_every`: a stats line after every that many ticks (and its digest after
+    each tick in the list: the line must change nothing)."""
     w = World(**world)
     out = []
     handle, tick, gone = w.d.handle, w.d.tick, w.d.peer_gone
+    ticks = [0]
 
     def keep(got):
         out.extend((dest, repr(msg), bytes(payload)) for dest, msg, payload in got)
         return got
 
+    def tick_then_stats(now=None):
+        got = keep(tick(now))
+        ticks[0] += 1
+        if stats_every:
+            out.append(("digest", repr(w.d.digest()), b""))
+            if ticks[0] % stats_every == 0:
+                w.d.stats_line()
+        return got
+
     w.d.handle = lambda msg, payload=b"": keep(handle(msg, payload))
-    w.d.tick = lambda now=None: keep(tick(now))
+    w.d.tick = tick_then_stats
     w.d.peer_gone = lambda peer: keep(gone(peer))
     w.run()
     if counts is not None:
@@ -2913,6 +2924,25 @@ def _plans(counts: "dict | None" = None, **world) -> list:
 #: pulling with a plan at every landing, hand-off and gen_end (pull_plan_gap_s 0), and the lazy world.
 PLAN_WORLDS = {"world": {}, "pull_every_event": {"pull": True, "options": {"pull_plan_gap_s": 0.0}},
                "lazy": {"lazy": True}}
+
+
+@pytest.mark.parametrize("kind", ["lazy", "pull_every_event"])
+def test_a_stats_line_changes_no_decision(kind):
+    """The stats line reads only (11-24: a replay of D's record with and without its stats lines must decide alike):
+    the lazy world (held chains, the host tail its keep readout scans) and a pull world, with a stats line after
+    every tick and without any -- the same messages and the same tables' digest after every tick; the line has each
+    host arena's longest free run (arena_largest_run)."""
+    world = PLAN_WORLDS[kind]
+    for seed in (0, 1):
+        quiet = _plans(seed=seed, stats_every=10 ** 9, **world)
+        loud = _plans(seed=seed, stats_every=1, **world)
+        assert len(loud) == len(quiet) and loud == quiet, (kind, seed)
+    w = World(0, **world).run()
+    line = w.d.stats()
+    runs = line["arena_largest_run"]
+    assert runs is not None and 0 <= runs["min"] <= runs["p10"] <= runs["p50"]
+    assert runs["arenas"] == sum(1 for a in w.d.arenas.values() if a.owner is None)
+    assert all(0 <= f["largest_run"] <= f["free"] for f in line["arenas"].values())
 
 
 @pytest.mark.parametrize("kind", sorted(PLAN_WORLDS))
