@@ -53,6 +53,7 @@ def test_landing_ctx_a_context_ranks_own_write_not_landed():
     p.lookup("r2", chain("r1", 12, c))
     b, _ = p.bind("r2", 8)
     assert b["status"] == "wait" and b["wait"][2:] == ["landing_ctx", False], b["wait"]  # (its write: a task)
+    assert b["eta_s"] == b["wait"][1] == p.d.plan_eta_s
 
 
 def test_sig_a_gen_held_chain_whose_writer_signature_is_not_in():
@@ -65,7 +66,7 @@ def test_sig_a_gen_held_chain_whose_writer_signature_is_not_in():
     p.gen_end("r1", 0, generation=7, pages={"1": list(range(100, 108))})
     p.lookup("r2", chain("r1", 12, c))
     b, _ = p.bind("r2", 8)
-    assert b["status"] == "wait" and b["wait"] == [0, p.d.sig_eta_s, "sig", True]
+    assert b["status"] == "wait" and b["wait"] == [0, p.d.sig_eta_s, "sig", True] and b["eta_s"] == b["wait"][1]
 
 
 def test_window_an_ends_window_not_landed():
@@ -80,6 +81,7 @@ def test_window_an_ends_window_not_landed():
     p.lookup("r2", chain("r1", 12, c))
     b, _ = p.bind("r2", 8)
     assert b["wait"] is not None and b["wait"][2:] == ["window", False], b  # (its write target given: a task)
+    assert b["eta_s"] == b["wait"][1] == p.d.win_eta_s  # (its host reads: no egress booking)
 
 
 def test_a_no_eta_wait_then_a_bind_clamped_at_its_cut_is_answered_ok_there_at_once():
@@ -129,3 +131,29 @@ def test_the_lookup_says_no_eta_only_when_nothing_past_ready_is_on_its_way():
     p.gen_end("r1", 0, generation=1, pages={"1": list(range(8))})
     look = p.lookup("r2", chain("r1", 12, c))
     assert (look["resume"], look["ready"], look["no_eta"], look["wait_s"]) == (8, 8, False, 0.0)
+
+
+def test_a_wait_carries_its_own_eta_as_wait_s_and_a_grant_with_one_eta_s_past_its_gen_reads():
+    """1' pacing (11-24 coordinator: the context rank binds again at the ETA, 20 ms at least): a gen-held read never
+    answers wait -- it is booked on its rank's egress and granted with its schedule --, so a `wait` is only ever a
+    block that is not readable yet, its wait_s that block's own ETA, the answer's eta_s the same (above: every reason).
+    A grant that loads some rows and waits at a later block (r3: [0, 8) read from gen0 behind 256 MiB booked before,
+    [8, 12) landing_gen): wait_s the waited block's ETA, eta_s the later of it and its gen reads' covered time -- a
+    client that binds again at wait_s comes back no sooner than gen_eta_s, never at 20 ms."""
+    p = Pool(gen_egress_bps=1e8, gen_egress_burst=float(1 << 20))
+    c1 = chain("r1", 8)
+    p.lookup("r1", c1)
+    b1, _ = p.bind("r1", 0)
+    p.win("r1", b1["write"])
+    p.sign("r1", c1, 0, 8)
+    p.handoff("r1", c1, 0)
+    p.gen_end("r1", 0, generation=1, pages={"1": list(range(100, 108))})
+    p.d.egress.reserve("g/0", 256 << 20, p.t)  # (256 MiB booked on gen0 before: 2.7 s at 100 MB/s)
+    c2 = chain("r1", 12, c1)
+    p.prefill("r2", c2, hit=8)
+    p.handoff("r2", c2, 8, gen=1)
+    p.lookup("r3", chain("r1", 16, c2))
+    b, _ = p.bind("r3", 12)
+    assert b["status"] == "ok" and b["wait"][:1] + b["wait"][2:] == [8, "landing_gen", True], b["wait"]
+    assert b["wait"][1] == p.d.gen_eta_s and b["gen_read_at"][0][0] > 0.0
+    assert b["eta_s"] == b["gen_read_at"][-1][1] > b["wait"][1]  # (its gen reads covered: past the wait)
