@@ -186,3 +186,76 @@ def test_with_binds_alone_the_bulk_waits_for_them_as_before(monkeypatch):
         assert later == list(range(25, 35))  # (the landings came first: aged, older than the binds)
     finally:
         server.close()
+
+
+def test_a_tick_judges_deadlines_as_of_the_oldest_frame_still_queued():
+    """An answer read before a deadline and still queued is never timed out for the wait (2226414: pull landed past the
+    30 s deadline while queued -- unsafe, quarantined, queued again). The directory: a pull past its deadline, the
+    tick judging as of before it (`_judge_at`) leaves it pulling, and its landing lands it; judged as of now it
+    times out (pull_timeout)."""
+    from directory_fakes import Pool, chain, kp
+
+    def pulling():
+        p = Pool(gen_writeback="pull", pullers=("m0", ), quiet_s=0.0)
+        c = chain("a", 4)
+        p.prefill("r1", c, hit=0)
+        p.handoff("r1", c, 0)
+        p.gen_end("r1", 0, generation=1, pages={"1": list(range(4))})
+        p.tick(0.1)
+        orders = [m for d, m, _ in p.box if m.get("op") == "pull"]
+        assert orders and p.d.tasks[orders[0]["task"]].state == "pulling"
+        return p, orders[0], p.d.tasks[orders[0]["task"]]
+
+    p, order, t = pulling()
+    p.t = t.deadline + 5.0
+    p.d._judge_at = t.deadline - 0.1  # (its answer was read before the deadline: still queued)
+    p.tick(0.0)
+    p.d._judge_at = None
+    assert t.state == "pulling" and not p.d.counts.get("pull_timeout") and p.d.counts["ticks_judged_back"] == 1
+    p.send({"op": "landed", "peer": "mv:m0", "task": order["task"], "rid": order["rid"], "version": order["version"],
+            "group": order["group"], "pages": len(order["pages"]), "pull": "read", "ok": True, "mismatch": [],
+            "mismatch_pages": 0, "bad": [], "bad_pages": 0, "nonfinite": 0, "read_s": 0.01, "mover": "m0"})
+    assert p.seg(chain("a", 4), 0).owner == kp.HOST and p.d.counts.get("pull_landed") == 1
+    q, _, u = pulling()
+    q.t = u.deadline + 5.0
+    q.tick(0.0)
+    assert u.tid not in q.d.tasks and q.d.counts.get("pull_timeout") == 1
+
+
+def test_the_server_ticks_with_its_oldest_queued_frame_and_records_it(monkeypatch):
+    """The server's tick hands the directory the read time of the oldest frame still queued (both lanes' heads), and
+    records it with the tick (j) for a replay; none queued: none."""
+    clock = _Clock()
+    monkeypatch.setattr(kd, "time", types.SimpleNamespace(perf_counter=clock, monotonic=clock, time=time.time,
+                                                          sleep=time.sleep, process_time=time.process_time))
+    seen, recs = [], []
+
+    class _Judged(_CostDirectory):
+        _judge_at = None
+
+        def tick(self, now=None):
+            seen.append(self._judge_at)
+            return []
+
+        def digest(self):
+            return [0]
+
+    d = _Judged(clock)
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True)
+    server.record = types.SimpleNamespace(put=lambda rec, payload=b"": recs.append(rec))
+    try:
+        mv, ctx = kd._Conn(socket.socketpair()[0], "mv"), kd._Conn(socket.socketpair()[0], "ctx")
+        server._conns.update(mv=mv, ctx=ctx)
+        clock.t = 10.0
+        server._enqueue(mv, {"op": "landed", "peer": "mv", "id": 1}, b"")
+        clock.t = 12.0
+        server._enqueue(ctx, {"op": "bind", "peer": "ctx", "id": 2}, b"")
+        clock.t = 13.0
+        server._run_tick()
+        assert seen == [10.0] and recs[-1]["j"] == 10.0 and d._judge_at is None
+        while server._urgent or server._bulk:
+            server._dispatch()
+        server._run_tick()
+        assert seen == [10.0, None] and "j" not in recs[-1]
+    finally:
+        server.close()

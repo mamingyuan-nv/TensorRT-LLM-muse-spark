@@ -1260,6 +1260,9 @@ class Directory:
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
         self._room: Dict[str, dict] = {}  # pull_lazy: gen "instance/rank" -> its last `room`
+        #: the tick's deadlines judged as of this (monotonic, the clock's base), not now: when the oldest frame still
+        #: queued in the server was read (`DirectoryServer._run_tick`, recorded as the tick's j); None: now
+        self._judge_at: Optional[float] = None
         #: `_host_tail` found once a tick: (the tail, ) while the tick runs (`_in_tick`), else None
         self._tail_memo: Optional[Tuple[Optional[float]]] = None
         self._in_tick = False
@@ -6919,7 +6922,10 @@ class Directory:
 
     def _tick_body(self, now: float) -> List[Tuple[str, dict, bytes]]:
         t0 = time.perf_counter()
-        for t in [t for t in self.tasks.values() if t.deadline <= now]:
+        judge = now if self._judge_at is None else min(now, float(self._judge_at))  # (answers queued: not late yet)
+        if judge < now:
+            self._count("ticks_judged_back")
+        for t in [t for t in self.tasks.values() if t.deadline <= judge]:
             if t.tid not in self.tasks:
                 continue
             if t.state == "planned":
@@ -7973,7 +7979,11 @@ def replay(path: str, profile: Optional[str] = None, top: int = 40, stats_s: Opt
             if kind == "msg":
                 d.handle(msg, payload)
             elif kind == "tick":
-                d.tick()
+                d._judge_at = rec.get("j")  # (its deadlines judged as the live tick judged them)
+                try:
+                    d.tick()
+                finally:
+                    d._judge_at = None
             else:
                 d.peer_gone(rec["peer"])
         except Exception as exc:  # here, not live: the replay diverged (or a bug the live run did not reach)
@@ -8049,7 +8059,7 @@ class _Conn:
 
     def __init__(self, sock: socket.socket, peer: str):
         self.sock, self.peer, self.inbuf, self.out, self.closed = sock, peer, bytearray(), deque(), False
-        #: priority_inputs' frames: (arrival, msg, payload, header bytes, when read -- perf_counter)
+        #: priority_inputs' frames: (arrival, msg, payload, header bytes, when read -- monotonic)
         self.queue: Deque[Tuple[int, dict, bytes, Optional[bytes], float]] = deque()
         self.eof = False  # (its link closed while frames of it wait: closed once they are handled)
         self.queued = False  # (its head is in one of the server's heaps)
@@ -8153,12 +8163,7 @@ class DirectoryServer:
             now = time.monotonic()
             if now >= next_tick:
                 next_tick = now + self.tick_s
-                at = (time.monotonic(), time.time())
-                if self.record is not None:  # (with the tables' digest before it: a replay's check)
-                    t0 = time.perf_counter()
-                    self.record.put({"k": "tick", "t": at[0], "w": at[1], "d": self.directory.digest()})
-                    self._took("record", time.perf_counter() - t0)
-                self._route(self._at(at, self.directory.tick))
+                self._run_tick()
             if now >= next_stats:
                 next_stats = now + self.stats_s
                 t0 = time.perf_counter()
@@ -8176,6 +8181,36 @@ class DirectoryServer:
                 next_freeze = now + self.freeze_s  # frozen is garbage the reference counts would not free)
                 gc.freeze()
         self.close()
+
+    def _oldest_queued(self) -> Optional[float]:
+        """When the oldest frame still queued was read (monotonic; priority_inputs), else None."""
+        heads = [self._head_at(h[0][1]) for h in (self._urgent, self._bulk) if h]
+        oldest = min(heads, default=float("inf"))
+        return oldest if oldest != float("inf") else None
+
+    def _run_tick(self) -> None:
+        """The directory's tick, its clocks held at now -- its deadlines judged as of the oldest frame still queued
+        (`Directory._judge_at`): an answer that came before a deadline is never timed out for waiting in this queue
+        (2226414: landed past the 30 s pull deadline while queued, timed out as unsafe). Recorded with it (j)."""
+        at = (time.monotonic(), time.time())
+        judge = self._oldest_queued()
+        if judge is not None and judge >= at[0]:
+            judge = None
+        if self.record is not None:  # (with the tables' digest before it: a replay's check)
+            t0 = time.perf_counter()
+            rec = {"k": "tick", "t": at[0], "w": at[1], "d": self.directory.digest()}
+            if judge is not None:
+                rec["j"] = judge
+            self.record.put(rec)
+            self._took("record", time.perf_counter() - t0)
+        judged = hasattr(self.directory, "_judge_at")
+        if judged:
+            self.directory._judge_at = judge
+        try:
+            self._route(self._at(at, self.directory.tick))
+        finally:
+            if judged:
+                self.directory._judge_at = None
 
     def _stats_parts(self, idle: bool, now: float) -> None:
         """stats_sliced: the stats line's next parts -- for stats_slice_ms at most, and none while inputs keep
@@ -8262,7 +8297,7 @@ class DirectoryServer:
             self._handle_frame(c, msg, payload, raw)
 
     def _enqueue(self, c: _Conn, msg: dict, payload: bytes, raw: Optional[bytes] = None) -> None:
-        c.queue.append((next(self._arrival), msg, payload, raw, time.perf_counter()))
+        c.queue.append((next(self._arrival), msg, payload, raw, time.monotonic()))
         if not c.queued:
             self._push_head(c)
 
@@ -8281,10 +8316,10 @@ class DirectoryServer:
         before them all, oldest first: a result (or what a link's result waits behind) never waits much past
         bulk_age_s, a bind storm or not. dispatch_slice_s a call at most (one frame at least): then the links are
         read again -- what came meanwhile is queued, its wait counted. Each link's frames in their order."""
-        start = time.perf_counter()
+        start = time.monotonic()
         deadline = None  # (the young bulk's slice: from its first frame this call -- the urgent ones never eat it)
         while self._urgent or self._bulk:
-            now = time.perf_counter()
+            now = time.monotonic()
             if now - start >= self.dispatch_slice_s and now > start:
                 return  # (the links read again, a tick if due: then on)
             aged = bool(self._bulk) and now - self._head_at(self._bulk[0][1]) >= self.bulk_age_s
