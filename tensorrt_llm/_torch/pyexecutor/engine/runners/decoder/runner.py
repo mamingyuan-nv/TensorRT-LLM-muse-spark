@@ -4600,6 +4600,9 @@ class DecoderRunner(ScheduledModelRunner):
         with self.cuda_graph_runner.pad_batch(
             graph_requests, resource_manager, runtime_draft_len
         ) as padded_graph_requests:
+            # The rows the padding added to this forward (every rank under attention DP pads to the largest batch's
+            # graph): the iteration line's cuda_graph_padding_rows, counted in its num_generation_tokens.
+            self.iter_states["cuda_graph_padding_rows"] = getattr(self.cuda_graph_runner, "last_padding_rows", 0)
             # Callee already no-ops when use_mrope=False, but the Python call /
             # frame setup itself is non-trivial under high concurrency. Gating
             # at the caller avoids that overhead for non-mrope models.

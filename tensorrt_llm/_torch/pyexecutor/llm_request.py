@@ -325,6 +325,29 @@ class PerfTimingInfo:
     ctx_gpu_sample_time: Optional[float] = None
     # Flag: set after the last ctx chunk is saved (py_decoding_iter == 1)
     ctx_chunks_complete: bool = False
+    # The attention-DP rank that ran the request (PerfMetricsManager.dp_rank; None without attention DP): the final
+    # response's time_breakdown_metrics["dp_rank"], so a perf_metrics row says which rank decoded it.
+    dp_rank: Optional[int] = None
+
+
+def time_breakdown_metrics_of(timing: Optional[PerfTimingInfo]) -> Optional[Dict]:
+    """A final response's time_breakdown_metrics from the request's PerfTimingInfo: its step and context-chunk
+    metrics (copies), its context GPU totals and, with attention DP, the rank that ran it (dp_rank); None without
+    timing or without any of them."""
+    if timing is None:
+        return None
+    out = {}
+    if timing.step_metrics:
+        out['step_metrics'] = timing.step_metrics.copy()
+    if timing.ctx_chunk_metrics:
+        out['ctx_chunk_metrics'] = timing.ctx_chunk_metrics.copy()
+    if timing.ctx_gpu_forward_time is not None:
+        out['ctx_gpu_forward_time'] = timing.ctx_gpu_forward_time
+    if timing.ctx_gpu_sample_time is not None:
+        out['ctx_gpu_sample_time'] = timing.ctx_gpu_sample_time
+    if getattr(timing, 'dp_rank', None) is not None:
+        out['dp_rank'] = int(timing.dp_rank)
+    return out or None
 
 
 class LogitsStorage:
@@ -1308,25 +1331,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
         # Only include time_breakdown_metrics in the final response to avoid O(N²) overhead
         # during streaming (copying all step_metrics for every token is very expensive)
-        time_breakdown_metrics = None
-        if is_final and self.py_perf_timing is not None:
-            time_breakdown_metrics = {}
-            if self.py_perf_timing.step_metrics:
-                time_breakdown_metrics[
-                    'step_metrics'] = self.py_perf_timing.step_metrics.copy()
-            if self.py_perf_timing.ctx_chunk_metrics:
-                time_breakdown_metrics[
-                    'ctx_chunk_metrics'] = self.py_perf_timing.ctx_chunk_metrics.copy(
-                    )
-            if self.py_perf_timing.ctx_gpu_forward_time is not None:
-                time_breakdown_metrics[
-                    'ctx_gpu_forward_time'] = self.py_perf_timing.ctx_gpu_forward_time
-            if self.py_perf_timing.ctx_gpu_sample_time is not None:
-                time_breakdown_metrics[
-                    'ctx_gpu_sample_time'] = self.py_perf_timing.ctx_gpu_sample_time
-            # Only set if there's actual data
-            if not time_breakdown_metrics:
-                time_breakdown_metrics = None
+        time_breakdown_metrics = time_breakdown_metrics_of(
+            self.py_perf_timing) if is_final else None
 
         response = LlmResponse(
             request_id=self.py_request_id

@@ -944,7 +944,8 @@ class PyExecutor:
         self._pending_num_completed_requests = 0
         self.stream_interval = self.llm_args.stream_interval
         self.perf_manager = PerfMetricsManager(
-            enabled=getattr(self.llm_args, 'return_perf_metrics', False))
+            enabled=getattr(self.llm_args, 'return_perf_metrics', False),
+            dp_rank=self.dist.tp_rank if self.enable_attention_dp else None)
         self.attention_dp_enable_balance = (
             self.llm_args.attention_dp_config is not None
             and self.llm_args.attention_dp_config.enable_balance)

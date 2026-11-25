@@ -194,6 +194,8 @@ class CUDAGraphRunner:
         self.graph_metadata: Dict[KeyType, Dict[str, Any]] = {}
         self.memory_pool = config.cuda_graph_mem_pool
         self.padding_dummy_requests: Dict[int, LlmRequest] = {}
+        #: Rows the last ``pad_batch`` added (the iteration line's cuda_graph_padding_rows).
+        self.last_padding_rows = 0
         self.dynamic_draft_len_mapping = config.dynamic_draft_len_mapping
 
         self.shared_static_tensors: Dict[str, torch.Tensor] = {}
@@ -1280,10 +1282,11 @@ class CUDAGraphRunner:
                   scheduled_requests: ScheduledRequests,
                   resource_manager: ResourceManager,
                   runtime_draft_len: int = 0):
-        """Context manager to pad a batch to a graph-compatible size."""
+        """Context manager to pad a batch to a graph-compatible size (``last_padding_rows``: the rows it added)."""
         padding_size = self._get_padded_batch(scheduled_requests,
                                               resource_manager,
                                               runtime_draft_len)
+        self.last_padding_rows = padding_size
         try:
             yield scheduled_requests
         finally:

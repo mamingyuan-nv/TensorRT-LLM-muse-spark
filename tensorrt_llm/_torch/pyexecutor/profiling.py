@@ -81,6 +81,29 @@ def _unstarted_and_parked(active_requests) -> "tuple[int, int]":
     return unstarted, parked
 
 
+def _kv_room_fields(kv_cache_manager, pool_gen=None) -> str:
+    """The iteration log line's KV room fields (every arm): kv_avail_pages, per GPU pool group the storage slots
+    allocation draws from (free plus evictable -- what the gen-init gate and fit-aware binding see) over its total;
+    with the unified KV pool's generation side, pool_held_pages, the full-attention pages its held finished requests
+    keep (gen_side.held_kv_tokens). Empty when the manager does not report its pool groups."""
+    out = ""
+    try:
+        from .kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+
+        stats = kv_cache_manager._get_storage_statistics(GPU_LEVEL)
+        rows = stats.items() if isinstance(stats, dict) else enumerate(stats)
+        out = ", kv_avail_pages = " + " ".join(f"{pg}:{int(st.available)}/{int(st.total)}" for pg, st in rows)
+    except Exception:  # noqa: BLE001 - a log field: no pool groups, no field
+        out = ""
+    if pool_gen is not None:
+        try:
+            tpb = max(int(getattr(pool_gen, "tokens_per_block", 0) or 0), 1)
+            out += f", pool_held_pages = {int(pool_gen.held_kv_tokens()) // tpb}"
+        except Exception:  # noqa: BLE001 - a log field
+            pass
+    return out
+
+
 @functools.cache
 def load_iteration_indexes(env_var: str):
     """Parse an iteration-range environment variable.
@@ -802,6 +825,7 @@ class PyExecutorProfileManager:
                         f"num_unscheduled = {executor.num_unscheduled_requests}, "
                         f"num_unstarted_ctx = {num_unstarted}, "
                         f"num_parked_ctx = {num_parked}"
+                        + _kv_room_fields(executor.kv_cache_manager, getattr(executor, "_kv_pool_gen", None))
                     )
 
             # profile_step runs at the start of each executor loop after
