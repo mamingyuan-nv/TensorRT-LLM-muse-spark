@@ -174,3 +174,38 @@ def test_formula_2_s_option_checks_and_the_lines():
     assert '"keep_budget_formula": 2' in line and '"keep_budget_k_cap_share": 0.4' in line
     st1 = pool().d.stats()["keep_budget"]
     assert st1["formula"] == 1 and "k_cap_share" not in st1
+
+
+def test_the_admission_reserve_is_off_by_default_and_takes_the_largest_hand_off_and_the_low_water():
+    """keep_budget_admit_reserve (off by default): B less the largest hand-off its rank took so far plus
+    keep_low_water_gib. Formula 2, low water 5 MiB (here), hand-offs of 6 then 4 pages: B = 40 - K 10 - (6 + 5) = 19
+    MiB (off: 30); formula 1 alike (clean bytes 0 here)."""
+    for formula in (1, 2):
+        off = pool(keep_budget_formula=formula)
+        on = pool(keep_budget_formula=formula, keep_budget_admit_reserve=True, keep_low_water_gib=5 * MIB / (1 << 30))
+        for p in (off, on):
+            handed(p, "r0", 6)
+            handed(p, "r1", 4)
+        assert not off.d.keep_budget_admit_reserve and off.d._kb_budget(("g", 0), book(off)) == 30 * MIB
+        assert book(on).big == 6 * MIB and on.d._kb_budget(("g", 0), book(on)) == 19 * MIB
+        st = on.d.stats()["keep_budget"]
+        assert st["admit_reserve"] is True and st["ranks"]["g/0"]["big_gib"] == round(6 * MIB / (1 << 30), 3)
+        assert "admit_reserve" not in off.d.stats()["keep_budget"] and "big_gib" not in off.d.stats()["keep_budget"]["ranks"]["g/0"]
+
+
+def test_the_admission_reserve_makes_a_hand_off_inclusive_before_the_fa_fills():
+    """Formula 2, the low water 0: rank 1 holds 10 dirty pages (K 10: B = 30 MiB without the reserve, 30 - 10 = 20 with
+    it -- its largest hand-off, 10). r2's chain of 12 (its prefix of 8 on the host): 10 + 12 = 22 fits B 30 -- the prefix
+    moves; with the reserve 22 > 20 -- inclusive, the host keeps the prefix."""
+    for reserve, inclusive in ((False, 0), (True, 1)):
+        p = pool(keep_budget_formula=2, keep_budget_admit_reserve=reserve, keep_low_water_gib=0.0)
+        c1 = handed(p, "r1", 8, gen=0)
+        p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+        for m in pulls(p):
+            landed(p, m)
+        handed(p, "r9", 10, gen=1)
+        c2 = chain("r2", 12, c1)
+        p.prefill("r2", c2, max_new=1)
+        p.handoff("r2", c2, 8, gen=1)
+        assert p.d.counts.get("kb_handoff_inclusive_chains", 0) == inclusive
+        assert (p.seg(c1, 0).owner == "host") == bool(inclusive)

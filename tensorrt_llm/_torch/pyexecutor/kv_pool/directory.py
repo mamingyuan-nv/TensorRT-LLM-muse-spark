@@ -280,6 +280,10 @@ hand-off's dirty bytes alone, the backlog it gave its rank (the prefix that move
 hand-off's prefix stays on the host and adds nothing); K is capped at keep_budget_k_cap_share (0.5) of the rank's FA
 pool; and B = FA - min(K, cap): the clean bytes in decode have their home on the host and take no budget. D stays
 every hand-off's bytes (a readout).
+keep_budget_admit_reserve (TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE=1; off by default; either formula): B is less an
+admission reserve, the largest hand-off its rank has taken so far plus keep_low_water_gib -- a rank goes over its
+budget (its hand-offs inclusive) while its FA still has room for the next admission (E''-alpha keepsim at the measured
+E 8.1 GiB/s: formula 2's admissions waited for urgent pulls in 16 % of the requests).
 
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
@@ -764,6 +768,11 @@ DEFAULTS = {
     #                            (TRTLLM_KV_POOL_KEEP_BUDGET_FORMULA, 1 or 2)
     "keep_budget_k_cap_share": 0.5,  # ... formula 2: K's cap, a share of the rank's FA pool
     #                                  (TRTLLM_KV_POOL_KEEP_BUDGET_K_CAP_SHARE, 0 < share <= 1)
+    "keep_budget_admit_reserve": False,  # ... B less an admission reserve: the largest hand-off its rank has taken
+    #                                      so far plus keep_low_water_gib -- room kept for the next admission, so a
+    #                                      rank goes over its budget (its hand-offs inclusive) before its FA fills
+    #                                      (E''-alpha keepsim at the measured E: formula 2's admissions waited 16 %).
+    #                                      Off by default (TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE=1 on)
     "pull_old_s": 10.0,  # the stats line counts pull tasks in flight longer than this, per source rank
     "pull_gibps_fixed": 0.0,  # > 0, pull modes: every instance's P fixed at this many GiB/s per gen GPU -- the tax
     #                           loop computes and logs its taxes, never changes P (TRTLLM_KV_POOL_PULL_GIBPS_FIXED)
@@ -1307,11 +1316,12 @@ class _Budget:
     drained at E -- and K, the backlog's peak decayed over keep_budget_tau_k_s; holds: pull mode's FIFO of its holds
     by their decode end, [ended, rid, leak at, due, leaked]; eta, eta_tail: its pulls in flight, tid -> [rid, first,
     count, expected landing], and the last such landing (its pulls drain one after the other)."""
-    __slots__ = ("live", "d", "meas", "out", "busy", "q", "k", "at", "holds", "eta", "eta_tail")
+    __slots__ = ("live", "d", "meas", "out", "busy", "q", "k", "at", "holds", "eta", "eta_tail", "big")
 
     def __init__(self, at: float, cap: float):
         self.live, self.d, self.meas, self.out, self.busy = 0, 0.0, cap, 0, False
         self.q, self.k, self.at = 0.0, 0.0, at
+        self.big = 0  # keep_budget_admit_reserve: the largest hand-off's bytes on this rank so far
         self.holds: deque = deque()
         self.eta: Dict[int, list] = {}
         self.eta_tail = at
@@ -2563,9 +2573,10 @@ class Directory:
         if fa <= 0:
             return math.inf
         k = b.k if k is None else k
+        reserve = (b.big + self.keep_low_water_gib * (1 << 30)) if self.keep_budget_admit_reserve else 0.0
         if self.keep_budget_formula == 2:
-            return fa - min(k, float(self.keep_budget_k_cap_share) * fa)
-        return fa - k - self._kb_clean_live(key, b)
+            return fa - min(k, float(self.keep_budget_k_cap_share) * fa) - reserve
+        return fa - k - self._kb_clean_live(key, b) - reserve
 
     def _kb_over(self, key: Tuple[str, int], private: int) -> bool:
         """A hand-off's chain of `private` bytes (the prefix it would move and its delta) to rank `key` is inclusive --
@@ -2612,6 +2623,8 @@ class Directory:
         self._kb_advance(key, b, now)
         nbytes = n * self.fa_page_bytes
         b.d += nbytes / self.keep_flow_tau_s
+        if nbytes > b.big:
+            b.big = nbytes  # (keep_budget_admit_reserve: the next admission may be this large)
         if self.keep_budget_formula == 2 and dirty is not None:
             b.q += min(n, max(0, int(dirty))) * self.fa_page_bytes
         else:
@@ -2752,13 +2765,15 @@ class Directory:
                 "E_gibps": round(min(self._kb_cap(key), meas) / gib, 3),
                 "held_gib": round(self._held.get(key, 0) * self.fa_page_bytes / gib, 3),
                 "clean_live_gib": round(self._kb_clean_live(key, b) / gib, 3), "holds": len(b.holds),
-                "pulls_in_flight": len(b.eta)}
+                "pulls_in_flight": len(b.eta),
+                **({"big_gib": round(b.big / gib, 3)} if self.keep_budget_admit_reserve else {})}
         ctx = {peer: {"dirty_gib": round(d / gib, 3), "clean_gib": round(c / gib, 3)}
                for peer, (d, c) in sorted(self._kb_ctx.items())}
         dup = sum(c for _, c in self._kb_ctx.values()) + sum(self._kb_clean_live(k, b) for k, b in self._kb.items())
         c = self.counts
         return {"on": self._kb_on(), "tau_k_s": self.keep_budget_tau_k_s, "formula": self.keep_budget_formula,
                 **({"k_cap_share": self.keep_budget_k_cap_share} if self.keep_budget_formula == 2 else {}),
+                **({"admit_reserve": True} if self.keep_budget_admit_reserve else {}),
                 "hold_floor_s": self.keep_budget_hold_floor_s,
                 "host_dup_gib": round(dup / gib, 3),
                 **{k[3:]: v for k, v in sorted(c.items()) if k.startswith("kb_")}, "ranks": ranks, "ctx": ctx}
@@ -9890,7 +9905,8 @@ def effective_line(d: "Directory") -> str:
               "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
               "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s", "keep_max_share",
               "keep_timeout_drop", "keep_timeout_drop_n", "keep_budget", "keep_budget_tau_k_s",
-              "keep_budget_hold_floor_s", "keep_budget_formula", "keep_budget_k_cap_share"):
+              "keep_budget_hold_floor_s", "keep_budget_formula", "keep_budget_k_cap_share",
+              "keep_budget_admit_reserve"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -9992,6 +10008,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     formula = os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_FORMULA", "").strip()
     if formula and "keep_budget_formula" not in options:
         options["keep_budget_formula"] = int(formula)  # 2: Q dirty only, K capped, no clean bytes in B (default 1)
+    if os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE", "").strip() == "1" and \
+            "keep_budget_admit_reserve" not in options:
+        options["keep_budget_admit_reserve"] = True  # B less the largest hand-off + the low water (default off)
     kcap = os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_K_CAP_SHARE", "").strip()
     if kcap and "keep_budget_k_cap_share" not in options:
         options["keep_budget_k_cap_share"] = float(kcap)  # formula 2's cap on K, a share of the FA pool (0.5)
