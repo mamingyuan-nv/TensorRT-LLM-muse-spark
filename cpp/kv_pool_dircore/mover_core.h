@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// The mover's native core (kv_pool/mover.py, MOVER_NATIVE): its tasks' pages as arrays end to end, hashed and
+// scanned on worker threads of its own -- pinned per NUMA node, never holding the Python lock -- with each task's
+// verdict summed here, so the Python around it does a constant amount of work a task, none a page.
+//
+// - A task is pages of one layer group: page p is the runs [first[p], first[p + 1]) of (addr, len) in this process,
+//   resolved and checked by the Python around it (one numpy pass a task: Mover._plan's refusals are said there),
+//   hashed on the pool of the NUMA node it starts on (page_numa).
+// - The pass is fastpass.py's kvp_pass, unchanged: python-xxhash's own XXH3 (its exported streaming functions, by
+//   address: a signature is bit for bit xxhash.xxh3_64's), and the non-finite scan per region with its element
+//   width, hashed then scanned chunk by chunk while in cache.
+// - A task is cut into jobs of at most pages_per_job consecutive pages of one node on that node's queue; the job
+//   that ends a task sums its verdict and puts it on the done queue, which `wait` hands to Python (the lock released
+//   while it waits). A task is never dropped: one whose job fails ends with that error, and close() runs every
+//   queued job before its threads stop.
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace kvp {
+
+// python-xxhash's XXH3 streaming functions, as fastpass._xxh3_functions finds them (its _XXH3 struct's layout)
+struct Xxh3 {
+    void* (*create)();
+    int (*reset)(void*);
+    int (*update)(void*, const void*, size_t);
+    unsigned long long (*digest)(const void*);
+    int (*free_state)(void*);
+};
+
+struct GroupPlan {
+    uint64_t page_bytes = 0;
+    std::vector<uint64_t> reg_end;  // region r ends at byte reg_end[r] of the page
+    std::vector<int32_t> width;     // its element width; 0: not scanned
+    std::vector<uint32_t> mask;     // the bits whose all being set means "not finite"
+};
+
+// kvp_pass of fastpass.py: every page of [first, first + n_pages): its xxh3_64 and non-finite elements per region.
+// 0, or -1 (no hash state), -2 (a region cut by a piece), -(3 + pg) (page pg of the call is short).
+int page_pass(const Xxh3& x, int64_t n_pages, const uint64_t* first, const uint64_t* addr, const uint64_t* len,
+              const GroupPlan& plan, uint64_t chunk, uint64_t* out_hash, uint64_t* out_counts);
+
+struct Task {
+    uint64_t key = 0;
+    int kind = 0;
+    int group = 0;
+    uint32_t pages = 0;
+    const GroupPlan* plan = nullptr;
+    std::vector<uint64_t> first;  // pages + 1 run indices
+    std::vector<uint64_t> addr, len;
+    std::vector<uint64_t> want;   // the writers' signatures (empty: a sign task)
+    std::vector<uint8_t> checked;  // page hashed (a land pull's unread parts are not)
+    std::vector<uint64_t> hashes, counts;  // pages, pages x regions
+    std::atomic<int> left{0};
+    std::atomic<int64_t> busy_ns{0};
+    std::mutex mu;
+    std::string error;
+};
+
+struct Done {
+    std::shared_ptr<Task> task;
+    // over the checked pages: page indices (ascending) whose hash is not the writer's, and whose scan found any
+    std::vector<uint32_t> mismatch, bad;
+    std::vector<uint64_t> per_region;
+    uint32_t checked = 0;
+};
+
+class Core {
+public:
+    // threads[numa]: the node's worker count and the cores they are pinned to (none: not pinned)
+    Core(std::map<int, GroupPlan> groups, const Xxh3* xxh3, std::map<int, std::pair<int, std::vector<int>>> threads,
+         uint32_t pages_per_job, uint64_t chunk, int kinds);
+    ~Core();
+
+    // queues a task (throws std::invalid_argument on arrays that do not fit together); want: the writers' signatures
+    // (nullptr: a sign task); ranges: [lo, hi) page ranges to hash (empty: every page)
+    void submit(uint64_t key, int kind, int group, uint32_t pages, const uint64_t* first, const uint64_t* addr,
+                const uint64_t* len, size_t runs, const uint32_t* page_numa, const uint64_t* want,
+                const std::vector<std::pair<uint32_t, uint32_t>>& ranges);
+    // the tasks that ended since, waiting up to timeout_s for one; max_n at most
+    std::vector<Done> wait(double timeout_s, size_t max_n);
+    void close();
+
+    struct NodeStats {
+        int threads;
+        std::vector<int> cpus;
+        uint64_t bytes, jobs;
+        double busy_s;
+    };
+    struct KindQueue {
+        uint64_t jobs, bytes;
+        double oldest_s;
+    };
+    std::map<int, NodeStats> node_stats();
+    std::vector<KindQueue> queue_stats();
+
+private:
+    struct Job {
+        std::shared_ptr<Task> task;
+        uint32_t p0, p1;
+        int64_t queued_ns;
+        uint64_t bytes;
+    };
+    struct Node {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<Job> q;
+        std::vector<std::thread> threads;
+        std::vector<int> cpus;
+        std::atomic<uint64_t> bytes{0}, jobs{0};
+        std::atomic<int64_t> busy_ns{0};
+    };
+    void work(Node* node);
+    void run_job(Node* node, Job& job);
+    void finish(const std::shared_ptr<Task>& t);
+
+    std::map<int, GroupPlan> groups_;
+    Xxh3 xxh3_;
+    uint32_t pages_per_job_;
+    uint64_t chunk_;
+    std::map<int, std::unique_ptr<Node>> nodes_;
+    std::atomic<bool> stop_{false};
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
+    std::deque<Done> done_;
+    // queued jobs per kind: count, bytes and their queue times (the oldest is the stats line's oldest_s)
+    std::mutex kq_mu_;
+    std::vector<std::multiset<int64_t>> kq_times_;
+    std::vector<uint64_t> kq_bytes_;
+};
+
+int64_t now_ns();
+
+}  // namespace kvp
