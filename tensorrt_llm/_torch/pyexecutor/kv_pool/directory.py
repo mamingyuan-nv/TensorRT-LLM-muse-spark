@@ -1403,8 +1403,9 @@ class Directory:
         self._reports: Dict[str, Dict[int, Tuple[float, float, float]]] = {}  # instance -> rank -> (step, tok, t)
         self._quota: Dict[str, List[int]] = {}  # instance -> [quota units, quota epoch]
         self._inst: Dict[str, dict] = {}  # generation instance -> its budget, quiet schedule, windows, threshold
-        self._gone: Dict[bytes, Tuple[str, int]] = {}  # a lost row's key -> (miss reason, blocks), oldest first
-        self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
+        self._gone: "OrderedDict[bytes, Tuple[str, int]]" = OrderedDict()  # a lost row's key -> (miss reason,
+        #                                                                     blocks), oldest first (`_remember`)
+        self._gone_end: "OrderedDict[bytes, str]" = OrderedDict()  # a lost end's key -> miss reason
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
         self._evict_hist = [0] * (len(EVICT_AGE_EDGES) + 1)  # ... every one since the start, by EVICT_AGE_EDGES
         self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
@@ -1459,12 +1460,12 @@ class Directory:
         #: moved off its rank (a gen move or a load-is-move), by key, the last PULL_BAD_MOVES of them, and when a
         #: segment last moved off each generation rank, by (instance, rank)
         self._pull_bad: Deque[dict] = deque(maxlen=PULL_BAD_KEEP)
-        self._moved_at: Dict[tuple, Tuple[float, str]] = {}
+        self._moved_at: "OrderedDict[tuple, Tuple[float, str]]" = OrderedDict()  # (`_remember`)
         self._rank_moved_at: Dict[Tuple[str, int], Tuple[float, str]] = {}
         #: hand-offs without a new end: [hand-offs, blocks] by reason (and total, repeat), and the ends of the last
         #: NO_END_KEEP of them -> their reason (a later turn through one of them is a repeat)
         self._no_end_by: Dict[str, List[int]] = {}
-        self._no_end_keys: Dict[bytes, str] = {}
+        self._no_end_keys: "OrderedDict[bytes, str]" = OrderedDict()
         self._pull_loop: Dict[str, int] = {}  # destination machine -> pull bytes ordered from its own gen ranks
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
@@ -3519,7 +3520,7 @@ class Directory:
             self._count("superseded_early_lost_blocks", u.early)
         if self.by_end.get(u.key) is u:
             del self.by_end[u.key]
-        self._remember(self._gone_end, u.key, self._bucket(cause))
+        self._remember(self._gone_end, u.key, self._bucket(cause), self.gone_keep)
         if cause != "superseded":
             self._count("lost_resume_points")
         self._drop_win(u.win)
@@ -3578,11 +3579,16 @@ class Directory:
             return "not_landed"
         return "other"
 
-    def _remember(self, d: dict, key: bytes, value) -> None:
+    @staticmethod
+    def _remember(d: "OrderedDict", key, value, keep: int) -> None:
+        """`key` -> `value` as `d`'s newest entry, its oldest dropped past `keep` -- in O(1). (A plain dict finds its
+        first key by a scan over the deleted slots in front of it, under this churn about half its size: at 65,536
+        ~12 us an entry on x86, and a bind whose context write evicts drops ~140 rows (keepsim, 11-25) -- most of
+        such a bind's time.)"""
         d.pop(key, None)
         d[key] = value
-        if len(d) > self.gone_keep:
-            del d[next(iter(d))]
+        if len(d) > keep:
+            d.popitem(last=False)
 
     def _drop_win(self, w: Optional[_Win]) -> None:
         if w is None or w.state == LEAVING:
@@ -3611,7 +3617,7 @@ class Directory:
                 self._dup_held_owner(s, -1)
             del self.segs[s.key]
             if why:
-                self._remember(self._gone, s.key, (self._bucket(why), s.n))
+                self._remember(self._gone, s.key, (self._bucket(why), s.n), self.gone_keep)
         s.state = LEAVING
         t = s.task
         if t is not None:
@@ -4596,10 +4602,7 @@ class Directory:
         """When `s` last moved off its rank `rank` (its gen before the move), and how -- and when a segment last
         moved off that rank: the evidence a later pull mismatch reports."""
         now = self.clock()
-        self._moved_at.pop(s.key, None)
-        self._moved_at[s.key] = (now, how)
-        if len(self._moved_at) > PULL_BAD_MOVES:
-            self._moved_at.pop(next(iter(self._moved_at)))
+        self._remember(self._moved_at, s.key, (now, how), PULL_BAD_MOVES)
         if rank is not None:
             self._rank_moved_at[(str(rank[0]), int(rank[1]))] = (now, how)
 
@@ -6173,7 +6176,8 @@ class Directory:
         self._count("short_tail_ends")
         if n > reach:
             self._count("short_tail_blocks", n - reach)
-            self._remember(self._gone, req.chain[reach * HB:(reach + 1) * HB], ("short_tail", n - reach))
+            self._remember(self._gone, req.chain[reach * HB:(reach + 1) * HB], ("short_tail", n - reach),
+                           self.gone_keep)
 
     def _no_end_reason(self, req: _Req, win_ok: bool, whole: bool, unsigned: bool, short_tail: bool) -> str:
         """Why a hand-off registered no new end -- the first of: duplicate (the end is registered already), sig_bad (a
@@ -6226,11 +6230,7 @@ class Directory:
             self._count("handoff_no_end_repeat")
             self._count(f"handoff_no_end_repeat_{reason}")
         if 0 < n <= len(chain) // HB:
-            key = chain[(n - 1) * HB:n * HB]
-            self._no_end_keys.pop(key, None)
-            self._no_end_keys[key] = reason
-            if len(self._no_end_keys) > NO_END_KEEP:
-                self._no_end_keys.pop(next(iter(self._no_end_keys)))
+            self._remember(self._no_end_keys, chain[(n - 1) * HB:n * HB], reason, NO_END_KEEP)
 
     def _unhold(self, req: _Req) -> None:
         """I19: a gen_end that came before the hand-off was answered "hold everything" ([0, n)), and the rank lets go
