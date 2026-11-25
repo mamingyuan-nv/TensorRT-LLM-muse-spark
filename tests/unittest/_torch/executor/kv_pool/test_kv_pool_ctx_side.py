@@ -1809,7 +1809,7 @@ def _t6_world(w, seed, keep):
                 break
             result, _placed = second_turn(w, rid, hashes, answer.resume, urid=urid)
             assert result.ok and result.pages == answer.resume + len(snapshot_blocks(answer.resume))
-            save_pass(w, rid, hashes, [10, 11], seed=20 + turn, base=60)  # its writes: in flight from here
+            save_pass(w, rid, hashes, [10, 11], seed=20 + turn, base=20)  # its writes: in flight from here
             if failures < T6_REUSE_MAX and (failures == 0 or rng.random() < 0.6):
                 failures += 1
                 out["restarts"] += 1
