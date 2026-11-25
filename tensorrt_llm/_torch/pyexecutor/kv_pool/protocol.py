@@ -402,8 +402,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "[[task, version, first, count, machine, numa, runs], ...] (first "
                   "/ count in prompt blocks; runs cover the task's pages back to back; machine is always the "
                   "generation rank's own: no write crosses machines, readers pull); keep_flow [E bytes/s, paused "
-                  "0 | 1] (status ok, keep_on_gen with the directory's keep_flow: the asking rank's E and whether "
-                  "its keep is paused, for its stats line)",
+                  "0 | 1, paused seconds in all] (status ok, keep_on_gen with the directory's keep_flow: the asking "
+                  "rank's E, whether its keep is paused and for how long, for its stats line)",
     },
     "copied": {
         "->dir": "rid, tasks [task, ...] (their copies ran), failed [task, ...] (their copies failed: grains "

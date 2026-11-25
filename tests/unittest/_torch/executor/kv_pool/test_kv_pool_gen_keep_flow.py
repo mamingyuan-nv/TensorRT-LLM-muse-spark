@@ -93,7 +93,7 @@ def test_the_directory_s_e_and_pause_come_back_on_plan_answers(world):
     f = w.pool.stats()["lazy"]["keep_flow"]
     assert f["E_gibps"] == round(int(w.d._flow["g/0"]["E"]) / (1 << 30), 3)
     assert f["keep_paused"] is w.d._flow["g/0"]["paused"] is False
-    assert "keep on (the directory's)" in w.pool.report_line()
+    assert "keep on, paused 0 s in all (the directory's)" in w.pool.report_line() and f["keep_paused_s"] == 0.0
 
 
 @pytest.mark.parametrize("arm", ["flow_off", "keep_off"])

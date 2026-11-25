@@ -20,7 +20,10 @@ write-back egress). A synthetic arrival series:
 - a wave above rho x E pauses its keep: a chain whose decode ends is selected at once and pulled (keeps_refused,
   keep_paused_s), its rank releasing it as it lands; what it kept before stays kept;
 - arrivals back under rho x (1 - hyst) x E resume the keep (not in between: hysteresis).
-Also: D is each rank's own (two ranks, two decisions), E takes the smaller of its two terms (the measured egress
+A paused rank's hand-offs go inclusive through the hold valve, and while every rank is paused binds are predicted
+inclusive: the context rank writes the host copy, nothing new enters a gen rank's pull queue, the gen egress demotes
+only the chains kept before (counted per context rank). Also: D is each rank's own (two ranks, two decisions), E
+takes the smaller of its two terms (the measured egress
 while pulls wait; P x (1 - quiet share) otherwise), the band's top is at least low water + (D + G) x H and never
 below the early band's, the switch off is the old behaviour, and the stats line / plan answers carry D and E."""
 
@@ -140,7 +143,8 @@ def test_a_wave_above_rho_e_pauses_the_keep_and_arrivals_back_under_it_resume_it
     row = st["lazy_room"]["g/0"]
     assert (row["D_gibps"], row["E_gibps"], row["keep_paused"]) == (round(5 * MIB / GIB, 3),
                                                                     round(P_BPS / GIB, 3), False)
-    assert p.plan("c")["keep_flow"] == [P_BPS, 0]  # the rank's E and pause, for its own stats line
+    assert p.plan("c")["keep_flow"] == [P_BPS, 0, 8.0]  # the rank's E, pause, paused s: for its own stats line
+    assert row["keep_paused_s"] == 8.0
 
 
 def test_d_is_each_rank_s_own_and_decides_its_own_keep():
@@ -231,3 +235,61 @@ def test_the_switch_off_and_a_rank_without_d_keep_as_before():
     assert on.d.keep_mark("a") == "held" and not flow(on)["paused"] and flow(on)["D_gibps"] is None
     with pytest.raises(ValueError):
         pool(keep_flow_hyst=1.0)
+
+
+def test_while_every_rank_is_paused_new_chains_are_written_by_their_context_rank_and_never_pulled():
+    """Both ranks over rho x E: a bind is predicted inclusive -- its context rank writes the 8 new blocks into its own
+    machine's host arena (fa_write) --, its hand-off to rank 0 owns nothing there, its end keeps and pulls nothing:
+    rank 0's pull queue gets only "old", the chain it kept before the pause, when its room is short. Counted: one
+    inclusive bind and hand-off for the pause, 8 MiB written by ctx0 for it (the threshold's or hold valve's inclusive
+    writes are not in it)."""
+    p = pool()
+    room(p, 0, admit=1 * MIB)
+    room(p, 1, admit=1 * MIB)
+    finished(p, "old")  # kept before the pause
+    assert p.d.keep_mark("old") == "held"
+    p.t += 1.0
+    room(p, 0, admit=20 * MIB, held=1, held_pages=8)
+    assert not p.d._keep_pause_over()  # (rank 1 still keeps: no bind valve yet)
+    room(p, 1, admit=20 * MIB)
+    assert p.d._keep_pause_over() and p.d._hold_over(("g", 0)) and p.d._hold_over(("g", 1))
+    c = chain("new", 8)
+    answer = p.prefill("new", c)
+    assert answer["fa_write"] and sum(t[3] for t in answer["fa_write"]) == 8  # the context rank writes them
+    p.handoff("new", c, 0, gen=0)
+    p.gen_end("new", 0, generation=1, pages={"1": list(range(20, 28))})
+    assert p.d.keep_mark("new") is None and not pulls(p, "new") and "new" not in p.d._lazy_held.get("g/0", {})
+    assert not any(x.rid == "new" for q in p.d._pull_queue.values() for x in q)
+    st = p.d.keep_flow_stats()
+    assert (st["inclusive_binds"], st["inclusive_handoffs"]) == (1, 1)
+    assert st["ctx_write_bytes"] == {"ctx0": 8 * PAGE} and st["ctx_write_bytes_total"] == 8 * PAGE
+    assert p.d.counts["keep_paused_ctx_write_blocks"] == 8
+    p.t += 1.0
+    room(p, 0, admit=20 * MIB, held=1, held_pages=8, free=0)  # short: the egress demotes what it kept
+    assert pulls(p, "old") and not pulls(p, "new")
+    p.t += 1.0
+    room(p, 0, admit=1 * MIB, held=1, held_pages=8)  # rank 0 resumes: the bind valve is off again
+    assert not p.d._keep_pause_over() and not p.d._hold_over(("g", 0)) and p.d._hold_over(("g", 1))
+
+
+def test_a_candidate_handed_to_a_paused_rank_moves_nothing_onto_it():
+    """Only rank 0 paused: a bind is a candidate (rank 1 keeps), its hand-off to rank 0 goes inclusive through the
+    hold valve (sel_hold_chains) -- the resumed prefix (kept on rank 1) stays where it is, only the turn's delta is
+    rank 0's (pulled at its end); counted as a paused inclusive hand-off, not as a bind (nothing written by the
+    context rank for it)."""
+    p = pool()
+    c1 = chain("s", 8)
+    p.prefill("s1", c1)
+    p.handoff("s1", c1, 0, gen=1)
+    p.gen_end("s1", 1, generation=1, pages={"1": list(range(8))})
+    room(p, 1, admit=1 * MIB)
+    room(p, 0, admit=20 * MIB)
+    c2 = chain("s", 12, c1)  # the next turn: 8 resumed, 4 new
+    answer = p.prefill("s2", c2)
+    assert answer["hit"] == 8 and not answer.get("fa_write")
+    p.handoff("s2", c2, answer["hit"], gen=0)
+    assert p.d.counts["sel_hold_chains"] == 1 and p.d.counts["keep_paused_inclusive_handoffs"] == 1
+    head, tail = p.seg(c2, 0), p.seg(c2, 8)
+    assert (head.owner, head.rid, tuple(head.gen[:2])) == ("gen", "s1", ("g", 1))  # the prefix: not moved to rank 0
+    assert (tail.owner, tail.rid, tuple(tail.gen[:2])) == ("gen", "s2", ("g", 0))  # the delta: rank 0's
+    assert not p.d.counts.get("keep_paused_inclusive_binds") and not p.d.counts.get("keep_paused_ctx_write_bytes")

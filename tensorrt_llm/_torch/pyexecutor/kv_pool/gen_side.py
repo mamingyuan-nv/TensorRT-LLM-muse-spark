@@ -1744,7 +1744,7 @@ class GenPool:
         self._admit_bps = 0.0
         self._grow_bps = 0.0
         self._live_n = 0
-        self._flow_dir: Optional[Tuple[int, bool]] = None
+        self._flow_dir: Optional[Tuple[int, bool, float]] = None
         self.pad_release = bool(pad_release) and self.keep_on_gen and self.lazy  # KEEP_PAD_RELEASE_ENV
         self._room_free: Dict[int, int] = {}  # pool group -> free pages at the last sample
         self._util_hist: Dict[int, np.ndarray] = {}  # pool group -> room samples by its used share (%, 101 bins)
@@ -3650,7 +3650,8 @@ class GenPool:
         flow = reply.get("keep_flow")
         if self.keep_flow and isinstance(flow, (list, tuple)) and len(flow) >= 2:
             try:
-                self._flow_dir = (int(flow[0]), bool(flow[1]))  # (the directory's E and pause: the stats lines')
+                self._flow_dir = (int(flow[0]), bool(flow[1]),  # (the directory's E, pause and paused seconds:
+                                  float(flow[2]) if len(flow) > 2 else 0.0)  # the stats lines')
             except (TypeError, ValueError):
                 self._count("keep_flow_bad")
         for row in reply.get("tasks") or ():
@@ -3975,13 +3976,14 @@ class GenPool:
                 **({"keep_flow": self._flow_fields()} if self.keep_flow else {})}
 
     def _flow_fields(self) -> dict:
-        """KEEP_FLOW_ENV: D, G (GiB/s), the live decodes G counts, and the directory's E and pause (None before its
-        first precopy_plan answer said them)."""
+        """KEEP_FLOW_ENV: D, G (GiB/s), the live decodes G counts, and the directory's E, pause and paused seconds in
+        all (None before its first precopy_plan answer said them)."""
         gib = float(1 << 30)
         e = self._flow_dir
         return {"D_gibps": round(self._admit_bps / gib, 3), "grow_gibps": round(self._grow_bps / gib, 3),
                 "live": self._live_n, "tau_s": self.keep_flow_tau_s,
-                "E_gibps": None if e is None else round(e[0] / gib, 3), "keep_paused": None if e is None else e[1]}
+                "E_gibps": None if e is None else round(e[0] / gib, 3), "keep_paused": None if e is None else e[1],
+                "keep_paused_s": None if e is None else e[2]}
 
     def _report(self, final: bool = False) -> None:
         """Every REPORT_INTERVAL_S (and at close): the JSON stats line, then the readable line (which starts a new
@@ -4011,7 +4013,8 @@ class GenPool:
             flow = (f"; keep flow: D {f['D_gibps']:.3f} GiB/s admitted (EWMA {self.keep_flow_tau_s:g} s), decode "
                     f"growth {f['grow_gibps']:.3f} GiB/s ({f['live']} live), E "
                     + ("unknown" if f["E_gibps"] is None else
-                       f"{f['E_gibps']:.3f} GiB/s, keep {'paused' if f['keep_paused'] else 'on'}")
+                       f"{f['E_gibps']:.3f} GiB/s, keep {'paused' if f['keep_paused'] else 'on'}, paused "
+                       f"{f['keep_paused_s']:.0f} s in all")
                     + " (the directory's)")
         return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages = "
                 f"{pull_wait} {waiting} + {close_wait} awaiting their close, p99 "

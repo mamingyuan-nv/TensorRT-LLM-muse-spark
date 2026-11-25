@@ -191,8 +191,19 @@ keep_flow_rho x (1 - keep_flow_hyst) x E: a chain whose decode ends there is not
 as pull mode pulls at gen_end, its rank releasing it as it lands (counted keeps_refused; the paused seconds
 keep_paused_s); the chains it kept go on as the watermark takes them. Its FA band's top is max(the early band's,
 the low water + (D + G) x keep_flow_h_s), G the room's `grow_bps` (live decodes x tokens a second x FA bytes a
-token). A rank whose room has no D keeps as before. The stats line: lazy_room's D / E per rank, keep_on_gen's
-`flow`; the precopy_plan answers carry the rank's [E, paused] (`keep_flow`).
+token). A rank whose room has no D keeps as before. A paused rank's hand-offs go through the hold valve as pull
+mode's do (`_hold_over_now`): inclusive, nothing of the prefix moves onto it; and while every generation rank is
+paused a bind's chain is predicted inclusive (`_hold_global_over`; with hold_bind_per_rank a paused rank has no room,
+`_hold_no_rank_room`) -- the context rank writes its new blocks into its own machine's host arena (fa_write), the
+generation rank owns nothing of it and frees it at decode end: no gen egress, nothing lost. A candidate bound while
+some rank still keeps and handed to a paused one is inclusive too, but its delta is the rank's, pulled at its end.
+Counted keep_paused_inclusive_binds (and _bytes: their private bytes), keep_paused_inclusive_handoffs (and _bytes:
+hand-offs to a paused rank that went inclusive, by the pause valve at their bind or the hold valve at the hand-off),
+keep_paused_ctx_write_bytes / _blocks (bytes / blocks, cumulative: the FA writes those binds gave their context
+ranks), and per context rank (its hello's name) keep_on_gen.flow.ctx_write_bytes {ctx: bytes, cumulative} -- only
+the pause's: the hold valve's, the threshold's and copy mode's inclusive writes are not in them. The stats line:
+lazy_room's D / E / keep_paused / keep_paused_s per rank, keep_on_gen's `flow`; the precopy_plan answers carry the
+rank's [E, paused, paused seconds] (`keep_flow`).
 
 The pad dummy's backstop (`keep_pad_release`, item 11b, TRTLLM_KV_POOL_KEEP_PAD_RELEASE=0: off; A02 S1 2221403:
 25,273 "Cannot allocate ADP pad dummy" while kept chains filled 7 ranks and nothing was demoted for minutes, so the
@@ -1278,6 +1289,9 @@ class Directory:
         #                                                    younger end uses stay on it -> since when (no host tail)
         self._flow: Dict[str, dict] = {}  # keep_flow: gen -> its D, E, measured egress and pause (`_keep_flow`)
         self._flow_end: Dict[str, set] = {}  # keep_flow: gen -> the chains a paused keep pulls from their decode end
+        self._pause_bind: Dict[str, float] = {}  # keep_flow: rid -> its bind, predicted inclusive by the pause valve
+        self._pause_pred: Dict[str, float] = {}  # keep_flow: ... its context rank's writes made, no hand-off yet
+        self._pause_ctx: Dict[str, int] = {}  # keep_flow: context rank (its hello's name) -> FA bytes it wrote for it
         self._keep_age_q: Dict[str, list] = {}  # keep_max_age_s: gen -> heap of (decode end, rid) of its held chains
         self._bridge_freed: Dict[str, List[float]] = {}  # gen -> [bridge pages released, when]: not in a room yet
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
@@ -1996,9 +2010,21 @@ class Directory:
 
     def _hold_global_over(self) -> bool:
         """A bind's valve (pull mode): the generation ranks together hold past the sum of their budgets -- the bind
-        does not know its rank, and one hot rank alone must not make every chain a duplicate."""
+        does not know its rank, and one hot rank alone must not make every chain a duplicate. keep_flow (pull_lazy):
+        every generation rank's keep is paused (`_keep_pause_over`)."""
         return self.hold_valve and self.gen_writeback == "pull" and self._held_total > 0 and \
-            self._held_total * self.fa_page_bytes > self._hold_budget_sum()
+            self._held_total * self.fa_page_bytes > self._hold_budget_sum() or self._keep_pause_over()
+
+    def _keep_paused(self, key: Tuple[str, int]) -> bool:
+        """keep_flow: generation rank `key`'s keep is paused (D > rho x E)."""
+        f = self._flow.get(f"{key[0]}/{key[1]}") if self._flow and self._keep_flow_on() else None
+        return f is not None and f["paused"]
+
+    def _keep_pause_over(self) -> bool:
+        """keep_flow: a bind's pause valve -- every generation rank's keep is paused, so wherever the chain goes it
+        would not be kept: its context rank writes it (predicted inclusive)."""
+        return bool(self._flow) and bool(self.gen_peers) and self._keep_flow_on() and \
+            all(self._keep_paused(k) for k in self.gen_peers)
 
     def _committed(self) -> int:
         """`hold_committed`: what the generation ranks will hold once the decodes in flight end -- their pages not
@@ -2026,7 +2052,9 @@ class Directory:
 
     def _hold_over_now(self, key: Tuple[str, int]) -> bool:
         """The hold valve (pull mode; pull_lazy holds by design): the rank holds more than its budget -- its next
-        hand-offs go inclusive."""
+        hand-offs go inclusive. keep_flow: so do a paused keep's (`_keep_paused`)."""
+        if self._keep_paused(key):
+            return True
         held = self._held.get(key, 0)
         return self.hold_valve and self.gen_writeback == "pull" and held > 0 and \
             held * self.fa_page_bytes > self._hold_budget(key)
@@ -2052,9 +2080,9 @@ class Directory:
         for k in self.gen_peers:
             r = self._room.get(f"{k[0]}/{k[1]}")
             marks = self._keep_marks(r) if r is not None else None
-            if marks is None or r["held_finished_pages"] == 0 or \
-                    (r["free_pages"] - marks[1]) * self.fa_page_bytes >= private:
-                return False
+            if not self._keep_paused(k) and (marks is None or r["held_finished_pages"] == 0 or
+                                             (r["free_pages"] - marks[1]) * self.fa_page_bytes >= private):
+                return False  # (keep_flow: a paused rank has no room)
         return True
 
     def _hold_check(self, key: Tuple[str, int]) -> None:
@@ -2102,6 +2130,10 @@ class Directory:
         side = "inclusive" if margin < 0 or held else "candidate"
         self._count(f"sel_predicted_{side}_chains")
         self._count(f"sel_predicted_{side}_bytes", private)
+        if over and margin >= 0 and self._keep_pause_over():  # keep_flow: every rank's keep paused
+            self._count("keep_paused_inclusive_binds")
+            self._count("keep_paused_inclusive_binds_bytes", private)
+            self._pause_bind[req.rid] = self.clock()  # (its context rank's writes: `_fa_writes`)
         if held and margin >= 0:
             self._count("sel_hold_predicted_chains")  # inclusive for the hold budget alone
             if over and self.hold_bind_per_rank:
@@ -2159,6 +2191,11 @@ class Directory:
                 self._count("sel_late_delta_bytes", delta)
             if reason in ("copy", "unscored", "hold", "unreadable"):
                 self._count(f"sel_{reason}_chains")
+        if not exclusive and (reason == "hold" and self._keep_paused((inst, rank)) or
+                              reason == "predicted" and req.rid in self._pause_pred):
+            self._count("keep_paused_inclusive_handoffs")  # keep_flow: inclusive for the pause
+            self._count("keep_paused_inclusive_handoffs_bytes", private)
+        self._pause_pred.pop(req.rid, None)
         st["demand"].append((now, private if exclusive else delta))
         self._event("selective", rid=req.rid, instance=inst, rank=rank, exclusive=exclusive, reason=reason,
                     private=private, delta=delta, expect_s=expected, score=score, theta=st["theta"], budget=st["B"],
@@ -4478,6 +4515,10 @@ class Directory:
         out = []
         fresh = self._new_run(req, start, CTX, now)
         valve = self._valve_bind.pop(req.rid, None) is not None  # (hold_bind_per_rank made it inclusive)
+        paused = self._pause_bind.pop(req.rid, None) is not None  # (keep_flow's pause valve made it inclusive)
+        if paused:
+            self._pause_pred[req.rid] = now
+            ctx = str(self.peers.get(peer, {}).get("name") or peer)
         for i, s in enumerate(fresh):
             got = self._alloc(cands, s.n, self.fa_grains, valve=self._ctx_valve(req), kind="ctx_fa", keep=req.chain)
             if got is None:
@@ -4507,6 +4548,10 @@ class Directory:
             if valve:
                 self._valve_tasks[t.tid] = (now, s.n)
                 self._count("valve_bind_ctx_write_blocks", s.n)
+            if paused:  # keep_flow: the host copy the pause has this context rank write (per rank: ctx_write_bytes)
+                self._count("keep_paused_ctx_write_blocks", s.n)
+                self._count("keep_paused_ctx_write_bytes", s.n * self.fa_page_bytes)
+                self._pause_ctx[ctx] = self._pause_ctx.get(ctx, 0) + s.n * self.fa_page_bytes
         return out
 
     def _new_run(self, req: _Req, start: int, owner: str, now: float) -> List[_Seg]:
@@ -5413,7 +5458,8 @@ class Directory:
         f = self._flow.get(f"{inst}/{rank}") if self._keep_flow_on() else None
         self._reply(msg, status, rid=rid, tasks=tasks, left=left, quota_bps=int(st["B"]), quota_bytes=quota_bytes,
                     quota_epoch=epoch, quiet=quiet, due_s=round(due, 3), wait_s=round(wait_s, 3),
-                    **({"keep_flow": [int(f["E"]), int(f["paused"])]} if f is not None else {}))
+                    **({"keep_flow": [int(f["E"]), int(f["paused"]), round(self._paused_s(f, now), 3)]}
+                       if f is not None else {}))
 
     def _on_copied(self, msg: dict, payload: bytes) -> None:
         peer = msg.get("peer")
@@ -6442,6 +6488,7 @@ class Directory:
         f["busy"] = busy
         d, e = r.get("admit_bps"), min(cap, f["meas"])
         f["D"], f["E"] = d, e
+        was = f["paused"]
         if not f["paused"] and d is not None and d > self.keep_flow_rho * e:
             f["paused"] = True
             self._count("keep_flow_pauses")
@@ -6450,6 +6497,9 @@ class Directory:
             f["paused"] = False
             self._count("keep_flow_resumes")
             self._event("keep_flow_resume", gen=key, D=d, E=e)
+        if f["paused"] != was:  # (the hold valve: a paused rank's hand-offs go inclusive)
+            inst, rank = key.rsplit("/", 1)
+            self._hold_check((inst, int(rank)))
 
     def _keep_refuse(self, req: _Req, key: str, owned: List[_Seg], f: dict) -> None:
         """keep_flow: rank `key`'s keep is paused (D > rho x E) as `req`'s decode ended: its chain is not kept --
@@ -6475,16 +6525,28 @@ class Directory:
         now = self.clock()
         gib = float(1 << 30)
         ranks = {k: {"D_gibps": None if f["D"] is None else round(f["D"] / gib, 3), "E_gibps": round(f["E"] / gib, 3),
-                     "paused": f["paused"], "keep_paused_s": round(f["paused_s"] + (now - f["at"] if f["paused"]
-                                                                                   else 0.0), 3),
+                     "paused": f["paused"], "keep_paused_s": round(self._paused_s(f, now), 3),
                      "keeps_refused": f["refused"]}
                  for k, f in sorted(self._flow.items())}
+        for book in (self._pause_bind, self._pause_pred):
+            for rid in [x for x, t0 in book.items() if now - t0 > 600.0]:
+                del book[rid]  # (a bind that wrote nothing, a request that never handed off)
+        c = self.counts
         return {"on": self._keep_flow_on(), "rho": self.keep_flow_rho, "hyst": self.keep_flow_hyst,
                 "h_s": self.keep_flow_h_s, "tau_s": self.keep_flow_tau_s,
                 "keep_paused_s": round(sum(r["keep_paused_s"] for r in ranks.values()), 3),
                 "keeps_refused": self.counts.get("keeps_refused", 0), "pauses": self.counts.get("keep_flow_pauses", 0),
                 "resumes": self.counts.get("keep_flow_resumes", 0),
-                "landed_chains": self.counts.get("keep_flow_landed_chains", 0), "ranks": ranks}
+                "landed_chains": self.counts.get("keep_flow_landed_chains", 0),
+                "inclusive_binds": c.get("keep_paused_inclusive_binds", 0),
+                "inclusive_handoffs": c.get("keep_paused_inclusive_handoffs", 0),
+                "ctx_write_bytes_total": c.get("keep_paused_ctx_write_bytes", 0),
+                "ctx_write_bytes": dict(sorted(self._pause_ctx.items())), "ranks": ranks}
+
+    @staticmethod
+    def _paused_s(f: dict, now: float) -> float:
+        """keep_flow: a rank's paused seconds in all, the pause now running included."""
+        return f["paused_s"] + (now - f["at"] if f["paused"] else 0.0)
 
     def _keep_band(self, key: str, now: float, inflight: int, cap: int) -> int:
         """The chains a rank in its early band may have taken now: those still counted (`inflight`: selected, or
@@ -6780,12 +6842,14 @@ class Directory:
             self._lazy_series.append((round(now, 1), sum(self.lazy_held_bytes().values())))
 
     def _room_flow(self, key: str) -> dict:
-        """keep_flow: a rank's lazy_room fields -- its D and E (GiB/s) and whether its keep is paused; {} off."""
+        """keep_flow: a rank's lazy_room fields -- its D and E (GiB/s), whether its keep is paused and its paused
+        seconds in all; {} off."""
         f = self._flow.get(key) if self._keep_flow_on() else None
         if f is None:
             return {}
         return {"D_gibps": None if f["D"] is None else round(f["D"] / (1 << 30), 3),
-                "E_gibps": round(f["E"] / (1 << 30), 3), "keep_paused": f["paused"]}
+                "E_gibps": round(f["E"] / (1 << 30), 3), "keep_paused": f["paused"],
+                "keep_paused_s": round(self._paused_s(f, self.clock()), 3)}
 
     def lazy_stats(self) -> dict:
         """pull_lazy's part of the stats line: what is held (now, and over time), the ranks' held finished requests
@@ -7669,7 +7733,7 @@ class Directory:
                     k = (str(x.gen[0]), int(x.gen[1]))
                     held[k] = held.get(k, 0) + x.n
             assert {k: n for k, n in self._held.items() if n} == held, f"held {self._held} != {held}"
-            over = {k for k in self._held if self._hold_over_now(k)}
+            over = {k for k in set(self._held) | set(self.gen_peers) if self._hold_over_now(k)}  # (keep_flow: paused)
             assert self._over == over, f"ranks over their hold budget {self._over} != {over}"
             for x in self.segs.values():  # a segment a load takes along (gen_move) is never pulled from its rank
                 if x.owner == GEN and x.move_by is not None:
