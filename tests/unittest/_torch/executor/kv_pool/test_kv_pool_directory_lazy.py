@@ -72,11 +72,12 @@ def landed(p: Pool, order: dict):
 
 
 def test_held_chains_ask_for_a_plan_once_a_minute():
-    """lazy_recheck_s (60 s): a held chain's plan is a safety ask -- its rank never writes, the movers pull it when the
-    room is short, it releases on the landings' task-0 rows -- so 200 held chains asking as answered make ~3.3 plans/s
-    (3,300: ~55/s; 2226414 at 5 s: ~660/s on the directory's thread, ahead of the ranks' room and gen_end)."""
+    """lazy_recheck_s 60 (E's; TRTLLM_KV_POOL_LAZY_RECHECK_S, the default 5): a held chain's plan is a safety ask --
+    its rank never writes, the movers pull it when the room is short, it releases on the landings' task-0 rows -- so
+    200 held chains asking as answered make ~3.3 plans/s (3,300: ~55/s; 2226414 at 5 s: ~660/s on the directory's
+    thread, ahead of the ranks' room and gen_end)."""
     import heapq
-    p = pool(segments=64)
+    p = pool(segments=64, lazy_recheck_s=60.0)
     n = 200
     for i in range(n):
         finished(p, f"r{i}", n=4, gen=i % 2, first_page=4 * i)
@@ -435,14 +436,16 @@ def test_with_pull_urgent_first_a_low_waters_pulls_go_before_the_bands_and_the_b
 
 def test_pull_urgent_first_off_plans_byte_for_byte_as_before():
     """Off (the default): the planners' messages are those of db5974ed8b, byte for byte -- the directory world's plan
-    worlds (pull_every_event, lazy), seeds 0 and 1: their sha256 recorded then."""
+    worlds (pull_every_event, lazy), seeds 0 and 1: their sha256 recorded then (the move bridge on, as it was then:
+    its own switch since)."""
     import hashlib
 
     import test_kv_pool_directory_world as tw
     want = {("pull_every_event", 0): (3225, "6533a66e056f3ec7"), ("pull_every_event", 1): (2921, "7be8bd2036e4426d"),
             ("lazy", 0): (3441, "5db27790c74f7617"), ("lazy", 1): (3310, "fd76a14d9875f59e")}
     for (kind, seed), (n, digest) in want.items():
-        msgs = tw._plans(seed=seed, **tw.PLAN_WORLDS[kind])
+        world = tw.PLAN_WORLDS[kind]
+        msgs = tw._plans(seed=seed, **dict(world, options=dict(world.get("options", {}), move_bridge=True)))
         h = hashlib.sha256()
         for dest, msg, payload in msgs:
             h.update(dest.encode())

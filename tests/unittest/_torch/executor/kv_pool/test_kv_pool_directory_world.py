@@ -2559,6 +2559,24 @@ def test_without_the_egress_limit_a_gen_gpu_is_read_past_its_rate():
             World(seed, options={"gen_egress_bps": 0}).run()
 
 
+@pytest.mark.parametrize("kind", ["pull", "lazy_m4"])
+def test_a_world_with_the_move_bridge_keeps_every_invariant(kind):
+    """move_bridge (TRTLLM_KV_POOL_MOVE_BRIDGE=1; off by default): a chain a load takes along stays readable from its
+    old rank until the new copy is -- gen moves (pull) and load-is-move (pull_lazy, M4): every check holds on every
+    seed (genread: a bridge's pages hold their blocks until its release; hold, release, dangling, orphan), and
+    bridges are made, read and ended."""
+    made = reads = 0
+    for seed in SEEDS:
+        world = dict(pull=True) if kind == "pull" else dict(lazy=True)
+        opts = {"move_bridge": True} if kind == "pull" else {"move_bridge": True, "load_is_move": True}
+        w = World(seed, options=opts, **world).run()
+        made += w.d.counts.get("dup_move_bridges", 0)
+        reads += w.d.counts.get("dup_move_bridge_reads", 0)
+        assert not w.d._bridges or all(k in w.d.segs for k in w.d._bridges)
+    print(f"\n[move bridge] {kind}: {made} bridges, {reads} reads of them on {len(SEEDS)} seeds")
+    assert made > 0
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_a_lazy_world_holds_finished_chains_until_a_rank_is_short(seed):
     """pull_lazy: every check holds -- a finished chain is pulled only once its rank is short and older ones were
@@ -3052,3 +3070,4 @@ def test_an_unreadable_world_fails_with_the_quarantine_ablated():
     seed (quarantine)."""
     seen = _caught("I84", **UNREADABLE)
     assert set(seen.values()) == {"quarantine"}, seen
+

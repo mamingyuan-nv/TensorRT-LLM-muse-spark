@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The directory server's output of one handling, a link at a time (kv_pool/directory.py `DirectoryServer._route`).
+"""The directory server's output of one handling, a link at a time (kv_pool/directory.py `DirectoryServer._route`;
+batch_frames, TRTLLM_KV_POOL_DIR_BATCH_FRAMES=1 -- off by default: a frame a send, as before).
 
 D (53daddba60): send 3.7 s and encode 2.4 s of every 30 s, ~90,000 frames, each its own send and selector update. Now
 what one handling sends a link goes in one write (sendmsg of its frames), the selector told only when the link's need
@@ -68,7 +69,7 @@ class _Peers:
 
 def test_one_handlings_output_goes_a_link_at_a_time_its_own_runs_in_one_frame():
     d = _Peers({"a": {"batch_frames": True}, "b": {}})
-    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0)
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, batch_frames=True)
     try:
         ends = {}
         for peer in ("a", "b"):
@@ -141,7 +142,8 @@ class _Echo:
 
 def test_a_real_client_gets_one_handlings_messages_in_one_frame_in_order():
     d = _Echo()
-    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, tick_s=3600.0, stats_s=3600.0)
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, tick_s=3600.0, stats_s=3600.0,
+                                batch_frames=True)
     th = threading.Thread(target=server.serve_forever, daemon=True)
     th.start()
     pushes = []
@@ -161,3 +163,20 @@ def test_a_real_client_gets_one_handlings_messages_in_one_frame_in_order():
     finally:
         server.stop()
         th.join(5)
+
+
+def test_off_by_default_every_message_is_its_own_frame_and_send():
+    """batch_frames off (the default): the same output -- a frame a message, a send a frame, as before; the peer's
+    batch_frames at its hello changes nothing."""
+    d = _Peers({"a": {"batch_frames": True}})
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0)
+    try:
+        mine, theirs = socket.socketpair()
+        mine.setblocking(False)
+        server._conns["a"] = kd._Conn(mine, "a")
+        server._route([("a", {"op": "landed", "rid": "r1", "tasks": []}, b""), ("a", {"op": "pull", "task": 7}, b"xy")])
+        got = frames(theirs)
+        assert [h.get("op") for h, _ in got] == ["landed", "pull"] and got[1][1] == b"xy"
+        assert (server.counts["frames_out"], server.counts["batch_frames"], server.counts["send_calls"]) == (2, 0, 2)
+    finally:
+        server.close()

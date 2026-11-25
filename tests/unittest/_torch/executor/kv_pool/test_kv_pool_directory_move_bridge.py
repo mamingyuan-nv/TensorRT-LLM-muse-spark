@@ -12,13 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The move bridge (kv_pool/directory.py `_bridge`): a gen-held chain a next turn's load takes along -- load-is-move
-(pull_lazy: at its `moved` or its hand-off) or a gen move (pull: at its exclusive hand-off) -- stays readable from
-the rank that held it until the new owner's copy is (its gen_end), so the conversation's other lanes that bind
-meanwhile read it there instead of waiting for that turn's whole decode (2221403: landing_gen waits timed out and
-recomputed, the 344 signature conflicts). The duplicate is counted (dup_move_bridge), its pages listed in the old
-rank's hold, and the first room that rank gives up (`_release_bridges`, the keep's hooks); a reader that finds it
-gone waits for the new owner's copy -- never a timeout."""
+"""The move bridge (kv_pool/directory.py `_bridge`; `move_bridge`, TRTLLM_KV_POOL_MOVE_BRIDGE=1 -- off by default:
+the old rank releases at the move, test_kv_pool_directory_genmove): a gen-held chain a next turn's load takes along
+-- load-is-move (pull_lazy: at its `moved` or its hand-off) or a gen move (pull: at its exclusive hand-off) -- stays
+readable from the rank that held it until the new owner's copy is (its gen_end), so the conversation's other lanes
+that bind meanwhile read it there instead of waiting for that turn's whole decode (2221403: landing_gen waits timed
+out and recomputed, the 344 signature conflicts). The duplicate is counted (dup_move_bridge), its pages listed in the
+old rank's hold, and the first room that rank gives up (`_release_bridges`, the keep's hooks); a reader that finds
+it gone waits for the new owner's copy -- never a timeout."""
 
 __extra_import_path__ = ["."]
 
@@ -32,8 +33,9 @@ MODES = ("m4_moved", "m4_handoff", "gen_move")
 
 def pool(mode: str) -> Pool:
     if mode == "gen_move":  # pull mode, the instance quiet: no pull goes out (the chain stays on its rank)
-        return Pool(gen_writeback="pull", pullers=("m0", ), wall=lambda: 5000.0, quiet_period_s=100.0, quiet_s=99.0)
-    return Pool(gen_writeback="pull_lazy", pullers=("m0", ), load_is_move=True, quiet_s=0.0)
+        return Pool(gen_writeback="pull", pullers=("m0", ), wall=lambda: 5000.0, quiet_period_s=100.0, quiet_s=99.0,
+                    move_bridge=True)
+    return Pool(gen_writeback="pull_lazy", pullers=("m0", ), load_is_move=True, quiet_s=0.0, move_bridge=True)
 
 
 def ended(p: Pool, rid: str, c: bytes, gen: int, first_page: int = 0) -> None:

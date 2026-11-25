@@ -156,8 +156,8 @@ selected, every short group would be back at its high mark (lazy_band above), ea
 average per held request; their segments are pulled chain after chain by the pull machinery above (pacing, egress,
 quiet, checks; landed -> task-0 releases). Nothing else queues a pull. Never a drop: a held chain goes only by landing
 or for its own reasons (lost, superseded, a failed check); the room valve never takes a unit with held parts, and a
-pull with no room waits for host eviction. A held request asks for a plan every `lazy_recheck_s` (60 s: a safety ask,
-counted plan_asks_held -- nothing it is told is new; 5 s was 2226414's ~660 plans/s). The stats line:
+pull with no room waits for host eviction. A held request asks for a plan every `lazy_recheck_s` (a safety ask,
+counted plan_asks_held -- nothing it is told is new; its 5 s was 2226414's ~660 plans/s, E sets 60). The stats line:
 lazy_held_bytes (now and a series), held_finished, lazy_pull_binding (fa / win / both per chain selected), lazy_pulls,
 lazy_pull_bytes, lazy_pull_latency_s (shortness began -> the chain landed), lazy_reads.
 
@@ -492,7 +492,8 @@ DEFAULTS = {
     #                          ... only when a rank is short of room (the env's TRTLLM_KV_POOL_GEN_WRITEBACK at the
     #                          start; named in every hello answer)
     "pull_task_bytes": 32 << 20,  # a pull task's most bytes (at most 64 MiB): a longer segment is cut
-    "pull_inflight_bytes": 1 << 30,  # pull bytes in flight per destination machine at most (its NIC ingress)
+    "pull_inflight_bytes": 1 << 30,  # pull bytes in flight per destination machine at most (its NIC ingress;
+    #                                  TRTLLM_KV_POOL_PULL_INFLIGHT_GIB -- D at P 7.45 sat at 1 GiB at p99, E sets 2)
     "pull_plan_cache": True,  # the pull planner's caches (blocker #2): the pulling movers and each machine's arenas
     #                           (kept until a hello, a departure or an arena changes them), each chain's rest to pull
     #                           (kept until one of its rows or its request changes), each machine's pull bytes in
@@ -501,6 +502,9 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "move_bridge": False,  # (TRTLLM_KV_POOL_MOVE_BRIDGE=1) a gen-held readable segment a load takes along keeps its
+    #                        old rank's copy readable until the new owner's is (`_bridge`; dup_move_bridge); off: the
+    #                        old rank releases it at the move, as before (2221403: other lanes waited on landing_gen)
     "pull_urgent_first": False,  # (TRTLLM_KV_POOL_PULL_URGENT_FIRST=1) a rank's pulls in two queues: urgent -- the
     #                              chains its room's shortness took under its low water (an admission needs the room)
     #                              -- planned for every rank before any background one (keep's early band), which
@@ -532,10 +536,11 @@ DEFAULTS = {
     #                         safety ask: its rank releases on the landings' task-0 rows; 0: plan_eta_s, as before)
     "lazy_low": 0.10,  # pull_lazy: a rank's free share in a pool group under max(this, its need) is short ...
     "lazy_band": 0.10,  # ... until this much above that (the colleague's keep.py: 10 % / 20 %)
-    "lazy_recheck_s": 60.0,  # pull_lazy: a held finished request asks for a plan this often -- a safety ask: nothing
-    #                          in its answer is new (its rank never writes; the movers pull it when the rank's room
-    #                          is short; it releases on the landings' task-0 rows). 2226414: 3,300 held chains at 5 s
-    #                          were ~660 plans/s on the directory's thread, ahead of their ranks' room and gen_end
+    "lazy_recheck_s": 5.0,  # pull_lazy: a held finished request asks for a plan this often -- a safety ask: nothing
+    #                         in its answer is new (its rank never writes; the movers pull it when the rank's room is
+    #                         short; it releases on the landings' task-0 rows). 2226414: 3,300 held chains at 5 s were
+    #                         ~660 plans/s on the directory's thread, ahead of their ranks' room and gen_end -- E sets
+    #                         60 (TRTLLM_KV_POOL_LAZY_RECHECK_S)
     "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
     #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
@@ -3872,14 +3877,18 @@ class Directory:
     def _gen_move(self, s: _Seg, req: _Req, src: Optional[int]) -> None:
         """At its exclusive hand-off the request owns `s`, which the rank that decoded the end it continues still
         held, not landed: never pulled from the old rank now, it lands from the request's rank like the rest of its
-        chain; the old rank's copy stays readable until the new one is (`_bridge`), then is released (I16)."""
+        chain; the old rank releases it (once its gen reads are done, I16) -- with `move_bridge` only once the new
+        owner's copy is readable, readable meanwhile (`_bridge`)."""
         old = self.reqs.get(s.rid)
         self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n,
                     load_move=False, gen_move=True, src=s.rid, gen=[str(s.gen[0]), int(s.gen[1])])
         moved_from = s.gen  # (the rank it moves off)
         self._backlog_add(s, -s.n)  # (off the old rank's backlog, and its held pages)
         if "I43" not in self.ablate:  # not needed from that rank once the new owner's copy is readable (I16)
-            self._bridge(s, self._gen_move_t0.get(req.rid))
+            if self.move_bridge:
+                self._bridge(s, self._gen_move_t0.get(req.rid))
+            else:
+                self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
         else:
             s.gencopy = None
         s.owner, s.rid, s.gen, s.task, s.attempt, s.since = GEN, req.rid, req.gen, None, 0, self.clock()
@@ -3949,13 +3958,16 @@ class Directory:
     def _gen_to_ctx(self, s: _Seg, req: _Req) -> None:
         """Load-is-move (M4) of a gen-held segment the bind took along: the context request's verified pages are its
         copy now, and it lands only through the request's generation rank after the hand-off (`_to_gen`, a
-        load-is-move segment); its old rank's copy stays readable until that rank's is (`_bridge`), then is
-        released (I16)."""
+        load-is-move segment); its old rank releases it (once its gen reads are done, I16) -- with `move_bridge`
+        only once that rank's copy is readable, readable meanwhile (`_bridge`)."""
         old = self.reqs.get(s.rid)
         moved_from = s.gen  # (the rank it moves off)
         self._backlog_add(s, -s.n)
         if "I43" not in self.ablate:
-            self._bridge(s, self._gen_move_t0.get(req.rid))
+            if self.move_bridge:
+                self._bridge(s, self._gen_move_t0.get(req.rid))
+            else:
+                self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
         else:
             s.gencopy = None
         s.owner, s.rid, s.gen, s.task, s.attempt, s.since = CTX, req.rid, None, None, 0, self.clock()
@@ -8152,7 +8164,7 @@ class DirectoryServer:
                  tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
                  freeze_s: float = 2.0, record: Optional["_Recorder"] = None, priority_inputs: bool = False,
                  bulk_slice_s: float = 0.002, bulk_age_s: float = 0.05, dispatch_slice_s: float = 0.005,
-                 judge_queued: bool = False, judge_lag_s: float = 5.0):
+                 judge_queued: bool = False, judge_lag_s: float = 5.0, batch_frames: bool = False):
         self.directory = directory
         self._took = getattr(directory, "_took", None) or (lambda key, dt: None)  # (a test's stand-in may time nothing)
         self._waited = getattr(directory, "_waited", None) or (lambda key, dt: None)
@@ -8177,6 +8189,10 @@ class DirectoryServer:
         # judged as of the oldest frame still queued -- never more than judge_lag_s before now (an answer that never
         # comes still times out, at most that late, whatever stays queued)
         self.judge_queued, self.judge_lag_s = bool(judge_queued), float(judge_lag_s)
+        # batch_frames (off by default; env TRTLLM_KV_POOL_DIR_BATCH_FRAMES=1): a handling's output a link at a time,
+        # one sendmsg, a run of a link's own messages in one BATCH_OP frame to a peer whose hello said batch_frames
+        # (`_route_batched`, `_write_batched`); off: a frame a send, as before
+        self.batch_frames = bool(batch_frames)
         self._urgent: List[Tuple[int, str]] = []  # heaps of (arrival of a link's head frame, link)
         self._bulk: List[Tuple[int, str]] = []
         self._arrival = itertools.count()
@@ -8448,12 +8464,39 @@ class DirectoryServer:
                 self.directory._let_go_clock()
 
     def _route(self, out: Iterable[Tuple[str, dict, bytes]]) -> None:
-        """Each output packed and written to its link -- every link once a call, what one handling sent it in one
-        write (nothing waits for a later one). A message object sent to several links (Directory._announce) packed
-        once, its frame shared; a link's other messages of this call in a row, to a peer that takes them
-        (`batch_frames` at its hello), go as one frame (BATCH_OP: msgs, lens; the payloads in turn). The packing
-        and the writing are timed into the directory's stats ("encode", "send": msg_us, us_per_msg, cpu_s), the
-        directory's CPU gate sees them; counted frames_out (on the wire), messages_out, batch_frames."""
+        """Each output packed and written to its link, a frame at a time; a message object sent to several links
+        (Directory._announce) packed once, its frame shared. batch_frames: `_route_batched`. The packing and the
+        writing are timed into the directory's stats ("encode", "send": msg_us, us_per_msg, cpu_s), the directory's
+        CPU gate sees them."""
+        if self.batch_frames:
+            self._route_batched(out)
+            return
+        packed: Dict[int, Tuple[dict, bytes, bytes]] = {}  # id(msg) -> (msg, payload, frame): `out` holds them alive
+        for dest, msg, payload in out:
+            c = self._conns.get(dest)
+            if c is None or c.closed:
+                self.counts["undeliverable"] += 1
+                continue
+            self.counts["messages_out"] += 1
+            hit = packed.get(id(msg))
+            if hit is not None and hit[0] is msg and hit[1] is payload:
+                frame = hit[2]
+                self.counts["frames_shared"] += 1
+            else:
+                t0 = time.perf_counter()
+                frame = pack_frame(msg, payload)
+                self._took("encode", time.perf_counter() - t0)
+                packed[id(msg)] = (msg, payload, frame)
+            c.out.append(frame)
+            self.counts["frames_out"] += 1
+            self._write(c)
+
+    def _route_batched(self, out: Iterable[Tuple[str, dict, bytes]]) -> None:
+        """batch_frames (TRTLLM_KV_POOL_DIR_BATCH_FRAMES=1; off by default): every link once a call, what one handling
+        sent it in one write (nothing waits for a later one). A message object sent to several links
+        (Directory._announce) packed once, its frame shared; a link's other messages of this call in a row, to a peer
+        that takes them (`batch_frames` at its hello), go as one frame (BATCH_OP: msgs, lens; the payloads in turn).
+        Timed as `_route`; counted frames_out (on the wire), messages_out, batch_frames."""
         out = list(out)
         uses: Dict[int, int] = {}
         for _, msg, _ in out:
@@ -8501,9 +8544,38 @@ class DirectoryServer:
             self._write(c)
 
     def _write(self, c: _Conn) -> None:
-        """What the link takes of its queued frames now, in one call (sendmsg: up to WRITE_IOV of them); a frame cut
-        short stays as a memoryview of its rest (no copy of the rest at each partial send: a 20.8 MB answer,
-        256 KiB a send, copied 78 times before). The selector is told only when the link's need to write changes."""
+        """What the link takes of its queued frames now, a frame a send; a frame cut short stays as a memoryview of
+        its rest (no copy of the rest at each partial send: a 20.8 MB answer, 256 KiB a send, copied 78 times
+        before). batch_frames: `_write_batched`."""
+        if self.batch_frames:
+            self._write_batched(c)
+            return
+        t0 = time.perf_counter()
+        while c.out:
+            buf = c.out[0]
+            try:
+                n = c.sock.send(buf)
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            except OSError:
+                self._close(c)
+                self._took("send", time.perf_counter() - t0)
+                return
+            self.counts["send_calls"] += 1
+            if n < len(buf):
+                c.out[0] = (buf if isinstance(buf, memoryview) else memoryview(buf))[n:]
+                break
+            c.out.popleft()
+        self._took("send", time.perf_counter() - t0)
+        try:
+            self._sel.modify(c.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if c.out else 0), c)
+        except (KeyError, ValueError, OSError):
+            pass
+
+    def _write_batched(self, c: _Conn) -> None:
+        """batch_frames: what the link takes of its queued frames now, in one call (sendmsg: up to WRITE_IOV of them);
+        a frame cut short stays as a memoryview of its rest. The selector is told only when the link's need to
+        write changes."""
         t0 = time.perf_counter()
         while c.out:
             bufs = list(itertools.islice(c.out, WRITE_IOV))
@@ -8688,6 +8760,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK", "").strip() == "1" and "pull_plan_on_tick" not in options:
         options["pull_plan_on_tick"] = True  # pulls planned at the tick alone: landings and the rest ask for one
+    if os.environ.get("TRTLLM_KV_POOL_MOVE_BRIDGE", "").strip() == "1" and "move_bridge" not in options:
+        options["move_bridge"] = True  # a taken chain readable from its old rank until the new copy is
     if os.environ.get("TRTLLM_KV_POOL_PULL_URGENT_FIRST", "").strip() == "1" and "pull_urgent_first" not in options:
         options["pull_urgent_first"] = True  # a low water's pulls before the early band's, which use leftover egress
     if os.environ.get("TRTLLM_KV_POOL_HOLD_COMMITTED", "").strip() == "1" and "hold_committed" not in options:
@@ -8701,6 +8775,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fixed = os.environ.get("TRTLLM_KV_POOL_PULL_GIBPS_FIXED", "").strip()
     if fixed and "pull_gibps_fixed" not in options:
         options["pull_gibps_fixed"] = float(fixed)  # P fixed, GiB/s per gen GPU (pull modes; the gates: 4)
+    inflight = os.environ.get("TRTLLM_KV_POOL_PULL_INFLIGHT_GIB", "").strip()
+    if inflight and "pull_inflight_bytes" not in options:
+        options["pull_inflight_bytes"] = int(float(inflight) * (1 << 30))  # per destination machine (E: 2)
+    recheck = os.environ.get("TRTLLM_KV_POOL_LAZY_RECHECK_S", "").strip()
+    if recheck and "lazy_recheck_s" not in options:
+        options["lazy_recheck_s"] = float(recheck)  # pull_lazy: a held chain's safety ask this often (E: 60)
     cap = os.environ.get("TRTLLM_KV_POOL_ARENA_CAP_GIB", "").strip()
     if cap and "arena_cap_gib" not in options:
         options["arena_cap_gib"] = float(cap)  # a smoke's pressure: each host arena at most this many GiB
@@ -8729,7 +8809,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record,
                              priority_inputs=os.environ.get("TRTLLM_KV_POOL_DIR_PRIORITY", "").strip() == "1",
                              bulk_age_s=float(os.environ.get("TRTLLM_KV_POOL_DIR_BULK_AGE_S", "") or 0.05),
-                             judge_queued=os.environ.get("TRTLLM_KV_POOL_DIR_JUDGE_QUEUED", "").strip() == "1")
+                             judge_queued=os.environ.get("TRTLLM_KV_POOL_DIR_JUDGE_QUEUED", "").strip() == "1",
+                             batch_frames=os.environ.get("TRTLLM_KV_POOL_DIR_BATCH_FRAMES", "").strip() == "1")
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
     gc_probe()
