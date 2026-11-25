@@ -622,6 +622,12 @@ DEFAULTS = {
     #                       at once with its schedule (gen_read_at, eta_s; `GenEgress.reserve`); False
     #                       (TRTLLM_KV_POOL_EGRESS_BOOK=0): a gen read the bucket cannot cover is answered wait for
     #                       that range (egress), as D 2226008 ran -- its record replays exactly with it
+    "landing_cap_share": 0.0,  # (TRTLLM_KV_POOL_LANDING_CAP_SHARE) the host grains that tasks hold before they land
+    #                            (allocated at plan, owned by no unit yet), at most this share of the host pool: past
+    #                            it no new non-urgent task is planned -- a predicted-inclusive bind's FA write (its new
+    #                            blocks go to its generation rank, pulled after its decode), a background pull, a
+    #                            pre-copy; windows, copy mode and urgent pulls as ever. 0: off. (E' s55: ~30k context
+    #                            FA writes planned 34 s -- p50 -- to minutes before their rank wrote them, ~1 TiB)
     "pull_urgent_first": False,  # (TRTLLM_KV_POOL_PULL_URGENT_FIRST=1) a rank's pulls in two queues: urgent -- the
     #                              chains its room's shortness took under its low water (an admission needs the room)
     #                              -- planned for every rank before any background one (keep's early band), which
@@ -1427,6 +1433,8 @@ class Directory:
         self._valve_bind: Dict[str, float] = {}  # hold_bind_per_rank: rid -> its bind, made inclusive by the valve
         self._valve_tasks: Dict[int, Tuple[float, int]] = {}  # ... its context rank's FA writes: tid -> (made, pages)
         self._valve_write_s: deque = deque(maxlen=4096)  # ... their issue -> landed (the context rank's host write)
+        self._landing_g: Dict[int, int] = {}  # task -> the host grains its parts were allocated (landing_cap_share)
+        self._landing_grains = 0  # ... their sum: what tasks hold in the host arenas before they land
         self._src_q: Dict[Tuple[str, str], dict] = {}  # (kind, source) -> its quarantine (`_source_unreadable`)
         self._held_total = 0  # ... all of them together (a bind's valve: it does not know its rank)
         self._hold_budget_total = 0.0  # ... against the sum of their budgets (`_hold_budget_sum`)
@@ -4325,6 +4333,20 @@ class Directory:
         req.tasks[t.tid] = t
         return t
 
+    def _landing_add(self, t: _Task, h: _Host) -> None:
+        """`t` holds `h`'s grains until it is retired: counted while they are a host arena's (landing_cap_share)."""
+        if h.arena.owner is None:
+            n = sum(int(r[-1]) for r in h.runs)
+            self._landing_g[t.tid] = self._landing_g.get(t.tid, 0) + n
+            self._landing_grains += n
+
+    def _landing_over(self) -> bool:
+        """landing_cap_share: the host grains tasks hold before they land are past that share of the host pool."""
+        if self.landing_cap_share <= 0:
+            return False
+        total = sum(a.total for a in self.arenas.values() if a.owner is None)
+        return self._landing_grains > self.landing_cap_share * total
+
     def _settle(self, t: _Task, drained: bool, sender: str, why: str = "") -> None:
         """`t`'s request is gone: its grains are free once nothing can touch them. A check in flight keeps them
         quarantined to the mover until its answer; a planned copy to its writer until that writer drains (its
@@ -4343,6 +4365,7 @@ class Directory:
                 self._let_go(h)
 
     def _retire(self, t: _Task) -> None:
+        self._landing_grains -= self._landing_g.pop(t.tid, 0)
         self.tasks.pop(t.tid, None)
         req = self.reqs.get(t.rid)
         if req is not None:
@@ -5266,7 +5289,13 @@ class Directory:
             # A bind again: the rank writes the targets it got first; one whose row left since is not answered (its
             # grains wait for the rank's copied, which finds nothing to check, I3).
             old = [t for t in req.tasks.values() if t.kind == "fa"]
-            fa_write = [self._fa_info(t) for t in old if t.parts] if old else self._fa_writes(req, peer, now)
+            if old:
+                fa_write = [self._fa_info(t) for t in old if t.parts]
+            elif req.mode != "copy" and self._landing_over():  # landing_cap_share: no host write now -- its new
+                req.predicted = "capped"  # blocks are its rank's at the hand-off (not "inclusive": its rows are made
+                self._count("landing_cap_fa_skipped")  # there, `news`), pulled after its decode
+            else:
+                fa_write = self._fa_writes(req, peer, now)
         g.span = (frm, served)
         if g.reads or g.moves or g.gen_reads or vpages:
             self.grants[g.gid] = g
@@ -5396,6 +5425,7 @@ class Directory:
         w.host.obj = w
         t = self._new_task("win", req, peer, arena, req.n, self._write_deadline(now))
         t.parts.append((w, w.host))
+        self._landing_add(t, w.host)
         t.count = pages
         w.task = t
         req.win = w
@@ -5483,6 +5513,7 @@ class Directory:
             h.obj = s
             t = self._new_task("fa", req, peer, arena, s.start, self._write_deadline(now))  # written with the window
             t.parts.append((s, h))
+            self._landing_add(t, h)
             t.count = s.n
             s.task = t
             req.owned.append(s)
@@ -6359,7 +6390,7 @@ class Directory:
             due, deadline = max(0.0, req.expected_end - now), max(now, req.expected_end) + self.plan_due_s
         # pull modes: never a gen-side write (the coordinator 11-22: gen writes are out of every pull arm) -- what the
         # movers cannot pull is lost instead (`_requeue`, `_attach_gen`, `_sig_timeouts`)
-        todo = [] if self.gen_writeback in PULL_MODES else \
+        todo = [] if self.gen_writeback in PULL_MODES or self._landing_over() else \
             [s for s in self._gen_owned(req) if s.task is None and not self._pull_only(s, True)]
         made: List[_Task] = []
 
@@ -6392,6 +6423,7 @@ class Directory:
                 cur = self._new_task("pre", req, peer, arena, s.start, deadline)
                 made.append(cur)
             cur.parts.append((s, h))
+            self._landing_add(cur, h)
             cur.count += s.n
             s.task = cur
         # A task of this plan whose parts were given up while it was made (the room valve can give up this request's
@@ -6408,6 +6440,7 @@ class Directory:
                 h.inflight = 0
                 self._free(h)
             self.tasks.pop(t.tid, None)
+            self._landing_grains -= self._landing_g.pop(t.tid, 0)
             req.tasks.pop(t.tid, None)
             self._count("plan_unsent")
         made = sent
@@ -6707,10 +6740,14 @@ class Directory:
                     inflight[t.arena.machine] = inflight.get(t.arena.machine, 0) + t.count * self.fa_page_bytes
         cap = int(self.pull_plan_max_tasks if cap is None or cap < 0 else cap) or math.inf
         issued = 0
+        background = not (self.pull_urgent_first and self._landing_over())  # (landing_cap_share: urgent alone)
+        if not background:
+            self._count("landing_cap_pull_plans_held")
         if self.pull_urgent_first and self._pull_urgent:  # every rank's urgent pulls first, then the background
             issued = self._plan_queues("_pull_urgent", 0.5, now, cap, issued, pullers, inflight)
-            issued = self._plan_queues("_pull_queue", 0.75, now, cap, issued, pullers, inflight)
-        else:
+            if background:
+                issued = self._plan_queues("_pull_queue", 0.75, now, cap, issued, pullers, inflight)
+        elif background:
             issued = self._plan_queues("_pull_queue", 0.5, now, cap, issued, pullers, inflight)
         if self._pull_ahead:
             self._count("pull_tick_tasks", issued)
@@ -7107,6 +7144,7 @@ class Directory:
             h = self._new_host(arena, rx, x.n, self.fa_grains, mover)
             h.obj = x
             t.parts.append((x, h))
+            self._landing_add(t, h)
             x.task = t
             cp = x.gencopy
             cp.readers += 1  # the pull reads the rank's pages: they stay until its answer (I16)
@@ -8656,6 +8694,7 @@ class Directory:
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
+                "landing_bytes": self._landing_grains * GRAIN_BYTES,
                 "retired": len(self.retired), "gc_frozen": self._frozen_count(full),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "quarantined_now": self._quarantined_now(),
@@ -8952,6 +8991,9 @@ class Directory:
             f"superseded room {self._sup_room} / {room}"
         held = self.dup_gen_held_bytes()
         assert held == self._dup_held_walk(), f"dup_gen_held_bytes {held} / its walk {self._dup_held_walk()}"
+        assert set(self._landing_g) <= set(self.tasks) and self._landing_grains == sum(self._landing_g.values()), \
+            f"landing grains {self._landing_grains}: every task's {sum(self._landing_g.values())}, of tasks gone " \
+            f"{sorted(set(self._landing_g) - set(self.tasks))[:5]}"
         if not self.ablate:  # the generation ranks' backlog is their registered pages that did not land
             want: Dict[Tuple[str, int], int] = {}
             for x in self.segs.values():
@@ -9955,6 +9997,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["move_bridge"] = True  # a taken chain readable from its old rank until the new copy is
     if os.environ.get("TRTLLM_KV_POOL_EGRESS_BOOK", "").strip() == "0" and "egress_book" not in options:
         options["egress_book"] = False  # 1' off: a gen read past its rank's egress is answered wait (D's)
+    if os.environ.get("TRTLLM_KV_POOL_LANDING_CAP_SHARE", "").strip() and "landing_cap_share" not in options:
+        options["landing_cap_share"] = float(os.environ["TRTLLM_KV_POOL_LANDING_CAP_SHARE"])  # e.g. 0.03
     if os.environ.get("TRTLLM_KV_POOL_PULL_URGENT_FIRST", "").strip() == "1" and "pull_urgent_first" not in options:
         options["pull_urgent_first"] = True  # a low water's pulls before the early band's, which use leftover egress
     if os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET", "").strip() == "1" and "keep_budget" not in options:
