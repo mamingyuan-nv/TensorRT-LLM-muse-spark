@@ -235,6 +235,11 @@ REBASED_HANDOFF_ENV = "TRTLLM_KV_POOL_REBASED_HANDOFF"
 #: first row not written the chain's new blocks are its generation rank's at the hand-off, pulled after the decode.
 #: K must cover a pass: a pass of max_num_tokens 8192 at 32 tokens a block writes 8 segments.
 FA_AHEAD_ENV = "TRTLLM_KV_POOL_FA_AHEAD"
+#: 1 (default off; design 102 section 4.5): with FA_AHEAD_ENV, a `fa_more` is sent without waiting -- the directory
+#: thread goes on with its queue (hand-offs, load_done) and the answer is taken on the client's receiver thread (the
+#: same handling: new targets join, an answer after the hand-off gives them back, anything but ok stops the asks).
+#: Off: the directory thread waits for each answer (one round trip ahead of whatever it queued after it).
+FA_MORE_ASYNC_ENV = "TRTLLM_KV_POOL_FA_MORE_ASYNC"
 #: Lost windows (11-24): N > 0 (default 0, off) -- a first bind answer without the new end's window write target is
 #: asked again (a write-only bind, hit 0) up to N times, TRTLLM_KV_POOL_RETRY_MAX-spaced, and a window that is not
 #: whole at the hand-off is named there (`win_abandoned`: its cause), so the directory registers no end it cannot
@@ -418,6 +423,7 @@ class CtxTunables:
     recompute_weight: float = 1.0  # RECOMPUTE_WEIGHT_ENV
     rebased_handoff: bool = False  # REBASED_HANDOFF_ENV
     fa_ahead: int = 0  # FA_AHEAD_ENV (segments)
+    fa_more_async: bool = False  # FA_MORE_ASYNC_ENV
     win_reask: int = 0  # WIN_REASK_ENV
     verify_timeout_s: float = 30.0
     write_wait_s: float = 0.02
@@ -453,6 +459,7 @@ class CtxTunables:
                    recompute_weight=max(0.0, _env_float(RECOMPUTE_WEIGHT_ENV, 1.0)),
                    rebased_handoff=os.environ.get(REBASED_HANDOFF_ENV, "0").strip() == "1",
                    fa_ahead=max(0, int(_env_float(FA_AHEAD_ENV, 0.0))),
+                   fa_more_async=os.environ.get(FA_MORE_ASYNC_ENV, "0").strip() == "1",
                    win_reask=max(0, int(_env_float(WIN_REASK_ENV, 0.0))),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
@@ -904,6 +911,28 @@ class DirectoryLink:
         if status != OK:
             self.counts[status] += 1
         return reply, body
+
+    def request_async(self, op: str, callback: Callable[[dict, bytes], None], payload: bytes = b"",
+                      **fields) -> None:
+        """`request` without waiting: `callback(answer fields, answer payload)` -- the same shapes, "unknown" after
+        timeout_s -- on the client's receiver thread. A link without request_async (a stand-in) is asked in place."""
+        self.counts["requests"] += 1
+
+        def done(answer) -> None:
+            reply = dict(answer or {})
+            body = bytes(reply.pop("payload", b"") or b"")
+            status = reply.get("status")
+            if status not in (OK, WAIT, GONE, REFUSED):
+                reply["status"] = status = UNKNOWN
+            if status != OK:
+                self.counts[status] += 1
+            callback(reply, body)
+
+        ask = getattr(self._link, "request_async", None)
+        if ask is None:
+            done(self._link.request(op, payload, timeout_s=self.timeout_s, **fields))
+        else:
+            ask(op, payload, callback=done, timeout_s=self.timeout_s, **fields)
 
     def send(self, op: str, payload: bytes = b"", **fields) -> bool:
         self.counts["sent"] += 1
@@ -4560,10 +4589,22 @@ class CtxPool:
         blocks past its targets are not written, its generation rank's at the hand-off."""
         st: _Req = job["st"]
         started = time.perf_counter()
+        if self.tun.fa_more_async:  # FA_MORE_ASYNC_ENV: the answer on the receiver thread, this thread goes on
+            self.counts["fa_more_async"] = self.counts.get("fa_more_async", 0) + 1
+            try:
+                self.directory.request_async("fa_more", lambda reply, _body: self._fa_more_answer(
+                    rid, st, reply, started), rid=st.drid, frontier=job["frontier"])
+            except Exception as exc:  # noqa: BLE001 - the asks stop; nothing waits for them
+                self._fa_more_answer(rid, st, {"status": UNKNOWN, "error": f"{type(exc).__name__}: {exc}"}, started)
+            return
         try:
             reply, _body = self.directory.request("fa_more", rid=st.drid, frontier=job["frontier"])
         except Exception as exc:  # noqa: BLE001 - the asks stop; nothing waits for them
             reply = {"status": UNKNOWN, "error": f"{type(exc).__name__}: {exc}"}
+        self._fa_more_answer(rid, st, reply, started)
+
+    def _fa_more_answer(self, rid: int, st: "_Req", reply: dict, started: float) -> None:
+        """A `fa_more` answer (the directory thread, or with FA_MORE_ASYNC_ENV the client's receiver thread)."""
         self.ms.setdefault("fa_more", Samples()).add((time.perf_counter() - started) * 1e3)
         rows = []
         if reply.get("status") == OK:

@@ -43,8 +43,8 @@ RID, URID, BASE = 31, 731, 40
 N = 3 * SB  # three segments
 
 
-def make(k: int) -> World:
-    w = World(tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, fa_ahead=k))
+def make(k: int, fa_more_async: bool = False) -> World:
+    w = World(tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, fa_ahead=k, fa_more_async=fa_more_async))
     w.d._predict = lambda *a, **kw: "inclusive"  # (the chain is predicted inclusive: its rank writes the new blocks)
     return w
 
@@ -346,3 +346,113 @@ def test_fa_more_for_a_request_without_ahead_is_refused_and_for_a_gone_one_gone(
         assert reply["status"] == kp.GONE
     finally:
         w.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# TRTLLM_KV_POOL_FA_MORE_ASYNC: the directory thread never waits for a fa_more answer
+
+
+class HeldAnswers:
+    """The world's client with request_async (client.DirectoryClient's): the directory handles the request when it is
+    sent (in order with everything else this rank sends), and its answer reaches the callback when the test says
+    (`deliver`) -- as the receiver thread would, later."""
+
+    def __init__(self, w):
+        self.pending = []
+        client = w.client
+
+        def request_async(op, payload=b"", *, callback, timeout=None, timeout_s=None, **fields):
+            self.pending.append((op, callback, client.request(op, payload, timeout_s=timeout_s, **fields)))
+            return 0
+
+        client.request_async = request_async
+
+    def deliver(self):
+        out, self.pending = self.pending, []
+        for _op, callback, answer in out:
+            callback(answer)
+        return [op for op, _cb, _a in out]
+
+
+def test_async_the_directory_thread_sends_the_ask_and_goes_on_the_answer_joins_the_targets_later():
+    """K = 1, async: after a pass the directory thread sends fa_more and returns with its answer still on its way (the
+    rank's targets unchanged, one ask in flight); the answer, taken on the receiver thread, adds the next segment. The
+    prefill lands whole on the host, as with the waiting ask."""
+    w = make(1, fa_more_async=True)
+    held = HeldAnswers(w)
+    try:
+        blocks = start(w, chain(N, 21))
+        st = w.pool._state(RID)
+        data = {}
+        for lo in range(0, N, SB):
+            a_pass(w, blocks, lo, lo + SB, data, window=lo + SB == N)
+            if lo + SB < N:
+                assert st.fa_more_inflight and st.fa_planned_end == lo + SB  # sent, not answered: the thread went on
+                assert held.deliver() == ["fa_more"]
+                assert not st.fa_more_inflight and st.fa_planned_end == lo + 2 * SB
+        assert w.pool.counts["fa_more_async"] == 2 and w.pool.counts["fa_more_asked"] == 2
+        unit, gen_pages = finish(w, blocks, data)
+        assert unit is not None and not unit.pending and gen_pages == 0, (w.d.counts, w.pool.counts)
+        assert all(o == "host" for _, o in owners(w, blocks)) and w.d.counts.get("fa_ahead_tail", 0) == 0
+        assert not w.d.quarantine.get("ctx0"), w.d.quarantine
+    finally:
+        w.close()
+
+
+def test_async_a_hand_off_queued_behind_the_ask_goes_out_before_its_answer_which_gives_its_target_back():
+    """The head-of-line case the async ask removes: with the answer still on its way the next pass outruns the targets
+    and the request hands off -- the hand-off goes out at once (fa_end: the targets the rank has), the directory gives
+    the planned segment up, and the answer that comes after has its target failed and drained by the rank. Nothing is
+    left quarantined; from the first block not written the chain is the generation rank's, the end registers whole."""
+    w = make(1, fa_more_async=True)
+    held = HeldAnswers(w)
+    try:
+        blocks = start(w, chain(N, 22))
+        data = {}
+        a_pass(w, blocks, 0, SB, data)
+        assert w.pool._state(RID).fa_more_inflight
+        a_pass(w, blocks, SB, N, data, window=True)  # (no target for segments 1 and 2: not written)
+        assert w.pool.handoff(RID, [("g", 0, URID)], max_new=64)
+        w.pump()
+        handoff, = w.sent("handoff")
+        assert handoff["fa_end"] == SB and w.d.counts.get("fa_ahead_unknown_at_handoff") == 1
+        assert held.deliver() == ["fa_more"]
+        assert w.pool.counts["targets_returned"] == 1
+        w.pump()
+        w.pool.complete_saves()
+        w.pump()
+        w.gen.land(str(URID), data)
+        w.gen.end(str(URID))
+        w.pump()
+        assert w.unit(blocks, N) is not None and not w.d.quarantine.get("ctx0"), w.d.quarantine
+        assert not w.violations()
+    finally:
+        w.close()
+
+
+def test_async_an_ask_that_cannot_be_sent_stops_the_asks_and_the_prefill_goes_on():
+    """request_async raising (a closed link): answered unknown in place -- the asks stop, the blocks past the targets
+    are the generation rank's at the hand-off."""
+    w = make(1, fa_more_async=True)
+    try:
+        def broken(*a, **kw):
+            raise ConnectionError("the link is closed")
+
+        w.client.request_async = broken
+        blocks = start(w, chain(N, 23))
+        data = {}
+        a_pass(w, blocks, 0, SB, data)
+        st = w.pool._state(RID)
+        assert st.fa_more_stop and not st.fa_more_inflight and w.pool.counts["fa_more_failed"] == 1
+        for lo in range(SB, N, SB):
+            a_pass(w, blocks, lo, lo + SB, data, window=lo + SB == N)
+        degrade_checks(w, blocks, data, SB)
+    finally:
+        w.close()
+
+
+def test_the_async_switch_comes_from_the_environment(monkeypatch):
+    monkeypatch.delenv(kc.FA_MORE_ASYNC_ENV, raising=False)
+    assert not kc.CtxTunables.from_env().fa_more_async
+    monkeypatch.setenv(kc.FA_MORE_ASYNC_ENV, "1")
+    assert kc.CtxTunables.from_env().fa_more_async
