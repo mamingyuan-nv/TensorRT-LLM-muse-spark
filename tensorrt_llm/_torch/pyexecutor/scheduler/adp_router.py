@@ -112,6 +112,32 @@ def is_unstarted_context(request, parked_count: bool = True) -> bool:
     return request.state == LlmRequestState.CONTEXT_INIT and request.is_first_context_chunk
 
 
+def predict_bind_ranks(all_rank_states: "list[RankState]", room: Optional[List[int]],
+                       items: List[Tuple[int, int]]) -> Dict[int, int]:
+    """The rank a context server's late binding is likely to bind each queued request to (TRTLLM_KV_POOL_EARLY_LOOKUP:
+    the rank that looks it up early). ``items``: (queue item id, prompt tokens) in queue order. Each goes, among the
+    ranks with late-bind room left (every rank when none has any), to the one of least active tokens, then fewest
+    requests -- the balance's key -- with ties by id (TLLM_ADP_ROUTE_TIE_ROTATE's rule), and takes its tokens and one
+    room there. A prediction from this round's allgathered states, the same on every rank; the binding itself is the
+    router's (a different rank is counted, not corrected)."""
+    n = len(all_rank_states)
+    if n == 0:
+        return {}
+    load = [float(s.num_active_tokens) for s in all_rank_states]
+    count = [int(s.num_active_requests) for s in all_rank_states]
+    left = list(room) if room is not None else [float("inf")] * n  # no room list: no late-bind cap
+    out: Dict[int, int] = {}
+    for item_id, tokens in items:
+        ranks = [r for r in range(n) if left[r] > 0] or list(range(n))
+        first = int(item_id) % n
+        rank = min(ranks, key=lambda r: (load[r], count[r], (r - first) % n))
+        out[int(item_id)] = all_rank_states[rank].rank
+        load[rank] += max(int(tokens), 0)
+        count[rank] += 1
+        left[rank] -= 1
+    return out
+
+
 def late_bind_room(all_rank_states: "list[RankState]", slots: int, park: int = 0) -> List[int]:
     """Per rank, how many new requests it may be bound this round: ``slots`` minus its unstarted context requests;
     with ``park`` (CTX_LATE_BIND_PARK_ENV) those are the unparked ones and a rank holding ``park`` parked takes none."""

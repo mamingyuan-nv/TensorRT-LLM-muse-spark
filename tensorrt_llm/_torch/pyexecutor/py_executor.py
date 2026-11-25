@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum
@@ -142,7 +142,7 @@ from .scheduler.adp_router import (CTX_LATE_BIND_ENV, GEN_FIT_BIND_ENV,
                                    gen_fit_bind,
                                    gen_fit_bind_max_rounds,
                                    gen_fit_room_of_gate, late_bind_room,
-                                   unplaced_requests)
+                                   predict_bind_ranks, unplaced_requests)
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -709,12 +709,58 @@ ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
 #: asynchronous KV prefix loads. The connector takes those requests out of the batch after the fleet agreed to forward,
 #: which used to leave the rank empty and veto every rank's forward. Default off.
 ADP_PAD_PENDING_LOAD_ENV = "TLLM_ADP_PAD_PENDING_LOAD"
+#: ``TLLM_ADP_SKIP_IDLE_FORWARD=1`` (default off; the non-overlap loop only): when no rank's final batch holds a real
+#: request -- every rank forwards only padding dummies, e.g. each one's requests all park on asynchronous prefix loads
+#: and TLLM_ADP_PAD_PENDING_LOAD padded every rank (D 2226008: 11 % of the context ranks' time in such forwards) --
+#: the fleet skips the forward: ``_can_queue``'s allgather carries each rank's real rows (no other collective), and the
+#: veto paths every skipped iteration takes already roll the pads back. Counted as "all idle" on the verdict line.
+ADP_SKIP_IDLE_FORWARD_ENV = "TLLM_ADP_SKIP_IDLE_FORWARD"
+
+
+def adp_skip_idle_forward(enable_attention_dp: bool) -> bool:
+    """ADP_SKIP_IDLE_FORWARD_ENV: on only with attention DP (read identically on every rank)."""
+    raw = (os.environ.get(ADP_SKIP_IDLE_FORWARD_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{ADP_SKIP_IDLE_FORWARD_ENV} must be 0 or 1, got {raw!r}")
+    return bool(enable_attention_dp) and raw == "1"
 #: Seconds between the per-rank ``ADP forward verdicts`` INFO lines (attention DP only; default 0 = off).
 ADP_VERDICT_REPORT_ENV = "TLLM_ADP_VERDICT_REPORT_S"
 #: ``TLLM_KV_STEP_GUARD=1``: before ``_can_queue``'s allgather, take out of the batch every generation row whose KV
 #: allocation does not cover this step's writes (``PyExecutor._guard_kv_step``). Default off.
 KV_STEP_GUARD_ENV = "TLLM_KV_STEP_GUARD"
 DEFAULT_ADP_VERDICT_REPORT_S = 0.0
+
+
+def _queue_item_prompt_len(item) -> int:
+    """A queue item's prompt tokens (0 when it carries none here)."""
+    req = getattr(item, "request", None)
+    tokens = getattr(req, "input_token_ids", None) if req is not None else None
+    if tokens is None or len(tokens) == 0:
+        tokens = getattr(req, "input_token_ids_array", None) if req is not None else None
+    return 0 if tokens is None else len(tokens)
+
+
+def _queue_item_chain(item, tokens_per_block: int):
+    """(chain hashes, max_end, disaggregated id) of a queued request as the KV connector hashes the bound request
+    (mooncake_store.keys.BlockHashChain in its ReuseScope: the cache salt, text only), or None for one whose scope the
+    queue item does not tell alike (LoRA, multimodal) or that carries no tokens here. The bound request's gate checks
+    the chain against its own (CtxPool._check_early)."""
+    req = getattr(item, "request", None)
+    if req is None or getattr(req, "lora_config", None) is not None:
+        return None
+    if getattr(req, "multimodal_input", None) is not None:
+        return None
+    tokens = getattr(req, "input_token_ids", None)
+    if tokens is None or len(tokens) == 0:
+        tokens = getattr(req, "input_token_ids_array", None)
+    if tokens is None or len(tokens) == 0:
+        return None
+    from .connectors.mooncake_store.keys import BlockHashChain, ReuseScope
+    chain = BlockHashChain(tokens_per_block, scope=ReuseScope(cache_salt=getattr(req, "cache_salt", None)))
+    hashes = list(chain.extend(tokens))
+    params = getattr(req, "py_disaggregated_params", None)
+    urid = getattr(params, "disagg_request_id", None) if params is not None else None
+    return hashes, (len(tokens) - 1) // tokens_per_block, None if urid is None else int(urid)
 
 
 class PyExecutor:
@@ -848,6 +894,14 @@ class PyExecutor:
         self.enable_attention_dp = model_engine.enable_attention_dp
         # ROUND2 section 1: pad a rank whose whole batch waits on async KV loads; per-rank forward-verdict counters.
         self._adp_pad_pending_load = (self.enable_attention_dp and os.environ.get(ADP_PAD_PENDING_LOAD_ENV, "0") == "1")
+        self._adp_skip_idle_forward = adp_skip_idle_forward(self.enable_attention_dp)
+        # TRTLLM_KV_POOL_EARLY_LOOKUP (kv_pool/ctx_side.EARLY_LOOKUP_ENV): a queued request's lookup from the rank
+        # predicted to bind it (`_issue_early_lookups`); `_early_owner`: queue item id -> that rank, every rank alike.
+        self._early_lookup = False
+        self._early_owner: "OrderedDict[int, int]" = OrderedDict()
+        if self.enable_attention_dp and os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off"):
+            from .kv_pool.ctx_side import early_lookup_on
+            self._early_lookup = early_lookup_on()
         self._adp_verdict_report_s = (float(os.environ.get(ADP_VERDICT_REPORT_ENV, DEFAULT_ADP_VERDICT_REPORT_S))
                                       if self.enable_attention_dp else 0.0)
         self._kv_step_guard = os.environ.get(KV_STEP_GUARD_ENV, "0") == "1"
@@ -4555,15 +4609,22 @@ class PyExecutor:
                 key="f3_veto_drain")
         return due
 
-    def _can_queue(self, scheduled_batch):
+    def _can_queue(self, scheduled_batch, idle_skip: bool = False):
+        """``(can_queue, can_queue_this_rank)``. ``idle_skip`` (ADP_SKIP_IDLE_FORWARD_ENV, the non-overlap loop's two
+        checks): the allgathered row also carries this rank's real rows (``_real_rows``), and a fleet whose ranks
+        hold none -- only padding dummies everywhere -- does not queue (``_last_all_idle``)."""
 
         # can_queue_this_rank is for case that the batch is not empty on this rank, but empty on other ranks
         # For bs == 1, we cannot pad dummy request to make the batch non-empty since it will cause the batch size to be 2.
         # 1 for dummy request, 1 for the yet-to-complete but not-yet-updated request.
+        self._last_all_idle = False
         if self.enable_attention_dp:
             # getattr: minimal executors (test stubs, subclasses built without __init__) have no sink
             head_split = getattr(self, "_head_split", None)
             row = [scheduled_batch.batch_size]
+            if idle_skip:
+                row.append(PyExecutor._real_rows(scheduled_batch))
+            first_split_column = len(row)
             if head_split is not None:
                 # The batch this rank forwards if every rank can queue (the last call before the forward runs after the
                 # KV connector took out the chunks that wait on a prefix load).
@@ -4576,15 +4637,28 @@ class PyExecutor:
             gathered = self.dist.tp_allgather_int64(row)
             tp_batch_sizes = gathered[:, 0].tolist()
             if head_split is not None:
-                self._head_split_rows = gathered[:, 1:].tolist()
+                self._head_split_rows = gathered[:, first_split_column:].tolist()
             # Kept for the forward-verdict counters (_note_forward_verdict): no second gather.
             self._last_tp_batch_sizes = tp_batch_sizes
             can_queue = 0 not in tp_batch_sizes
+            if idle_skip and can_queue and max(gathered[:, 1].tolist()) == 0:
+                # Every rank would forward only padding dummies: nothing real anywhere, so no forward (the veto
+                # paths roll the pads back; parked loads come back through the request queue, not the forward).
+                can_queue = False
+                self._last_all_idle = True
             can_queue_this_rank = scheduled_batch.batch_size > 0
         else:
             can_queue = can_queue_this_rank = scheduled_batch.batch_size > 0
 
         return can_queue, can_queue_this_rank
+
+    @staticmethod
+    def _real_rows(scheduled_batch) -> int:
+        """The requests of this rank's batch that are not padding dummies (attention-DP dummies, the padding
+        reserve's, CUDA graph padding): what a forward would compute for anyone."""
+        return sum(1 for r in scheduled_batch.all_requests()
+                   if not any(getattr(r, name, False) is True
+                              for name in ("is_dummy", "is_attention_dp_dummy", "py_from_adp_pad_reserve")))
 
     def _revert_gen_alloc(self, scheduled_batch):
         """Revert KV cache capacity growth when the batch is skipped.
@@ -6013,7 +6087,8 @@ class PyExecutor:
                 gpu_forward_end = None
                 gpu_forward_events_from_perf_pool = False
 
-                can_queue, _ = self._can_queue(scheduled_batch)
+                idle_skip = getattr(self, "_adp_skip_idle_forward", False)
+                can_queue, _ = self._can_queue(scheduled_batch, idle_skip)
                 first_can_queue = can_queue
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
@@ -6040,7 +6115,7 @@ class PyExecutor:
 
                 # if using a kv connector, we need to call can_queue again since scheduled_batch might have changed
                 if self._kv_connector_moves_kv:
-                    can_queue, _ = self._can_queue(scheduled_batch)
+                    can_queue, _ = self._can_queue(scheduled_batch, idle_skip)
                     if not can_queue:
                         # The metadata bound above will not be saved: undo its save listing (ROOT_CAUSE_NEU F1).
                         self.kv_connector_manager.revert_unforwarded_saves()
@@ -7775,6 +7850,63 @@ class PyExecutor:
             attach_py_objects_to_requests(new_requests, py_request_objects)
 
         waiting_queue.add_requests(new_requests)
+        return new_requests
+
+    #: EARLY_LOOKUP_ENV: queue item ids whose predicted rank is kept (oldest dropped first).
+    _EARLY_OWNER_CAP = 65536
+
+    def _issue_early_lookups(self, items, all_rank_states, room) -> None:
+        """EARLY_LOOKUP_ENV (every rank, the same queue items and states): predict the rank late binding will bind each
+        new queued request to (adp_router.predict_bind_ranks), remember it, and on that rank queue the request's
+        directory lookup now, from the chain its queue item hashes to (`_queue_item_chain`), so the reply arrives
+        while it waits in the queue. Items this rank cannot hash are counted (early_skipped)."""
+        from .kv_pool import ctx_side
+        pool = ctx_side.active()
+        if pool is None:
+            return
+        owners = predict_bind_ranks(all_rank_states, room,
+                                    [(item.id, _queue_item_prompt_len(item)) for item in items])
+        me = self.dist.tp_rank
+        mine, skipped = [], 0
+        for item in items:
+            owner = owners.get(int(item.id))
+            if owner is None:
+                continue
+            self._early_owner[int(item.id)] = owner
+            if owner == me:
+                mine.append(item)
+        while len(self._early_owner) > self._EARLY_OWNER_CAP:
+            self._early_owner.popitem(last=False)
+        tpb = int(getattr(pool, "tokens_per_block", 0) or 0)
+        for item in mine:
+            made = _queue_item_chain(item, tpb) if tpb > 0 else None
+            if made is None:
+                skipped += 1
+                continue
+            hashes, max_end, urid = made
+            pool.early_lookup(int(item.id), urid, hashes, max_end)
+        if skipped:
+            pool.note_early_skipped(skipped)
+
+    def _settle_early_owners(self, all_ranks_new_requests) -> None:
+        """EARLY_LOOKUP_ENV, after the (identical) placement: a request bound to another rank than predicted is counted
+        there (gate_hold_outstanding_misbound: its gate asks as without the switch) and its early state goes from the
+        predicted rank (drop_early)."""
+        from .kv_pool import ctx_side
+        pool = ctx_side.active()
+        me = self.dist.tp_rank
+        misbound = 0
+        for rank, placed in all_ranks_new_requests.items():
+            for item in placed:
+                owner = self._early_owner.pop(int(item.id), None)
+                if owner is None or owner == rank:
+                    continue
+                if rank == me:
+                    misbound += 1
+                if owner == me and pool is not None:
+                    pool.drop_early(int(item.id))
+        if misbound and pool is not None:
+            pool.note_early_misbound(misbound)
 
     def _get_request_admission_capacity(self) -> int:
         """Return the maximum number of distinct requests admitted at once."""
@@ -8239,11 +8371,19 @@ class PyExecutor:
             all_rank_states = None
 
         # 2. Fetch and enqueue to waiting queue
-        self._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests)
+        enqueued = self._fetch_and_enqueue_requests(waiting_queue,
+                                                    total_num_live_requests)
 
         # 3. Pop requests from waiting queue
         # (getattr: executors built without __init__, as in unit-test harnesses, have late binding off)
         late_slots = getattr(self, "_ctx_late_bind", 0)
+        if (enqueued and late_slots and all_rank_states is not None
+                and getattr(self, "_early_lookup", False)):
+            # Before the pop: a request bound this very round still asks ahead of its gate.
+            self._issue_early_lookups(
+                enqueued, all_rank_states,
+                late_bind_room(all_rank_states, late_slots,
+                               getattr(self, "_ctx_late_bind_park", 0)))
         late_room = (late_bind_room(all_rank_states, late_slots, getattr(self, "_ctx_late_bind_park", 0))
                      if late_slots and all_rank_states is not None else None)
         num_waiting = len(waiting_queue)
@@ -8315,6 +8455,8 @@ class PyExecutor:
                 self.request_broadcaster.deliver_placed_requests(
                     all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
+            if getattr(self, "_early_owner", None):
+                self._settle_early_owners(all_ranks_new_requests)
 
             all_new_flat = [
                 req for reqs in all_ranks_new_requests.values() for req in reqs
@@ -9799,8 +9941,11 @@ class PyExecutor:
         st["last"] = now
         st["iters"] = st.get("iters", 0) + 1
         sizes = getattr(self, "_last_tp_batch_sizes", None) or []
-        work = bool(sizes) and max(sizes) > 0
+        all_idle = getattr(self, "_last_all_idle", False) is True and not can_queue
+        work = bool(sizes) and max(sizes) > 0 and not all_idle  # an all-idle skip: only pads anywhere, no work
         st["last_wasted"] = (not can_queue) and work
+        if all_idle:
+            st["veto_all_idle"] = st.get("veto_all_idle", 0) + 1
         real = ([r for r in self.active_requests if not r.is_attention_dp_dummy]
                 if not can_queue or scheduled_batch.num_context_requests else [])
         if not can_queue:
@@ -9834,12 +9979,14 @@ class PyExecutor:
             return
         g = lambda k: st.get(k, 0)
         steps = g("ctx_steps")
+        # ADP_SKIP_IDLE_FORWARD_ENV only: without the knob the line is the one it always was.
+        idle = f"all idle {g('veto_all_idle')}; " if getattr(self, "_adp_skip_idle_forward", False) else ""
         pads = getattr(self, "_adp_pending_load_pads", 0)
         self._adp_pending_load_pads = 0
         logger.info(
             f"ADP forward verdicts over {now - st['since']:.0f} s: {g('iters')} iterations; vetoed "
             f"{g('veto_first') + g('veto_second')} (first check {g('veto_first')}, after the async-load removal "
-            f"{g('veto_second')}; {g('veto_work')} while a rank had work, {st.get('veto_wall', 0.0):.1f} s of "
+            f"{g('veto_second')}; {idle}{g('veto_work')} while a rank had work, {st.get('veto_wall', 0.0):.1f} s of "
             f"{st.get('wall', 0.0):.1f} s wall); pending-load pads {pads}; empty here at a veto: idle {g('empty_idle')}, "
             f"async-load admission {g('empty_async_load_admission')}, all parked {g('empty_all_parked')}, nothing fitted "
             f"{g('empty_nothing_fitted')}, dummy not scheduled {g('empty_dummy_not_scheduled')}; ctx steps {steps}, {g('ctx_tokens')} tokens "
