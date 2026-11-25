@@ -370,6 +370,9 @@ def test_the_directory_runs_by_path_without_tensorrt_llm(tmp_path):
     probe = ("import runpy, sys\n"
              f"sys.argv = ['directory.py', '--address-file', {address!r}, '--host', '127.0.0.1']\n"
              "import threading, os, signal\n"
+             # (a suite started as a background job runs with SIGINT ignored, and the child inherits that: Python
+             # then installs no KeyboardInterrupt handler and the SIGINT below would never stop the directory)
+             "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
              "threading.Timer(3.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()\n"
              "try:\n"
              f"    runpy.run_path({script!r}, run_name='__main__')\n"

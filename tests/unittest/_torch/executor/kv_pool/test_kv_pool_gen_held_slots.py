@@ -377,9 +377,12 @@ def test_with_the_pool_off_no_generation_pool_is_made_whatever_the_window_switch
 def test_the_gen_hello_carries_the_full_attention_pool_s_pages():
     """The directory's hold budget (10 % of the rank's full-attention pool): `fa_pool_pages` in the hello, the pages of
     that pool group -- one a block, as gen_end's lists count them."""
-    import inspect
-
-    src = inspect.getsource(gs.create_for_executor)
+    # (the function's text by its name in the file now, not by the line the imported module saw it at: inspect
+    # reads the file again, and a file changed since the import put another line under that number)
+    with open(gs.__file__) as f:
+        text = f.read()
+    node = next(n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == "create_for_executor")
+    src = ast.get_source_segment(text, node)
     assert 'hello["fa_pool_pages"] = fa_slots' in src
     assert src.index('hello["fa_pool_pages"]') < src.index("GenDirectory.connect(")  # in the hello it sends
 
