@@ -1164,6 +1164,9 @@ class World:
         elif kind == "restore":
             self.demoted_keys.discard(e["key"])
             self.count("restores")
+        elif kind == "anchor_kept":  # (keep_superseded: a first prompt's end its successor's landing left an LRU end)
+            self.demoted_keys.discard(e["key"])
+            self.count("anchors_kept")
         elif kind == "complete":
             if e["line"] and e["line"][0][0] in self.done_now:
                 self.count("landed_together")  # it and the end it continued completed on this one message
@@ -1172,7 +1175,8 @@ class World:
                 if branch:
                     break  # other ends hang from it: it stays, and so does the line above it
                 x = self.d.units.get(uid)
-                if x is not None and x.live and x.superseded is None:  # (keep_superseded: kept, the first eviction)
+                if x is not None and x.live and x.superseded is None and x.anchor != 2:  # (keep_superseded: kept as
+                    #                 the first eviction, or a first prompt's end kept as an LRU end: neither strands)
                     self.fail("strand", f"the end at {x.end} stays, neither superseded nor a leaf, though the end at "
                                         f"{e['end']} that continued its line landed whole")
         elif kind == "supersede":  # (by one that landed whole: its line resumes there; or, I53, not yet)
@@ -2647,20 +2651,23 @@ def _superseded_world(kind: str, seed: int) -> "World":
 @pytest.mark.parametrize("kind", sorted(SUPERSEDED_WORLDS))
 def test_a_world_keeping_superseded_ends_keeps_every_invariant(kind):
     """keep_superseded (TRTLLM_KV_POOL_KEEP_SUPERSEDED=1; off by default): an end a successor that landed whole
-    supersedes stays as the pool's lowest-priority unit. Every check holds on every seed -- no live end evicted while
-    a kept one was evictable (superseded), strand and pin as they were (a kept end is neither), the kept ends' books
-    (tables) --, ends are kept and evicted first, and the roomy and chase worlds resume at kept ends
-    (superseded_hits)."""
-    got = {k: 0 for k in ("superseded_kept", "superseded_evicted", "superseded_hits", "superseded_forked")}
+    supersedes stays as the pool's lowest-priority unit -- but a first prompt's end (anchor) stays an LRU end. Every
+    check holds on every seed -- no live end evicted while a kept one was evictable (superseded), strand and pin as
+    they were (a kept end is neither; an anchor kept is stranded, the LRU's at its own age), the kept ends' books
+    (tables) --, both kinds are kept, no anchor is ever a tenant, and the roomy and chase worlds resume at kept ends
+    (superseded_hits, anchor_kept_hits)."""
+    got = {k: 0 for k in ("superseded_kept", "superseded_evicted", "superseded_hits", "superseded_forked",
+                          "anchor_kept", "anchor_kept_hits", "anchor_hits")}
     for seed in SEEDS:
         w = _superseded_world(kind, seed).run()
         for k in got:
             got[k] += w.d.counts.get(k, 0)
         w.d.check_invariants()
+        assert not any(u.anchor and u.superseded is not None for u in w.d.units.values())
     print(f"\n[keep superseded] {kind}: {got} on {len(SEEDS)} seeds")
-    assert got["superseded_kept"] > 0, got
+    assert got["superseded_kept"] > 0 and got["anchor_kept"] > 0, got
     if kind in ("roomy", "chase"):
-        assert got["superseded_hits"] > 0, got
+        assert got["superseded_hits"] + got["anchor_kept_hits"] > 0, got
 
 
 @pytest.mark.parametrize("keep", [False, True])
@@ -2668,7 +2675,7 @@ def test_a_world_names_why_its_lookups_found_no_end(keep):
     """no_end_why (TRTLLM_KV_POOL_NO_END_WHY=1) in the roomy world, every seed: each lookup answer names a cause
     exactly when it found rows owned past its resume point (fa > resume; an end there past the client's max_end aside),
     the causes counted add up to the answers that named one; with keep_superseded off, superseded ends are named, on,
-    lookups resume from kept ones instead (superseded_hits) and fewer name superseded."""
+    lookups resume from kept ones instead (superseded_hits, anchor_kept_hits) and fewer name superseded."""
     named = {}
     for seed in SEEDS:
         world = dict(SUPERSEDED_WORLDS["roomy"], options={"no_end_why": True, "keep_superseded": keep})
@@ -2689,7 +2696,8 @@ def test_a_world_names_why_its_lookups_found_no_end(keep):
         w.run()
         for why in ("superseded", "given_up", "outside_tail", "never_end"):
             named[f"count_{why}"] = named.get(f"count_{why}", 0) + w.d.counts.get(f"lookup_no_end_{why}", 0)
-        named["hits"] = named.get("hits", 0) + w.d.counts.get("superseded_hits", 0)
+        named["hits"] = named.get("hits", 0) + w.d.counts.get("superseded_hits", 0) + \
+            w.d.counts.get("anchor_kept_hits", 0)
     print(f"\n[no_end_why] keep_superseded {keep}: {named}")
     for why in ("superseded", "given_up", "outside_tail", "never_end"):
         assert named.get(why, 0) == named[f"count_{why}"], named

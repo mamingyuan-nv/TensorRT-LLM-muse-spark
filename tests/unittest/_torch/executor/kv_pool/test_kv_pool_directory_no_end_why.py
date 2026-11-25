@@ -59,9 +59,9 @@ def test_a_superseded_end_is_named_and_a_kept_one_resumes():
     p, c1 = two_turns()
     look = lookup(p, "r3", chain("x", 12, c1))
     assert (look["resume"], look["no_end_why"]) == (0, "superseded") and p.d.counts["lookup_no_end_superseded"] == 1
-    q, c1 = two_turns(keep_superseded=True)  # (kept: the fork resumes there -- nothing to name)
+    q, c1 = two_turns(keep_superseded=True)  # (r1's end, a first prompt's, kept: the fork resumes there)
     look = lookup(q, "r3", chain("x", 12, c1))
-    assert (look["resume"], look["no_end_why"]) == (8, None) and q.d.counts["superseded_hits"] == 1
+    assert (look["resume"], look["no_end_why"]) == (8, None) and q.d.counts["anchor_kept_hits"] == 1
 
 
 def test_an_evicted_or_lost_end_is_given_up():

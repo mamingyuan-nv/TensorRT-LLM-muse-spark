@@ -21,7 +21,13 @@ it uses -- takes only room nothing else needs: its grains are free room to every
 that needs them evicts it first, before any live end and any FA a live end needs, O(1) a take, nothing written back
 (I13's retire is that eviction); a fork there (a parallel sub-agent, a retry) resumes from its window while it stays
 (superseded_hits), and is an end again with that fork hanging from it (superseded_forked); the end that superseded it
-lost, it is the end of its line again (superseded_restored)."""
+lost, it is the end of its line again (superseded_restored).
+
+A conversation's first-prompt end (`anchor`: its writer continued no end exactly) is never superseded with the switch
+on (design 99c rule 1: about three quarters of the forks split inside the first sibling's first prompt, 1,500-4,300
+tokens saved per GiB a lane against 67-226 for the other superseded windows): it stays an end of the pool's one LRU,
+stranded under its successor, its window evicted at its own age (anchor_kept, anchor_kept_hits); anchor_hits counts
+resumes from first-prompt ends in every arm."""
 
 __extra_import_path__ = ["."]
 
@@ -32,15 +38,18 @@ pytestmark = pytest.mark.cpu_only
 
 
 def superseded(keep: bool, **options):
-    """r1's chain [0, 8) landed whole, then r2 continued it to 12 and landed whole: r1's end superseded."""
+    """r0's first prompt [0, 4) (its end an anchor), r1 continued it to 8, r2 continued that to 12, each landed whole:
+    r1's end superseded (off: r0's too; on: r0's kept as an LRU end)."""
     p = Pool(keep_superseded=keep, **options)
-    c1 = chain("a", 8)
+    c0 = chain("a", 4)
+    p.turn("r0", c0)
+    c1 = chain("a", 8, c0)
     p.turn("r1", c1)
     u1 = p.unit(c1, 8)
-    assert u1 is not None
+    assert u1 is not None and not u1.anchor
     c2 = chain("a", 12, c1)
     p.turn("r2", c2)
-    assert p.d.counts["superseded"] == 1
+    assert p.d.counts["superseded"] == (1 if keep else 2) and p.d.counts.get("anchor_kept", 0) == (1 if keep else 0)
     return p, c1, u1
 
 
@@ -85,7 +94,9 @@ def test_any_allocation_evicts_the_superseded_end_first_never_a_live_end():
     p.turn("ra", ca)  # (A: older, live, a leaf)
     a = p.unit(ca, 8)
     p.t += 10.0
-    c1 = chain("a", 8)
+    c0 = chain("a", 4)
+    p.turn("r0", c0)  # (a first prompt's end: an LRU end however superseded)
+    c1 = chain("a", 8, c0)
     p.turn("r1", c1)
     u1 = p.unit(c1, 8)
     p.turn("r2", chain("a", 12, c1))
@@ -102,7 +113,7 @@ def test_any_allocation_evicts_the_superseded_end_first_never_a_live_end():
     assert b["status"] == "ok" and b["write"] is not None, b  # (its window placed: the superseded end's room)
     assert not u1.live and a.live and p.d.counts["superseded_evicted"] == 1
     assert p.d.counts.get("evicted_local", 0) == evicted0  # (no live end evicted for it)
-    assert p.lookup("r10", chain("x", 12, c1))["resume"] == 0  # (gone: a fork there recomputes, as when off)
+    assert p.lookup("r10", chain("x", 12, c1))["resume"] == 4  # (gone: a fork there resumes at r0's first-prompt end)
     st = p.d.stats()["superseded"]
     assert (st["now"], st["grains_now"], st["kept"], st["evicted"]) == (0, 0, 1, 1) and st["evicted_grains"] > 0
     p.d.check_invariants()
@@ -116,7 +127,9 @@ def test_the_superseded_end_is_the_heaps_top_whatever_its_age():
     p.turn("ra", ca)
     a = p.unit(ca, 8)
     p.t += 30.0
-    c1 = chain("a", 8)
+    c0 = chain("a", 4)
+    p.turn("r0", c0)
+    c1 = chain("a", 8, c0)
     p.turn("r1", c1)
     u1 = p.unit(c1, 8)
     p.turn("r2", chain("a", 12, c1))
@@ -171,3 +184,54 @@ def test_rows_that_become_a_kept_ends_own_are_its_room_and_its_arenas_first_evic
     assert p.d._free_room(arena) == arena.free + sum(n for s in rows for _, _, n in s.host.runs)
     assert p.d._superseded_top(arena) is u1
     p.d.check_invariants()
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_a_first_prompts_end_stays_an_lru_end_and_other_superseded_ends_are_tenants(keep):
+    """r0's first prompt end at 4 (an anchor: it continued no end), r1's at 8 continuing it, r2's at 12 continuing
+    r1's. On: r0's end is no tenant -- never in the kept list, stranded under r1's, the LRU's at its own age, a fork
+    inside the sibling's prompt resumes from it (anchor_hits, anchor_kept_hits) -- while r1's is a tenant. Off: both go
+    when their successors land, as before; a lookup that resumed from r0's end before that counts anchor_hits too."""
+    p = Pool(keep_superseded=keep)
+    c0 = chain("a", 4)
+    p.turn("r0", c0)
+    u0 = p.unit(c0, 4)
+    assert u0.anchor == 1
+    assert p.lookup("q0", chain("sib0", 8, c0))["resume"] == 4 and p.d.counts["anchor_hits"] == 1  # (every arm)
+    c1 = chain("a", 8, c0)
+    p.turn("r1", c1)
+    u1 = p.unit(c1, 8)
+    p.turn("r2", chain("a", 12, c1))
+    if not keep:
+        assert not u0.live and not u1.live and not p.d.counts.get("anchor_kept")
+        assert p.lookup("q1", chain("sib1", 8, c0))["resume"] == 0
+        return
+    assert u0.live and u0.anchor == 2 and u0.superseded is None and u0.uid not in p.d._sup_of
+    assert u1.live and u1.superseded is not None and u1.uid in p.d._sup_of
+    assert p.d._stranded(u0) and p.d._evictable(u0) and u0.order == u0.last_use  # (an LRU end at its own age)
+    assert p.lookup("q1", chain("sib1", 8, c0))["resume"] == 4
+    assert p.d.counts["anchor_hits"] == 3 and p.d.counts["anchor_kept_hits"] == 1  # (q0, r1's turn, q1)
+    st = p.d.stats()["superseded"]
+    assert (st["anchor_kept"], st["anchor_kept_hits"], st["kept"]) == (1, 1, 1)
+    p.d.check_invariants()
+
+
+def test_an_end_that_continued_one_is_no_anchor_and_a_rewind_point_start_is():
+    """The structural rule: an end whose writer resumed exactly at an end continues it (no anchor); one that began
+    at the root -- or resumed inside a deeper end's tail, a fork point -- is a first prompt's (anchor)."""
+    p = Pool(keep_superseded=True, segments=4)
+    c0 = chain("a", 8)
+    p.turn("r0", c0)
+    c1 = chain("a", 12, c0)
+    p.turn("r1", c1)
+    assert p.unit(c0, 8).anchor and not p.unit(c1, 12).anchor
+    c2 = chain("fork", 16, c1[:10 * kp.HASH_BYTES])  # (leaves the tables at 10, inside the end at 12's tail)
+    look = p.ask({"op": "lookup", "peer": "ctx0", "rid": "r2", "tail": 3}, c2)[0]
+    assert look["resume"] == 10 and look.get("unit") == p.unit(c1, 12).uid
+    b, _ = p.bind("r2", 10, unit=look["unit"])
+    p.load_done("r2", b["grant"])
+    p.sign("r2", c2, 10, 6)
+    p.win("r2", b["write"])
+    p.handoff("r2", c2, 10)
+    p.land_all("r2")
+    assert p.unit(c2, 16) is not None and p.unit(c2, 16).anchor

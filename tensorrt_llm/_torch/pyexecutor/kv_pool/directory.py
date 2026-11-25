@@ -605,8 +605,12 @@ DEFAULTS = {
     #                            grains count as free room (`_free_room`), any allocation that needs them evicts it
     #                            first, before any live end or FA a live end needs (`_take_superseded`,
     #                            `_superseded_top`: O(1) a take, nothing written back), and until then a fork at its
-    #                            end (a parallel sub-agent, a retry) resumes from its window (superseded_hits); off: it
-    #                            goes at once (I13), as before. On, I13's retire is that eviction
+    #                            end (a parallel sub-agent, a retry) resumes from its window (superseded_hits); but a
+    #                            first-prompt end (`anchor`: its writer continued no end exactly -- it began at the
+    #                            root, a fork point or inside a tail; design 99c rule 1) is never superseded: it stays
+    #                            an end of the pool's one LRU (stranded once its successor landed: evict_stranded takes
+    #                            its window at its own age), anchor_kept. Off: a superseded end goes at once (I13), as
+    #                            before. On, I13's retire is that eviction
     "no_end_why": False,  # (TRTLLM_KV_POOL_NO_END_WHY=1) a lookup answer says why rows the pool owns past its resume
     #                       point have no end to resume them at (no_end_why: superseded, given_up, outside_tail,
     #                       never_end; null: none), counted lookup_no_end_<why> -- a diagnosis, it decides nothing;
@@ -1215,9 +1219,11 @@ class _Win:
 
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
-                 "live", "order", "client", "succ", "forked", "early", "early_key", "demoted", "superseded")  # order:
-#          its place in the pool's LRU (`_order`); client: its last use by a client -- a lookup, bind, load_done or
-#          decode end; superseded: the end that superseded it while it stays (`keep_superseded`), else None;
+                 "live", "order", "client", "succ", "forked", "early", "early_key", "demoted", "superseded",
+                 "anchor")  # order: its place in the pool's LRU (`_order`); client: its last use by a client -- a
+#          lookup, bind, load_done or decode end; superseded: the end that superseded it while it stays
+#          (`keep_superseded`), else None; anchor: a first-prompt end (its writer continued no end exactly: 1; 2 once
+#          keep_superseded kept it past a successor's landing), else 0;
 #          succ: live ends that continue it, not completed; forked: two ends below it once; early / early_key: the end
 #          (block, key) it demoted while readable whole, till it landed whole; demoted: the end that demoted it
 
@@ -3825,13 +3831,22 @@ class Directory:
                         self._event("restore", key=src.key, end=src.end, uid=src.uid)
                         self._reorder(src)
                     return  # a branch point other ends hang from
-                self._event("supersede", key=src.key, end=src.end, by=by.key, by_end=by.end, by_pending=by.pending,
-                            by_uid=by.uid, by_rows=self._rows_now(by) if self.record_events and by.pending else None)
-                self._count("superseded")
-                if self.keep_superseded and src.win.host is not None and src.win.state == OWNED and not src.pending:
-                    self._keep_superseded(src, by)  # (the pool's lowest-priority unit from now on)
-                else:  # (off; on, an end not landed whole or whose window a lender holds: no room of its own to keep)
-                    self._void(src, "superseded")
+                if self.keep_superseded and src.anchor:  # a first prompt's end: never superseded, an LRU end (stranded
+                    src.anchor = 2  # under `by` from now on: evict_stranded takes its window at its own age -- an
+                    src.demoted = None  # early demotion by `by` ends with it)
+                    self._count("anchor_kept")
+                    self._event("anchor_kept", key=src.key, end=src.end, uid=src.uid, by=by.key, by_end=by.end)
+                    self._reorder(src)
+                else:
+                    self._event("supersede", key=src.key, end=src.end, by=by.key, by_end=by.end,
+                                by_pending=by.pending, by_uid=by.uid,
+                                by_rows=self._rows_now(by) if self.record_events and by.pending else None)
+                    self._count("superseded")
+                    if self.keep_superseded and src.win.host is not None and src.win.state == OWNED and \
+                            not src.pending:
+                        self._keep_superseded(src, by)  # (the pool's lowest-priority unit from now on)
+                    else:  # (off; on, an end not landed whole or whose window a lender holds: no room of its own)
+                        self._void(src, "superseded")
             if "I51" in self.ablate:
                 return
             src = up
@@ -4864,6 +4879,7 @@ class Directory:
         noeta: List[bool] = []  # per row of segs: not readable and nothing of it on its way (no_eta)
         win_noeta = False  # the resume end's window not landed and nobody writing it
         resume_sup = False  # (the end whose window a resume reads: a superseded one kept, keep_superseded)
+        resume_anchor = 0  # (... a first prompt's end: `_Unit.anchor`)
         tail_missed = False  # (a rewind point no deeper end's own tail holds)
         for s, k in walk:
             if self._src_q and self._seg_quarantined(s):
@@ -4899,7 +4915,7 @@ class Directory:
             resume, keep, resume_tail = fa, len(segs), u.win.tail
             wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
             win_noeta = not win_owned and u.win.task is None
-            resume_sup = u.superseded is not None
+            resume_sup, resume_anchor = u.superseded is not None, u.anchor
             if all_ready and win_owned:
                 ready, ready_tail = fa, u.win.tail
         point = min(fa, max_end)
@@ -4915,7 +4931,7 @@ class Directory:
                 resume, keep, resume_unit, resume_tail = point, len(segs), u, u.win.tail
                 wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
                 win_noeta = not win_owned and u.win.task is None
-                resume_sup = u.superseded is not None
+                resume_sup, resume_anchor = u.superseded is not None, u.anchor
                 self._count("rollback_lookups")
                 if all_ready and win_owned:
                     ready, ready_tail = point, u.win.tail
@@ -4929,6 +4945,10 @@ class Directory:
             self._count("lookup_no_eta_waits")
         if resume_sup:
             self._count("superseded_hits")  # (a lookup resumes from a superseded end kept: keep_superseded)
+        if resume_anchor:
+            self._count("anchor_hits")  # (a lookup resumes from a first prompt's end -- a measurement, every arm)
+            if resume_anchor == 2:
+                self._count("anchor_kept_hits")  # (... one keep_superseded kept past its successor's landing)
         self._count("lookup_resume" if resume else "lookup_miss")
         if resume > ready:
             self._count("lookup_wait")
@@ -6245,6 +6265,7 @@ class Directory:
         self._gone_end.pop(key, None)
         u.kids, u.rid, u.live, u.parent, u.source, u.succ, u.forked = set(), req.rid, True, None, None, 0, False
         u.early = u.early_key = u.demoted = u.superseded = None
+        u.anchor = 0
         for s in path[:-1]:
             p = self.by_end.get(s.hashes[-HB:])
             if p is not None and p.live and p.end == s.start + s.n:
@@ -6284,6 +6305,8 @@ class Directory:
         elif src is not None:
             u.source = src
             src.succ += 1
+        else:  # (its writer continued no end exactly -- from the root, a fork point, inside a tail: a first prompt's)
+            u.anchor = 1
         if u.pending == 0:
             self._complete(u)
         else:
@@ -8677,11 +8700,13 @@ class Directory:
     def superseded_stats(self) -> dict:
         """keep_superseded on the stats line: the superseded ends kept now and their grains (room nothing else needs),
         and since the start -- kept, resumed from (hits), forked (an end again), restored (the end that superseded it
-        was lost), evicted (and their grains)."""
+        was lost), evicted (and their grains); first-prompt ends kept as LRU ends instead (anchor_kept) and resumed
+        from since (anchor_kept_hits). anchor_hits, every arm: in the counts."""
         c = self.counts
         return {"now": len(self._sup_of), "grains_now": sum(self._sup_room.values()),
                 **{k: c.get(f"superseded_{k}", 0) for k in ("kept", "hits", "forked", "restored", "evicted",
-                                                             "evicted_grains")}}
+                                                             "evicted_grains")},
+                "anchor_kept": c.get("anchor_kept", 0), "anchor_kept_hits": c.get("anchor_kept_hits", 0)}
 
     def msg_stats(self) -> Dict[str, Dict[str, float]]:
         """Per message type (and "tick"), the time in `handle` (`tick`), us: p99 of its last 4096 and the most since
