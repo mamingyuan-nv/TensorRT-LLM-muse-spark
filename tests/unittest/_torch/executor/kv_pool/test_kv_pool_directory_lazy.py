@@ -389,3 +389,63 @@ def test_a_tick_finds_the_host_tail_once_for_every_short_rank(monkeypatch):
         assert len(tops) == len(set(tops)) <= len(p.d.arenas), len(tops)  # (each arena's top once a tick)
     print(f"\n[host tail] {held} held chains on 32 ranks: a tick {min(took) * 1e3:.1f} ms, "
           f"{p.d.counts['host_tail_scans']} scans in all")
+
+
+def _keep_two_classes(urgent_first: bool):
+    """Rank 0 holds chains a-d (8 pages each); a report in keep's early band takes a (background), one under its low
+    water takes more (urgent) -- with every pull held back meanwhile (the rank's egress bucket emptied), so they all
+    wait queued."""
+    p = pool(keep_on_gen=True, pull_urgent_first=urgent_first, **keep_marks(30, 20))
+    for i, rid in enumerate(("a", "b", "c", "d")):
+        finished(p, rid, first_page=10 * i)
+        p.t += 1.0
+    p.d.egress._b["g/0"] = [0.0, p.t]  # (nothing in the bucket: no pull goes yet)
+    room(p, free=40, held=4, held_pages=32)  # (in the band, 30-50 free: a, background)
+    room(p, free=2, held=4, held_pages=32)  # (under the low water, 30: b, c, d, urgent)
+    return p
+
+
+def test_with_pull_urgent_first_a_low_waters_pulls_go_before_the_bands_and_the_band_takes_only_slack():
+    """pull_urgent_first (TRTLLM_KV_POOL_PULL_URGENT_FIRST=1; off by default; E: P 12 GB/s with strict priority):
+    under a low water an admission needs the room -- those chains' pulls go first, on every rank, before the early
+    band's (keep's background); the band takes the gen GPU's egress only while the bucket stays 3/4 full (urgent:
+    1/2), and a bind's gen read never waits for either. Off: one queue, in the order taken (the band's a first)."""
+    for urgent_first in (False, True):
+        p = _keep_two_classes(urgent_first)
+        assert pulls(p) == []
+        burst = p.d.egress.burst
+        p.d.egress._b["g/0"] = [0.70 * burst, p.t]  # (between 1/2 and 3/4 of the burst after one 4 MiB pull)
+        p.tick(0.0)
+        first = [m["rid"] for m in pulls(p)]
+        if not urgent_first:
+            assert first and first[0] == "a"  # (one queue: the band's chain went first)
+            continue
+        assert first and "a" not in first and set(first) <= {"b", "c", "d"}, first  # (urgent only, on 70 %)
+        assert p.d.counts["pull_urgent_chains"] >= 1
+        p.d.egress._b["g/0"] = [float(burst), p.t]  # (a full bucket: slack)
+        n = len(pulls(p))
+        p.tick(0.0)
+        assert "a" in [m["rid"] for m in pulls(p)[n:]]  # (the band's pulls on slack)
+        p.d.egress._b["g/0"] = [0.0, p.t]  # (empty: no pull goes) -- and a bind of a held chain reads at once
+        c2 = chain("b", 12, chain("b", 8))
+        p.lookup("r9", c2)
+        b, _ = p.bind("r9", 8)
+        assert b["status"] == "ok" and b["wait"] is None and b["gen_reads"], b
+
+
+def test_pull_urgent_first_off_plans_byte_for_byte_as_before():
+    """Off (the default): the planners' messages are those of db5974ed8b, byte for byte -- the directory world's plan
+    worlds (pull_every_event, lazy), seeds 0 and 1: their sha256 recorded then."""
+    import hashlib
+
+    import test_kv_pool_directory_world as tw
+    want = {("pull_every_event", 0): (3225, "6533a66e056f3ec7"), ("pull_every_event", 1): (2921, "7be8bd2036e4426d"),
+            ("lazy", 0): (3441, "5db27790c74f7617"), ("lazy", 1): (3310, "fd76a14d9875f59e")}
+    for (kind, seed), (n, digest) in want.items():
+        msgs = tw._plans(seed=seed, **tw.PLAN_WORLDS[kind])
+        h = hashlib.sha256()
+        for dest, msg, payload in msgs:
+            h.update(dest.encode())
+            h.update(msg.encode())
+            h.update(payload)
+        assert (len(msgs), h.hexdigest()[:16]) == (n, digest), (kind, seed)

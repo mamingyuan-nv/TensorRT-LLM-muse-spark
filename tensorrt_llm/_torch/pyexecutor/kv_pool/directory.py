@@ -329,7 +329,7 @@ import sys
 import time
 import traceback
 from collections import deque
-from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -501,6 +501,11 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "pull_urgent_first": False,  # (TRTLLM_KV_POOL_PULL_URGENT_FIRST=1) a rank's pulls in two queues: urgent -- the
+    #                              chains its room's shortness took under its low water (an admission needs the room)
+    #                              -- planned for every rank before any background one (keep's early band), which
+    #                              takes a gen GPU's egress only while its bucket stays 3/4 full (urgent: 1/2), bind
+    #                              reads first as ever; the P bucket serves urgent first (E: P 12 GB/s, 11-24)
     "pull_plan_on_tick": False,  # ... or (TRTLLM_KV_POOL_PULL_PLAN_ON_TICK=1) only at the tick: those inputs just
     #                              ask for one (counted pull_plans_deferred). D (53daddba60): 113,726 plans from
     #                              landings, 68 % of its landed handling -- each a scan of every pull candidate
@@ -1218,6 +1223,9 @@ class Directory:
         self._read_bytes: Dict[str, int] = {}  # "machine" / "machine/card" -> bytes granted to readers so far
         self.egress = GenEgress(self.gen_egress_bps, self.gen_egress_burst, self.clock)  # per gen GPU, all readers
         self._pull_queue: Dict[str, deque] = {}  # gen "instance/rank" -> its segments waiting for a pull (M1b)
+        #: pull_urgent_first: the urgent ones' queues (the chains in `_urgent_rids`: taken under a low water)
+        self._pull_urgent: Dict[str, deque] = {}
+        self._urgent_rids: Set[str] = set()
         self._pull_reads: Dict[int, List[_GenCopy]] = {}  # a pull task -> the gen copies it reads
         self._resv: Dict[str, _Host] = {}  # rid -> the room reserved for the rest of its chain's pulls (I31)
         self._resv_grow_q: set = set()  # rids whose chain's rest grew past its reservation (`_resv_grow`)
@@ -3313,7 +3321,7 @@ class Directory:
                 if any(x is cp for x in cps):
                     cps.append(tc)
             if tc.live and self._pull_wanted(t):
-                self._pull_queue.setdefault("/".join(map(str, tc.gen)), deque()).append(t)
+                self._queue_for("/".join(map(str, tc.gen)), t).append(t)
         if s.owner == VICTIM and self.victims is not None:
             self.victims.split(s, t, k)  # the tail's lent pages (and its readers) go with the tail
         for uid in s.units:
@@ -3482,6 +3490,7 @@ class Directory:
             self._uncommit(req)
         self._resv_free(rid)  # nothing of it is pulled any more
         self._by_segment.discard(rid)
+        self._urgent_rids.discard(rid)
         self._pull_wait_t0.pop(rid, None)
         self._resv_wait_t0.pop(rid, None)
         self._gen_move_t0.pop(rid, None)
@@ -3935,11 +3944,18 @@ class Directory:
         if old is not None:
             self._maybe_done(old)
 
+    def _queue_for(self, key: str, s: _Seg) -> deque:
+        """Rank `key`'s pull queue for `s`: the urgent one if its chain was taken under a low water
+        (`pull_urgent_first`), else the one queue."""
+        if self.pull_urgent_first and s.rid in self._urgent_rids:
+            return self._pull_urgent.setdefault(key, deque())
+        return self._pull_queue.setdefault(key, deque())
+
     def _pull_again(self, s: _Seg) -> None:
         """A segment a load meant to take along stays where it is (shared since, landed, not loaded, an inclusive
         hand-off, a lost request): back in its rank's pull queue."""
         if self._pullable(s) and self._pull_wanted(s):
-            self._pull_queue.setdefault(f"{s.gen[0]}/{int(s.gen[1])}", deque()).append(s)
+            self._queue_for(f"{s.gen[0]}/{int(s.gen[1])}", s).append(s)
 
     # ---- handlers ----
 
@@ -5796,7 +5812,7 @@ class Directory:
                 attached.append(s)
                 self._count("gen_copies")
                 if self.gen_writeback == "pull" or (self.gen_writeback == "pull_lazy" and "I23" in self.ablate):
-                    self._pull_queue.setdefault("/".join(map(str, gen)), deque()).append(s)
+                    self._queue_for("/".join(map(str, gen)), s).append(s)
             else:
                 self._count("gen_pages_unheld")
                 if self.gen_writeback in PULL_MODES:  # not readable on its rank: nothing could write it back
@@ -5861,7 +5877,7 @@ class Directory:
             self._resv_grow(rid)
         self._resv_grow_q.clear()
         pullers = self._pullers()
-        if not pullers or not self._pull_queue:
+        if not pullers or not (self._pull_queue or self._pull_urgent):
             return
         if self.pull_plan_cache:  # (counted as pull tasks come and go)
             inflight = {m: n for m, n in self._inflight_m.items() if n}
@@ -5870,13 +5886,27 @@ class Directory:
             for t in self.tasks.values():
                 if t.kind == "pull":
                     inflight[t.arena.machine] = inflight.get(t.arena.machine, 0) + t.count * self.fa_page_bytes
-        keys = sorted(self._pull_queue)
+        cap = int(self.pull_plan_max_tasks if cap is None or cap < 0 else cap) or math.inf
+        issued = 0
+        if self.pull_urgent_first and self._pull_urgent:  # every rank's urgent pulls first, then the background
+            issued = self._plan_queues("_pull_urgent", 0.5, now, cap, issued, pullers, inflight)
+            issued = self._plan_queues("_pull_queue", 0.75, now, cap, issued, pullers, inflight)
+            return
+        self._plan_queues("_pull_queue", 0.5, now, cap, issued, pullers, inflight)
+
+    def _plan_queues(self, which: str, keep: float, now: float, cap: float, issued: int,
+                     pullers: Dict[str, str], inflight: Dict[str, int]) -> int:
+        """One pass of `_plan_pulls` over the queues `which` (`_pull_queue`; `_pull_urgent` first with
+        pull_urgent_first): a pull takes its gen GPU's egress only while the bucket keeps `keep` of its burst after
+        it (1/2; the background behind urgent ones: 3/4). The tasks issued in all, `issued` before."""
+        queues: Dict[str, deque] = getattr(self, which)
+        if not queues:
+            return issued
+        keys = sorted(queues)
         self._pull_rr = (self._pull_rr + 1) % len(keys)
         keys = keys[self._pull_rr:] + keys[:self._pull_rr]
         busy = set()
         waiting: Dict[str, set] = {}  # gen -> chains that wait whole now (the ones behind them go first)
-        issued = 0
-        cap = int(self.pull_plan_max_tasks if cap is None or cap < 0 else cap) or math.inf
         while len(busy) < len(keys):
             for key in keys:
                 if key in busy:
@@ -5886,7 +5916,7 @@ class Directory:
                     self._count("pull_plan_capped")
                     busy.update(keys)
                     break
-                q = self._pull_queue.get(key)
+                q = queues.get(key)
                 while q and not (self._pullable(q[0]) and self._pull_wanted(q[0])):
                     x = q[0]
                     if self._pullable(x):  # pull_lazy: its chain is not selected (any more) -- a queued segment
@@ -5905,7 +5935,7 @@ class Directory:
                 at = "/".join(map(str, s.gencopy.gen))
                 if at != key:  # a gen move gave it to another rank since it was queued: that rank's queue and P
                     q.popleft()  # bucket (the pull reads that rank's HBM -- charged here, it would overrun the other's)
-                    self._pull_queue.setdefault(at, deque()).append(s)
+                    queues.setdefault(at, deque()).append(s)
                     self._count("pull_queue_rank_moved")
                     continue
                 k = max(1, self.pull_task_bytes // self.fa_page_bytes)
@@ -5920,7 +5950,7 @@ class Directory:
                 if self._pull_level(key, inst, now) < nbytes:
                     busy.add(key)  # the instance's budget P: this rank's pulls wait
                     continue
-                if self.egress.rate > 0 and self.egress.level(key, now) - nbytes < self.egress.burst / 2:
+                if self.egress.rate > 0 and self.egress.level(key, now) - nbytes < self.egress.burst * keep:
                     busy.add(key)  # reads first: this rank's pulls wait for the bucket
                     continue
                 near = self._pull_near(s) if self.pull_near else None
@@ -5972,7 +6002,7 @@ class Directory:
                         arena.release(runs)
                         continue
                 q.popleft()
-                more = self._pull_more(key, inst, q, s, arena, pullers[arena.machine], now, nbytes, inflight)
+                more = self._pull_more(key, inst, q, s, arena, pullers[arena.machine], now, nbytes, inflight, keep)
                 nbytes += sum(x.n for x, _ in more) * self.fa_page_bytes
                 self._pull_b[key] = [self._pull_level(key, inst, now) - nbytes, now]
                 self.egress.take(key, nbytes, now)
@@ -5987,7 +6017,8 @@ class Directory:
                 self._pull_task(s, arena, runs, pullers[arena.machine], now, more)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
                 issued += 1
-        self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
+        setattr(self, which, {k: q for k, q in queues.items() if q})
+        return issued
 
     def _plan_hand(self, now: float) -> None:
         """A hand-off or a gen_end queued a chain's pulls: a plan from it issues at most pull_plan_hand_tasks (its
@@ -6192,7 +6223,7 @@ class Directory:
                 h.arena.release(rest)
 
     def _pull_more(self, key: str, inst: str, q: deque, s: _Seg, arena: GrainArena, mover: str, now: float,
-                   nbytes: int, inflight: Dict[str, int]) -> List[Tuple[_Seg, list]]:
+                   nbytes: int, inflight: Dict[str, int], keep: float = 0.5) -> List[Tuple[_Seg, list]]:
         """Item 7 (pull_parts, a mover whose hello said pull_parts): the segments after `s` in its rank's queue that
         go in the same task -- the same chain, the next blocks, the same gen copy, the same destination arena's
         reservation --, popped from the queue with their runs, while the task stays within pull_parts_bytes, the
@@ -6215,7 +6246,7 @@ class Directory:
             n = x.n * self.fa_page_bytes
             if total + n > self.pull_parts_bytes or r.pages < x.n or self._pull_level(key, inst, now) < total + n or \
                     inflight.get(arena.machine, 0) + total + n > self.pull_inflight_bytes or \
-                    (self.egress.rate > 0 and self.egress.level(key, now) - total - n < self.egress.burst / 2):
+                    (self.egress.rate > 0 and self.egress.level(key, now) - total - n < self.egress.burst * keep):
                 break
             q.popleft()
             more.append((x, self._resv_take(s.rid, x.n)))
@@ -6399,7 +6430,7 @@ class Directory:
         """A pre-copy of `s` ended without landing, or its writer's sig came: in pull mode, signed and without a task,
         it is the movers' (again) -- in pull_lazy only once its chain is selected."""
         if s.task is None and s.gencopy is not None and self._pull_only(s) and self._pull_wanted(s):
-            self._pull_queue.setdefault("/".join(map(str, s.gencopy.gen)), deque()).append(s)
+            self._queue_for("/".join(map(str, s.gencopy.gen)), s).append(s)
             if s.rid in self._resv:  # its chain's reservation takes its room before the next pulls are placed
                 self._resv_grow_q.add(s.rid)
 
@@ -6558,7 +6589,6 @@ class Directory:
             held.pop(rid, None)
             sel.pop(rid, None)
             self._lazy_short[key] = now
-        q = None
         order = (lambda x: (self._chain_order(x, held), held[x])) if keep else held.get
         tail = self._host_tail() if keep else None
         left = self._keep_left.setdefault(key, {}) if keep else {}
@@ -6572,6 +6602,9 @@ class Directory:
             if rid in sel or rid not in held or rid in left:
                 continue
             sel[rid] = start
+            if self.pull_urgent_first and not band:  # (under a low water: an admission needs the room)
+                self._urgent_rids.add(rid)
+                self._count("pull_urgent_chains")
             self._count("lazy_pull_chains")
             self._count(f"lazy_pull_binding_{binding}")
             self._event("lazy_select", gen=key, rid=rid, ended_at=held[rid], binding=binding)
@@ -6582,10 +6615,9 @@ class Directory:
                     cands = deque(sorted((x for x in cands if x in held), key=order))  # end uses: queued here, or
                     #                                     left on the rank) -- the ends its drop voided place their
                     continue  # chains anew
-            q = q if q is not None else self._pull_queue.setdefault(key, deque())
             for x in sorted(self._gen_owned(self.reqs[rid]), key=lambda y: y.start):
                 if self._pullable(x) and self._pull_only(x):
-                    q.append(x)
+                    self._queue_for(key, x).append(x)
         if keep and left and len(sel) + len(freed) < chains and r["need_pages"] > r["free_pages"]:
             self._keep_forced(key, held, sel, freed, left, now)  # every candidate tried, an admission still short
 
@@ -6656,7 +6688,6 @@ class Directory:
         req = self.reqs[rid]
         own = req.unit.uid if req.unit is not None else None
         kept = stay = 0
-        q = None
         for x in sorted(self._gen_owned(req), key=lambda y: y.start):
             if x.task is not None or x.move_by is not None:  # a pull or a next turn's move takes it: left to them
                 kept += 1
@@ -6670,8 +6701,7 @@ class Directory:
                 kept += 1  # a younger end uses it: pulled, not dropped
                 self._count("keep_kept_segments")
                 if self._pullable(x) and self._pull_only(x):
-                    q = q if q is not None else self._pull_queue.setdefault(key, deque())
-                    q.append(x)
+                    self._queue_for(key, x).append(x)
                 continue
             self._count("keep_dropped_blocks", x.n)
             if "I77" in self.ablate:  # its rank told to release it, the segment left standing (its end too)
@@ -6845,7 +6875,7 @@ class Directory:
             self._count("pull_lost_after_retry_blocks", s.n)
             self._lose(s, "pull_failed")
         elif s.gencopy is not None and s.gen is not None and self._pull_wanted(s):
-            self._pull_queue.setdefault("/".join(map(str, s.gencopy.gen)), deque()).append(s)
+            self._queue_for("/".join(map(str, s.gencopy.gen)), s).append(s)
 
     def _readable_copy(self, s: _Seg) -> Optional[_GenCopy]:
         """The gen copy a reader reads `s` from: its owner's (GEN, live), else its move bridge -- the old rank's copy
@@ -7065,7 +7095,7 @@ class Directory:
 
     #: The tables kept per generation rank, by "instance/rank" (`_forget_gen`, check_invariants) ...
     GEN_KEY_TABLES = ("_room", "_lazy_held", "_lazy_sel", "_lazy_short", "_lazy_freed", "_keep_band_at", "_keep_ep",
-                      "_keep_left", "_pull_queue", "_pull_b")
+                      "_keep_left", "_pull_queue", "_pull_urgent", "_pull_b")
     #: ... and by (instance, rank).
     GEN_PAIR_TABLES = ("_held", "_held_series", "_rank_moved_at")
 
@@ -8630,6 +8660,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK", "").strip() == "1" and "pull_plan_on_tick" not in options:
         options["pull_plan_on_tick"] = True  # pulls planned at the tick alone: landings and the rest ask for one
+    if os.environ.get("TRTLLM_KV_POOL_PULL_URGENT_FIRST", "").strip() == "1" and "pull_urgent_first" not in options:
+        options["pull_urgent_first"] = True  # a low water's pulls before the early band's, which use leftover egress
     if os.environ.get("TRTLLM_KV_POOL_HOLD_COMMITTED", "").strip() == "1" and "hold_committed" not in options:
         options["hold_committed"] = True  # a bind's valve by what is committed too
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
