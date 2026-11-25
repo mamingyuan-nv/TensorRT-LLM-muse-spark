@@ -37,6 +37,7 @@ xxhash is required (the signatures are xxh3_64)."""
 __extra_import_path__ = ["."]
 
 import ctypes
+import dataclasses
 import random
 import threading
 import time
@@ -1853,3 +1854,46 @@ def test_t6_reverse_the_full_release_of_426ad8678f_answers_the_run_again_gone(wo
     w.pool.lookup_ahead(99, 699, hashes, 13)
     assert wait_for(lambda: w.pool.answer(99) is not None, pump=w.pump)
     assert w.pool.answer(99).status == kc.OK and w.pool.answer(99).resume == 10
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T8 (next sha 1', the context side): the bind's wait by the directory's egress schedule
+
+
+def test_t8_the_bind_wait_limit_follows_the_eta_while_waiting_is_cheaper_than_recomputing():
+    """bind_wait_limit: off, or no eta_s in the answer -- the fixed budget (bind_wait_s, 2 s); on -- waited + eta_s +
+    the margin, never below the fixed budget, at most egress_wait_max_s (the TTFT bound's share); an eta past the
+    recompute cost of the bound prefix (blocks x tokens_per_block x recompute_s_per_token) gives the wait up now."""
+    off = kc.CtxTunables()
+    on = kc.CtxTunables(egress_schedule=True, egress_wait_max_s=8.0, egress_wait_margin_s=0.5,
+                        recompute_s_per_token=6.8e-5)
+    blocks, tpb = 21275, 32  # A02 S1's 680 816-token prompt: recomputing it is ~46 s on one rank
+    assert kc.bind_wait_limit(off, 1.0, 3.0, blocks, tpb) == 2.0  # the switch off: as before
+    assert kc.bind_wait_limit(on, 1.0, None, blocks, tpb) == 2.0  # no eta (an old directory): as before
+    assert kc.bind_wait_limit(on, 0.0, 0.5, blocks, tpb) == 2.0  # a short eta: the fixed budget still holds
+    assert kc.bind_wait_limit(on, 1.0, 3.0, blocks, tpb) == pytest.approx(4.5)  # waited 1 + eta 3 + margin
+    assert kc.bind_wait_limit(on, 3.0, 9.0, blocks, tpb) == 8.0  # the TTFT bound's share caps it
+    short = 10  # 10 blocks: recomputing 320 tokens is ~22 ms, far below any wait
+    assert kc.bind_wait_limit(on, 0.3, 1.0, short, tpb) == pytest.approx(0.3)  # recompute: give the wait up now
+
+
+def test_t8_a_paced_gen_read_row_spreads_its_blocks_over_its_span():
+    row = kc.GenRead(first=0, count=4, instance="g", rank=0, generation=1, pages=(1, 2, 3, 4), sigs=(0, 0, 0, 0))
+    assert kc.paced_start(row, 3, now=5.0) == 5.0  # unpaced (an answer without gen_read_at): now
+    paced = dataclasses.replace(row, start=10.0, end=14.0)
+    assert [kc.paced_start(paced, k, now=9.0) for k in range(4)] == [10.0, 11.0, 12.0, 13.0]
+    assert kc.paced_start(paced, 1, now=12.5) == 12.5  # late already: at once, never earlier than its share
+
+
+def test_t8_the_bind_answer_carries_its_egress_schedule():
+    """parse_bind reads eta_s / eta_bytes and gen_read_at (aligned with gen_reads); a misaligned schedule is refused."""
+    gen = [[0, 2, "g", 0, 7, {str(FA): [5, 6]}]]
+    reply = {"grant": 3, "hit": 2, "gen_reads": gen, "gen_read_at": [[0.1, 0.9]], "eta_s": 0.9, "eta_bytes": 4096}
+    got = kc.DirectoryLink.parse_bind(reply, kp.pack_u64([11, 12]), (FA, WIN), (2, 1))
+    assert got.eta_s == 0.9 and got.eta_bytes == 4096 and got.gen_at == ((0.1, 0.9),)
+    assert len(got.gen) == 1 and got.gen[0].pages == (5, 6) and (got.gen[0].start, got.gen[0].end) == (0.0, 0.0)
+    plain = kc.DirectoryLink.parse_bind({"grant": 3, "hit": 2, "gen_reads": gen}, kp.pack_u64([11, 12]), (FA, WIN),
+                                        (2, 1))
+    assert plain.eta_s is None and plain.eta_bytes == 0 and plain.gen_at == ()
+    with pytest.raises(ValueError, match="gen_read_at"):
+        kc.DirectoryLink.parse_bind(dict(reply, gen_read_at=[[0, 1], [1, 2]]), kp.pack_u64([11, 12]), (FA, WIN), (2, 1))

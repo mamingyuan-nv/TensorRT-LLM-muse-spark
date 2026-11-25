@@ -185,6 +185,15 @@ ANSWER_TTL_S_ENV = "TRTLLM_KV_POOL_ANSWER_TTL_S"  # an answer older than this is
 REQUEST_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_REQUEST_TIMEOUT_S"  # one directory request (1 s)
 BIND_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_BIND_TIMEOUT_S"  # a bind the directory does not answer, at most (10 s)
 BIND_WAIT_S_ENV = "TRTLLM_KV_POOL_BIND_WAIT_S"  # segments still landing, waited for at most (2 s)
+#: Set to 1 (default off) for the bind answer's egress schedule (next sha 1'): a bind waits as long as the directory's
+#: `eta_s` says while that is below the request's recompute cost and within EGRESS_WAIT_MAX_S_ENV, and the reads of a
+#: generation rank's HBM follow the answer's `gen_read_at` rows (each row's pulls spread over [at_s, done_s]).
+EGRESS_SCHEDULE_ENV = "TRTLLM_KV_POOL_EGRESS_SCHEDULE"
+EGRESS_WAIT_MAX_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MAX_S"  # a bind's wait at most, the TTFT bound's share (8 s)
+EGRESS_WAIT_MARGIN_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MARGIN_S"  # on top of eta_s (0.5 s)
+#: The context's compute per prompt token, to price a recompute against a wait (11-24 A02 S1: a 680 k-token prompt in
+#: ~46 s on one DEP4 rank: 6.8e-5 s per token).
+RECOMPUTE_S_PER_TOKEN_ENV = "TRTLLM_KV_POOL_RECOMPUTE_S_PER_TOKEN"
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
@@ -296,6 +305,29 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name}={raw!r} is not a number") from exc
 
 
+def bind_wait_limit(tun: "CtxTunables", waited_s: float, eta_s: Optional[float], blocks: int,
+                    tokens_per_block: int) -> float:
+    """How long in all a bind may wait for its segments (EGRESS_SCHEDULE_ENV, next sha 1'): without the schedule or an
+    answer's `eta_s`, the fixed budget (bind_wait_s); with them, as long as the directory says -- waited so far +
+    eta_s + the margin, at most egress_wait_max_s (the TTFT bound's share) -- while waiting is cheaper than
+    recomputing the bound prefix (blocks x tokens_per_block x recompute_s_per_token); an eta past that cost stops the
+    wait now. Never below the fixed budget otherwise."""
+    if not tun.egress_schedule or eta_s is None:
+        return tun.bind_wait_s
+    recompute_s = max(0, int(blocks)) * max(1, int(tokens_per_block)) * tun.recompute_s_per_token
+    if float(eta_s) > recompute_s:
+        return min(tun.bind_wait_s, max(0.0, float(waited_s)))  # recomputing is faster: give the wait up now
+    return min(tun.egress_wait_max_s, max(tun.bind_wait_s, float(waited_s) + float(eta_s) + tun.egress_wait_margin_s))
+
+
+def paced_start(row: "GenRead", k: int, now: float) -> float:
+    """When block k of a paced `gen_reads` row may be pulled: its share of the row's span [start, end] (the row's
+    bytes spread evenly, never faster); `now` for an unpaced row."""
+    if row.end <= 0.0 or row.count <= 0:
+        return now
+    return max(now, row.start + (row.end - row.start) * (int(k) / int(row.count)))
+
+
 @dataclasses.dataclass(frozen=True)
 class CtxTunables:
     admit_wait_s: float = 0.005
@@ -303,6 +335,10 @@ class CtxTunables:
     request_timeout_s: float = 1.0
     bind_timeout_s: float = 10.0
     bind_wait_s: float = 2.0
+    egress_schedule: bool = False  # EGRESS_SCHEDULE_ENV
+    egress_wait_max_s: float = 8.0
+    egress_wait_margin_s: float = 0.5
+    recompute_s_per_token: float = 6.8e-5
     verify_timeout_s: float = 30.0
     write_wait_s: float = 0.02
     retry_s: float = 0.02  # first retry delay of an unanswered request; doubled up to retry_max_s
@@ -327,6 +363,10 @@ class CtxTunables:
                    request_timeout_s=_env_float(REQUEST_TIMEOUT_S_ENV, 1.0),
                    bind_timeout_s=_env_float(BIND_TIMEOUT_S_ENV, 10.0),
                    bind_wait_s=_env_float(BIND_WAIT_S_ENV, 2.0),
+                   egress_schedule=os.environ.get(EGRESS_SCHEDULE_ENV, "0").strip() == "1",
+                   egress_wait_max_s=_env_float(EGRESS_WAIT_MAX_S_ENV, 8.0),
+                   egress_wait_margin_s=_env_float(EGRESS_WAIT_MARGIN_S_ENV, 0.5),
+                   recompute_s_per_token=_env_float(RECOMPUTE_S_PER_TOKEN_ENV, 6.8e-5),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
                    check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)),
@@ -568,6 +608,10 @@ class GenRead:
     pages: Tuple[int, ...]
     sigs: Tuple[int, ...]
     grant: int = 0
+    #: the answer's `gen_read_at` row (EGRESS_SCHEDULE_ENV): its pulls not before `start`, spread to end no earlier
+    #: than `end` (this process's monotonic clock, from the answer's arrival); 0 / 0: unpaced
+    start: float = 0.0
+    end: float = 0.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -664,6 +708,9 @@ class _BindReply:
     gen: Tuple[GenRead, ...] = ()
     victim: Tuple[VictimRead, ...] = ()
     vwin: Optional[VictimRead] = None
+    eta_s: Optional[float] = None  # the directory's: every gen read of the grant covered (or the waited segment's)
+    eta_bytes: int = 0
+    gen_at: Tuple[Tuple[float, float], ...] = ()  # `gen_read_at`, aligned with `gen` (relative s from the answer)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -840,8 +887,14 @@ class DirectoryLink:
         wait = reply.get("wait")
         write = WriteTarget.of_window(reply["write"], win_gpp) if reply.get("write") else None
         fa_write = tuple(WriteTarget.of_blocks(row, fa_gpp) for row in reply.get("fa_write") or ())
+        at = reply.get("gen_read_at") or ()
+        if at and len(at) != len(gen):
+            raise ValueError(f"gen_read_at has {len(at)} rows for {len(gen)} gen_reads rows")
+        eta = reply.get("eta_s")
         return _BindReply(grant, int(reply.get("hit") or 0), fa, win, (int(wait[0]), float(wait[1])) if wait else None,
-                          write, fa_write, tuple(gen), tuple(victim), vwin)
+                          write, fa_write, tuple(gen), tuple(victim), vwin,
+                          eta_s=None if eta is None else float(eta), eta_bytes=int(reply.get("eta_bytes") or 0),
+                          gen_at=tuple((float(a), float(d)) for a, d in at))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1540,6 +1593,8 @@ class CtxPool:
                                copy_lowered_gone=0, copy_done_unknown=0,
                                copy_prio_errors=0, copy_source_errors=0)
             directory.on_copy_done = self._on_copy_done
+        if self.tun.egress_schedule:  # EGRESS_SCHEDULE_ENV: pulls held back to the answer's schedule
+            self.counts.update(egress_paced=0)
         if self.load_liveness:  # LOAD_LIVENESS_ENV: its counters only with it
             self.counts.update(load_deadline_recompute=0, load_deadline_recompute_blocks=0,
                                load_deadline_recompute_tokens=0, load_deadline_age=0, load_deadline_unanswered=0,
@@ -2051,7 +2106,11 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 st.fa_pages.update(got.fa)
-                st.gen_reads.extend(got.gen + got.victim)
+                gen_rows = got.gen
+                if self.tun.egress_schedule and got.gen_at:  # the rows' egress schedule, on this clock
+                    gen_rows = tuple(dataclasses.replace(r, start=now + a, end=now + d)
+                                     for r, (a, d) in zip(got.gen, got.gen_at))
+                st.gen_reads.extend(gen_rows + got.victim)
                 if got.win:
                     st.win_pages = got.win
                 if got.vwin is not None:
@@ -2065,7 +2124,9 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 first, wait_s = got.wait
-                if now - st.bind_started >= self.tun.bind_wait_s:
+                limit = bind_wait_limit(self.tun, now - st.bind_started, got.eta_s, int(job["hit"]),
+                                        self.tokens_per_block)
+                if now - st.bind_started >= limit:
                     self.counts["bind_wait_timeout"] += 1
                     self._finish_bind_locked(st, "wait_timeout", f"block {first} still landing after "
                                              f"{now - st.bind_started:.2f} s")
@@ -2076,7 +2137,7 @@ class CtxPool:
                     st.tl.mark("bind_wait", now)
                 # At least retry_s later: a remainder of the budget smaller than that (a float's rounding) would
                 # spin; past the deadline, the next answer ends the wait.
-                delay = max(self.tun.retry_s, min(wait_s, st.bind_started + self.tun.bind_wait_s - now))
+                delay = max(self.tun.retry_s, min(wait_s, st.bind_started + limit - now))
                 again = dict(job, **{"from": first})
             elif status == GONE and not job["chain"] and "chain" in str(reply.get("error", "")):
                 self.counts["bind_chain_again"] += 1  # the directory forgot the request: bind again with its chain
@@ -2773,6 +2834,11 @@ class CtxPool:
                     c3, w3 = time.thread_time(), time.perf_counter()
                 numa, seg, first = self._pad_rows[region.index]
                 victim = key[0] == "victim"
+                if not victim and self.tun.egress_schedule:  # the answer's egress schedule: never ahead of it
+                    due = max(paced_start(row, k, time.monotonic()) for row, k, _r in piece)
+                    if due > time.monotonic():
+                        self.counts["egress_paced"] += 1
+                        time.sleep(due - time.monotonic())
                 group = key[3] if victim else self.fa_group
                 source = f"{key[1]}/{key[2]}" if victim else f"{key[0]}/{key[1]}"
                 p = {"piece": piece, "key": key, "region": region, "done": threading.Event(), "fields": None,
