@@ -1036,6 +1036,9 @@ class World:
     def _event(self, kind: str, e: dict) -> None:
         if kind == "lazy_select":
             return self._lazy_selected(e)
+        if kind == "keep_refused":  # layer 1: a chain ending on a paused rank is not kept -- selected at its end
+            self.selected.add(e["rid"])
+            return self.count("keep_refused")
         if kind == "keep_take":
             return self._keep_taken(e)
         if kind == "keep_left":  # its own parts gone, the rest left for younger ends: it counts for no chain
@@ -2887,6 +2890,42 @@ def test_a_world_with_the_hold_valve_keeps_every_invariant(seed):
     assert c.get("sel_hold_predicted_chains", 0) > 0 and c.get("sel_release_chains", 0) > 0, c
     assert w.stats.get("hold_binds", 0) > 0, w.stats  # (the `hold` check saw the valve at work)
     assert set(w.d.stats()["hold"]) == {f"{GEN_INSTANCE}/{r}" for r in range(len(GEN_PEERS))}, w.d.stats()["hold"]
+
+
+#: The dirty-byte budget (keep_budget, design 94 section 11) at the world's scale: D's kernel and E's EWMA over
+#: 0.45 s, K's decay over 3 s, a hold dropped 0.3 s past its expected landing at the earliest; FA pools of 64 pages
+KB = dict(keep_budget=True, keep_flow_tau_s=0.45, keep_budget_tau_k_s=3.0, keep_budget_hold_floor_s=0.3)
+
+
+def _kb_world(seed: int, fa: int, **world) -> "World":
+    w = World(seed, **world)
+    for peer in GEN_PEERS:  # (as their hellos would name it)
+        w.d.peers[peer]["fa_pool_pages"] = fa
+    w.d._hold_budget_key = None
+    return w.run()
+
+
+@pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
+def test_a_pull_world_with_the_dirty_byte_budget_keeps_every_invariant(seed):
+    """keep_budget in pull mode: every check holds -- `hold` among them: no chain exclusive to a rank its hand-off found
+    paused or past its budget, no candidate bound while the bind found one -- and the directory's audit holds every
+    book's bound and live to its requests; ranks paused and resumed, binds and hand-offs went inclusive by layer 1
+    and by the budget."""
+    w = _kb_world(seed, 64, options=KB)
+    c = w.d.counts
+    assert c.get("kb_pauses") and c.get("kb_resumes") and c.get("kb_bind_inclusive_paused_chains"), c
+    assert c.get("kb_bind_inclusive_budget_chains") or c.get("kb_handoff_inclusive_budget_chains"), c
+    assert w.stats.get("hold_binds", 0) > 0 and w.d.stats()["keep_budget"]["on"], w.stats
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_keep_world_with_the_dirty_byte_budget_keeps_every_check(seed):
+    """keep_budget in pull_lazy with keep_on_gen: every keep check holds; layer 1 refused keeps (their chains selected
+    at their decode's end) and every room was answered with the rank's pulls in flight."""
+    w = _kb_world(seed, LAZY_FA, **dict(KEEP, options=dict(KEEP_OPTS, **KB)))
+    c = w.d.counts
+    assert c.get("keeps_refused") and c.get("kb_pauses") and c.get("kb_room_etas"), c
+    assert w.d.stats()["lazy_held_bytes"] == {}, w.d.stats()["lazy_held_bytes"]
 
 
 def _plans(counts: "dict | None" = None, stats_every: int = 0, **world) -> list:
