@@ -4473,8 +4473,8 @@ class CtxPool:
             abandoned = ""  # why its new end's window is not whole here: the directory must not register that end
             if st.win_blocks and (st.win_given_up or (st.write is None and not st.win_done)):
                 abandoned = st.win_cause or "no_target"
-                key = f"win_abandoned_{abandoned}"
-                self.counts[key] = self.counts.get(key, 0) + 1
+                name = f"win_abandoned_{abandoned}"  # (not `key`: that is the chain key built above)
+                self.counts[name] = self.counts.get(name, 0) + 1
             self._settle_deferred_locked(st, "held back at the hand-off with its verdict or landing still pending")
             for i, target in enumerate(st.fa_writes):  # FA writes it did not write whole fail, then drain
                 if i not in st.fa_reported:
