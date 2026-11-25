@@ -195,7 +195,8 @@ def test_a_burst_saturates_a_mover_of_its_own_for_its_seconds_and_says_when(fast
     assert done.returncode == 0, done.stderr[-3000:]
     start, end = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
     assert start["burst"] == "start" and end["burst"] == "end" and t0 <= start["t"] <= end["t"] <= time.time()
-    assert end["seconds"] >= 1.0 and end["tasks"] >= 1 and end["gbps_machine"] > 0 and end["pass"] == "c"
+    assert end["seconds"] >= 1.0 and end["tasks"] >= 1 and end["gbps_machine"] > 0
+    assert end["pass"] == ("native" if km.mover_native() else "c")
     assert all(len(c) == 2 for c in start["cpus"].values())
 
 
@@ -207,7 +208,7 @@ def test_the_stats_line_says_when_and_what_waits_per_kind():
 
     layout = PoolLayout(32, (GroupSpec(0, None, (RegionSpec(1 << 20, 1 << 20, "e4m3"), )), ))
     arena = ka.AnonArena.create("m0", {0: 16 << 20}, segment_bytes=16 << 20, lock=False)
-    mover = km.Mover(arena, layout, threads=1)
+    mover = km.Mover(arena, layout, threads=1, native=False)  # (the Python path's pool: its one worker held)
     gate = threading.Event()
     try:
         ctypes.memset(arena.base(0, 0), 0, 16 << 20)

@@ -40,10 +40,11 @@ from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
 
 
-def rig(source=None):
+def rig(source=None, native=None):
     arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
     export = km.hello_export(arena, mover_config(2, 2, pad_grains=4))
-    mover = km.Mover(arena, small_layout(), threads=1, gen_source=source, pull_areas=km.pad_areas(export))
+    mover = km.Mover(arena, small_layout(), threads=1, gen_source=source, pull_areas=km.pad_areas(export),
+                     native=native)
     return arena, export, mover
 
 
@@ -163,7 +164,8 @@ def test_an_answer_that_cannot_be_made_is_replaced_by_a_short_one(capsys):
 
 
 def test_a_job_that_cannot_be_queued_fails_its_task_once():
-    arena, export, mover = rig(FakeGenSource())
+    # the Python path's pools (a native core's refusal: test_kv_pool_mover_native)
+    arena, export, mover = rig(FakeGenSource(), native=False)
     try:
         for pool in mover._pools.values():
             pool.shutdown(wait=True)

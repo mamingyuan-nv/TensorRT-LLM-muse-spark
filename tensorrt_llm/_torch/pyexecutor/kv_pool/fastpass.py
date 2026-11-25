@@ -42,11 +42,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-__all__ = ["FastPass", "PASS_ENV", "PASS_CACHE_ENV", "SOURCE", "load", "numpy_counts"]
+__all__ = ["FastPass", "PASS_ENV", "PASS_CACHE_ENV", "RULES", "SOURCE", "load", "numpy_counts", "selftest",
+           "xxh3_functions"]
 
 PASS_ENV = "TRTLLM_KV_POOL_MOVER_PASS"  # c (the default: numpy if C is not to be had) | numpy
 PASS_CACHE_ENV = "TRTLLM_KV_POOL_PASS_CACHE"
@@ -159,10 +161,10 @@ class _XXH3(ctypes.Structure):
 
 
 #: element -> (width in bytes, mask): mover._NONFINITE's rules; u8 (0) is not scanned
-_RULES = {"e4m3": (1, 0x7F), "bf16": (2, 0x7F80), "fp16": (2, 0x7C00), "fp32": (4, 0x7F800000), "u8": (0, 0)}
+RULES = {"e4m3": (1, 0x7F), "bf16": (2, 0x7F80), "fp16": (2, 0x7C00), "fp32": (4, 0x7F800000), "u8": (0, 0)}
 
 
-def _xxh3_functions():
+def xxh3_functions():
     """python-xxhash's XXH3 C functions (its extension module exports them; opening it again runs no init)."""
     import xxhash
 
@@ -244,15 +246,18 @@ class FastPass:
         self.lib.kvp_pass.restype = ctypes.c_int
         self.lib.kvp_pass.argtypes = [ctypes.c_void_p, ctypes.c_int64] + [ctypes.c_void_p] * 3 + [
             ctypes.c_uint64, ctypes.c_int64] + [ctypes.c_void_p] * 3 + [ctypes.c_uint64] + [ctypes.c_void_p] * 2
-        self._xxh3, self._xxhash_lib = _xxh3_functions()
+        self._xxh3, self._xxhash_lib = xxh3_functions()
         self._plans: Dict[Tuple, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        #: CPU seconds its calls spent in C (thread time around each), whatever thread made them
+        self.c_cpu_s = 0.0
+        self._cpu_lock = threading.Lock()
 
     def _arrays(self, regions: Sequence[Tuple[int, int, str]]):
         key = tuple(regions)
         got = self._plans.get(key)
         if got is None:
             ends = np.array([off + size for off, size, _ in regions], dtype=np.uint64)
-            rules = [_RULES[element] for _, _, element in regions]
+            rules = [RULES[element] for _, _, element in regions]
             got = self._plans[key] = (ends, np.array([w for w, _ in rules], dtype=np.int32),
                                       np.array([m for _, m in rules], dtype=np.uint32))
         return got
@@ -269,10 +274,14 @@ class FastPass:
         lens = np.array([int(b) for _, b in flat], dtype=np.uint64)
         hashes = np.empty(n, dtype=np.uint64)
         counts = np.empty((n, len(plan.regions)), dtype=np.uint64)
+        t0 = time.thread_time()
         rc = self.lib.kvp_pass(ctypes.addressof(self._xxh3), n, first.ctypes.data, addr.ctypes.data,
                                lens.ctypes.data, int(plan.page_bytes), len(plan.regions), ends.ctypes.data,
                                widths.ctypes.data, masks.ctypes.data, CHUNK_BYTES, hashes.ctypes.data,
                                counts.ctypes.data)
+        spent = time.thread_time() - t0
+        with self._cpu_lock:
+            self.c_cpu_s += spent
         if rc != 0:
             if rc <= -3:
                 held = sum(int(b) for _, b in pages[-3 - rc])
@@ -290,7 +299,7 @@ def numpy_counts(page: np.ndarray, regions: Sequence[Tuple[int, int, str]]) -> L
     """The non-finite elements per region of one page's bytes, by numpy alone (the reference the C pass must match)."""
     out = []
     for off, size, element in regions:
-        width, mask = _RULES[element]
+        width, mask = RULES[element]
         if not width:
             out.append(0)
             continue
@@ -299,10 +308,11 @@ def numpy_counts(page: np.ndarray, regions: Sequence[Tuple[int, int, str]]) -> L
     return out
 
 
-def _selftest(fast: FastPass) -> None:
-    """The pass against python-xxhash and numpy on a fixed vector: three pages of every element width -- two of
-    random bytes (non-finite elements of every width among them), one finite in every width -- in one, two and two
-    pieces cut inside regions, the last run longer than its page. A pass that disagrees is never used."""
+def selftest(fast) -> None:
+    """`fast`'s pass (its `run(plan, pages)`: this module's C pass, or the mover's native core) against python-xxhash
+    and numpy on a fixed vector: three pages of every element width -- two of random bytes (non-finite elements of
+    every width among them), one finite in every width -- in one, two and two pieces cut inside regions, the last
+    run longer than its page. A pass that disagrees is never used."""
     import xxhash
 
     regions, off = [], 0
@@ -339,7 +349,7 @@ def load() -> Tuple[Optional[FastPass], str]:
         else:
             try:
                 fast = FastPass(*_compile())
-                _selftest(fast)
+                selftest(fast)
                 result = (fast, "")
             except Exception as exc:  # noqa: BLE001 - the numpy pass checks just as much, slower
                 result = (None, f"{type(exc).__name__}: {exc}")

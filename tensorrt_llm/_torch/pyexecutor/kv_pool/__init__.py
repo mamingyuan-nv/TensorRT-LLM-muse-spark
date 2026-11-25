@@ -100,6 +100,13 @@ PAD_MERGE_ENV = "TRTLLM_KV_POOL_PAD_MERGE"
 #: path cannot take as it is (a page in several spans, a piece over a VMM chunk, an address no registration holds)
 #: goes the Python way.
 PAD_FAST_DESCS_ENV = "TRTLLM_KV_POOL_PAD_FAST_DESCS"
+#: The mover's native core, off unless 1 (the mover's environment; mover.Mover `native`): its tasks' pages as arrays
+#: end to end, hashed and scanned on worker threads of _kvpool_native's own -- pinned per NUMA node, never holding the
+#: Python lock --, each task's verdict summed there and answered by one completion thread, and a pull's NIXL
+#: descriptors built there as arrays (binary search over the registrations). The same signatures, verdicts and
+#: answers as the Python path; a mover told 1 that cannot load the extension, or whose pass disagrees with
+#: python-xxhash, refuses to serve (rc 2), never falls back silently.
+MOVER_NATIVE_ENV = "TRTLLM_KV_POOL_MOVER_NATIVE"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")

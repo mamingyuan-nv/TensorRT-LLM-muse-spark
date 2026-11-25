@@ -85,6 +85,7 @@ import functools
 import importlib
 import itertools
 import glob
+import hashlib
 import json
 import mmap
 import os
@@ -114,7 +115,7 @@ if __package__ in (None, ""):  # run by path: this directory is the package; ten
     _SPEC.loader.exec_module(_PKG)
     __package__ = "kv_pool"
 
-from . import PAD_FAST_DESCS_ENV, PAD_MERGE_ENV  # noqa: E402
+from . import MOVER_NATIVE_ENV, PAD_FAST_DESCS_ENV, PAD_MERGE_ENV  # noqa: E402
 from . import arena as pool_arena  # noqa: E402
 from . import fastpass  # noqa: E402
 from .keep_check import keep_on  # noqa: E402
@@ -134,6 +135,7 @@ __all__ = [
     "PULL_STATES",
     "PadUnsafe",
     "PagePlan",
+    "PageRuns",
     "RESULT_OPS",
     "TASK_KINDS",
     "TaskRing",
@@ -145,6 +147,8 @@ __all__ = [
     "layout_doc",
     "layout_from_doc",
     "make_gen_source",
+    "mover_native",
+    "native_module",
     "nonfinite",
     "pack_sigs",
     "plan_numa_bytes",
@@ -157,6 +161,7 @@ __all__ = [
 ]
 
 TASK_KINDS = ("sign", "land", "readback", "pull")
+KIND_INDEX = {k: i for i, k in enumerate(TASK_KINDS)}  # the native core's queue statistics, by kind
 #: The answers, protocol messages all (protocol.MESSAGES): sign -> sig (full attention) / win_landed (a window
 #: group), land -> landed, readback and pull -> verified.
 RESULT_OPS = ("sig", "win_landed", "landed", "verified", "pull_ended")
@@ -195,6 +200,15 @@ PULL_WORST = ("read", "refused", "failed", "unsafe")  # worst last
 GEN_WRITEBACK_ENV = "TRTLLM_KV_POOL_GEN_WRITEBACK"
 GEN_WRITEBACK = ("d2h", "pull", "pull_lazy")  # pull_lazy: pull's data path; the directory pulls only for room
 _U64 = (1 << 64) - 1
+#: The GIL probe (stats `proc.gil_probe`): a thread of the mover's that sleeps GIL_PROBE_S and says how much later
+#: than that it ran again -- the wait for the interpreter lock (and for a core) its wake-up met. Probes at a steady
+#: pace see the lock as often as it is held; `held_share` is the share of wake-ups GIL_PROBE_LATE_S or more late.
+GIL_PROBE_S = 0.005
+GIL_PROBE_LATE_S = 0.0005
+GIL_PROBE_EDGES_US = (25, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000)
+#: Where a native mover's completion thread waits for finished tasks at most this long before it looks whether the
+#: mover closes
+NATIVE_WAIT_S = 0.05
 
 
 class MoverError(RuntimeError):
@@ -255,6 +269,160 @@ def unpack_sigs(blob: bytes) -> List[int]:
     if len(blob) % 8:
         raise MoverError(f"{len(blob)} B of signatures is not whole 8 B words")
     return list(struct.unpack(f"<{len(blob) // 8}Q", blob))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the native core (MOVER_NATIVE_ENV): _kvpool_native's MoverCore and PullTables
+
+
+def mover_native() -> bool:
+    """MOVER_NATIVE_ENV: the mover's native core (off unless 1; anything else but 0 / empty refused)."""
+    raw = os.environ.get(MOVER_NATIVE_ENV, "").strip()
+    if raw not in ("", "0", "1"):
+        raise MoverError(f"{MOVER_NATIVE_ENV}={raw!r}: 0 or 1")
+    return raw == "1"
+
+
+class PageRuns:
+    """A task's pages as arrays (the native path): page p is the runs [first[p], first[p + 1]) of (addr, len) --
+    addresses in this process, uint64 --, the page starting on NUMA node numa[p]. Page p's [(address, bytes), ...]
+    by indexing -- a source that walks its pages, a mismatch's evidence: never page by page on a hot path --, the
+    pages a..b by a slice."""
+
+    __slots__ = ("first", "addr", "len", "numa")
+
+    def __init__(self, first: np.ndarray, addr: np.ndarray, len_: np.ndarray, numa: np.ndarray):
+        self.first, self.addr, self.len, self.numa = first, addr, len_, numa
+
+    @classmethod
+    def of_spans(cls, pages: Sequence[Sequence[Tuple[int, int]]], numa: Sequence[int] = ()) -> "PageRuns":
+        first = np.zeros(len(pages) + 1, dtype=np.uint64)
+        np.cumsum([len(p) for p in pages], out=first[1:])
+        flat = [piece for p in pages for piece in p]
+        return cls(first, np.array([a for a, _ in flat], dtype=np.uint64), np.array([n for _, n in flat],
+                                                                                    dtype=np.uint64),
+                   np.array(numa or [0] * len(pages), dtype=np.uint32))
+
+    def __len__(self) -> int:
+        return int(self.numa.shape[0])
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            a, b, step = i.indices(len(self))
+            if step != 1:
+                raise ValueError("PageRuns slices pages a..b")
+            b = max(a, b)
+            lo, hi = int(self.first[a]), int(self.first[b])
+            return PageRuns(self.first[a:b + 1] - self.first[a], self.addr[lo:hi], self.len[lo:hi], self.numa[a:b])
+        i = range(len(self))[i]
+        lo, hi = int(self.first[i]), int(self.first[i + 1])
+        return list(zip(self.addr[lo:hi].tolist(), self.len[lo:hi].tolist()))
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+
+class _NativeSelftest:
+    """fastpass._selftest's view of the native pass: `run(plan, pages)` -> [(xxh3_64, non-finite per region)], one task
+    a page on a core of its own."""
+
+    def __init__(self, nat, table):
+        self.nat, self.table = nat, table
+
+    def run(self, plan, pages):
+        regions = [(off + size, *fastpass.RULES[el]) for off, size, el in plan.regions]
+        core = self.nat.MoverCore({0: (plan.page_bytes, regions)}, ctypes.addressof(self.table), {0: (1, [])}, 1,
+                                  fastpass.CHUNK_BYTES, len(TASK_KINDS))
+        try:
+            for i, spans in enumerate(pages):
+                runs = PageRuns.of_spans([spans])
+                core.submit(i, 0, 0, runs.first, runs.addr, runs.len, runs.numa, None, [])
+            got: Dict[int, tuple] = {}
+            deadline = time.monotonic() + 60.0
+            while len(got) < len(pages) and time.monotonic() < deadline:
+                for row in core.wait(1.0, 64):
+                    if row[1]:
+                        raise ValueError(f"the native pass failed: {row[1]}")
+                    got[int(row[0])] = row
+            return [(int(got[i][3][0]), [int(c) for c in got[i][6]]) for i in range(len(pages))]
+        finally:
+            core.close()
+
+
+_NATIVE_LOCK = threading.Lock()
+_NATIVE: Dict[str, Any] = {}
+
+
+def native_module() -> Tuple[Optional[Any], dict]:
+    """(the pool's native extension _kvpool_native, from this package's directory, and its pass info {impl native,
+    lib, sha256}) -- its pass checked once a process against python-xxhash and numpy on fastpass's fixed pages
+    (fastpass._selftest: a pass that disagrees is never used) -- or (None, {impl native, why})."""
+    with _NATIVE_LOCK:
+        if "result" not in _NATIVE:
+            try:
+                from . import _kvpool_native as nat
+                if not hasattr(nat, "MoverCore"):
+                    raise ImportError("this _kvpool_native has no MoverCore (built without the mover's core)")
+                table, lib = fastpass.xxh3_functions()
+                fastpass.selftest(_NativeSelftest(nat, table))
+                with open(nat.__file__, "rb") as f:
+                    sha = hashlib.sha256(f.read()).hexdigest()
+                _NATIVE["xxh3"] = (table, lib)  # (the MoverCores copy the table; the library stays loaded)
+                _NATIVE["result"] = (nat, {"impl": "native", "lib": nat.__file__, "sha256": sha})
+            except Exception as exc:  # noqa: BLE001 - not to be had: said by whoever asked for it
+                _NATIVE["result"] = (None, {"impl": "native", "why": f"{type(exc).__name__}: {exc}"})
+        return _NATIVE["result"]
+
+
+def native_xxh3_table() -> int:
+    """The address of python-xxhash's XXH3 function table native_module checked (a MoverCore copies it)."""
+    return ctypes.addressof(_NATIVE["xxh3"][0])
+
+
+class _GilProbe:
+    """The mover's GIL probe (GIL_PROBE_S): how late a thread that slept that long ran again, as a histogram in
+    GIL_PROBE_EDGES_US, the share GIL_PROBE_LATE_S or more late (`held_share`), mean and max. One wake-up every
+    GIL_PROBE_S: about 200 a second, a few microseconds each."""
+
+    def __init__(self, closing: threading.Event):
+        self._closing = closing
+        self._lock = threading.Lock()
+        self.buckets = [0] * (len(GIL_PROBE_EDGES_US) + 1)
+        self.n, self.late, self.sum_us, self.max_us = 0, 0, 0.0, 0.0
+        threading.Thread(target=self._run, name="kvpool-mover-gilprobe", daemon=True).start()
+
+    def _run(self) -> None:
+        while not self._closing.is_set():
+            t0 = time.perf_counter()
+            time.sleep(GIL_PROBE_S)
+            us = max(0.0, (time.perf_counter() - t0 - GIL_PROBE_S) * 1e6)
+            with self._lock:
+                self.buckets[bisect.bisect_left(GIL_PROBE_EDGES_US, us)] += 1
+                self.n += 1
+                self.late += us >= GIL_PROBE_LATE_S * 1e6
+                self.sum_us += us
+                self.max_us = max(self.max_us, us)
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"n": self.n, "held_share": round(self.late / self.n, 4) if self.n else None,
+                    "mean_us": round(self.sum_us / self.n, 1) if self.n else None, "max_us": round(self.max_us, 1),
+                    "edges_us": list(GIL_PROBE_EDGES_US), "buckets": list(self.buckets)}
+
+
+def python_threads_cpu_s() -> float:
+    """CPU seconds of this process's Python threads (/proc/self/task/<native id>: the interpreter's threads, not the
+    native core's workers)."""
+    tick = os.sysconf("SC_CLK_TCK")
+    total = 0
+    for t in threading.enumerate():
+        try:
+            with open(f"/proc/self/task/{t.native_id}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            total += int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError, TypeError):
+            continue
+    return total / tick
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -693,6 +861,10 @@ class _Peer:
     chunks: List[Tuple[int, int, int]]  # (base, bytes, chunk bytes) of its registrations
     groups: Dict[int, List[Tuple[int, int, int]]] = field(default_factory=dict)  # every group's regions (a lender's)
     gens: Dict[int, Tuple[int, int]] = field(default_factory=dict)  # group -> (address, slots) of its generation words
+    #: a native source's descriptor tables of this peer (_kvpool_native.PullTables; False: its registrations overlap,
+    #: the Python loop's alone) and its regions as arrays, by id of the regions list
+    tables: Any = None
+    region_rows: Dict[int, np.ndarray] = field(default_factory=dict)
 
     def device_of(self, address: int) -> int:
         for base, nbytes, device in self.spans:
@@ -718,14 +890,22 @@ class NixlPullSource(GenSource):
     descriptors -- pages that follow each other on both sides -- go as one (`_merged`), fewer for the NIC to walk."""
 
     kind = "nixl"
+    _nat = None  # (the native core's module, when `native`)
 
     def __init__(self, name: str, pads: Sequence[Tuple[int, int]], *, fa_group: int, threads: int = 4, nixl=None,
                  remote_mem: str = "VRAM", hard_s: float = 30.0, flush_s: float = FLUSH_S, merge: bool = False,
-                 fast_descs: bool = False):
+                 fast_descs: bool = False, native: bool = False):
         mod = nixl if nixl is not None else _nixl_module()
         self.name = str(name)
         self.merge = bool(merge)
         self.fast_descs = bool(fast_descs)  # PAD_FAST_DESCS_ENV: `_fast_descs`, arrays to NIXL
+        #: MOVER_NATIVE_ENV: a read whose destination is a PageRuns gets its descriptors from the native core's
+        #: PullTables (`_native_descs`), arrays to NIXL
+        if native:
+            nat, info = native_module()
+            if nat is None:
+                raise MoverError(f"the mover's native core ({MOVER_NATIVE_ENV}=1) is not to be had: {info['why']}")
+            self._nat = nat
         self.fa_group = int(fa_group)
         self.remote_mem = str(remote_mem)
         self.hard_s = float(hard_s)
@@ -911,7 +1091,12 @@ class NixlPullSource(GenSource):
         """One read's (local, remote) descriptor lists: page `pages[i]`'s regions onto the spans `dsts[i]`, cut at the
         source's VMM chunks; with `merge`, neighbours joined (`_merged`, inside one chunk and one of this agent's
         registrations). Counted: `descs` sent, `descs_merged` saved by the merge. With `fast_descs`: the same rows as
-        int64 arrays (`_fast_descs`; counted `descs_fast`), the Python way for a read it does not take."""
+        int64 arrays (`_fast_descs`; counted `descs_fast`), the Python way for a read it does not take. A native
+        source and a PageRuns destination: the same rows from the native core (`_native_descs`; `descs_native`)."""
+        if self._nat is not None and isinstance(dsts, PageRuns):
+            got = self._native_descs(peer, regions, pages, dsts, merge)
+            if got is not None:
+                return got
         if self.fast_descs:
             got = _fast_descs(regions, pages, dsts, peer.chunks, peer.spans, self.registered, merge)
             if got is not None:
@@ -933,6 +1118,32 @@ class NixlPullSource(GenSource):
             local, remote = _merged(local, remote, peer.chunks, self.registered)
         self.counts["descs"] = self.counts.get("descs", 0) + len(remote)
         self.counts["descs_merged"] = self.counts.get("descs_merged", 0) + cut - len(remote)
+        return local, remote
+
+    def _native_descs(self, peer: _Peer, regions: Sequence[Tuple[int, int, int]], pages: Sequence[int],
+                      dsts: PageRuns, merge: bool):
+        """_page_descs by the native core: (local, remote) uint64 arrays of shape (n, 3), the Python loop's rows in its
+        order; None where it does not hold (the peer's or this agent's registrations overlap: the Python loop's)."""
+        if peer.tables is None:
+            try:
+                peer.tables = self._nat.PullTables(np.array(self.registered, dtype=np.uint64).ravel(),
+                                                   np.array(peer.chunks, dtype=np.uint64).ravel(),
+                                                   np.array(peer.spans, dtype=np.uint64).ravel())
+            except ValueError:
+                peer.tables = False
+        if peer.tables is False:
+            return None
+        rows = peer.region_rows.get(id(regions))
+        if rows is None:
+            rows = peer.region_rows[id(regions)] = np.array(regions, dtype=np.uint64).ravel()
+        local, remote, cut, missing = peer.tables.descs(dsts.first, dsts.addr, dsts.len,
+                                                        np.asarray(pages, dtype=np.int64), rows, bool(merge))
+        if missing is not None:  # (_Peer.device_of's refusal)
+            raise LookupError(f"{peer.name!r} registered no span holding address {int(missing):#x}")
+        c = self.counts
+        c["descs"] = c.get("descs", 0) + len(remote)
+        c["descs_merged"] = c.get("descs_merged", 0) + int(cut) - len(remote)
+        c["descs_native"] = c.get("descs_native", 0) + 1
         return local, remote
 
     def _xfer_descs(self, rows, mem: str):
@@ -1136,6 +1347,9 @@ class _Task:
     part_error: List[str] = field(default_factory=list)
     reads: int = 0  # the NIXL reads it took
     ended: Optional[threading.Event] = None  # its reads that may still write: set once they all ended
+    #: the native core's verdict (native movers; `pieces` a PageRuns then, `want` a uint64 array, `results` unused):
+    #: (hashes, mismatching pages, pages with a non-finite element, non-finite per region, pages checked)
+    summary: Optional[tuple] = None
 
 
 class Mover:
@@ -1146,12 +1360,16 @@ class Mover:
     pull is refused); `pull_areas`: the grain runs a pull may write (`pad_areas` of the hello export: the ranks'
     landing pads); `reserved`: every rank area (the hello export's `reserved`), which a land pull never writes;
     `pull_threads`: pulls read at once (each waits on its transfer). `pass_impl` (None: C if it is to be had, else
-    numpy -- said; "numpy"; "c": required): how pages are hashed and scanned (pass_info)."""
+    numpy -- said; "numpy"; "c": required): how pages are hashed and scanned (pass_info). `native` (None:
+    MOVER_NATIVE_ENV, unless a `pass_impl` is asked for): the native core -- the workers are its threads (named
+    kvpool-mvw<node>), the pages arrays, every answer made on one completion thread (kvpool-mover-done); pass_info is
+    the extension's; MoverError if it is not to be had."""
 
     def __init__(self, arena: pool_arena.HostArena, layout: PoolLayout, *, threads=1,
                  cpus: Optional[Mapping[int, Sequence[int]]] = None, pages_per_job: int = 16,
                  gen_source: Optional[GenSource] = None, pull_areas: Sequence[Sequence[int]] = (),
-                 reserved: Sequence[Sequence[int]] = (), pull_threads: int = 8, pass_impl: Optional[str] = None):
+                 reserved: Sequence[Sequence[int]] = (), pull_threads: int = 8, pass_impl: Optional[str] = None,
+                 native: Optional[bool] = None):
         if not arena.cpu_access:
             raise MoverError("the mover reads the arena with its CPU: it needs CPU access to it")
         self.arena = arena
@@ -1161,18 +1379,46 @@ class Mover:
         self.plans = {g.group_id: PagePlan.of(g) for g in layout.groups}
         self._hasher = _xxh3()
         self.pages_per_job = max(1, int(pages_per_job))
-        self.pass_info = pass_info(pass_impl)
+        native = (pass_impl is None and mover_native()) if native is None else bool(native)
+        nat = None
+        if native:
+            nat, info = native_module()
+            if nat is None:
+                raise MoverError(f"the mover's native core ({MOVER_NATIVE_ENV}=1) is not to be had: {info['why']}")
+            self.pass_info = dict(info)
+        else:
+            self.pass_info = pass_info(pass_impl)
         self._fast = fastpass.load()[0] if self.pass_info["impl"] == "c" else None
         self._tls = threading.local()
         self._lock = threading.Lock()
         self._pools: Dict[int, ThreadPoolExecutor] = {}
         self._node_stats: Dict[int, dict] = {}
+        workers: Dict[int, Tuple[int, List[int]]] = {}
         for numa in arena.numa_nodes:
             n = threads.get(numa, 1) if isinstance(threads, Mapping) else threads
             pin = [int(c) for c in (cpus or {}).get(numa, ())]
-            self._pools[numa] = ThreadPoolExecutor(max_workers=max(1, int(n)), thread_name_prefix=f"kvpool-mover{numa}",
-                                                   initializer=self._pin, initargs=(pin, ))
+            workers[numa] = (max(1, int(n)), pin)
+            if nat is None:
+                self._pools[numa] = ThreadPoolExecutor(max_workers=max(1, int(n)),
+                                                       thread_name_prefix=f"kvpool-mover{numa}", initializer=self._pin,
+                                                       initargs=(pin, ))
             self._node_stats[numa] = {"threads": max(1, int(n)), "cpus": pin, "bytes": 0, "busy_s": 0.0, "jobs": 0}
+        #: the native core, its tasks by key until it hands them back, and the thread that answers them
+        self._core = None
+        self._native_tasks: Dict[int, _Task] = {}
+        self._keys = itertools.count(1)
+        self._core_closed = threading.Event()
+        self._done_thread: Optional[threading.Thread] = None
+        #: each NUMA node's segment bases (the native path resolves a task's grain runs by them, one numpy pass)
+        self._seg_bases = {numa: np.array([arena.base(numa, sg) for sg in range(arena.segments(numa))],
+                                          dtype=np.uint64) for numa in arena.numa_nodes}
+        if nat is not None:
+            groups = {gid: (plan.page_bytes, [(off + size, *fastpass.RULES[el]) for off, size, el in plan.regions])
+                      for gid, plan in self.plans.items()}
+            self._core = nat.MoverCore(groups, native_xxh3_table(), workers, self.pages_per_job, fastpass.CHUNK_BYTES,
+                                       len(TASK_KINDS))
+            self._done_thread = threading.Thread(target=self._native_loop, name="kvpool-mover-done", daemon=True)
+            self._done_thread.start()
         self._kind_stats = {k: {"tasks": 0, "pages": 0, "refused": 0, "nonfinite_pages": 0, "mismatch_pages": 0}
                             for k in TASK_KINDS}
         #: pulls whose bytes were not their signatures (mismatch_evidence), by what the mover can tell: tasks, pages,
@@ -1201,6 +1447,12 @@ class Mover:
         self._land_stats = dict(self._pull_stats)  # the land pulls (write-back), apart from the pads'
         self._closing = threading.Event()  # close(): an unsafe read's follow-up waits no more
         self._latency = {False: Latency(), True: Latency()}  # by land: arrival to answer (LATENCY_EDGES_MS)
+        #: sign, land and read-back tasks: arrival to answer (stats `latency_ms`)
+        self._latency_kind = {k: Latency() for k in TASK_KINDS if k != "pull"}
+        #: the process's CPU, its Python threads' and the bytes checked at the stats line before (stats `proc`, `verify`)
+        self._probe = _GilProbe(self._closing)
+        self._last = {"t": time.monotonic(), "cpu": self._cpu_s(), "py": python_threads_cpu_s(),
+                      "pass": self._pass_cpu_s(), "bytes": 0}
 
     def _pull_counts(self, task: "_Task") -> dict:
         return self._land_stats if task.header.get("land") else self._pull_stats
@@ -1252,7 +1504,7 @@ class Mover:
                     self._pull_counts(task)["refused"] += 1
             self._finish(task)
             return task
-        jobs: List[Tuple[int, List[int]]] = []
+        jobs: List[Tuple[int, List[int]]] = []  # (a native core cuts its own)
         for i, numa in enumerate(task.numas):
             if jobs and jobs[-1][0] == numa and len(jobs[-1][1]) < self.pages_per_job:
                 jobs[-1][1].append(i)
@@ -1282,9 +1534,15 @@ class Mover:
         with self._lock:
             self._queued[kind].pop(key, None)
 
-    def _start(self, task: _Task, jobs: List[Tuple[int, List[int]]]) -> None:
+    def _start(self, task: _Task, jobs: List[Tuple[int, List[int]]],
+               ranges: Sequence[Tuple[int, int]] = ()) -> None:
         """The task's jobs on its nodes' pools; a job that cannot be queued fails the task (internal_error), which
-        is answered once the jobs queued before it ran -- never dropped, never answered twice."""
+        is answered once the jobs queued before it ran -- never dropped, never answered twice. A native mover hands
+        the task to its core (`ranges`: the pages to check, [lo, hi) each; none: every page) and answers it on its
+        completion thread; one the core refuses is answered here."""
+        if self._core is not None:
+            self._start_native(task, ranges)
+            return
         task.results = [None] * len(task.pieces)
         task.left = len(jobs)
         for i, (numa, pages) in enumerate(jobs):
@@ -1301,6 +1559,71 @@ class Mover:
                 if last:
                     self._finish(task)
                 return
+
+    def _start_native(self, task: _Task, ranges: Sequence[Tuple[int, int]]) -> None:
+        key = next(self._keys)
+        runs: PageRuns = task.pieces
+        with self._lock:
+            self._native_tasks[key] = task
+            task.left = 1  # (its answer comes from the completion thread: a pull's own error path leaves it alone)
+        try:
+            self._core.submit(key, KIND_INDEX[task.kind], task.plan.group, runs.first, runs.addr, runs.len, runs.numa,
+                              None if task.kind == "sign" else task.want, [(int(a), int(b)) for a, b in ranges])
+        except Exception as exc:  # noqa: BLE001 - the core did not take it (closed, a bug): answered here, never dropped
+            with self._lock:
+                mine = self._native_tasks.pop(key, None) is not None
+                task.left = 0
+            if mine:
+                task.error = task.error or self.internal_error("start", task.header, exc)
+                self._finish(task)
+
+    def _native_loop(self) -> None:
+        """The native core's finished tasks, each answered here -- every answer of a native mover is made and sent on
+        this one thread -- until the mover closed and the core handed back all it took; a task it never handed back
+        is answered then (internal_error), never dropped."""
+        while True:
+            try:
+                rows = self._core.wait(NATIVE_WAIT_S, 256)
+            except Exception as exc:  # noqa: BLE001 - the loop lives; its tasks are answered at the latest at close
+                self.internal_error("native wait", {}, exc)
+                time.sleep(NATIVE_WAIT_S)
+                continue
+            for row in rows:
+                self._native_done(row)
+            if not rows and self._core_closed.is_set():
+                with self._lock:
+                    left, self._native_tasks = list(self._native_tasks.values()), {}
+                for task in left:
+                    task.left = 0
+                    task.error = task.error or self.internal_error(
+                        "native", task.header, MoverError("the native core closed without handing this task back"))
+                    self._finish(task)
+                return
+
+    def _native_done(self, row: tuple) -> None:
+        key, error, busy, hashes, mismatch, bad, per_region, checked = row
+        with self._lock:
+            task = self._native_tasks.pop(int(key), None)
+        if task is None:  # (a key the core made up: counted, nothing to answer)
+            self.internal_error("native done", {}, MoverError(f"the native core handed back an unknown task {key}"))
+            return
+        try:
+            task.busy_s += float(busy)
+            task.error = task.error or str(error)
+            task.summary = (hashes, mismatch, bad, per_region, int(checked))
+        except Exception as exc:  # noqa: BLE001 - its answer says so (_finish answers whatever it has)
+            task.error = task.error or self.internal_error("native done", task.header, exc)
+        task.left = 0
+        self._finish(task)
+
+    def _cpu_s(self) -> float:
+        t = os.times()
+        return t.user + t.system
+
+    def _pass_cpu_s(self) -> float:
+        """CPU seconds the pass spent in C on the Python threads (the C pass's calls; the native core's workers are
+        threads of their own, never the interpreter's)."""
+        return float(getattr(self._fast, "c_cpu_s", 0.0)) if self._fast is not None else 0.0
 
     def _pull(self, task: _Task, jobs: List[Tuple[int, List[int]]], key: int = -1) -> None:
         """A pull's read into its pad pages, then the same check as a read-back; a read that failed is answered. An
@@ -1371,13 +1694,17 @@ class Mover:
                 counts["bytes"] += len(task.pieces) * task.plan.page_bytes
         task.ended = ended
         task.ends = ended is not None and not task.header.get("land")
+        ranges: List[Tuple[int, int]] = []
         if task.parts is not None and "read" in task.part_how:  # the parts that read are checked, the rest answered
-            jobs = self._part_jobs(task, jobs)
+            if self._core is not None:
+                ranges = [(lo, hi) for (_f, _c, lo, hi), how in zip(task.parts, task.part_how) if how == "read"]
+            else:
+                jobs = self._part_jobs(task, jobs)
         elif task.pull != "read":
             self._finish(task)
             return
         try:
-            self._start(task, jobs)
+            self._start(task, jobs, ranges)
         except Exception as exc:  # noqa: BLE001 - a pool that is shut down: the pull is answered failed
             task.pull, task.error = "failed", f"pull: the check could not start: {exc}"
             self._finish(task)
@@ -1543,17 +1870,18 @@ class Mover:
         pages = h["pages"]
         if not pages:
             raise MoverError("no pages")
-        for runs in pages:
-            if not runs:
-                raise MoverError("a page without grains")
-            spans = [(self.arena.address(Grains(self.machine, int(r[0]), int(r[1]), int(r[2]), int(r[3]))),
-                      int(r[3]) * GRAIN_BYTES) for r in runs]
-            if sum(n for _, n in spans) < plan.page_bytes:
-                raise MoverError(f"{sum(n for _, n in spans)} B of grains for a {plan.page_bytes} B page")
-            task.pieces.append(spans)
-            task.numas.append(int(runs[0][0]))  # the job runs on the pool of the node the page starts on
+        flat = None  # a native mover's runs as rows [numa, segment, offset, count]
+        if self._core is not None:
+            task.pieces, flat = self._page_runs(pages, plan)
+        else:
+            task.pieces, task.numas = self._walk_pages(pages, plan)
         if task.kind in ("land", "readback", "pull"):
-            task.want = unpack_sigs(payload)
+            if self._core is None:
+                task.want = unpack_sigs(payload)
+            elif len(payload) % 8:
+                raise MoverError(f"{len(payload)} B of signatures is not whole 8 B words")
+            else:
+                task.want = np.frombuffer(payload, dtype="<u8")
             if len(task.want) != len(pages):
                 raise MoverError(f"{len(task.want)} writer signatures for {len(pages)} pages: a check needs every "
                                  "page's (I12)")
@@ -1567,7 +1895,7 @@ class Mover:
                     raise MoverError(f"a pull of {len(slots)} lent slots into {len(pages)} pad pages")
                 if int(src["group"]) != int(h["group"]):
                     raise MoverError(f"lent slots of layer group {src['group']} checked as group {h['group']}")
-                if h.get("land") or not all(self._in_pads(runs) for runs in pages):
+                if h.get("land") or not self._all_in_pads(pages, flat):
                     raise MoverError("a victim pull writes only into a rank's landing pad")
                 task.source = ("victim", str(src["instance"]), int(src["rank"]), int(src["group"]), slots)
                 return
@@ -1577,15 +1905,82 @@ class Mover:
             if h.get("land"):  # a write-back: grains the directory reserved for it, never a rank area
                 if not task.trusted:
                     raise MoverError("a land pull is the directory's alone (not an engine's)")
-                if any(self._in_rank_area(runs) for runs in pages):
+                if self._any_in_rank_area(pages, flat):
                     raise MoverError("a land pull never writes a rank area (ring, check area or pad)")
                 if h.get("parts"):
                     task.parts = self._parts(h["parts"], len(pages))
             elif h.get("parts"):
                 raise MoverError("parts are a land pull's (one chain into its reservation), never a pad pull's")
-            elif not all(self._in_pads(runs) for runs in pages):
+            elif not self._all_in_pads(pages, flat):
                 raise MoverError("a pull writes only into a rank's landing pad")
             task.source = (str(src["instance"]), int(src["rank"]), int(src.get("generation", 0)), gen_pages)
+
+    def _walk_pages(self, pages: Sequence[Sequence[Sequence[int]]], plan: PagePlan
+                    ) -> Tuple[List[List[Tuple[int, int]]], List[int]]:
+        """(each page's (address, bytes) pieces, the node each page starts on) of a task's grain runs, page by page and
+        run by run, refused as the arena and the plan refuse them: the Python path's, and the words of every
+        refusal on the native path's."""
+        pieces, numas = [], []
+        for runs in pages:
+            if not runs:
+                raise MoverError("a page without grains")
+            spans = [(self.arena.address(Grains(self.machine, int(r[0]), int(r[1]), int(r[2]), int(r[3]))),
+                      int(r[3]) * GRAIN_BYTES) for r in runs]
+            if sum(n for _, n in spans) < plan.page_bytes:
+                raise MoverError(f"{sum(n for _, n in spans)} B of grains for a {plan.page_bytes} B page")
+            pieces.append(spans)
+            numas.append(int(runs[0][0]))  # the job runs on the pool of the node the page starts on
+        return pieces, numas
+
+    def _page_runs(self, pages: Sequence[Sequence[Sequence[int]]], plan: PagePlan
+                   ) -> Tuple[PageRuns, Optional[np.ndarray]]:
+        """A task's grain runs as arrays (the native path): (its PageRuns, its runs as int64 rows [numa, segment,
+        offset, count]) -- resolved and checked in one numpy pass over the task; anything that pass does not take as
+        it is goes through _walk_pages, which refuses it in its words (or takes it: rows None then)."""
+        n = len(pages)
+        try:
+            per = np.fromiter(map(len, pages), dtype=np.int64, count=n)
+            flat = np.array(list(itertools.chain.from_iterable(pages)), dtype=np.int64)
+            fits = flat.ndim == 2 and flat.shape[1] == 4 and flat.shape[0] == int(per.sum()) and bool((per > 0).all())
+        except (TypeError, ValueError, OverflowError):
+            fits = False
+        if fits:
+            num, seg, off, cnt = flat[:, 0], flat[:, 1], flat[:, 2], flat[:, 3]
+            good = (cnt > 0) & (off >= 0) & (off + cnt <= self.arena.grains_per_segment) & (seg >= 0)
+            addr = np.zeros(len(flat), dtype=np.uint64)
+            hit = np.zeros(len(flat), dtype=bool)
+            for numa, bases in self._seg_bases.items():
+                m = good & (num == numa) & (seg < len(bases))
+                if m.any():
+                    addr[m] = bases[seg[m]] + off[m].astype(np.uint64) * np.uint64(GRAIN_BYTES)
+                    hit |= m
+            lens = cnt.astype(np.uint64) * np.uint64(GRAIN_BYTES)
+            first = np.zeros(n + 1, dtype=np.uint64)
+            np.cumsum(per, out=first[1:])
+            starts = first[:-1].astype(np.intp)
+            if hit.all() and bool((np.add.reduceat(lens, starts) >= plan.page_bytes).all()):
+                return PageRuns(first, addr, lens, num[starts].astype(np.uint32)), flat
+        pieces, numas = self._walk_pages(pages, plan)  # raises what the Python path raises, in its words
+        return PageRuns.of_spans(pieces, numas), None
+
+    def _all_in_pads(self, pages, flat: Optional[np.ndarray]) -> bool:
+        """Every run of the task inside one of the ranks' landing pads (_in_pads, all pages)."""
+        if flat is None:
+            return all(self._in_pads(runs) for runs in pages)
+        areas = np.asarray(self.pull_areas, dtype=np.int64).reshape(-1, 4)
+        num, seg, off, cnt = (flat[:, k:k + 1] for k in range(4))
+        inside = ((num == areas[:, 0]) & (seg == areas[:, 1]) & (areas[:, 2] <= off)
+                  & (off + cnt <= areas[:, 2] + areas[:, 3])).any(axis=1)
+        return bool(inside.all())
+
+    def _any_in_rank_area(self, pages, flat: Optional[np.ndarray]) -> bool:
+        """A run of the task overlapping one of the rank areas (_in_rank_area, any page)."""
+        if flat is None:
+            return any(self._in_rank_area(runs) for runs in pages)
+        areas = np.asarray(self.reserved, dtype=np.int64).reshape(-1, 4)
+        num, seg, off, cnt = (flat[:, k:k + 1] for k in range(4))
+        return bool(((num == areas[:, 0]) & (seg == areas[:, 1]) & (off < areas[:, 2] + areas[:, 3])
+                     & (areas[:, 2] < off + cnt)).any())
 
     # ---- work ----
 
@@ -1678,6 +2073,8 @@ class Mover:
         bad: List[int] = []
         if task.error:
             fields.update(ok=False, error=task.error)
+        elif task.summary is not None:  # the native core's verdict: the same fields from its arrays
+            payload = self._summary_fields(task, fields)
         else:  # (a part that did not read has no results: neither checked nor counted)
             done = [i for i, r in enumerate(task.results) if r is not None]
             sigs = [r[0] if r is not None else None for r in task.results]
@@ -1701,12 +2098,16 @@ class Mover:
                 ok = ok and not mismatch
             fields["ok"] = ok
         if task.parts is not None:  # one verdict a part: [first_block, count, how, ok, mismatch_pages]
-            wrong, broken = set(mismatch), set(bad)
+            if task.summary is not None and not task.error:
+                wrong, broken = task.summary[1], task.summary[2]  # (ascending page indices)
+                within = lambda a, lo, hi: int(np.searchsorted(a, hi) - np.searchsorted(a, lo))  # noqa: E731
+            else:
+                wrong, broken = set(mismatch), set(bad)
+                within = lambda a, lo, hi: sum(1 for i in range(lo, hi) if i in a)  # noqa: E731
             verdicts = []
             for (first, count, lo, hi), how in zip(task.parts, task.part_how or ["refused"] * len(task.parts)):
-                m = sum(1 for i in range(lo, hi) if i in wrong)
-                verdicts.append([first, count, how, how == "read" and not m and
-                                 not any(i in broken for i in range(lo, hi)), m])
+                m = within(wrong, lo, hi)
+                verdicts.append([first, count, how, how == "read" and not m and not within(broken, lo, hi), m])
             fields["parts"] = verdicts
             fields["ok"] = bool(fields.get("ok")) and all(v[3] for v in verdicts)
             failed = next((e for e in task.part_error if e), "")
@@ -1717,6 +2118,8 @@ class Mover:
         with self._lock:
             if task.kind == "pull":
                 self._latency[bool(h.get("land"))].add(elapsed * 1e3)
+            elif task.kind in self._latency_kind:
+                self._latency_kind[task.kind].add(elapsed * 1e3)
             k = self._kind_stats.get(task.kind)
             if k is not None:
                 k["tasks"] += 1
@@ -1725,6 +2128,32 @@ class Mover:
                 k["nonfinite_pages"] += fields.get("bad_pages", 0)
                 k["mismatch_pages"] += fields.get("mismatch_pages", 0)
         return op, fields, payload
+
+    def _summary_fields(self, task: _Task, fields: dict) -> bytes:
+        """_answer_of's check fields of a native task, from the core's verdict (its pages checked, the mismatching
+        and the non-finite ones ascending, non-finite per region): the Python path's fields, value for value.
+        Returns the answer's payload (a sign task's signatures)."""
+        hashes, wrong, broken, per_region, checked = task.summary
+        per = [int(c) for c in per_region.tolist()]
+        bad = broken.tolist()
+        fields.update(bytes=checked * task.plan.page_bytes, nonfinite=sum(per), bad=bad[:LIST_CAP], bad_pages=len(bad),
+                      regions=[[el, c] for (_, _, el), c in zip(task.plan.regions, per)])
+        ok = not bad
+        payload = b""
+        if task.kind == "sign":
+            payload = hashes.astype("<u8").tobytes()
+        else:
+            mismatch = wrong.tolist()
+            fields.update(mismatch=mismatch[:LIST_CAP], mismatch_pages=len(mismatch),
+                          first=[[i, f"{int(task.want[i]):016x}", f"{int(hashes[i]):016x}"] for i in mismatch[:4]])
+            if mismatch and task.kind == "pull":
+                try:  # evidence only: a fault in it never changes the answer
+                    fields.update(self.mismatch_evidence(task, hashes.tolist(), mismatch))
+                except Exception as exc:  # noqa: BLE001
+                    fields["evidence_error"] = self.internal_error("evidence", task.header, exc)
+            ok = ok and not mismatch
+        fields["ok"] = ok
+        return payload
 
     def mismatch_evidence(self, task: _Task, sigs: Sequence[int], mismatch: Sequence[int]) -> dict:
         """A pull's pages that are not their signatures, what the mover can tell of them (counted, `pull_mismatch` on
@@ -1739,7 +2168,8 @@ class Mover:
         write them then (11-23, 0116ef057a's same-place re-read: the world's `late_landing` and `freed`). The task's
         answer stays a mismatch either way. Returns the answer's fields: mismatch_shift, mismatch_shifted, scratch,
         where."""
-        want_at = {w: i for i, w in enumerate(task.want)}
+        want = [int(w) for w in task.want]
+        want_at = {w: i for i, w in enumerate(want)}
         offsets = [want_at[sigs[i]] - i for i in mismatch if sigs[i] in want_at]
         shift = max(set(offsets), key=offsets.count) if offsets else None
         scratch, where = None, None
@@ -1755,7 +2185,7 @@ class Mover:
             try:
                 got = source.read_scratch(instance, rank, generation, [pages[i] for i in mismatch], plan.page_bytes,
                                           float(task.header.get("timeout_s") or PULL_TIMEOUT_S), sig_at)
-                good = sum(1 for i, sig in zip(mismatch, got) if sig == task.want[i])
+                good = sum(1 for i, sig in zip(mismatch, got) if sig == want[i])
                 scratch = {"ok": good, "bad": len(got) - good}
             except Exception as exc:  # noqa: BLE001 - evidence only
                 scratch = {"error": f"{type(exc).__name__}: {exc}"}
@@ -1778,7 +2208,7 @@ class Mover:
             gen = bool(task.source) and task.source[0] != "victim"
             src = task.source[:3] if task.source else None
             at = [task.source[3][i] for i in mismatch[:8]] if gen else None
-            first = [[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:2]]
+            first = [[i, f"{want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:2]]
             _log(self.machine, f"pull task {h.get('task')} of {h.get('rid')} ({'land' if land else 'pad'}) from "
                  f"{src}: {len(mismatch)} of {len(task.want)} pages not their signatures (pages {list(mismatch[:8])}, "
                  f"source pages {at}; {len(offsets)} carry another page's of the task, shift {shift}); re-read into "
@@ -1787,31 +2217,62 @@ class Mover:
         return {"mismatch_shift": shift, "mismatch_shifted": len(offsets), "scratch": scratch, "where": where}
 
     def stats(self) -> dict:
+        """The stats line's mover part. Beside the counts: `proc` -- the process's CPU (cpu_per_s: cores over the
+        interval since the stats before), its Python threads' less the C pass's (python_cpu_per_s: an upper bound of
+        what held the interpreter lock; the native core's workers are not Python threads), the GIL probe's -- and
+        `verify` (the bytes checked over that interval, GB/s), `latency_ms` (sign, land and read-back tasks, arrival
+        to answer, as the pulls'), on both paths."""
+        native = self._core.stats() if self._core is not None else None
+        now_m, cpu, py, cpass = time.monotonic(), self._cpu_s(), python_threads_cpu_s(), self._pass_cpu_s()
         with self._lock:
-            nodes = {n: dict(s, gbps_per_core=round(s["bytes"] / s["busy_s"] / 1e9, 3) if s["busy_s"] else 0.0)
-                     for n, s in self._node_stats.items()}
+            if native is None:
+                nodes = {n: dict(s) for n, s in self._node_stats.items()}
+            else:
+                nodes = {int(n): dict(s) for n, s in native[0].items()}
+            for v in nodes.values():
+                v["gbps_per_core"] = round(v["bytes"] / v["busy_s"] / 1e9, 3) if v["busy_s"] else 0.0
             now = time.monotonic()
             queue = {k: {"jobs": len(q), "bytes": sum(b for _, b in q.values()),
                          "oldest_s": round(now - min(t for t, _ in q.values()), 3) if q else 0.0}
                      for k, q in self._queued.items()}
+            if native is not None:  # the core's queued jobs, beside the pulls waiting for a reader
+                for k, (jobs, nbytes, oldest) in zip(TASK_KINDS, native[1]):
+                    q = queue[k]
+                    q["jobs"] += int(jobs)
+                    q["bytes"] += int(nbytes)
+                    q["oldest_s"] = max(q["oldest_s"], round(float(oldest), 3))
+            checked = sum(int(v["bytes"]) for v in nodes.values())
+            last, dt = self._last, max(1e-9, now_m - self._last["t"])
+            self._last = {"t": now_m, "cpu": cpu, "py": py, "pass": cpass, "bytes": checked}
+            proc = {"cpu_s": round(cpu, 3), "cpu_per_s": round((cpu - last["cpu"]) / dt, 3),
+                    "python_cpu_per_s": round(max(0.0, (py - last["py"]) - (cpass - last["pass"])) / dt, 3),
+                    "interval_s": round(dt, 3), "gil_probe": self._probe.stats()}
             out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
                    "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
                    "pull_mismatch": dict(self._mismatch),
                    "unsafe": dict(self._unsafe), **({"internal": dict(self._internal)} if self._internal else {}),
                    "pulls": dict(self._pull_stats, latency_ms=self._latency[False].stats(),
                                  land=dict(self._land_stats, latency_ms=self._latency[True].stats())),
-                   "pass": self.pass_info["impl"]}
+                   "pass": self.pass_info["impl"], "proc": proc,
+                   "verify": {"bytes": checked, "gbps": round((checked - last["bytes"]) / dt / 1e9, 3)},
+                   "latency_ms": {k: v.stats() for k, v in self._latency_kind.items()}}
         if self.gen_source is not None:
             out["gen_source"] = dict(getattr(self.gen_source, "counts", {}) or {})
             out["unsafe"]["scratch_retired"] = int(out["gen_source"].get("scratch_retired", 0))
         return out
 
     def close(self) -> None:
+        """Every task taken is answered first: the pulls read and handed on, the jobs queued run (the native core's
+        too), their answers made; then the source closes."""
         self._closing.set()
         self._connects.shutdown(wait=True)
         self._pulls.shutdown(wait=True)
         for pool in self._pools.values():
             pool.shutdown(wait=True)
+        if self._core is not None:
+            self._core.close()
+            self._core_closed.set()
+            self._done_thread.join()
         if self.gen_source is not None:
             self.gen_source.close()
 
@@ -3424,7 +3885,7 @@ def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: S
         spans = arena.spans([Grains(arena.machine, *(int(x) for x in run)) for run in pads])
     return NixlPullSource(name, spans, fa_group=fa_group, threads=int(cfg.get("threads", 4)), nixl=nixl,
                           remote_mem=str(cfg.get("remote_mem", "VRAM")),
-                          merge=pad_merge(), fast_descs=pad_fast_descs())
+                          merge=pad_merge(), fast_descs=pad_fast_descs(), native=mover_native())
 
 
 def _tensorrt_llm_imported() -> bool:
@@ -3438,10 +3899,19 @@ REQUIRE_PASS = ("", "c")
 
 
 def required_pass(cfg: Mapping, machine: str) -> Tuple[dict, str]:
-    """(this mover's pass -- pass_info --, why it may not serve, "" when it may) under the config's require_pass."""
+    """(this mover's pass -- pass_info --, why it may not serve, "" when it may) under the config's require_pass; a
+    native mover (MOVER_NATIVE_ENV) serves only with its native core, checked here."""
     want = str(cfg.get("require_pass") or "").strip().lower()
     if want not in REQUIRE_PASS:
         raise MoverError(f"require_pass {cfg.get('require_pass')!r}: c, or unset")
+    if mover_native():
+        nat, info = native_module()
+        if nat is None:
+            _log(machine, f"ERROR: pass: native ({info['why']})")
+            return info, (f"{MOVER_NATIVE_ENV}=1: the native core is not to be had ({info['why']}): this mover does "
+                          "not serve")
+        _log(machine, f"pass: native ({info['lib']}, sha256 {info['sha256'][:16]})")
+        return info, ""
     checks = _pass_of(machine)
     if want == "c" and checks["impl"] != "c":
         return checks, f"require_pass c: no C pass here ({checks.get('why')}): this mover does not serve"

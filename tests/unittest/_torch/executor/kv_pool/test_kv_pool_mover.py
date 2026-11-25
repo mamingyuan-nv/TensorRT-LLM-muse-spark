@@ -293,7 +293,8 @@ def test_pages_on_both_nodes_run_on_each_node_pool_in_jobs(pool):
 def test_workers_are_pinned_to_their_node_cores():
     arena = ka.AnonArena.create("m0", {0: SEG}, segment_bytes=SEG, lock=False)
     cpu = sorted(os.sched_getaffinity(0))[-1]
-    mover = km.Mover(arena, muse_layout(), threads=1, cpus={0: [cpu]})
+    # the Python path's workers (the native core's: test_kv_pool_mover_native)
+    mover = km.Mover(arena, muse_layout(), threads=1, cpus={0: [cpu]}, native=False)
     try:
         seen = mover._pools[0].submit(lambda: sorted(os.sched_getaffinity(0))).result()
         assert seen == [cpu] and mover.stats()["nodes"][0]["cpus"] == [cpu]
@@ -663,7 +664,8 @@ def test_a_mover_that_requires_the_c_pass_and_cannot_build_it_refuses_its_engine
     with the reason, no arena made, rc 2."""
     layout = muse_layout()
     path = short_socket_path("needc")
-    env = dict(os.environ, CC=str(tmp_path / "no-such-cc"), TRTLLM_KV_POOL_PASS_CACHE=str(tmp_path / "empty-cache"))
+    env = dict(os.environ, CC=str(tmp_path / "no-such-cc"), TRTLLM_KV_POOL_PASS_CACHE=str(tmp_path / "empty-cache"),
+               TRTLLM_KV_POOL_MOVER_NATIVE="0")  # (the C pass's requirement; a native mover's pass is its core's)
     proc = start_mover(tmp_path, {"machine": "m0", "arena": "anon", "numa_bytes": {"0": 2 * SEG}, "segment_bytes": SEG,
                                   "layout": km.layout_doc(layout), "socket": path, "engines": 1,
                                   "require_pass": "c"}, env=env)
