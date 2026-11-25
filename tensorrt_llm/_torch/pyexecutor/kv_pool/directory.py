@@ -1260,6 +1260,9 @@ class Directory:
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
         self._room: Dict[str, dict] = {}  # pull_lazy: gen "instance/rank" -> its last `room`
+        #: `_host_tail` found once a tick: (the tail, ) while the tick runs (`_in_tick`), else None
+        self._tail_memo: Optional[Tuple[Optional[float]]] = None
+        self._in_tick = False
         #: move bridges: a segment's key -> (since, its old rank "instance/rank", its taker's bind time or None): the
         #: old rank's copy of a segment a load took along, readable until the new owner's copy is (`_bridge`)
         self._bridges: Dict[bytes, Tuple[float, str, Optional[float]]] = {}
@@ -6434,8 +6437,11 @@ class Directory:
                 self._note(req.rid, 0, s.start, s.n, False, False)
 
     def _lazy_holds(self, rid: str) -> bool:
+        """The held request still owns a segment on its rank (its first one found: 2226414's 1.77 M calls a list
+        of all of them each)."""
         req = self.reqs.get(rid)
-        return req is not None and bool(self._gen_owned(req))
+        return req is not None and any(s.owner == GEN and s.rid == rid and self.segs.get(s.key) is s
+                                       for s in req.owned)
 
     def _on_room(self, msg: dict, payload: bytes) -> None:
         """pull_lazy: a generation rank's room per GPU pool group (protocol.FIELDS room), kept, and the rank checked
@@ -6715,10 +6721,19 @@ class Directory:
 
     def _host_tail(self) -> Optional[float]:
         """The host LRU's oldest end's place (`_order`) among the host arenas a pull may land in (the pullers'; no
-        device arena) -- the next one an eviction there would take --, or None (no end there can give way)."""
+        device arena) -- the next one an eviction there would take --, or None (no end there can give way). A tick
+        finds it once, at its first use, for every rank it checks (`_tail_memo`; what that tick's own drops change
+        is the next tick's): 2226414's ticks were 98 % `_lazy_check`, each rank with a room finding it again --
+        171,138 scans, 2.77 M heap pops in 486 ticks, 32 a tick. Counted host_tail_scans."""
+        if self._tail_memo is not None:
+            return self._tail_memo[0]
         tops = [u for u in (self._heap_top(a) for m in self._pullers() for a in self._arenas_of(m)
                             if a.owner is None) if u is not None]
-        return min((u.order for u in tops), default=None)
+        tail = min((u.order for u in tops), default=None)
+        self._count("host_tail_scans")
+        if self._in_tick:
+            self._tail_memo = (tail, )
+        return tail
 
     def keep_stats(self) -> dict:
         """`keep_on_gen`'s part of the stats line: the held chains marked held / demoting, how many held ones are older
@@ -6896,6 +6911,13 @@ class Directory:
                 self._let_go_clock()
 
     def _tick(self, now: float) -> List[Tuple[str, dict, bytes]]:
+        self._in_tick, self._tail_memo = True, None
+        try:
+            return self._tick_body(now)
+        finally:
+            self._in_tick, self._tail_memo = False, None
+
+    def _tick_body(self, now: float) -> List[Tuple[str, dict, bytes]]:
         t0 = time.perf_counter()
         for t in [t for t in self.tasks.values() if t.deadline <= now]:
             if t.tid not in self.tasks:

@@ -32,7 +32,7 @@ until the rank needs the room, then M1b's pull machinery takes it.
 __extra_import_path__ = ["."]
 
 import pytest
-from directory_fakes import FP, Pool, chain
+from directory_fakes import FP, Pool, chain, kd
 
 pytestmark = pytest.mark.cpu_only
 
@@ -354,3 +354,38 @@ def test_keep_on_gen_s_band_takes_one_chain_a_step_and_its_low_water_as_many_as_
         finished(p2, rid, first_page=10 * i)
     room(p2, free=2, held=4, held_pages=32, need=0)
     assert p2.d.counts.get("keep_low_chains") == 1 and not p2.d.counts.get("keep_band_chains")
+
+
+def test_a_tick_finds_the_host_tail_once_for_every_short_rank(monkeypatch):
+    """(c) 2226414: its ticks were 98 % `_lazy_check` -- each of 32 ranks with a room finding the host LRU's oldest end
+    again (171,138 scans, 2.77 M heap pops in 486 ticks). S1's count here: 32 generation ranks, 3,328 held chains,
+    every rank short of room under keep's low water: a tick looks at the host LRU's heaps once (its puller arena's
+    top found once), not once a rank (426ad8678f: 32 a tick)."""
+    import time
+
+    import directory_fakes as dfk
+    p = pool(keep_on_gen=True, segments=1536, debug=False, **keep_marks(10, 20))  # (no invariant pass a message)
+    for r in range(2, 32):
+        p.ask({"op": "hello", "peer": f"gen{r}", "role": "gen", "machine": "m1", "instance": "g", "rank": r,
+               "numa": 0, "fingerprint": FP, "gen_source": dfk.GEN_SOURCE})
+    per = 104
+    for r in range(32):
+        for i in range(per):
+            finished(p, f"r{r}x{i}", n=4, gen=r, first_page=4 * i)
+            p.t += 0.001
+    for r in range(32):  # (every rank short at once: its chains were all held when it reported)
+        room(p, gen=r, free=2, held=per, held_pages=4 * per)
+    held = sum(len(h) for h in p.d._lazy_held.values())
+    assert len(p.d._room) == 32 and p.d.counts.get("keep_episodes") == 32 and held >= 3000, held
+    tops = []
+    heap_top = kd.Directory._heap_top
+    monkeypatch.setattr(kd.Directory, "_heap_top", lambda self, a: (tops.append(a.key), heap_top(self, a))[1])
+    took = []
+    for _ in range(3):
+        tops.clear()
+        t0 = time.perf_counter()
+        p.tick(p.d.precopy_step_s)
+        took.append(time.perf_counter() - t0)
+        assert len(tops) == len(set(tops)) <= len(p.d.arenas), len(tops)  # (each arena's top once a tick)
+    print(f"\n[host tail] {held} held chains on 32 ranks: a tick {min(took) * 1e3:.1f} ms, "
+          f"{p.d.counts['host_tail_scans']} scans in all")
