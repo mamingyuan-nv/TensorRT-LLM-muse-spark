@@ -11,7 +11,8 @@ Covered with the stub executor of test_py_executor.py, no GPU:
 * the iteration a pending-load pad meets an all-idle fleet: the connector's take leaves only the pad, the second check
   skips, ``_finalize_adp_dummy_allocation`` rolls the pad back (no pending-load pad counted, the dummy leaves the
   active requests);
-* the verdict line counts the skip as "all idle", not as a veto while a rank had work.
+* the verdict line counts the skip as "all idle", not as a veto while a rank had work (the "all idle" part only with
+  the knob: without it the line is byte for byte the old one, which test_py_executor_adp_pending_load_pad pins).
 Built so the reverse run (the code before the knob) fails on the verdict, not on a name.
 """
 
@@ -154,7 +155,8 @@ def test_the_verdict_line_counts_an_all_idle_skip_apart_from_a_veto_with_work(mo
     monkeypatch.setattr(pe.time, "monotonic", clock)
     monkeypatch.setattr(pe.logger, "info", lambda msg, *a, **k: infos.append(msg))
     ex = SimpleNamespace(_adp_verdict_report_s=60.0, active_requests=[], _last_tp_batch_sizes=None,
-                         enable_attention_dp=True, dist=_Fleet(others=[[1, 0], [1, 0], [1, 0]]), _head_split=None)
+                         enable_attention_dp=True, dist=_Fleet(others=[[1, 0], [1, 0], [1, 0]]), _head_split=None,
+                         _adp_skip_idle_forward=True)
     batch = _batch(_pad())
     can_queue, _ = _can_queue(ex, batch, on=True)
     PyExecutor._note_forward_verdict(ex, batch, True, can_queue)

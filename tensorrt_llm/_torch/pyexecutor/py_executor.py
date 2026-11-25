@@ -9873,13 +9873,14 @@ class PyExecutor:
             return
         g = lambda k: st.get(k, 0)
         steps = g("ctx_steps")
+        # ADP_SKIP_IDLE_FORWARD_ENV only: without the knob the line is the one it always was.
+        idle = f"all idle {g('veto_all_idle')}; " if getattr(self, "_adp_skip_idle_forward", False) else ""
         pads = getattr(self, "_adp_pending_load_pads", 0)
         self._adp_pending_load_pads = 0
         logger.info(
             f"ADP forward verdicts over {now - st['since']:.0f} s: {g('iters')} iterations; vetoed "
             f"{g('veto_first') + g('veto_second')} (first check {g('veto_first')}, after the async-load removal "
-            f"{g('veto_second')}; all idle {g('veto_all_idle')}; {g('veto_work')} while a rank had work, "
-            f"{st.get('veto_wall', 0.0):.1f} s of "
+            f"{g('veto_second')}; {idle}{g('veto_work')} while a rank had work, {st.get('veto_wall', 0.0):.1f} s of "
             f"{st.get('wall', 0.0):.1f} s wall); pending-load pads {pads}; empty here at a veto: idle {g('empty_idle')}, "
             f"async-load admission {g('empty_async_load_admission')}, all parked {g('empty_all_parked')}, nothing fitted "
             f"{g('empty_nothing_fitted')}, dummy not scheduled {g('empty_dummy_not_scheduled')}; ctx steps {steps}, {g('ctx_tokens')} tokens "
