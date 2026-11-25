@@ -263,6 +263,7 @@ __all__ = [
     "Room",
     "active",
     "create_for_executor",
+    "fit_eta_s",
     "fit_need_on",
     "free_reason",
     "idle_reserve",
@@ -401,6 +402,10 @@ KEEP_FLOW_TAU_S_ENV = "TRTLLM_KV_POOL_KEEP_FLOW_TAU_S"
 #: then -- the pages of requests whose holds ended, still to close, and of the pulls expected to land within the
 #: horizon (each lands, then its rows release it) -- for py_executor's fit check; FIT_NEED_ENV works in pull mode too.
 KEEP_BUDGET_ENV = "TRTLLM_KV_POOL_KEEP_BUDGET"
+#: ... and the horizon its fit check counts pages coming back within (`fit_eta_s`): a request bound to a rank waits at
+#: most about this long there for pages the rank's pulls and closes give back
+FIT_ETA_S_ENV = "TRTLLM_KV_POOL_FIT_ETA_S"
+FIT_ETA_S = 1.0
 KEEP_FLOW_TAU_S = 45.0
 LOST_HOLD_S_ENV = "TRTLLM_KV_POOL_GEN_LOST_HOLD_S"  # (5 s) the longest such a request's pages wait for that answer
 #: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
@@ -565,6 +570,14 @@ def fit_need_on(writeback: str) -> bool:
 def keep_budget_on() -> bool:
     """KEEP_BUDGET_ENV: on iff 1 (it takes effect in pull and pull_lazy)."""
     return os.environ.get(KEEP_BUDGET_ENV, "0").strip() == "1"
+
+
+def fit_eta_s() -> float:
+    """FIT_ETA_S_ENV: the horizon of py_executor's fit check with KEEP_BUDGET_ENV, s (FIT_ETA_S: 1 s; >= 0)."""
+    value = _env_float(FIT_ETA_S_ENV, FIT_ETA_S)
+    if value < 0:
+        raise ValueError(f"{FIT_ETA_S_ENV}={value:g}: seconds, >= 0")
+    return value
 
 
 def idle_reserve(groups: "PoolGroups", tokens_per_block: int, tokens: int) -> Dict[int, int]:
