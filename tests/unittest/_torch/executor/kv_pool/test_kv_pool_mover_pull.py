@@ -377,7 +377,9 @@ def test_the_server_tells_the_directory_only_of_pulls_that_checked_and_connects_
             link.post(pull(export, [1, 2]), sigs, on_result=lambda op, f, p: (answers.append(f), done.release()))
             assert done.acquire(timeout=10)
         assert [f["pull"] for f in answers] == ["read", "failed"]
-        assert [(op, f["pull"]) for op, f in told] == [("verified", "read")]  # the failed one is the rank's alone
+        while not told and time.monotonic() < deadline:  # (the ok verdict merged, sent by the poll loop: _OkVerdicts)
+            time.sleep(0.01)
+        assert [(op, f["ok"], f["tasks"]) for op, f in told] == [("verified", True, 1)]  # the failed one: the rank's
     finally:
         link.close()
         server.close()

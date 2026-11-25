@@ -4722,8 +4722,9 @@ class Directory:
 
     def _on_verified(self, msg: dict, payload: bytes) -> None:
         rid = str(msg.get("rid"))
-        if msg.get("ok") and not msg.get("error"):
-            self._count("verified_ok")
+        if msg.get("ok") and not msg.get("error"):  # (a mover merges a request's ok checks: `tasks`, their `pages`)
+            self._count("verified_ok", max(1, int(msg.get("tasks") or 1)))
+            self._count("verified_ok_pages", int(msg.get("pages") or 0))
             return
         self._count("verified_bad")
         req = self.reqs.get(rid)

@@ -2005,6 +2005,45 @@ class _Conn:
     broken: str = ""
 
 
+class _OkVerdicts:
+    """The ok verdicts (`verified`, ok: read-backs and pulls that checked) bound for the directory, merged per request:
+    the directory only counts them (Directory._on_verified), so one message carries a request's ok checks -- `tasks`,
+    their `pages` -- sent once FLUSH_N of them gathered or FLUSH_S after its first (the server's poll loop flushes,
+    and its close). A failed check is not merged: it goes at once, its pages as before (2221403: 813,111 verified in
+    six minutes, one a ~35-page check slice)."""
+
+    FLUSH_N = 256
+    FLUSH_S = 0.05
+
+    def __init__(self, send: Reply):
+        self._send = send
+        self._lock = threading.Lock()
+        self._rows: Dict[str, List[float]] = {}  # rid -> [tasks, pages, first at]
+        self.counts = {"merged_tasks": 0, "merged_messages": 0}
+
+    def add(self, fields: dict) -> None:
+        rid = str(fields.get("rid"))
+        with self._lock:
+            row = self._rows.setdefault(rid, [0, 0, time.monotonic()])
+            row[0] += 1
+            row[1] += int(fields.get("pages") or 0)
+            full = row[0] >= self.FLUSH_N
+        if full:
+            self.flush(rid)
+
+    def flush(self, rid: Optional[str] = None, due: bool = False) -> None:
+        """Send the merged rows: `rid`'s, every one past FLUSH_S (`due`), or all."""
+        now = time.monotonic()
+        with self._lock:
+            keys = [rid] if rid is not None else [k for k, r in self._rows.items()
+                                                  if not due or now - r[2] >= self.FLUSH_S]
+            rows = [(k, self._rows.pop(k)) for k in keys if k in self._rows]
+        for k, (tasks, pages, _) in rows:
+            self.counts["merged_tasks"] += int(tasks)
+            self.counts["merged_messages"] += 1
+            self._send("verified", {"rid": k, "ok": True, "tasks": int(tasks), "pages": int(pages)}, b"")
+
+
 class MoverServer:
     """The mover's side of its UNIX socket and task rings: attaches engines, polls their rings, submits their tasks,
     answers each on its connection and to the directory; takes the directory's `copied` (`on_directory`).
@@ -2025,6 +2064,7 @@ class MoverServer:
         self.fingerprint = mover.fingerprint if mover is not None else str(fingerprint)
         self.path = path
         self._directory = directory
+        self._ok = _OkVerdicts(lambda op, f, p: self._directory(op, f, p) if self._directory is not None else None)
         self._ring_bytes = int(ring_bytes)
         self._stuck_s = float(stuck_s)
         self._conns: List[_Conn] = []
@@ -2209,6 +2249,7 @@ class MoverServer:
     def _poll_loop(self) -> None:
         idle = 0.0001
         while not self._closed:
+            self._ok.flush(due=True)
             busy = False
             with self._lock:
                 conns = [c for c in self._conns if not c.broken]
@@ -2281,7 +2322,10 @@ class MoverServer:
 
         def reply(op: str, fields: dict, payload: bytes) -> None:
             if fields.get("pull") in (None, "read") or fields.get("land"):
-                directory(op, fields, payload)
+                if op == "verified" and fields.get("ok") and not fields.get("error") and not fields.get("mismatch"):
+                    self._ok.add(fields)  # (counted there alone: merged per request, `_OkVerdicts`)
+                else:
+                    directory(op, fields, payload)
 
         return [reply]
 
@@ -2321,6 +2365,7 @@ class MoverServer:
         self._sock.close()
         for t in self._threads:
             t.join(timeout=5.0)
+        self._ok.flush()  # (what was merged goes before the link does)
         self.refuse_held("the mover closed before its arena was there")
         with self._lock:
             conns, self._conns = self._conns, []
