@@ -903,6 +903,12 @@ class GenEgress:
         self.waits[gen] = self.waits.get(gen, 0) + 1
         return (need - tokens) / self.rate
 
+    def forget(self, gen: str) -> None:
+        """A generation rank that left: its bucket and counts go (Directory._forget_gen)."""
+        self._b.pop(gen, None)
+        self.granted.pop(gen, None)
+        self.waits.pop(gen, None)
+
     def stats(self) -> dict:
         now = self.clock()
         return {"bps": self.rate, "burst": self.burst,
@@ -3786,6 +3792,7 @@ class Directory:
                 "instance": str(msg.get("instance", "")), "rank": int(msg.get("rank", -1) or 0),
                 "name": msg.get("name"), "gen_source": msg.get("gen_source") if role == "gen" else None,
                 "fa_pool_pages": int(msg.get("fa_pool_pages") or 0) if role == "gen" else 0,
+                "device": int(msg.get("device", -1) if msg.get("device") is not None else -1) if role == "gen" else -1,
                 "writeback": bool((msg.get("export") or {}).get("writeback")) if role == "mover" else False,
                 "pull_parts": bool((msg.get("export") or {}).get("pull_parts")) if role == "mover" else False}
         if role == "mover":
@@ -3823,6 +3830,10 @@ class Directory:
                 self.ctx_machines.add(machine)
             else:
                 self.gen_machines.add(machine)
+                twin = [i for p, i in self.peers.items() if i["role"] == "gen" and i["machine"] == machine and
+                        info["device"] >= 0 and i.get("device") == info["device"] and i["instance"] != info["instance"]]
+                if twin:  # one live instance per GPU: the other's link should have closed first (check_invariants)
+                    self._count("gen_device_second_instance")
                 self.gen_peers[(info["instance"], info["rank"])] = peer
                 if info["gen_source"]:  # the readers' movers pull from its HBM through the source
                     self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": info["gen_source"]}, peer,
@@ -6486,7 +6497,7 @@ class Directory:
         and gone already), its latency -- shortness began -> its last block landed -- is taken."""
         if self._lazy_holds(rid):
             return
-        if self._lazy_held.get(key, {}).pop(rid, None) is not None:
+        if self._lazy_held.get(key, {}).pop(rid, None) is not None and self._gen_live(key):
             self._lazy_freed.setdefault(key, {}).setdefault(rid, self.clock())
         start = self._lazy_sel.get(key, {}).pop(rid, None)
         if start is not None:
@@ -6739,6 +6750,7 @@ class Directory:
                 self._hold_check((info["instance"], info["rank"]))  # (its FA pool unknown now: the rate term)
                 if info.get("gen_source"):
                     self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("mover", ))
+                self._forget_gen(info["instance"], info["rank"])
             for a in [a for a in self.arenas.values() if a.owner == peer]:
                 self._drop_arena(a)
             if self.victims is not None:
@@ -6746,6 +6758,43 @@ class Directory:
         self._flush_notes()
         out, self._out = self._out, []
         return out
+
+    #: The tables kept per generation rank, by "instance/rank" (`_forget_gen`, check_invariants) ...
+    GEN_KEY_TABLES = ("_room", "_lazy_held", "_lazy_sel", "_lazy_short", "_lazy_freed", "_keep_band_at", "_keep_ep",
+                      "_keep_left", "_pull_queue", "_pull_b")
+    #: ... and by (instance, rank).
+    GEN_PAIR_TABLES = ("_held", "_held_series", "_rank_moved_at")
+
+    def _forget_gen(self, instance: str, rank: int) -> None:
+        """A generation rank that left: every table kept by rank forgets it -- 2221403's sizing round (16 ranks of a
+        75.1 GiB pool, gone once TRT-LLM sized the KV cache) kept its last room reports (75 GiB free, need 0) in
+        lazy_room for the whole run -- and its held pages leave the total with it (the instance's own state, budget
+        and schedule, stays: not kept by rank). A rank that is still there on another link is kept. Counted
+        gen_forgotten."""
+        key, skey = (str(instance), int(rank)), f"{instance}/{int(rank)}"
+        if key in self.gen_peers:
+            return
+        for name in self.GEN_KEY_TABLES:
+            getattr(self, name).pop(skey, None)
+        self.egress.forget(skey)
+        self._held_total -= self._held.pop(key, 0)
+        self._over.discard(key)
+        self._held_series.pop(key, None)
+        self._rank_moved_at.pop(key, None)
+        ranks = self._reports.get(key[0])
+        if ranks is not None:
+            ranks.pop(key[1], None)
+            if not ranks:
+                del self._reports[key[0]]
+        self._count("gen_forgotten")
+
+    def _gen_live(self, skey: str) -> bool:
+        """Whether "instance/rank" is a generation rank connected now."""
+        inst, _, rank = skey.rpartition("/")
+        try:
+            return (inst, int(rank)) in self.gen_peers
+        except ValueError:
+            return False
 
     def _drop_arena(self, a: GrainArena) -> None:
         """A device arena whose owner left: every object in it goes (its units are void), every write into it fails
@@ -7406,6 +7455,21 @@ class Directory:
             bound = sum(r.committed for r in self.reqs.values())
             assert self._bound_private == bound and all(r.committed == 0 for r in self.reqs.values() if r.handed), \
                 f"bound private {self._bound_private} != {bound} (or a handed request still committed)"
+        live = {f"{i}/{r}" for i, r in self.gen_peers}  # every table kept by rank: live ranks only (_forget_gen)
+        for name in self.GEN_KEY_TABLES + ("egress",):
+            keys = set(self.egress._b) | set(self.egress.granted) | set(self.egress.waits) if name == "egress" else \
+                set(getattr(self, name))
+            assert keys <= live, f"{name} keeps generation ranks that left: {sorted(keys - live)}"
+        for name in self.GEN_PAIR_TABLES:
+            assert set(getattr(self, name)) <= set(self.gen_peers), \
+                f"{name} keeps generation ranks that left: {sorted(set(getattr(self, name)) - set(self.gen_peers))}"
+        assert self._over <= set(self.gen_peers), f"over-budget ranks that left: {self._over - set(self.gen_peers)}"
+        gpus: Dict[Tuple[str, int], str] = {}  # one live instance per generation GPU (machine, device)
+        for i in self.peers.values():
+            if i["role"] == "gen" and i.get("device", -1) >= 0:
+                other = gpus.setdefault((i["machine"], i["device"]), i["instance"])
+                assert other == i["instance"], \
+                    f"two live instances on {i['machine']} GPU {i['device']}: {other}, {i['instance']}"
         if self.victims is not None:
             bad = self.victims.check()
             assert not bad, f"victim pages: {bad}"
