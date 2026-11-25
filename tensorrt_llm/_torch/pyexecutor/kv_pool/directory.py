@@ -604,6 +604,10 @@ DEFAULTS = {
     #                            `_superseded_top`: O(1) a take, nothing written back), and until then a fork at its
     #                            end (a parallel sub-agent, a retry) resumes from its window (superseded_hits); off: it
     #                            goes at once (I13), as before. On, I13's retire is that eviction
+    "no_end_why": False,  # (TRTLLM_KV_POOL_NO_END_WHY=1) a lookup answer says why rows the pool owns past its resume
+    #                       point have no end to resume them at (no_end_why: superseded, given_up, outside_tail,
+    #                       never_end; null: none), counted lookup_no_end_<why> -- a diagnosis, it decides nothing;
+    #                       off: the answer as before
     "move_bridge": False,  # (TRTLLM_KV_POOL_MOVE_BRIDGE=1) a gen-held readable segment a load takes along keeps its
     #                        old rank's copy readable until the new owner's is (`_bridge`; dup_move_bridge); off: the
     #                        old rank releases it at the move, as before (2221403: other lanes waited on landing_gen)
@@ -4770,6 +4774,7 @@ class Directory:
         noeta: List[bool] = []  # per row of segs: not readable and nothing of it on its way (no_eta)
         win_noeta = False  # the resume end's window not landed and nobody writing it
         resume_sup = False  # (the end whose window a resume reads: a superseded one kept, keep_superseded)
+        tail_missed = False  # (a rewind point no deeper end's own tail holds)
         for s, k in walk:
             if self._src_q and self._seg_quarantined(s):
                 self._count("lookup_source_quarantined")
@@ -4825,6 +4830,7 @@ class Directory:
                 if all_ready and win_owned:
                     ready, ready_tail = point, u.win.tail
             else:
+                tail_missed = True
                 self._union_needed(point, resume, deeper, tail, max(0, int(msg.get("window", 0) or 0)))
         if ready == resume:
             wait_s = 0.0
@@ -4837,12 +4843,35 @@ class Directory:
         if resume > ready:
             self._count("lookup_wait")
         extra = {} if resume_unit is None else {"unit": resume_unit.uid, "unit_end": resume_unit.end}
+        if self.no_end_why:
+            extra["no_end_why"] = self._no_end_why(req.chain, fa, resume, max_end, tail_missed)
         if resume and resume_tail is not None:  # an end with its own tail: the snapshot a resume there reads
             extra["resume_tail"] = resume_tail
         if ready and ready_tail is not None:
             extra["ready_tail"] = ready_tail
         self._reply(msg, OK, rid=rid, blocks=n, fa=fa, host=host, resume=resume, ready=ready, wait_s=round(wait_s, 3),
                     no_eta=no_eta, segs=segs[:keep], **extra)
+
+    def _no_end_why(self, chain: bytes, fa: int, resume: int, max_end: int, tail_missed: bool) -> Optional[str]:
+        """`no_end_why`: why the rows a lookup found owned past its resume point, up to `fa`, have no end to resume at
+        -- the end at `fa` was superseded (`_gone_end` stale_delete), went otherwise (given_up: evicted, lost; or its
+        window is leaving), a rewind point no deeper end's own tail holds (outside_tail), or there never was an end
+        there (never_end); None: nothing owned past it, or an end is there past the client's max_end. Counted
+        lookup_no_end_<why>."""
+        if fa <= resume:
+            return None
+        key = chain[(fa - 1) * HB:fa * HB]
+        u = self.by_end.get(key)
+        if u is not None and u.live and u.end == fa:
+            if fa > max_end:
+                return None  # (the client held its lookup below it)
+            why = "given_up"  # (its window is leaving)
+        else:
+            gone = self._gone_end.get(key)
+            why = ("superseded" if gone == "stale_delete" else "given_up") if gone is not None else \
+                "outside_tail" if tail_missed else "never_end"
+        self._count(f"lookup_no_end_{why}")
+        return why
 
     @staticmethod
     def _walk_to(walk: List[Tuple["_Seg", int]], point: int) -> List[Tuple["_Seg", int]]:
@@ -9753,6 +9782,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["pull_plan_on_tick"] = True  # pulls planned at the tick alone: landings and the rest ask for one
     if os.environ.get("TRTLLM_KV_POOL_KEEP_SUPERSEDED", "").strip() == "1" and "keep_superseded" not in options:
         options["keep_superseded"] = True  # a superseded end stays as the first eviction (forks served)
+    if os.environ.get("TRTLLM_KV_POOL_NO_END_WHY", "").strip() == "1" and "no_end_why" not in options:
+        options["no_end_why"] = True  # a lookup says why rows past its resume point have no end there
     if os.environ.get("TRTLLM_KV_POOL_MOVE_BRIDGE", "").strip() == "1" and "move_bridge" not in options:
         options["move_bridge"] = True  # a taken chain readable from its old rank until the new copy is
     if os.environ.get("TRTLLM_KV_POOL_EGRESS_BOOK", "").strip() == "0" and "egress_book" not in options:

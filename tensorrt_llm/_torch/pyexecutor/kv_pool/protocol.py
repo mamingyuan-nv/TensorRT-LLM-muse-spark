@@ -297,7 +297,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "that end's unit with that tail), wait_s (until resume's other parts are due; 0 when ready == "
                   "resume), no_eta (true: past ready a part of the resume span is not readable and nothing of it "
                   "is on its way -- no pre-copy, pull or window write: wait_s a guess; false: wait_s is their ETA, "
-                  "and false when ready == resume; absent (an older directory): not said), "
+                  "and false when ready == resume; absent (an older directory): not said), no_end_why (the "
+                  "directory's no_end_why on: why rows owned past resume have no end to resume them at -- "
+                  "superseded (its successor landed whole; keep_superseded keeps such an end until its room is "
+                  "needed), given_up (evicted, lost, its window leaving), outside_tail (a rewind point no deeper "
+                  "end's own tail holds), never_end; null: nothing owned past resume; absent with it off), "
                   "segs [[first, count, kind host|gen|ctx, machine, version, wait_s], ...] up to resume (kind gen "
                   "with wait_s 0: readable from that rank's HBM)",
     },

@@ -2644,6 +2644,40 @@ def test_a_world_keeping_superseded_ends_keeps_every_invariant(kind):
         assert got["superseded_hits"] > 0, got
 
 
+@pytest.mark.parametrize("keep", [False, True])
+def test_a_world_names_why_its_lookups_found_no_end(keep):
+    """no_end_why (TRTLLM_KV_POOL_NO_END_WHY=1) in the roomy world, every seed: each lookup answer names a cause
+    exactly when it found rows owned past its resume point (fa > resume; an end there past the client's max_end aside),
+    the causes counted add up to the answers that named one; with keep_superseded off, superseded ends are named, on,
+    lookups resume from kept ones instead (superseded_hits) and fewer name superseded."""
+    named = {}
+    for seed in SEEDS:
+        world = dict(SUPERSEDED_WORLDS["roomy"], options={"no_end_why": True, "keep_superseded": keep})
+        w = World(seed, **world)
+        handle = w.d.handle
+
+        def check(msg, payload=b"", w=w, handle=handle):
+            out = handle(msg, payload)
+            for _, m, _ in out if msg.get("op") == "lookup" else ():
+                if m.get("re") == msg.get("seq") and m.get("status") == "ok":
+                    why = m["no_end_why"]
+                    assert why in (None, "superseded", "given_up", "outside_tail", "never_end"), m
+                    assert why is None or m["fa"] > m["resume"], m
+                    named[why] = named.get(why, 0) + 1
+            return out
+
+        w.d.handle = check
+        w.run()
+        for why in ("superseded", "given_up", "outside_tail", "never_end"):
+            named[f"count_{why}"] = named.get(f"count_{why}", 0) + w.d.counts.get(f"lookup_no_end_{why}", 0)
+        named["hits"] = named.get("hits", 0) + w.d.counts.get("superseded_hits", 0)
+    print(f"\n[no_end_why] keep_superseded {keep}: {named}")
+    for why in ("superseded", "given_up", "outside_tail", "never_end"):
+        assert named.get(why, 0) == named[f"count_{why}"], named
+    assert named.get("superseded", 0) > 0 or keep, named
+    assert named["hits"] > 0 if keep else named["hits"] == 0, named
+
+
 def test_the_superseded_check_catches_a_live_end_evicted_past_a_kept_one(monkeypatch):
     """The reverse: a directory that leaves its kept superseded ends to the LRU at their own age (no first take, not
     its heaps' first) evicts live ends while kept ones were evictable -- the superseded check fails on some seed of the
