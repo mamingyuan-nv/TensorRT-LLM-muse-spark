@@ -87,7 +87,21 @@ struct LXMArgs
     int64_t spin_post_ns; // gate test: spin between the META stores and the (late) trigger
     uint64_t* stamps;
     int ep, me, L, rmax, ep_base, ep_rem, par, loc_off, nloc, tile_log2, trig_mode, pad_;
+    // gen lever a2a_stack_pad_route (nullptr: off): gen_pad_route's device word, the rank's real rows of the step (a prefix
+    // of the L rows). A row at or past it -- a CUDA-graph padding row -- has no target: its ids chunk goes out -1 to every
+    // peer (as for c >= L), it is in no histogram and no within-source rank, and its combine words are -1 (row = 0).
+    int32_t const* real_rows;
 };
+
+// The rows of the round that route: L, or the real-row prefix a2a_stack_pad_route names (read after the grid
+// dependency, as a2a_v2's v2_routed_rows).
+DEP8_DI int lxm_routed_rows(LXMArgs const& a)
+{
+    if (a.real_rows == nullptr)
+        return a.L;
+    int const r = *a.real_rows;
+    return r < 0 ? 0 : (r < a.L ? r : a.L);
+}
 
 struct FinArgs
 {
@@ -197,15 +211,19 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
     AS_STAMP(0);
     cudaGridDependencySynchronize();
     AS_STAMP(1);
+    // a2a_stack_pad_route: rows at and past Lr route nowhere (Lr == L when off); has_tok (c < L) still writes the
+    // combine words of every row, -1 for a padding row (its id2 is -1)
+    int const Lr = lxm_routed_rows(a);
+    bool const routes = c < Lr;
     if (a.trig_mode == 0)
         cudaTriggerProgrammaticLaunchCompletion();
     // ---- concurrent loads after the wait: epoch, token c's ids (lanes 0-7 of every warp), the payload chunk, and
     //      (META) token tid's ids ----
     uint32_t const e = *reinterpret_cast<uint32_t volatile const*>(my_sy + kHyOffEpochC) + 1u;
     int const q2 = tid < 2 ? kQIds + tid : tid - 2;
-    int const id2 = (has_tok && lane < 8) ? a.experts[c * 8 + lane] : -1;
+    int const id2 = (routes && lane < 8) ? a.experts[c * 8 + lane] : -1;
     uint4 v = make_uint4(0, 0, 0, 0);
-    if (has_tok && tid >= 2 && tid < 147)
+    if (routes && tid >= 2 && tid < 147)
     {
         uint8_t const* sp;
         if (q2 < 128)
@@ -217,7 +235,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
         v = *reinterpret_cast<uint4 const*>(sp);
     }
     int4 ta = make_int4(-1, -1, -1, -1), tb = make_int4(-1, -1, -1, -1);
-    if (META && tid < a.L)
+    if (META && tid < Lr)
     {
         ta = reinterpret_cast<int4 const*>(a.experts)[tid * 2];
         tb = reinterpret_cast<int4 const*>(a.experts)[tid * 2 + 1];
@@ -261,7 +279,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
     // ---- META sender: within-source ranks of token c's experts; CTA c == 0: histogram of j's local experts ----
     if (META)
     {
-        bool const tv = tid < a.L;
+        bool const tv = tid < Lr;
         int const t_ids[8] = {ta.x, ta.y, ta.z, ta.w, tb.x, tb.y, tb.z, tb.w};
 #pragma unroll
         for (int k = 0; k < 8; ++k)
@@ -271,7 +289,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
 #pragma unroll
             for (int u = 0; u < 8; ++u)
                 hit |= t_ids[u] == idk;
-            bool const m = tv && has_tok && tid < c && idk >= 0 && hit;
+            bool const m = tv && routes && tid < c && idk >= 0 && hit;
             unsigned const bm = __ballot_sync(0xffffffffu, m);
             if (lane == 0 && bm)
                 s_wcnt[warp][k] += __popc(bm);
@@ -287,10 +305,10 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
         // Rounds of more tokens than threads (verify steps: up to kLXMaxTok = 256 rows per rank, block 160): the same
         // two counts over tokens t = base + tid, base = 160, 320, ...; a uniform loop, so every warp's ballots are
         // full-warp. Not entered when L <= blockDim.x (the band up to 160 tokens runs the code above alone).
-        for (int base = blockDim.x; base < a.L; base += blockDim.x)
+        for (int base = blockDim.x; base < Lr; base += blockDim.x)
         {
             int const t = base + tid;
-            bool const tv2 = t < a.L;
+            bool const tv2 = t < Lr;
             int4 ua = make_int4(-1, -1, -1, -1), ub = make_int4(-1, -1, -1, -1);
             if (tv2)
             {
@@ -306,7 +324,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
 #pragma unroll
                 for (int u = 0; u < 8; ++u)
                     hit |= u_ids[u] == idk;
-                bool const m = tv2 && has_tok && t < c && idk >= 0 && hit;
+                bool const m = tv2 && routes && t < c && idk >= 0 && hit;
                 unsigned const bm = __ballot_sync(0xffffffffu, m);
                 if (lane == 0 && bm)
                     s_wcnt[warp][k] += __popc(bm);
@@ -554,14 +572,18 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
     AS_STAMP(0);
     cudaGridDependencySynchronize();
     AS_STAMP(1);
+    // a2a_stack_pad_route: rows at and past Lr route nowhere (Lr == L when off); has_tok (c < L) still writes the
+    // combine words of every row, -1 for a padding row (its id2 is -1)
+    int const Lr = lxm_routed_rows(a);
+    bool const routes = c < Lr;
     if (a.trig_mode == 0)
         cudaTriggerProgrammaticLaunchCompletion();
     // ---- loads after the wait: epoch, token c's ids (lanes 0-7 of every warp), the payload chunk, (META) token tid's ids
     uint32_t const e = *reinterpret_cast<uint32_t volatile const*>(my_sy + kHyOffEpochC) + 1u;
     int const q2 = tid < 2 ? kQIds + tid : tid - 2;
-    int const id2 = (has_tok && lane < 8) ? a.experts[c * 8 + lane] : -1;
+    int const id2 = (routes && lane < 8) ? a.experts[c * 8 + lane] : -1;
     uint4 vpay = make_uint4(0, 0, 0, 0);
-    if (has_tok && tid >= 2 && tid < 147)
+    if (routes && tid >= 2 && tid < 147)
     {
         uint8_t const* sp;
         if (q2 < 128)
@@ -573,7 +595,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
         vpay = *reinterpret_cast<uint4 const*>(sp);
     }
     int4 ta = make_int4(-1, -1, -1, -1), tb = make_int4(-1, -1, -1, -1);
-    if (META && tid < a.L)
+    if (META && tid < Lr)
     {
         ta = reinterpret_cast<int4 const*>(a.experts)[tid * 2];
         tb = reinterpret_cast<int4 const*>(a.experts)[tid * 2 + 1];
@@ -581,7 +603,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
     // lean (L3): the second META pass's ids (tokens blockDim.x + tid) load here, with the first pass's, instead of after
     // the first pass's ballots (one dependent load round trip less; the same addresses, values and condition)
     int4 ua0 = make_int4(-1, -1, -1, -1), ub0 = make_int4(-1, -1, -1, -1);
-    if (LEAN && META && (int) blockDim.x + tid < a.L)
+    if (LEAN && META && (int) blockDim.x + tid < Lr)
     {
         ua0 = reinterpret_cast<int4 const*>(a.experts)[((int) blockDim.x + tid) * 2];
         ub0 = reinterpret_cast<int4 const*>(a.experts)[((int) blockDim.x + tid) * 2 + 1];
@@ -610,7 +632,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
     // ---- META, once per token: within-source ranks of token c's experts; CTA 0: the histograms of every target ----
     if (META)
     {
-        bool const tv = tid < a.L;
+        bool const tv = tid < Lr;
         int const t_ids[8] = {ta.x, ta.y, ta.z, ta.w, tb.x, tb.y, tb.z, tb.w};
 #pragma unroll
         for (int k = 0; k < 8; ++k)
@@ -620,7 +642,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
 #pragma unroll
             for (int u = 0; u < 8; ++u)
                 hit |= t_ids[u] == idk;
-            bool const m = tv && has_tok && tid < c && idk >= 0 && hit;
+            bool const m = tv && routes && tid < c && idk >= 0 && hit;
             unsigned const bm = __ballot_sync(0xffffffffu, m);
             if (lane == 0 && bm)
                 s_wcnt[warp][k] += __popc(bm);
@@ -637,10 +659,10 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
                         atomicAdd(&s_hloc[jj][el], 1);
                 }
         }
-        for (int base = blockDim.x; base < a.L; base += blockDim.x)
+        for (int base = blockDim.x; base < Lr; base += blockDim.x)
         {
             int const t = base + tid;
-            bool const tv2 = t < a.L;
+            bool const tv2 = t < Lr;
             int4 ua = make_int4(-1, -1, -1, -1), ub = make_int4(-1, -1, -1, -1);
             if (LEAN && base == (int) blockDim.x)
             {
@@ -661,7 +683,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
 #pragma unroll
                 for (int u = 0; u < 8; ++u)
                     hit |= u_ids[u] == idk;
-                bool const m = tv2 && has_tok && t < c && idk >= 0 && hit;
+                bool const m = tv2 && routes && t < c && idk >= 0 && hit;
                 unsigned const bm = __ballot_sync(0xffffffffu, m);
                 if (lane == 0 && bm)
                     s_wcnt[warp][k] += __popc(bm);

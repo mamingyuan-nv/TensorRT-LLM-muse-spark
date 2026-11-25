@@ -125,6 +125,16 @@ live in ``levers``):
   ~0.84 us per source, labs 1843189 / 1843190), the histogram chunks of a META thread together, and the second META
   pass's id loads next to the first's. Needs ``a2a_dispatch_tok`` (every a2a_stack protocol on the token grid;
   refusal agreed).
+* ``a2a_stack_pad_route`` (load, after ``a2a_dispatch_lean``; task 2 gen-wall low-risk group, 11-25): ``gen_pad_route``
+  for the a2a_stack rounds of the 60 NVFP4 layers. ``gen_pad_route`` alone reaches only the v2 dispatches; on the stack
+  (``lxm_dispatch_kernel`` / ``lxm_dispatch_tok_kernel``) every CUDA-graph padding row still routes, and their identical
+  hidden states all pick the same eight experts, so one rank's experts compute every rank's padding (RH1: padding ~30 %
+  of gen tokens). With the lever every stack protocol hands the dispatch the real-row word: rows at and past it go out
+  as rows past ``L`` do (ids chunk -1 to every peer, no histogram count, no within-source rank, combine words -1 so the
+  combine row is 0). Every real row's routing, payload, metadata position and result are unchanged (bitwise); a
+  padding row's MoE output becomes 0 instead of its experts' sum (it is discarded). Needs ``gen_pad_route`` (the word,
+  installed at construction) and the a2a_stack protocol (refusal agreed). Library ABI 2 (``LXMArgs.real_rows``; nullptr
+  off: ``lxm_routed_rows`` = L, the pre-lever kernel's rows).
 * ``expert_tactic_rows`` (load, after ``expert_tactics``): the dispatched-row spans named by
   ``MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS`` (``<first>-<last>:<tile>,<config>``, ``;``-separated) take that
   tactic instead of their tuning bucket's, on every flat MoE layer (``ExpertTactics.overrides``; the one-hop
@@ -308,7 +318,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "swa_tc_decode", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
-                            "a2a_dispatch_tok", "a2a_dispatch_lean",
+                            "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_stack_pad_route",
                             "expert_tactic_rows", "cute_fc1", "cute_fc1_early_release", "bf16_expert_tactics_gen",
                             "drafter_conv_fused",
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
@@ -1142,6 +1152,43 @@ def install_a2a_dispatch_lean(shell: Any) -> bool:
     return changed > 0
 
 
+def install_a2a_stack_pad_route(shell: Any) -> bool:
+    """``a2a_stack_pad_route``: every a2a_stack protocol of the model's MoE communication objects dispatches with
+    ``gen_pad_route``'s real-row word (``StackProtocol.real_rows``; module docstring). Returns whether this call set any
+    (False: already on). Collective over the TP group (refusal agreed).
+
+    Raises:
+        ValueError: no a2a_stack protocol (name ``sm103_expert_stack``), or no real-row word (name ``gen_pad_route``).
+    """
+    from tensorrt_llm.logger import logger
+
+    from .comm import moe_comms
+    from .kernels import a2a_decode as _a2a_decode
+    from .kernels.a2a_stack import StackProtocol
+
+    comms = [comm for _, comm in moe_comms(shell.llm.model) if comm is not None]
+    stacks = [p for comm in comms for p in getattr(comm, "_d8_protocols", ()) if isinstance(p, StackProtocol)]
+    word = _a2a_decode.real_rows_word()
+
+    def install():
+        if not stacks:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_stack_pad_route needs the a2a_stack protocol "
+                             f"(sm103_expert_stack, installed before it)")
+        if word is None:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_stack_pad_route needs gen_pad_route's real-row word "
+                             f"(name gen_pad_route: it is installed at construction)")
+        changed = sum(1 for p in stacks if p.real_rows is not word)
+        for p in stacks:
+            p.real_rows = word
+        return changed
+
+    changed = _dispatch.agreed_install(_weights_mapping(shell), install)
+    if changed:
+        logger.info(f"{_dispatch.TAG} dep8 gen lever a2a_stack_pad_route: {len(stacks)} a2a_stack protocols route only "
+                    f"each step's real rows (gen_pad_route's word; CUDA-graph padding rows reach no expert)")
+    return changed > 0
+
+
 def _weights_mapping(shell: Any):
     from .weights import _mapping
 
@@ -1469,6 +1516,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         done.append("a2a_dispatch_tok")
     if "a2a_dispatch_lean" in names and install_a2a_dispatch_lean(shell):
         done.append("a2a_dispatch_lean")
+    if "a2a_stack_pad_route" in names and install_a2a_stack_pad_route(shell):
+        done.append("a2a_stack_pad_route")
     if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
         done.append("expert_tactic_rows")
     if "cute_fc1" in names and install_cute_fc1(shell):

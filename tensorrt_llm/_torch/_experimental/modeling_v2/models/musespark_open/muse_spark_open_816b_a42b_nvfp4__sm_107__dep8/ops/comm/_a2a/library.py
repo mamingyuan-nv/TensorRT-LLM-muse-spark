@@ -177,7 +177,7 @@ def _bind_a2a_stack(path: str) -> SimpleNamespace:
                     ("timeout", c_i64), ("spin_pre_ns", c_i64), ("spin_post_ns", c_i64), ("stamps", c_vp),
                     ("ep", c_i), ("me", c_i), ("L", c_i), ("rmax", c_i), ("ep_base", c_i), ("ep_rem", c_i),
                     ("par", c_i), ("loc_off", c_i), ("nloc", c_i), ("tile_log2", c_i), ("trig_mode", c_i),
-                    ("pad_", c_i)]
+                    ("pad_", c_i), ("real_rows", c_vp)]
 
     class FinalizeArgs(ctypes.Structure):  # astk::FinArgs
         _fields_ = [("g2", c_vp), ("g2_rs", c_i64), ("e2p", c_vp), ("w", c_vp), ("nw", c_vp), ("out", c_vp),
@@ -248,7 +248,7 @@ def _bind_a2a_stack(path: str) -> SimpleNamespace:
 
 A2A_STACK = Spec(
     "a2a_stack", "musespark_open_dep8_a2a_stack",
-    ("dep8_a2a_stack.cu", "as_kernels.cuh", "hop_kernels.cuh", "a2a_v2.cuh"), 1, _bind_a2a_stack,
+    ("dep8_a2a_stack.cu", "as_kernels.cuh", "hop_kernels.cuh", "a2a_v2.cuh"), 2, _bind_a2a_stack,
 )
 
 #: Every library, by key.

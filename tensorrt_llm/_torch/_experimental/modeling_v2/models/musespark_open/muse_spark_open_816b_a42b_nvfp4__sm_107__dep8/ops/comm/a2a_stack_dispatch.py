@@ -136,6 +136,7 @@ class A2AStackDispatch(OpWrapper):
         token_grid: bool = False,
         stamps: Optional[torch.Tensor] = None,
         lean: bool = False,
+        real_rows: Optional[torch.Tensor] = None,
     ) -> None:
         """``lx`` / ``workspace`` / ``hop`` are the symmetric MNNVL views ``[ep_size, bytes]``; ``payloads`` are this
         rank's NVFP4 rows ``[L, 2048]``, block scales ``[L, 256]``, top-8 ids (``token_selected_slots`` itself) and
@@ -146,7 +147,10 @@ class A2AStackDispatch(OpWrapper):
         stack16; token grid): an int64 tensor of ``rmax x 32`` per-CTA phase clocks the dispatch's STAMP
         instantiation writes; served rounds pass None. ``lean`` (r25a, gen lever ``a2a_dispatch_lean``; token grid only):
         the LEAN instantiation -- the same writes and values, the receive / histogram polls issued per group of
-        sources."""
+        sources. ``real_rows`` (gen lever ``a2a_stack_pad_route``; None: off) is ``gen_pad_route``'s device int32 word,
+        read by the kernel after its grid dependency: this rank's rows at and past it (CUDA-graph padding) route nowhere
+        -- their ids chunks go out -1, they are in no histogram, and their combine words are -1 (combine row 0); every
+        row before it routes exactly as without the word."""
         from ._a2a import library
 
         lib = library.a2a_stack()
@@ -166,6 +170,7 @@ class A2AStackDispatch(OpWrapper):
         a.par, a.loc_off, a.nloc = int(parity), int(ep_rank) * a.ep_base, a.ep_base
         a.tile_log2 = int(tile).bit_length() - 1
         a.trig_mode = 1 if trigger_late else 0
+        a.real_rows = real_rows.data_ptr() if real_rows is not None else None
         if lean and not token_grid:
             raise ValueError("a2a_stack_dispatch: lean needs the token grid (gen lever a2a_dispatch_tok)")
         if lean:
@@ -189,6 +194,7 @@ class A2AStackDispatch(OpWrapper):
         num_experts: int,
         runtime_max_tokens_per_rank: int,
         tile: int = 32,
+        per_rank_real_rows: Optional[Sequence[int]] = None,
     ) -> Dict[str, List[Any]]:
         """What every rank holds after the round, from the group's inputs in rank order (the collectives'
         exception to mirroring ``__call__``).
@@ -198,6 +204,8 @@ class A2AStackDispatch(OpWrapper):
         those chunks at the sentinel except the ids, -1), ``ids[r]`` (``[ep * rmax, 8]``, -1 rows not routed),
         ``meta[r]`` (``routing_metadata``); per source ``s``: ``topk_target[s]`` / ``topk_send[s]`` (``[L_s, 8]``:
         the first k of each target rank keeps it, the send slot is the token itself; -1 otherwise).
+        ``per_rank_real_rows`` (``a2a_stack_pad_route``): source ``s``'s rows at and past ``per_rank_real_rows[s]``
+        route nowhere (no row at any target, all -1 combine words), as rows past ``L``.
         """
         from .a2a_v2_dispatch import target_ranks
 
@@ -214,7 +222,10 @@ class A2AStackDispatch(OpWrapper):
             targets = target_ranks(slots, num_experts, ep_size)
             tt = torch.full(slots.shape, -1, dtype=torch.int32)
             ts = torch.full(slots.shape, -1, dtype=torch.int32)
-            for t in range(slots.shape[0]):
+            routed_rows = slots.shape[0]
+            if per_rank_real_rows is not None:
+                routed_rows = max(0, min(routed_rows, int(per_rank_real_rows[s])))
+            for t in range(routed_rows):
                 seen = []
                 for k in range(slots.shape[1]):
                     r = int(targets[t, k])
@@ -254,6 +265,7 @@ class A2AStackDispatch(OpWrapper):
         token_grid: bool = False,
         stamps: Optional[torch.Tensor] = None,
         lean: bool = False,
+        real_rows: Optional[torch.Tensor] = None,
     ) -> None:
         # Each guard is an input the launch accepts and the kernel answers wrongly; what the launch refuses
         # loudly (rmax, ep, L > rmax, the local-expert window, parity) is not restated.
@@ -271,6 +283,9 @@ class A2AStackDispatch(OpWrapper):
                 "every payload must be contiguous and 16-B aligned: rows are read as 16-B words at row * bytes"
             )
         assert token_selected_slots.dtype == torch.int32, "the ids are read as int32"
+        assert real_rows is None or (real_rows.dtype == torch.int32 and real_rows.numel() >= 1 and real_rows.is_cuda), (
+            "real_rows is gen_pad_route's device word: one int32 element on the device, read by the kernel"
+        )
         assert not lean or token_grid, "lean is an instantiation of the token-grid dispatch: it needs token_grid"
         assert int(tile) > 0 and int(tile) & (int(tile) - 1) == 0, (
             f"tile {tile} is not a power of two: the kernel takes its log2 and pads every expert to a multiple of it"

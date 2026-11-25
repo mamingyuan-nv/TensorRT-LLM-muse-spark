@@ -101,6 +101,10 @@ class StackProtocol:
         #: r25a (gen lever a2a_dispatch_lean): the token-grid dispatch's LEAN instantiation -- the same writes and
         #: values, the receive / histogram polls issued per group of sources (needs ``token_grid``).
         self.lean = False
+        #: gen lever a2a_stack_pad_route: ``gen_pad_route``'s device real-row word (``RealRowsWriter.rows``); the dispatch
+        #: routes only the rows before it (CUDA-graph padding rows reach no expert, their combine rows are 0). None: every
+        #: row routes (the served behaviour).
+        self.real_rows = None
         #: gen16w5 (gen lever cute_fc1): this layer's ``cute_fc1.CuteFc1Call``; a round it takes runs the CuTe FC1
         #: + TRTLLM-Gen FC2 on the same metadata. None: the served experts on every round.
         self.cute_fc1 = None
@@ -206,6 +210,7 @@ class StackProtocol:
             token_grid=self.token_grid,
             stamps=self.stamps,
             lean=self.lean and self.token_grid,
+            real_rows=self.real_rows,
         )
         comm._dispatch_state["d8_stack_round"] = (par, rmax)
         views = state.lx_views(par, ep * rmax)

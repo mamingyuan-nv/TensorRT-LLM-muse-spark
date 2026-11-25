@@ -38,6 +38,12 @@ def set_real_rows(word: Optional[torch.Tensor]) -> None:
     _REAL_ROWS[0] = word
 
 
+def real_rows_word() -> Optional[torch.Tensor]:
+    """``gen_pad_route``'s real-row word this process's v2 dispatches read (None: the lever is not installed); the
+    a2a_stack protocols take the same word under ``a2a_stack_pad_route``."""
+    return _REAL_ROWS[0]
+
+
 class V2Protocol:
     """The v2 round protocol: ``a2a_v2_dispatch`` + ``a2a_v2_combine`` over ``transport``'s region."""
 

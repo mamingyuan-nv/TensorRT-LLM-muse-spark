@@ -40,7 +40,7 @@ __global__ void stack_epoch_resync_kernel(uint8_t* my_hy)
 
 EXPORT int dep8_a2a_stack_abi()
 {
-    return 1;
+    return 2; // 2: LXMArgs.real_rows (gen lever a2a_stack_pad_route)
 }
 
 // out[0..13] = sizeof(LXMArgs), sizeof(FinArgs), sizeof(V2CombineArgs), LX bytes for `ep` (both parities), LX bytes of

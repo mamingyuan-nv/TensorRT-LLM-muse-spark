@@ -180,11 +180,13 @@ class OneRank:
                     sc=b[o + n * 2304:o + n * 2320].view(torch.bfloat16).view(n, 8),
                     ids=b[o + n * 2320:o + n * 2352].view(torch.int32).view(n, 8))
 
-    def dispatch(self, payloads, rmax, tile, experts=EXPERTS1, trigger_late=True):
+    def dispatch(self, payloads, rmax, tile, experts=EXPERTS1, trigger_late=True, real_rows=None, token_grid=False,
+                 lean=False):
         par = self.rounds & 1
         self.rounds += 1
         a2a_stack_dispatch(payloads[2], payloads, self.lx, self.ws, self.hy, *self.offs, self.meta, 0, 1, experts,
-                           rmax, par, tile, TIMEOUT, trigger_late=trigger_late)
+                           rmax, par, tile, TIMEOUT, trigger_late=trigger_late, token_grid=token_grid, lean=lean,
+                           real_rows=real_rows)
         return par
 
     def combine(self, L, rmax):
@@ -480,14 +482,15 @@ def test_prerouted_experts_cells_are_the_catalog_op_bitwise(cell):
 # ----------------------------------------------------------------------------------------------- whole round
 
 
-def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True):
+def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, **dispatch_kwargs):
     """One stack round on one rank: dispatch, experts on its metadata, finalize push, combine (``combine=False``:
-    the round stops after the finalize push, as an abandoned round does)."""
+    the round stops after the finalize push, as an abandoned round does). ``dispatch_kwargs`` go to the dispatch
+    (``real_rows``, ``token_grid``, ``lean``)."""
     lib = moe_library.library()
     tile, config = tactic_for(rmax)
     ok, default = lib.valid(tile, 0, rmax, 8, HID, INTER, 32, config)
     config = config if ok else default  # (one rank: rmax rows; the table's configs are EP8's)
-    par = r.dispatch(payloads, rmax, tile)
+    par = r.dispatch(payloads, rmax, tile, **dispatch_kwargs)
     v = r.lx_views(par, rmax)
     sizes = lib.sizes(tile, 0, rmax, 8, HID, INTER, EXPERTS1, 0, 32, config)
     if not hasattr(r, "buffers"):  # one persistent set (allocated eagerly, before any capture)
@@ -538,6 +541,74 @@ def test_a_whole_round_is_the_served_chain_bitwise_and_leaves_the_regions_clean(
     want = _reference_round(wts, payloads, L, rmax, nw, tactic)
     assert ndiff(out.cpu(), want) == 0
     assert r.non_sentinel() == (0, 0), "a completed round left non-sentinel words"
+
+
+# ----------------------------------------------------------------------------------------------- a2a_stack_pad_route
+
+#: (L, rmax, real rows): padding past the real rows, a rank of only padding (an ADP dummy), no padding, the context-step
+#: word (ALL_ROWS: clamped to L), the uneven cell's L < rmax with padding inside it.
+PAD_CASES = ((32, 32, 20), (32, 32, 0), (32, 32, 32), (32, 32, 1 << 30), (19, 32, 7), (128, 128, 96))
+#: (token_grid, lean): the rmax x ep grid kernel, the token-grid kernel, its LEAN instantiation (the served one).
+GRIDS = ((False, False), (True, False), (True, True))
+
+
+def _word(rows):
+    return torch.tensor([rows], dtype=torch.int32, device="cuda")
+
+
+@pytest.mark.parametrize("grid", GRIDS, ids=lambda g: f"token_grid={g[0]},lean={g[1]}")
+@pytest.mark.parametrize("case", PAD_CASES, ids=lambda c: f"L{c[0]}_rmax{c[1]}_real{c[2]}")
+def test_dispatch_with_the_real_row_word_routes_only_the_real_rows(case, grid):
+    """gen lever a2a_stack_pad_route: with the word, rows at and past it are rows past L -- not in the LX rows, ids -1,
+    in no histogram (the metadata is the reference's on the real rows only), combine words -1; every real row is
+    where it is without the word."""
+    L, rmax, real = case
+    token_grid, lean = grid
+    r = OneRank()
+    payloads = payloads_of(L, "uniform", 101 + L + real % 997)
+    tile = tactic_for(rmax)[0]
+    par = r.dispatch(payloads, rmax, tile, real_rows=_word(real), token_grid=token_grid, lean=lean)
+    torch.cuda.synchronize()
+    ref = a2a_stack_dispatch.reference([payloads[2]], [payloads], 1, EXPERTS1, rmax, tile, per_rank_real_rows=[real])
+    routed = ref["routed"][0]
+    assert int(routed.sum()) == min(L, real)
+    v = r.lx_views(par, rmax)
+    for key, p in (("x", 0), ("sf", 1), ("ids", 2), ("sc", 3)):
+        got = v[key].cpu().view(torch.uint8).view(rmax, -1)[routed]
+        want = ref["rows"][0][p].view(torch.uint8).view(rmax, -1)[routed]
+        assert torch.equal(got, want), key
+    assert torch.equal(v["ids"].cpu(), ref["ids"][0])
+    meta = ref["meta"][0]
+    e2p, p2t, cta_b, cta_m, nonexit, perm = (t.cpu() for t in r.meta)
+    assert torch.equal(e2p[: rmax * 8].view(rmax, 8), meta["e2p"])
+    assert all(int(p2t[p]) == row for p, row in meta["p2t"].items())
+    n = int(meta["num_nonexit"])
+    assert int(nonexit) == n and int(perm) == meta["perm_size"]
+    assert torch.equal(cta_b[:n], meta["cta_batch"]) and torch.equal(cta_m[:n], meta["cta_mnlim"])
+    tt, ts = r.topk(L)
+    assert torch.equal(tt.cpu(), ref["topk_target"][0]) and torch.equal(ts.cpu(), ref["topk_send"][0])
+    assert bool((tt.cpu()[min(L, real):] == -1).all()) and bool((ts.cpu()[min(L, real):] == -1).all())
+
+
+@pytest.mark.parametrize("grid", GRIDS, ids=lambda g: f"token_grid={g[0]},lean={g[1]}")
+@pytest.mark.parametrize("case", PAD_CASES, ids=lambda c: f"L{c[0]}_rmax{c[1]}_real{c[2]}")
+def test_a_round_with_the_real_row_word_keeps_every_real_row_bitwise(case, grid):
+    """The whole round with the word: the real rows' combine rows are bitwise the round without it, the padding rows'
+    are 0, and both rounds leave the regions all-sentinel."""
+    L, rmax, real = case
+    token_grid, lean = grid
+    wts = Weights(experts=EXPERTS1)
+    nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
+    payloads = payloads_of(L, "uniform", 7 + L)
+    r0 = OneRank()
+    base, _ = _round(r0, wts, payloads, L, rmax, nw, token_grid=token_grid, lean=lean)
+    r1 = OneRank()
+    padded, _ = _round(r1, wts, payloads, L, rmax, nw, real_rows=_word(real), token_grid=token_grid, lean=lean)
+    torch.cuda.synchronize()
+    k = min(L, real)
+    assert ndiff(padded[:k].cpu(), base[:k].cpu()) == 0
+    assert int(bits(padded[k:]).abs().sum()) == 0, "a padding row's combine row is not 0"
+    assert r0.non_sentinel() == (0, 0) and r1.non_sentinel() == (0, 0), "a completed round left non-sentinel words"
 
 
 def test_two_rounds_in_a_cuda_graph_replay_like_eager():
