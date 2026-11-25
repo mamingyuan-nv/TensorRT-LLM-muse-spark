@@ -17,7 +17,7 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import PerfTimingInfo, time_breakdown_metrics_of
 from tensorrt_llm._torch.pyexecutor.perf_metrics_manager import PerfMetricsManager
-from tensorrt_llm._torch.pyexecutor.profiling import _kv_room_fields
+from tensorrt_llm._torch.pyexecutor.profiling import _kv_room_fields, _pool_group_rows
 
 pytestmark = pytest.mark.cpu_only
 
@@ -35,12 +35,18 @@ def test_pad_batch_records_the_rows_it_added_and_takes_them_off_after():
 
 
 def test_the_kv_room_fields_list_every_pool_group_and_the_pools_holds():
+    """One storage-statistics read gives the rows (kv_cache_util is summed from the same rows: KVCM V2's
+    get_kv_cache_stats sums them too), then the fields."""
     stats = [SimpleNamespace(available=1200, total=40_000), SimpleNamespace(available=33, total=900)]
-    manager = SimpleNamespace(_get_storage_statistics=lambda level: stats)
-    assert _kv_room_fields(manager) == ", kv_avail_pages = 0:1200/40000 1:33/900"
+    reads = []
+    manager = SimpleNamespace(_get_storage_statistics=lambda level: reads.append(level) or stats)
+    rows = _pool_group_rows(manager)
+    assert rows == [(0, 1200, 40_000), (1, 33, 900)] and len(reads) == 1
+    assert _kv_room_fields(rows) == ", kv_avail_pages = 0:1200/40000 1:33/900"
     pool = SimpleNamespace(tokens_per_block=32, held_kv_tokens=lambda: 32 * 5000)
-    assert _kv_room_fields(manager, pool) == ", kv_avail_pages = 0:1200/40000 1:33/900, pool_held_pages = 5000"
-    assert _kv_room_fields(SimpleNamespace(), None) == ""  # a manager without pool groups: no field
+    assert _kv_room_fields(rows, pool) == ", kv_avail_pages = 0:1200/40000 1:33/900, pool_held_pages = 5000"
+    assert _pool_group_rows(SimpleNamespace()) is None  # a manager without pool groups: no rows
+    assert _kv_room_fields(None) == "" and _kv_room_fields(None, pool) == ", pool_held_pages = 5000"
 
 
 def test_a_request_timed_on_an_attention_dp_rank_names_it_in_its_final_breakdown():

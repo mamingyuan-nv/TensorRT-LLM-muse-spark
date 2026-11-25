@@ -81,20 +81,25 @@ def _unstarted_and_parked(active_requests) -> "tuple[int, int]":
     return unstarted, parked
 
 
-def _kv_room_fields(kv_cache_manager, pool_gen=None) -> str:
-    """The iteration log line's KV room fields (every arm): kv_avail_pages, per GPU pool group the storage slots
-    allocation draws from (free plus evictable -- what the gen-init gate and fit-aware binding see) over its total;
-    with the unified KV pool's generation side, pool_held_pages, the full-attention pages its held finished requests
-    keep (gen_side.held_kv_tokens). Empty when the manager does not report its pool groups."""
-    out = ""
+def _pool_group_rows(kv_cache_manager):
+    """[(GPU pool group, available, total)] from the manager's storage statistics (KVCM V2: free plus evictable, the
+    storage allocation draws from), or None when it does not report them."""
     try:
         from .kv_cache.kv_cache_manager_v2 import GPU_LEVEL
 
         stats = kv_cache_manager._get_storage_statistics(GPU_LEVEL)
         rows = stats.items() if isinstance(stats, dict) else enumerate(stats)
-        out = ", kv_avail_pages = " + " ".join(f"{pg}:{int(st.available)}/{int(st.total)}" for pg, st in rows)
-    except Exception:  # noqa: BLE001 - a log field: no pool groups, no field
-        out = ""
+        return [(pg, int(st.available), int(st.total)) for pg, st in rows]
+    except Exception:  # noqa: BLE001 - a log field: no pool groups
+        return None
+
+
+def _kv_room_fields(rows, pool_gen=None) -> str:
+    """The iteration log line's KV room fields (every arm): kv_avail_pages, per GPU pool group available / total
+    (`_pool_group_rows`: what the gen-init gate and fit-aware binding see); with the unified KV pool's generation side,
+    pool_held_pages, the full-attention pages its held finished requests keep (gen_side.held_kv_tokens). Empty
+    without rows (and without a pool)."""
+    out = ", kv_avail_pages = " + " ".join(f"{pg}:{a}/{t}" for pg, a, t in rows) if rows else ""
     if pool_gen is not None:
         try:
             tpb = max(int(getattr(pool_gen, "tokens_per_block", 0) or 0), 1)
@@ -781,12 +786,21 @@ class PyExecutorProfileManager:
                     else:
                         prev_device_step_time_str = f"{prev_device_step_time}ms"
                     kv_util_str = "N/A"
+                    pool_rows = None
                     if executor.kv_cache_manager is not None:
-                        kv_stats = executor.kv_cache_manager.get_kv_cache_stats()
-                        if kv_stats.max_num_blocks > 0:
-                            kv_util_str = (
-                                f"{1.0 - kv_stats.free_num_blocks / kv_stats.max_num_blocks:.3f}"
-                            )
+                        # One storage-statistics read for kv_cache_util and kv_avail_pages (KVCM V2's
+                        # get_kv_cache_stats sums the same rows); other managers keep get_kv_cache_stats.
+                        pool_rows = _pool_group_rows(executor.kv_cache_manager)
+                        if pool_rows:
+                            total = sum(t for _, _, t in pool_rows)
+                            if total > 0:
+                                kv_util_str = f"{1.0 - sum(a for _, a, _ in pool_rows) / total:.3f}"
+                        else:
+                            kv_stats = executor.kv_cache_manager.get_kv_cache_stats()
+                            if kv_stats.max_num_blocks > 0:
+                                kv_util_str = (
+                                    f"{1.0 - kv_stats.free_num_blocks / kv_stats.max_num_blocks:.3f}"
+                                )
                     import datetime
 
                     formatted_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -825,7 +839,7 @@ class PyExecutorProfileManager:
                         f"num_unscheduled = {executor.num_unscheduled_requests}, "
                         f"num_unstarted_ctx = {num_unstarted}, "
                         f"num_parked_ctx = {num_parked}"
-                        + _kv_room_fields(executor.kv_cache_manager, getattr(executor, "_kv_pool_gen", None))
+                        + _kv_room_fields(pool_rows, getattr(executor, "_kv_pool_gen", None))
                     )
 
             # profile_step runs at the start of each executor loop after
