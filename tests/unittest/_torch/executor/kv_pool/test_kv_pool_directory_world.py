@@ -2823,25 +2823,32 @@ VALVE = {"hold_valve": True, "hold_s": 0.2, "hold_sample_s": 0.02, "hold_committ
 
 
 @pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
-def test_the_committed_trigger_keeps_held_bytes_near_their_budget(seed):
-    """hold_committed: binds go inclusive by what is committed -- every rank's pages not landed and the candidates
-    bound, not handed off --, so the ranks' held bytes stay within 1.5 x the sum of their budgets at p99 (the M1x3
-    report bound), and the trigger worked (sel_hold_committed_chains)."""
+def test_the_committed_trigger_keeps_held_bytes_within_their_budget(seed):
+    """hold_committed (TRTLLM_KV_POOL_HOLD_COMMITTED=1; off by default): binds go inclusive by what is committed --
+    every rank's pages not landed (held, or still decoding) and the candidates bound, not handed off, this bind's
+    own included -- before the sum of the budgets would be crossed, so the ranks' held bytes never pass it: the most
+    of every 0.02 s sample within the budget (D 2226008, off: 470 GB held against 256 GB at 17:23:26 -- the decodes
+    bound before it ended on top of it), and the trigger worked (sel_hold_committed_chains). Off overshoots
+    (test_held_alone_lets_held_bytes_overshoot_their_budget)."""
     w = World(seed, options=VALVE).run()
     ht = w.d.stats()["hold_total"]
-    assert ht["p99"] is not None and ht["p99"] <= 1.5 * ht["budget_bytes"], ht
+    most = max(w.d._held_total_series, default=0)
+    assert ht["p99"] is not None and most <= ht["budget_bytes"], (most, ht)
     assert w.d.counts.get("sel_hold_committed_chains"), w.d.counts
 
 
 def test_held_alone_lets_held_bytes_overshoot_their_budget():
-    """hold_committed off -- binds go inclusive only once the ranks hold past the budget --: the decodes bound
-    meanwhile end on top of it, past 1.5 x at p99 on some pull seed."""
-    over = []
+    """hold_committed off (the default; D 2226008) -- binds go inclusive only once the ranks hold past the budget
+    --: the decodes bound meanwhile end on top of it, past the budget on every pull seed (2.0-4.7 x at the most here)
+    and past 1.5 x at p99 on some."""
+    over, most = [], []
     for seed in [s for s in SEEDS if s % 2 == 1]:
-        ht = World(seed, options=dict(VALVE, hold_committed=False)).run().d.stats()["hold_total"]
+        w = World(seed, options=dict(VALVE, hold_committed=False)).run()
+        ht = w.d.stats()["hold_total"]
         over.append(round((ht["p99"] or 0) / ht["budget_bytes"], 2))
-    print(f"\n[valve] held alone: p99 / budget {over}")
-    assert max(over) > 1.5, over
+        most.append(round(max(w.d._held_total_series, default=0) / ht["budget_bytes"], 2))
+    print(f"\n[valve] held alone: p99 / budget {over}, most / budget {most}")
+    assert max(over) > 1.5 and min(most) > 1.0, (over, most)
 
 
 @pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
