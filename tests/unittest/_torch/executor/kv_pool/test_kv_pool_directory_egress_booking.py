@@ -57,7 +57,7 @@ def ctx_load(p: Pool, rid: str, hit: int, budget_s: float = 2.0, retry_s: float 
         answers.append(b)
         if b.get("wait") is None:
             return "loaded", p.t - t0, answers
-        first, wait_s = b["wait"]
+        first, wait_s = b["wait"][:2]
         if p.t - t0 >= budget_s:
             return "timeout", first, answers
         p.t += max(retry_s, min(wait_s, t0 + budget_s - p.t)) + rtt_s

@@ -121,7 +121,7 @@ def test_a_writer_sig_not_in_yet_makes_the_bind_wait_never_read():
     a = p.lookup("r2", c2)
     assert (a["resume"], a["ready"], a["wait_s"]) == (8, 0, p.d.sig_eta_s)
     b, _ = p.bind("r2", 8)
-    assert (b["status"], b["gen_reads"], b["wait"]) == ("wait", [], [0, p.d.sig_eta_s])
+    assert (b["status"], b["gen_reads"], b["wait"]) == ("wait", [], [0, p.d.sig_eta_s, "sig"])
     assert p.d.counts["gen_read_wait_sig"] == 1
     p.sign("r1", c, 0, 8)
     b, _ = p.bind("r2", 8)

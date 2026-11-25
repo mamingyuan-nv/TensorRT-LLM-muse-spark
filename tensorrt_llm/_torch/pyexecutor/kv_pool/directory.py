@@ -4251,9 +4251,9 @@ class Directory:
                         continue
                     if gen == "unsigned":  # its writer's sig is not in yet (the mover's own connection): wait
                         self._count("gen_read_wait_sig")
-                        wait, why = [s.start, self.sig_eta_s], "gen_unsigned"
+                        wait, why = [s.start, self.sig_eta_s, "sig"], "gen_unsigned"
                     elif s.state == LANDING and "I5" not in self.ablate:
-                        wait, why = [s.start, round(self._eta(s), 3)], f"landing_{s.owner}"
+                        wait, why = [s.start, round(self._eta(s), 3), f"landing_{s.owner}"], f"landing_{s.owner}"
                     else:
                         hit = s.start  # gone since the lookup: shorter (the load-failure path)
                     break
@@ -4294,7 +4294,7 @@ class Directory:
                     vwin = self.victims.win_read(want, w, g)
                     vpages.append((w, w.pages))
                 elif "I5" not in self.ablate:
-                    wait, why = [want, self.win_eta_s], "window"
+                    wait, why = [want, self.win_eta_s, "window"], "window"
                 else:
                     hit = 0
         else:

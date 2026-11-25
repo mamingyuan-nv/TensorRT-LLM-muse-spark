@@ -1425,7 +1425,7 @@ class World:
             r.fallback = True  # the load-failure path: recompute from block 0
             self.count("bind_short")
         if m.get("wait") and not r.fallback:
-            first, wait_s = m["wait"]
+            first, wait_s = m["wait"][:2]
             if self.t + wait_s < r.wait_until:
                 self.later(max(1, int(wait_s / STEP) + 1), self._rebind, r, first)
                 return
