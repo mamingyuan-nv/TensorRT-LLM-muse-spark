@@ -186,10 +186,10 @@ REQUEST_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_REQUEST_TIMEOUT_S"  # one directory requ
 BIND_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_BIND_TIMEOUT_S"  # a bind the directory does not answer, at most (10 s)
 BIND_WAIT_S_ENV = "TRTLLM_KV_POOL_BIND_WAIT_S"  # segments still landing, waited for at most (2 s)
 #: Set to 1 (default off) for the bind answer's egress schedule (next sha 1'): a bind waits as long as the directory's
-#: `eta_s` says while that is below the request's recompute cost and within EGRESS_WAIT_MAX_S_ENV, and the reads of a
+#: `eta_s` says while that is below the request's recompute cost (EGRESS_WAIT_MAX_S_ENV only a liveness guard), and the reads of a
 #: generation rank's HBM follow the answer's `gen_read_at` rows (each row's pulls spread over [at_s, done_s]).
 EGRESS_SCHEDULE_ENV = "TRTLLM_KV_POOL_EGRESS_SCHEDULE"
-EGRESS_WAIT_MAX_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MAX_S"  # a bind's wait at most, the TTFT bound's share (8 s)
+EGRESS_WAIT_MAX_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MAX_S"  # a liveness guard on a bind's wait (60 s: the load deadline)
 EGRESS_WAIT_MARGIN_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MARGIN_S"  # on top of eta_s (0.5 s)
 #: The context's compute per prompt token, to price a recompute against a wait (11-24 A02 S1: a 680 k-token prompt in
 #: ~46 s on one DEP4 rank: 6.8e-5 s per token).
@@ -308,10 +308,11 @@ def _env_float(name: str, default: float) -> float:
 def bind_wait_limit(tun: "CtxTunables", waited_s: float, eta_s: Optional[float], blocks: int,
                     tokens_per_block: int) -> float:
     """How long in all a bind may wait for its segments (EGRESS_SCHEDULE_ENV, next sha 1'): without the schedule or an
-    answer's `eta_s`, the fixed budget (bind_wait_s); with them, as long as the directory says -- waited so far +
-    eta_s + the margin, at most egress_wait_max_s (the TTFT bound's share) -- while waiting is cheaper than
-    recomputing the bound prefix (blocks x tokens_per_block x recompute_s_per_token); an eta past that cost stops the
-    wait now. Never below the fixed budget otherwise."""
+    answer's `eta_s`, the fixed budget (bind_wait_s); with them, by cost (the coordinator's rule): as long as the
+    directory says -- waited so far + eta_s + the margin -- while waiting is cheaper than recomputing the bound prefix
+    (blocks x tokens_per_block x recompute_s_per_token, itself proportional to the TTFT it would cost); an eta past
+    that cost stops the wait now. egress_wait_max_s (60 s, the load deadline) is only a liveness guard (the caller
+    counts egress_wait_capped when it binds). Never below the fixed budget otherwise."""
     if not tun.egress_schedule or eta_s is None:
         return tun.bind_wait_s
     recompute_s = max(0, int(blocks)) * max(1, int(tokens_per_block)) * tun.recompute_s_per_token
@@ -336,7 +337,7 @@ class CtxTunables:
     bind_timeout_s: float = 10.0
     bind_wait_s: float = 2.0
     egress_schedule: bool = False  # EGRESS_SCHEDULE_ENV
-    egress_wait_max_s: float = 8.0
+    egress_wait_max_s: float = 60.0
     egress_wait_margin_s: float = 0.5
     recompute_s_per_token: float = 6.8e-5
     verify_timeout_s: float = 30.0
@@ -364,7 +365,7 @@ class CtxTunables:
                    bind_timeout_s=_env_float(BIND_TIMEOUT_S_ENV, 10.0),
                    bind_wait_s=_env_float(BIND_WAIT_S_ENV, 2.0),
                    egress_schedule=os.environ.get(EGRESS_SCHEDULE_ENV, "0").strip() == "1",
-                   egress_wait_max_s=_env_float(EGRESS_WAIT_MAX_S_ENV, 8.0),
+                   egress_wait_max_s=_env_float(EGRESS_WAIT_MAX_S_ENV, 60.0),
                    egress_wait_margin_s=_env_float(EGRESS_WAIT_MARGIN_S_ENV, 0.5),
                    recompute_s_per_token=_env_float(RECOMPUTE_S_PER_TOKEN_ENV, 6.8e-5),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
@@ -1594,7 +1595,7 @@ class CtxPool:
                                copy_prio_errors=0, copy_source_errors=0)
             directory.on_copy_done = self._on_copy_done
         if self.tun.egress_schedule:  # EGRESS_SCHEDULE_ENV: pulls held back to the answer's schedule
-            self.counts.update(egress_paced=0)
+            self.counts.update(egress_paced=0, egress_wait_capped=0)
         if self.load_liveness:  # LOAD_LIVENESS_ENV: its counters only with it
             self.counts.update(load_deadline_recompute=0, load_deadline_recompute_blocks=0,
                                load_deadline_recompute_tokens=0, load_deadline_age=0, load_deadline_unanswered=0,
@@ -2128,6 +2129,8 @@ class CtxPool:
                                         self.tokens_per_block)
                 if now - st.bind_started >= limit:
                     self.counts["bind_wait_timeout"] += 1
+                    if self.tun.egress_schedule and limit >= self.tun.egress_wait_max_s:
+                        self.counts["egress_wait_capped"] += 1  # the liveness guard, not the cost, ended the wait
                     self._finish_bind_locked(st, "wait_timeout", f"block {first} still landing after "
                                              f"{now - st.bind_started:.2f} s")
                     return
