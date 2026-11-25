@@ -2566,6 +2566,17 @@ def test_without_the_bind_prediction_a_tight_budget_makes_late_deltas():
         assert not w.d.counts.get("sel_predicted_inclusive_chains")
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_world_without_the_egress_booking_waits_within_the_egress(seed):
+    """egress_book False (TRTLLM_KV_POOL_EGRESS_BOOK=0, as D 2226008 ran): a gen read the bucket cannot cover is
+    answered wait (egress) -- every check holds (egress: each read granted within rate x window + burst at once, done_s
+    0), and d2h seeds wait for the egress."""
+    w = World(seed, forced_sig_drops=True, options={"egress_book": False}).run()
+    assert not w.d.counts.get("gen_egress_booked_bytes")
+    if not w.pull:
+        assert w.d.counts.get("gen_egress_waits") and w.d.counts.get("bind_wait_gen_egress"), w.d.counts
+
+
 def test_without_the_egress_limit_a_gen_gpu_is_read_past_its_rate():
     """The egress check sees the limit: the directory without it (gen_egress_bps 0) lets the readers of a gen GPU pull
     more than rate x window + burst on every seed."""

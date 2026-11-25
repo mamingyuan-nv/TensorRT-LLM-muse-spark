@@ -82,7 +82,8 @@ banked; 2127844): a bind books its whole gen-held range on each rank's bucket (`
 the bucket in debt for the ones behind) and grants it at once with the schedule -- gen_read_at [at_s, done_s] per
 row, eta_s / eta_bytes for the grant -- the reader pulls no faster; a grant returned unread gives its booking back
 (2221403: answered `wait` past what the bucket held, 256 MiB a round trip, ctx gave up every gen-held tail past
-~20 k blocks). The same bucket is the hook for M1b's NIC-pull write-back: `egress.take("instance/rank", bytes)`
+~20 k blocks). `egress_book` False (TRTLLM_KV_POOL_EGRESS_BOOK=0): that wait again (egress; landed by then, it is
+read from the host), as D 2226008 ran. The same bucket is the hook for M1b's NIC-pull write-back: `egress.take("instance/rank", bytes)`
 returns 0.0 (taken) or the seconds until those bytes may go.
 
 Write-back by pull (M1b, `gen_writeback` pull; shapes settled with the data-plane side). In pull modes no generation
@@ -568,6 +569,10 @@ DEFAULTS = {
     "move_bridge": False,  # (TRTLLM_KV_POOL_MOVE_BRIDGE=1) a gen-held readable segment a load takes along keeps its
     #                        old rank's copy readable until the new owner's is (`_bridge`; dup_move_bridge); off: the
     #                        old rank releases it at the move, as before (2221403: other lanes waited on landing_gen)
+    "egress_book": True,  # 1' (91a125ebdd): a bind books its whole gen-held range on the ranks' egress and grants it
+    #                       at once with its schedule (gen_read_at, eta_s; `GenEgress.reserve`); False
+    #                       (TRTLLM_KV_POOL_EGRESS_BOOK=0): a gen read the bucket cannot cover is answered wait for
+    #                       that range (egress), as D 2226008 ran -- its record replays exactly with it
     "pull_urgent_first": False,  # (TRTLLM_KV_POOL_PULL_URGENT_FIRST=1) a rank's pulls in two queues: urgent -- the
     #                              chains its room's shortness took under its low water (an admission needs the room)
     #                              -- planned for every rank before any background one (keep's early band), which
@@ -4577,9 +4582,18 @@ class Directory:
                         cp = self._readable_copy(s)  # (its owner's copy, or its move bridge)
                         key = "/".join(map(str, cp.gen))
                         nbytes = s.n * self.fa_page_bytes
-                        at_s, done_s = self.egress.reserve(key, nbytes, now)
-                        g.egress.append((key, nbytes))
-                        self._count("gen_egress_booked_bytes", nbytes)
+                        if not self.egress_book:  # (off: what the bucket holds, a wait past it -- landed by then,
+                            wait_s = self.egress.take(key, nbytes, now)  # it is read from the host)
+                            if wait_s > 0:
+                                self._count("gen_egress_waits")
+                                self._count("gen_egress_wait_us", int(wait_s * 1e6))
+                                wait, why = [s.start, round(wait_s, 6), "egress", False], "gen_egress"
+                                break
+                            at_s = done_s = 0.0
+                        else:
+                            at_s, done_s = self.egress.reserve(key, nbytes, now)
+                            g.egress.append((key, nbytes))
+                            self._count("gen_egress_booked_bytes", nbytes)
                         if at_s > 0:
                             self._count("gen_egress_queued")
                             self._count("gen_egress_queued_us", int(at_s * 1e6))
@@ -9237,6 +9251,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["pull_plan_on_tick"] = True  # pulls planned at the tick alone: landings and the rest ask for one
     if os.environ.get("TRTLLM_KV_POOL_MOVE_BRIDGE", "").strip() == "1" and "move_bridge" not in options:
         options["move_bridge"] = True  # a taken chain readable from its old rank until the new copy is
+    if os.environ.get("TRTLLM_KV_POOL_EGRESS_BOOK", "").strip() == "0" and "egress_book" not in options:
+        options["egress_book"] = False  # 1' off: a gen read past its rank's egress is answered wait (D's)
     if os.environ.get("TRTLLM_KV_POOL_PULL_URGENT_FIRST", "").strip() == "1" and "pull_urgent_first" not in options:
         options["pull_urgent_first"] = True  # a low water's pulls before the early band's, which use leftover egress
     if os.environ.get("TRTLLM_KV_POOL_HOLD_COMMITTED", "").strip() == "1" and "hold_committed" not in options:
