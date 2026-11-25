@@ -2068,9 +2068,9 @@ def test_t15c_the_egress_schedules_give_up_holds_the_restart_below_the_waited_bl
         assert wait_for(lambda: w.pool._state(52).bind_answer is not None, pump=w.pump)
         result = t15_load(w, 52, hashes, 10)
         assert not result.ok and "wait_timeout" in result.reason and w.pool.counts["bind_waits"] == 0
-        assert w.pool.counts.get("egress_gave_up") == 1 and w.pool.counts.get("cut_held") == 1
         answer, max_end = t15_run_again(w, 52, 552)
-        assert max_end == 6 and answer.resume == 6 and w.reads_held() == 0
+        assert max_end == 6 and answer.resume == 6 and w.reads_held() == 0  # behaviour first: the loop is gone
+        assert w.pool.counts.get("egress_gave_up") == 1 and w.pool.counts.get("cut_held") == 1
     finally:
         w.close()
 
