@@ -3981,6 +3981,23 @@ def test_the_load_is_move_world_keeps_every_invariant(seed, topology, writeback)
 
 @pytest.mark.parametrize("topology", ("g1", "dep16"))
 @pytest.mark.parametrize("seed", SEEDS)
+def test_the_pull_world_with_the_dirty_byte_budget_moves_at_the_hand_off(seed, topology):
+    """Eager pull with M4 and the dirty-byte budget (keep_budget, design 94 section 11): every check holds while a
+    `moved` moves nothing -- the host keeps the prefix (and a keeper stays on its rank) till the hand-off decides with
+    the rank it went to --, continuing requests' prefixes move at their hand-offs, nothing ever becomes a context
+    request's (load_move bytes 0 at their peak), and the directory's audit holds every book to its requests."""
+    w = World(seed, topology=topology, gen_writeback="pull", load_is_move=True)
+    w.d.keep_budget = True
+    w.run()
+    c = w.d.counts
+    print(f"\n[world {topology} pull m4 budget {seed}] {w.stats}\n[directory] {dict(sorted(c.items()))}")
+    assert c.get("kb_moves_deferred") and c.get("moved_segments") and c.get("pull_landed"), c
+    assert w.d.stats()["load_move"]["bytes_peak"] == 0 and not c.get("load_move_handed_blocks"), c
+    assert not w.d._kb_ctx and all(not b.live for b in w.d._kb.values())
+
+
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("seed", SEEDS)
 def test_the_eager_pull_world_with_gen_moves_and_load_is_move_keeps_every_invariant(seed, topology):
     """Eager pull (gen_writeback pull, M1b: the movers pull every finished chain from generation HBM at once) with the
     directory's gen moves and M4: every check holds -- among the paths, a segment queued for its pull that a next

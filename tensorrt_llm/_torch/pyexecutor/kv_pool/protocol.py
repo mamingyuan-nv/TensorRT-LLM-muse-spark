@@ -124,11 +124,15 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
                                     "a message, or a request -> answered ok once the directory has given the unit up"),
     "pull": ("directory -> a writeback mover", "M1b (TRTLLM_KV_POOL_GEN_WRITEBACK=pull): read a gen rank's blocks over "
              "the NIC into this machine's grains, check them against the writer signatures, answer landed"),
-    "room": ("gen -> directory", "pull_lazy only (TRTLLM_KV_POOL_GEN_WRITEBACK=pull_lazy: a finished chain stays on "
+    "room": ("gen -> directory", "pull_lazy, and pull with keep_budget (TRTLLM_KV_POOL_GEN_WRITEBACK=pull_lazy: a "
+             "finished chain stays on "
              "its gen rank as the one copy until that rank needs the room): the rank's GPU pool groups -- full "
              "attention and window -- their free pages, what refused admissions needed free, what its held finished "
              "requests keep; while a group is below its need the directory pulls the rank's oldest held finished "
              "chains whole"),
+    "room_eta": ("directory -> gen", "keep_budget (TRTLLM_KV_POOL_KEEP_BUDGET=1): the answer to a room -- this "
+                 "rank's pulls in flight and when each is expected to land (its fit check counts their pages free "
+                 "by then)"),
     "arena_revoke": ("rank -> directory", "lever D: the owner of a device arena gives it back (its clean shutdown, its "
                      "own writes into it stopped); answered at once, then `revoked` once nothing references its "
                      "grains"),
@@ -498,7 +502,13 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "mover whose hello export says writeback, planned here from free space, paced at the "
                       "instance's pull budget P and drawn from the gen rank's egress bucket only while it stays "
                       "at least half full (reads first)"},
-    "room": {"->dir": "a generation rank's push in pull_lazy only, never answered (instance and rank: its hello). "
+    "room_eta": {"dir->": "eta [[rid, first block, pages, seconds until its expected landing with its check, "
+                          "negative once overdue], "
+                          "...]: every pull of the rank's HBM in flight, in the order they went out (expected "
+                          "landing: after the rank's pulls before it, at its P x (1 - quiet share)); sent after "
+                          "each room of the rank while keep_budget is on"},
+    "room": {"->dir": "a generation rank's push in pull_lazy, and in pull with keep_budget (TRTLLM_KV_POOL_KEEP_BUDGET"
+                      "=1: answered room_eta); otherwise never answered (instance and rank: its hello). "
                       "total_pages, free_pages: its full-attention pool group's pages (one per block: the "
                       "directory's page unit) and those an allocation can take now (the KV cache manager's "
                       "`available`); need_pages: the free pages a refused admission needed in all -- free at the "

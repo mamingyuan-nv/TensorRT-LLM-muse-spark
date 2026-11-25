@@ -8156,8 +8156,14 @@ class PyExecutor:
         binding: the scheduler's gen-init headroom gate over the requests
         holding KV here, with every request bound here and still waiting for
         admission committed as if admitted, then ``gen_fit_room_of_gate``.
-        ``(-1, -1)`` (unknown: no filter on this rank) when the gate is not
-        available this pass."""
+        With the unified KV pool's dirty-byte budget
+        (TRTLLM_KV_POOL_KEEP_BUDGET=1, pull and pull_lazy) the pages that
+        come back here within TRTLLM_KV_POOL_FIT_ETA_S (1 s) count as room
+        too: held requests ready to close (the host has their blocks) and the
+        pulls in flight the directory expects to land by then
+        (``fit_reclaim_pages``); held pages awaiting a pull not issued yet
+        never do. ``(-1, -1)`` (unknown: no filter on this rank) when the
+        gate is not available this pass."""
         build = getattr(self.scheduler, "_gen_init_headroom", None)
         if build is None:
             return -1, -1
@@ -8180,12 +8186,18 @@ class PyExecutor:
                 draft = get_draft_token_length(req)
                 gate.commit(req, req.prompt_len + draft + extra, draft)
         draft = max(int(getattr(self, "max_draft_len", 0) or 0), 0)
-        return gen_fit_room_of_gate(gate, gate.cap + draft)
+        pages, slots = gen_fit_room_of_gate(gate, gate.cap + draft)
+        pool = getattr(self, "_kv_pool_gen", None)
+        if pool is not None and getattr(pool, "keep_budget", False):
+            from .kv_pool.gen_side import fit_eta_s
+            pages += pool.fit_reclaim_pages(fit_eta_s())
+        return pages, slots
 
     def _kv_pool_fit_need(self, unplaced, all_rank_states,
                           active_requests) -> None:
-        """TRTLLM_KV_POOL_GEN_FIT_NEED=1 (the unified KV pool's pull_lazy only,
-        default off): fit-aware late binding left ``unplaced`` unbound -- they
+        """TRTLLM_KV_POOL_GEN_FIT_NEED=1 (the unified KV pool's pull_lazy, and
+        pull with TRTLLM_KV_POOL_KEEP_BUDGET=1; default off): fit-aware late
+        binding left ``unplaced`` unbound -- they
         fit on no rank's KV room. Such a request never reaches the gen-init
         gate, so it reports no need, and pull_lazy's watermark (10 % free)
         never pulls the keepers it waits behind (every rank between 10 % free

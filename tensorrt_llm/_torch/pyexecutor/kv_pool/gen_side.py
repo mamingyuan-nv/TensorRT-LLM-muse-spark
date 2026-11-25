@@ -263,11 +263,13 @@ __all__ = [
     "Room",
     "active",
     "create_for_executor",
+    "fit_eta_s",
     "fit_need_on",
     "free_reason",
     "idle_reserve",
     "is_dummy",
     "lazy_refusal",
+    "keep_budget_on",
     "keep_flow_on",
     "keep_pad_release_on",
     "lost_ack_on",
@@ -394,6 +396,16 @@ KEEP_FLOW_ENV = "TRTLLM_KV_POOL_KEEP_FLOW"
 #: kept chain by the pool's LRU at once (counted pad_short_samples, pad_short_reports here).
 KEEP_PAD_RELEASE_ENV = "TRTLLM_KV_POOL_KEEP_PAD_RELEASE"
 KEEP_FLOW_TAU_S_ENV = "TRTLLM_KV_POOL_KEEP_FLOW_TAU_S"
+#: The directory's dirty-byte budget (its keep_budget, the same switch; design 94 section 11), off unless 1: in pull
+#: mode too this rank sends `room` reports (pull_lazy always does), and every one is answered `room_eta` -- this
+#: rank's pulls in flight and when each is expected to land. `fit_reclaim_pages(horizon_s)` reads what comes back by
+#: then -- the pages of requests whose holds ended, still to close, and of the pulls expected to land within the
+#: horizon (each lands, then its rows release it) -- for py_executor's fit check; FIT_NEED_ENV works in pull mode too.
+KEEP_BUDGET_ENV = "TRTLLM_KV_POOL_KEEP_BUDGET"
+#: ... and the horizon its fit check counts pages coming back within (`fit_eta_s`): a request bound to a rank waits at
+#: most about this long there for pages the rank's pulls and closes give back
+FIT_ETA_S_ENV = "TRTLLM_KV_POOL_FIT_ETA_S"
+FIT_ETA_S = 1.0
 KEEP_FLOW_TAU_S = 45.0
 LOST_HOLD_S_ENV = "TRTLLM_KV_POOL_GEN_LOST_HOLD_S"  # (5 s) the longest such a request's pages wait for that answer
 #: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
@@ -548,8 +560,24 @@ def release_window_on(writeback: str) -> bool:
 
 
 def fit_need_on(writeback: str) -> bool:
-    """FIT_NEED_ENV for `writeback`: on iff 1, and only in pull_lazy (pull pulls every keeper anyway)."""
-    return writeback == "pull_lazy" and os.environ.get(FIT_NEED_ENV, "0").strip() == "1"
+    """FIT_NEED_ENV for `writeback`: on iff 1, in pull_lazy, and in pull with KEEP_BUDGET_ENV (pull alone pulls every
+    keeper anyway)."""
+    if os.environ.get(FIT_NEED_ENV, "0").strip() != "1":
+        return False
+    return writeback == "pull_lazy" or writeback == "pull" and keep_budget_on()
+
+
+def keep_budget_on() -> bool:
+    """KEEP_BUDGET_ENV: on iff 1 (it takes effect in pull and pull_lazy)."""
+    return os.environ.get(KEEP_BUDGET_ENV, "0").strip() == "1"
+
+
+def fit_eta_s() -> float:
+    """FIT_ETA_S_ENV: the horizon of py_executor's fit check with KEEP_BUDGET_ENV, s (FIT_ETA_S: 1 s; >= 0)."""
+    value = _env_float(FIT_ETA_S_ENV, FIT_ETA_S)
+    if value < 0:
+        raise ValueError(f"{FIT_ETA_S_ENV}={value:g}: seconds, >= 0")
+    return value
 
 
 def idle_reserve(groups: "PoolGroups", tokens_per_block: int, tokens: int) -> Dict[int, int]:
@@ -1055,7 +1083,7 @@ class GenDirectory:
     def pushed(self, msg: Mapping[str, Any], payload: bytes = b"") -> None:
         """A message the directory sent on its own (the client's receiver thread)."""
         self.counts["pushed"] += 1
-        if msg.get("op") == "landed" and self.on_landed is not None:
+        if msg.get("op") in ("landed", "room_eta") and self.on_landed is not None:  # (room_eta: KEEP_BUDGET_ENV)
             self.on_landed(msg)
 
     def close(self) -> None:
@@ -1575,7 +1603,8 @@ class GenPool:
                  close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = (), fit_need: bool = False,
                  lost_ack: bool = False, idle_reserve_tokens: int = IDLE_RESERVE_TOKENS,
                  pad_takeovers: Optional[Callable[[], int]] = None, keep_on_gen: bool = False,
-                 keep_flow: bool = False, keep_flow_tau_s: float = KEEP_FLOW_TAU_S, pad_release: bool = False):
+                 keep_flow: bool = False, keep_flow_tau_s: float = KEEP_FLOW_TAU_S, pad_release: bool = False,
+                 keep_budget: bool = False):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1680,7 +1709,12 @@ class GenPool:
         self._partial_pages_step_max = 0
         self._deferred_step_max = 0
         self.ablate = frozenset(ablate)
-        self.fit_need = bool(fit_need) and writeback == "pull_lazy"  # FIT_NEED_ENV: py_executor's `_kv_pool_fit_need`
+        #: KEEP_BUDGET_ENV (pull / pull_lazy): room reports in pull mode too, answered with this rank's pulls in flight
+        self.keep_budget = bool(keep_budget) and writeback in HOLDING_WRITEBACKS
+        self._eta: List[Tuple[int, float]] = []  # ... their (pages, expected landing by this clock), the last answer's
+        self._eta_at: Optional[float] = None
+        #: FIT_NEED_ENV: py_executor's `_kv_pool_fit_need`
+        self.fit_need = bool(fit_need) and (writeback == "pull_lazy" or self.keep_budget)
         self.lost_ack = bool(lost_ack)  # LOST_ACK_ENV
         #: KEEP_ENV (pull / pull_lazy): every due release row at the next step, whole chains closed at once;
         #: what each step released (chains, ranges, ms), each row's wait in steps, the steps an admission waited
@@ -1734,7 +1768,7 @@ class GenPool:
         if self.lazy and groups is None:
             raise ValueError("pull_lazy needs this rank's GPU pool groups (its room reports)")
         self.groups = groups
-        self.room = Room(groups) if self.lazy else None
+        self.room = Room(groups) if self.lazy or self.keep_budget else None
         self._room_at = float("-inf")
         #: KEEP_FLOW_ENV: this rank's admitted FA bytes since the last room sample (under the lock), D and G (bytes/s)
         #: at the last one, and the directory's (E bytes/s, paused) from its last precopy_plan answer
@@ -2204,7 +2238,7 @@ class GenPool:
             self._partial_releases()
         if self._post_hold or self._slot_q:
             self._post_hold_releases()
-        if self.lazy and now - self._room_at >= ROOM_GAP_S:
+        if self.room is not None and now - self._room_at >= ROOM_GAP_S:
             self._room_at = now
             self._room_tick(now)
         out = []
@@ -3252,8 +3286,43 @@ class GenPool:
     # ---- the directory's pushes (its client's receiver thread) ----
 
     def on_directory_message(self, msg: Mapping[str, Any], payload: bytes = b"") -> None:
-        if msg.get("op") == "landed":
+        op = msg.get("op")
+        if op == "landed":
             self._on_landed(msg)
+        elif op == "room_eta":
+            self._on_room_eta(msg)
+
+    def _on_room_eta(self, msg: Mapping[str, Any]) -> None:
+        """KEEP_BUDGET_ENV: the directory's answer to a room -- this rank's pulls in flight, [rid, first block, pages,
+        seconds to its expected landing, negative once overdue] each: the table `fit_reclaim_pages` reads, replaced
+        whole by every answer."""
+        now = self._clock()
+        rows = []
+        for row in msg.get("eta") or ():
+            try:
+                rows.append((int(row[2]), now + float(row[3])))
+            except (TypeError, ValueError, IndexError):
+                self._count("room_eta_bad")
+        with self._lock:
+            self._eta, self._eta_at = rows, now
+        self._count("room_etas")
+
+    def fit_reclaim_pages(self, horizon_s: float) -> int:
+        """KEEP_BUDGET_ENV (0 off): the full-attention pages that come back to this rank within `horizon_s` without
+        any admission or pull of its own -- the requests whose holds ended, still to close (clean: the host has
+        them), and the pulls in flight the directory expects to land from now to then (its last `room_eta`; a pull's
+        pages go at its landing rows) -- for py_executor's fit check (TLLM_ADP_GEN_FIT_BIND). A pull past its expected
+        landing counts no more: late or failed, its pages are not promised. The directory expects a rank's pulls one
+        after the other at its P x (1 - quiet share), so what counts is at most that x `horizon_s` and one pull task
+        more, besides the pages already closing. O(pulls in flight)."""
+        if not self.keep_budget or self.groups is None:
+            return 0
+        now = self._clock()
+        until = now + max(0.0, float(horizon_s))
+        with self._lock:
+            soon, _ = self._ready_frees_locked()
+            flying = sum(pages for pages, at in self._eta if now <= at <= until)
+        return int(soon.get(self.groups.fa, 0)) + int(flying)
 
     def _on_landed(self, msg: Mapping[str, Any]) -> None:
         """The landing checks of the slot machines' movers, per task part. Only an ok row ends a block's hold; a row
@@ -3856,6 +3925,9 @@ class GenPool:
             held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
             held_split = self._held_split_locked()
             lazy = self._lazy_stats_locked() if self.lazy else None
+            budget = {"on": True, "pulls_in_flight": len(self._eta), "room_etas": counts.get("room_etas", 0),
+                      "eta_age_s": None if self._eta_at is None else round(self._clock() - self._eta_at, 3),
+                      "room": self.room.last} if self.keep_budget else None
             ready_now = sum(1 for st in self._ready if st.state != "released")
             lost_waiting = len(self._lost_wait)
             try:
@@ -3871,6 +3943,7 @@ class GenPool:
         closes = counts.get("release_close_steps", 0)
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
                 "ticks": self._ticks, "writeback": self.writeback, "lazy": lazy,
+                **({"keep_budget": budget} if budget is not None else {}),
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "copy_path_broken": self._copy_broken,
                 "idle_reserve": {"pages": {str(pg): n for pg, n in sorted(self.idle_reserve.items())},
@@ -4136,6 +4209,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     keep_on_gen = keep_on()
     keep_flow = keep_flow_on() and keep_on_gen and writeback == "pull_lazy"
     pad_release = keep_pad_release_on() and keep_on_gen and writeback == "pull_lazy"
+    keep_budget = keep_budget_on() and writeback in HOLDING_WRITEBACKS
     idle_tokens = 1 + int(getattr(executor, "max_total_draft_tokens", 0) or 0)  # the pad dummy's (idle reserve)
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
@@ -4226,7 +4300,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s,
                    fit_need=fit_need, lost_ack=lost_ack, idle_reserve_tokens=idle_tokens, keep_on_gen=keep_on_gen,
                    keep_flow=keep_flow, keep_flow_tau_s=_env_float(KEEP_FLOW_TAU_S_ENV, KEEP_FLOW_TAU_S),
-                   pad_release=pad_release,
+                   pad_release=pad_release, keep_budget=keep_budget,
                    pad_takeovers=lambda: int(getattr(executor, "_adp_pad_reserve_takeovers", 0) or 0))
     directory.on_landed = pool.on_directory_message
     budget = f"{budget_s * 1e3:g} ms a step" if budget_s else "off"
@@ -4235,7 +4309,8 @@ def create_for_executor(executor) -> Optional[GenPool]:
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
          f"{described['kind'] if described else 'none'}, write-back {writeback}, close budget {budget}, fit need "
          f"{'on' if fit_need else 'off'}, lost ack {'on' if lost_ack else 'off'}, keep "
-         f"{'on' if keep_on_gen else 'off'}, keep flow {'on' if keep_flow else 'off'}, pad release "
+         f"{'on' if keep_on_gen else 'off'}, keep flow {'on' if keep_flow else 'off'}, keep budget "
+         f"{'on' if keep_budget else 'off'}, pad release "
          f"{'on' if pad_release else 'off'}, route held pool "
          f"{'on' if os.environ.get(ROUTE_HELD_POOL_ENV, '').strip() == '1' else 'off'}"
          + ("" if groups is None else f" (pool groups: full attention {groups.fa}, window {list(groups.win)}; window "
@@ -4243,7 +4318,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
                                       f"{'on' if release_window else 'off'})"))
     _log("info", f"rank {rank}: effective " + json.dumps(
         {"component": "gen", "rank": int(rank), "writeback": writeback, "keep_on_gen": bool(keep_on_gen),
-         "keep_flow": keep_flow, "keep_pad_release": pad_release,
+         "keep_flow": keep_flow, "keep_pad_release": pad_release, "keep_budget": keep_budget,
          "pull_gibps_fixed": _env_float(PULL_GIBPS_FIXED_ENV, 0.0) or None,
          "pool": os.environ.get("TRTLLM_KV_POOL", ""),
          "route_held_pool": os.environ.get(ROUTE_HELD_POOL_ENV, "").strip() == "1"}, sort_keys=True))
