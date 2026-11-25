@@ -483,13 +483,13 @@ class _OrderDirectory:
 
 def test_priority_inputs_handle_lookups_and_binds_first_and_each_links_frames_in_order():
     """priority_inputs (env TRTLLM_KV_POOL_DIR_PRIORITY=1; off by default): the frames read are queued per link; a
-    link whose next frame is not bulk (landed, verified, precopy_plan) goes first, the bulk after in arrival order,
-    each link's own frames in their order -- a mover's 200 landings never hold a context rank's lookup or bind back
-    (2175988: lookup p99 8.4 ms round trip, 0.48 ms of it in the directory). A link that closes goes once its frames
-    are handled."""
+    link whose next frame is not bulk (the movers' and ranks' results, precopy_plan) goes first, the bulk after in
+    arrival order, each link's own frames in their order -- a mover's 200 landings never hold a context rank's lookup
+    or bind back (2175988: lookup p99 8.4 ms round trip, 0.48 ms of it in the directory). A link that closes goes once
+    its frames are handled."""
     d = _OrderDirectory()
     server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True,
-                                bulk_slice_s=10.0)
+                                bulk_slice_s=10.0, dispatch_slice_s=10.0)
     try:
         mover, ctx, gen = (kd._Conn(socket.socketpair()[0], p) for p in ("mv", "ctx", "gen"))
         for c in (mover, ctx, gen):

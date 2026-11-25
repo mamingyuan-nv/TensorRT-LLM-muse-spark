@@ -1174,6 +1174,9 @@ class Directory:
         self._pushed: Optional[set] = None  # `_evict_oldest`: the arenas whose heaps its eviction pushed into
         self._lat: Dict[str, list] = {}  # op -> [the last 4096 times in handle (s), the most since the start]
         self._iv: Dict[str, list] = {}  # op -> [n, s, the most] since the last stats line (msg_us n / s / max_iv)
+        #: queue_us (priority_inputs): a frame's wait from read to handled, by class (urgent, bulk) -> [the last 4096
+        #: waits, the most since the start, the interval's n and most] -- waits, not CPU: never in msg_us or cpu_s
+        self._queue: Dict[str, list] = {}
         self._conflict: Optional[Tuple[str, int, int]] = None  # `_sigs_in`'s first disagreement: (writer, lo, hi)
         #: the server's recorder (`_Recorder`, its `stats()` on the stats line as `record`; None: not recording)
         self.recorder = None
@@ -1379,6 +1382,29 @@ class Directory:
         lat[0].append(dt)
         if dt > lat[1]:
             lat[1] = dt
+
+    def _waited(self, key: str, dt: float) -> None:
+        """A frame of class `key` waited `dt` s in the server's queue before it was handled (queue_us)."""
+        q = self._queue.get(key)
+        if q is None:
+            q = self._queue[key] = [deque(maxlen=4096), 0.0, 0, 0.0]
+        q[0].append(dt)
+        q[1] = max(q[1], dt)
+        q[2] += 1
+        q[3] = max(q[3], dt)
+
+    def queue_stats(self, line: bool = False) -> dict:
+        """queue_us: per class the p99 (last 4096) and max (since the start) of the frames' waits, us, and the
+        interval's n and max_iv (`line`: a stats line -- a new interval starts)."""
+        out = {}
+        for key, q in sorted(self._queue.items()):
+            v = q[0]
+            k = len(v) - int(0.99 * (len(v) - 1))
+            out[key] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(q[1] * 1e6, 1),
+                        "max_iv": round(q[3] * 1e6, 1), "n": q[2]}
+            if line:
+                q[2], q[3] = 0, 0.0
+        return out
 
     def _flush_notes(self) -> None:
         """`landed` notices to generation ranks, one message per request per call."""
@@ -7445,8 +7471,8 @@ class Directory:
                                             max(1, counts.get("in_handoff", 0)), 3),
                 "record": self.recorder.stats() if self.recorder is not None else None,
                 "dup_move_bridge": self.bridge_stats(),
-                "msg_us": msg_us, "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
-                                                       max_ms=round(GC_PAUSES["max_ms"], 3)),
+                "msg_us": msg_us, "queue_us": self.queue_stats(line),
+                "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1), max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
 
     def msg_stats(self) -> Dict[str, Dict[str, float]]:
@@ -7970,15 +7996,19 @@ class _Conn:
 
     def __init__(self, sock: socket.socket, peer: str):
         self.sock, self.peer, self.inbuf, self.out, self.closed = sock, peer, bytearray(), deque(), False
-        self.queue: Deque[Tuple[int, dict, bytes]] = deque()  # (arrival, msg, payload): priority_inputs' frames
+        #: priority_inputs' frames: (arrival, msg, payload, header bytes, when read -- perf_counter)
+        self.queue: Deque[Tuple[int, dict, bytes, Optional[bytes], float]] = deque()
         self.eof = False  # (its link closed while frames of it wait: closed once they are handled)
         self.queued = False  # (its head is in one of the server's heaps)
 
 
-#: The bulk inputs (the movers' pull and check results, the generation ranks' pre-copy plans): with priority_inputs,
-#: a connection whose next frame is not one of these -- a context rank's lookup or bind above all, which its
-#: prefill waits on -- goes first, these after, in arrival order.
-BULK_OPS = frozenset(("landed", "verified", "precopy_plan"))
+#: The bulk inputs: the movers' and generation ranks' results -- landings, verdicts, signatures, windows landed, a
+#: rank's gen_end and room: what unlocks what waits on it -- and the generation ranks' pre-copy plans. With
+#: priority_inputs, a connection whose next frame is not one of these -- a context rank's lookup or bind above all,
+#: which its prefill waits on (its own load_done, copied, moved in their order) -- goes first, these after, in
+#: arrival order; one that waited bulk_age_s goes before them all (2226414: a plan flood ahead of a rank's room and
+#: gen_end, landings ahead of a mover's sigs -- landed past 30 s, sigs past 10 s).
+BULK_OPS = frozenset(("landed", "verified", "precopy_plan", "sig", "win_landed", "gen_end", "room"))
 
 
 class DirectoryServer:
@@ -7988,21 +8018,27 @@ class DirectoryServer:
     def __init__(self, directory: Directory, host: str = "0.0.0.0", port: int = 0, address_file: str = "",
                  tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
                  freeze_s: float = 2.0, record: Optional["_Recorder"] = None, priority_inputs: bool = False,
-                 bulk_slice_s: float = 0.002):
+                 bulk_slice_s: float = 0.002, bulk_age_s: float = 0.05, dispatch_slice_s: float = 0.005):
         self.directory = directory
         self._took = getattr(directory, "_took", None) or (lambda key, dt: None)  # (a test's stand-in may time nothing)
+        self._waited = getattr(directory, "_waited", None) or (lambda key, dt: None)
         self.record = record  # every input to a file (`_Recorder`), off unless given
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
         self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
         self._line_at = 0.0  # when the stats line on its way began (stats_sliced)
-        # priority_inputs (off by default; env TRTLLM_KV_POOL_DIR_PRIORITY=1): the frames read are queued per link and
-        # handled the bulk ones (BULK_OPS: landed, verified, precopy_plan) last -- a link whose next frame is not bulk
-        # first, the bulk in arrival order, each link's own frames in their order; at most bulk_slice_s of bulk
-        # before the links are read again (2175988: a ctx rank's lookup p99 8.4 ms round trip, 0.48 ms of it in
-        # the directory). The directory decides as ever: on the inputs in the order handled -- recorded so, a
-        # replay is exact.
+        # priority_inputs (off by default; env TRTLLM_KV_POOL_DIR_PRIORITY=1): the frames read are queued per link,
+        # each link's frames in their order. A link whose next frame is not bulk (BULK_OPS: the movers' and ranks'
+        # results, precopy_plan) goes first, the bulk after in arrival order, bulk_slice_s of it a dispatch from its
+        # first frame (2175988: a ctx rank's lookup p99 8.4 ms round trip, 0.48 ms of it in the directory). A bulk
+        # frame that waited bulk_age_s goes before every other one, and a dispatch reads the links again after
+        # dispatch_slice_s: 2226414 counted the slice from the dispatch's start and read nothing until the urgent
+        # frames were done -- past 2 ms of binds one bulk frame a round, the gen links' precopy_plan heads ~660/s
+        # ahead of their room and gen_end, the movers' landings ahead of their sigs: landed past 30 s, sigs past
+        # 10 s. The directory decides as ever: on the inputs in the order handled -- recorded so, a replay is exact.
+        # Each frame's wait is timed (queue_us urgent, bulk: read to handled).
         self.priority_inputs, self.bulk_slice_s = bool(priority_inputs), float(bulk_slice_s)
+        self.bulk_age_s, self.dispatch_slice_s = float(bulk_age_s), float(dispatch_slice_s)
         self._urgent: List[Tuple[int, str]] = []  # heaps of (arrival of a link's head frame, link)
         self._bulk: List[Tuple[int, str]] = []
         self._arrival = itertools.count()
@@ -8027,7 +8063,7 @@ class DirectoryServer:
         self._ids = itertools.count(1)
         self._stop = False
         self.counts = {"accepted": 0, "closed": 0, "eof_partial_frames": 0, "frames_in": 0, "frames_out": 0,
-                       "frames_shared": 0, "undeliverable": 0}
+                       "frames_shared": 0, "undeliverable": 0, "bulk_aged": 0}
         if address_file:
             tmp = f"{address_file}.tmp.{os.getpid()}"
             with open(tmp, "w") as f:
@@ -8169,7 +8205,7 @@ class DirectoryServer:
             self._handle_frame(c, msg, payload, raw)
 
     def _enqueue(self, c: _Conn, msg: dict, payload: bytes, raw: Optional[bytes] = None) -> None:
-        c.queue.append((next(self._arrival), msg, payload, raw))
+        c.queue.append((next(self._arrival), msg, payload, raw, time.perf_counter()))
         if not c.queued:
             self._push_head(c)
 
@@ -8178,22 +8214,38 @@ class DirectoryServer:
         heapq.heappush(self._bulk if msg.get("op") in BULK_OPS else self._urgent, (arrival, c.peer))
         c.queued = True
 
+    def _head_at(self, peer: str) -> float:
+        c = self._conns.get(peer)
+        return c.queue[0][4] if c is not None and c.queue else float("inf")
+
     def _dispatch(self) -> None:
         """priority_inputs: the queued frames -- every frame at a link's head that is not bulk first, the bulk by
-        arrival for at most bulk_slice_s (one at least; then the links are read again), each link's frames in
-        their order."""
-        deadline, bulk = time.perf_counter() + self.bulk_slice_s, False
+        arrival, bulk_slice_s of it from its first frame (one at least); but a bulk head that waited bulk_age_s goes
+        before them all, oldest first: a result (or what a link's result waits behind) never waits much past
+        bulk_age_s, a bind storm or not. dispatch_slice_s a call at most (one frame at least): then the links are
+        read again -- what came meanwhile is queued, its wait counted. Each link's frames in their order."""
+        start = time.perf_counter()
+        deadline = None  # (the young bulk's slice: from its first frame this call -- the urgent ones never eat it)
         while self._urgent or self._bulk:
-            urgent = bool(self._urgent)
-            if not urgent and bulk and time.perf_counter() >= deadline:
-                return  # (one of the rest at least a call: they always move)
-            bulk = bulk or not urgent
-            _, peer = heapq.heappop(self._urgent if urgent else self._bulk)
+            now = time.perf_counter()
+            if now - start >= self.dispatch_slice_s and now > start:
+                return  # (the links read again, a tick if due: then on)
+            aged = bool(self._bulk) and now - self._head_at(self._bulk[0][1]) >= self.bulk_age_s
+            bulk = aged or not self._urgent
+            if aged:
+                self.counts["bulk_aged"] += 1  # (it waited bulk_age_s: first now)
+            elif bulk:
+                if deadline is None:
+                    deadline = now + self.bulk_slice_s
+                elif now >= deadline:
+                    return  # (one of the rest at least a call: they always move)
+            _, peer = heapq.heappop(self._bulk if bulk else self._urgent)
             c = self._conns.get(peer)
             if c is None or not c.queue:
                 continue
             c.queued = False
-            _, msg, payload, raw = c.queue.popleft()
+            _, msg, payload, raw, t_in = c.queue.popleft()
+            self._waited("bulk" if bulk else "urgent", now - t_in)
             if not c.closed:
                 self._handle_frame(c, msg, payload, raw)
             if c.queue:
@@ -8465,7 +8517,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                      "code": code_digest()},
                        int(args.record_gib * (1 << 30))) if args.record else None
     server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record,
-                             priority_inputs=os.environ.get("TRTLLM_KV_POOL_DIR_PRIORITY", "").strip() == "1")
+                             priority_inputs=os.environ.get("TRTLLM_KV_POOL_DIR_PRIORITY", "").strip() == "1",
+                             bulk_age_s=float(os.environ.get("TRTLLM_KV_POOL_DIR_BULK_AGE_S", "") or 0.05))
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
     gc_probe()
