@@ -202,6 +202,10 @@ in flight (no pull, no move) released at once: dropped whole, its segments lost,
 (keep_pad_drops, _blocks; as keep_sibling_forced_drop does), one chain a report and none while a chain that left
 it is not in a report yet (keep_pad_waits; keep_pad_none: no such chain).
 
+The keep's age cap (`keep_max_age_s`, item 11c, 300 s, TRTLLM_KV_POOL_KEEP_MAX_AGE_S, 0: off; A02 S1's oldest holds
+reached 1,264-1,581 s): a chain kept that long after its decode ended is taken as the watermark takes one, whatever
+the rank's room -- demoted, or dropped by the same age rule (`_keep_take`) -- counted keep_age_chains.
+
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
 then. With M4 they go as soon as the context rank's pages are the verified one copy: once its loads passed a
@@ -565,6 +569,8 @@ DEFAULTS = {
     #                           (TRTLLM_KV_POOL_KEEP_FLOW_TAU_S, read by both)
     "keep_pad_release": True,  # keep_on_gen: a room's pad_short releases the rank's oldest kept chain at once (the
     #                            module doc; TRTLLM_KV_POOL_KEEP_PAD_RELEASE=0: off, read by the gen ranks too)
+    "keep_max_age_s": 300.0,  # keep_on_gen: a chain kept this long after its decode ended is demoted or dropped (the
+    #                           module doc; TRTLLM_KV_POOL_KEEP_MAX_AGE_S; 0: no cap)
     "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
     #                              among the machines with free room for its chain, ahead of any eviction; when none
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
@@ -1262,6 +1268,7 @@ class Directory:
         #                                                    younger end uses stay on it -> since when (no host tail)
         self._flow: Dict[str, dict] = {}  # keep_flow: gen -> its D, E, measured egress and pause (`_keep_flow`)
         self._flow_end: Dict[str, set] = {}  # keep_flow: gen -> the chains a paused keep pulls from their decode end
+        self._keep_age_q: Dict[str, list] = {}  # keep_max_age_s: gen -> heap of (decode end, rid) of its held chains
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
@@ -6204,8 +6211,11 @@ class Directory:
         owned = self._gen_owned(req)
         if not any(self._pull_only(s, True) for s in owned):
             return  # nothing of it the movers could pull (no gen source, no puller): its rank pre-copies it, as d2h
-        self._lazy_held.setdefault(key, {}).setdefault(req.rid, req.ended_at if req.ended_at is not None else
-                                                       self.clock())
+        held = self._lazy_held.setdefault(key, {})
+        if req.rid not in held:
+            held[req.rid] = req.ended_at if req.ended_at is not None else self.clock()
+            if self.keep_max_age_s > 0 and self._keep_on():
+                heapq.heappush(self._keep_age_q.setdefault(key, []), (held[req.rid], req.rid))
         f = self._flow.get(key) if self._keep_flow_on() else None
         if f is not None and f["paused"]:
             self._keep_refuse(req, key, owned, f)
@@ -6279,6 +6289,8 @@ class Directory:
             del freed[rid]  # the report came after its rank released it: its pages are in the report's free
         n = r["held_finished"]
         keep = self._keep_on()
+        if keep and self.keep_max_age_s > 0:
+            self._keep_aged(key, held, sel, freed, now)
         marks = self._keep_marks(r) if keep else None
         short, chains, band = [], 0, False
         for g, name in (("", "fa"), ("win_", "win")):
@@ -6544,6 +6556,27 @@ class Directory:
             freed.setdefault(rid, now)
         return False
 
+    def _keep_aged(self, key: str, held: Dict[str, float], sel: Dict[str, float], freed: Dict[str, float],
+                   now: float) -> None:
+        """`keep_max_age_s`: rank `key`'s chains kept that long since their decodes ended (and not taken yet) are
+        taken now, oldest first, as the watermark takes one: demoted -- their pulls queued -- or dropped
+        (`_keep_take`'s age rule); counted keep_age_chains."""
+        q = self._keep_age_q.get(key)
+        tail, left = None, self._keep_left.get(key, {})
+        while q and now - q[0][0] >= self.keep_max_age_s:
+            at, rid = heapq.heappop(q)
+            if held.get(rid) != at or rid in sel or rid in left:
+                continue  # (gone, re-held, or taken already)
+            tail = self._host_tail() if tail is None else tail
+            sel[rid] = now
+            self._count("keep_age_chains")
+            self._event("keep_age", gen=key, rid=rid, age_s=round(now - at, 3))
+            if self._keep_take(key, rid, held, sel, freed, tail, now):
+                pq = self._pull_queue.setdefault(key, deque())
+                for x in sorted(self._gen_owned(self.reqs[rid]), key=lambda y: y.start):
+                    if self._pullable(x) and self._pull_only(x):
+                        pq.append(x)
+
     def _keep_pad(self, key: str, now: float) -> None:
         """`keep_pad_release`: rank `key`'s room says the attention-DP pad dummy does not fit (pad_short) -- its
         oldest kept chain by the pool's LRU with nothing in flight (no pull task, no move) is dropped whole now, its
@@ -6648,7 +6681,8 @@ class Directory:
                                                       "left_segments", "sibling_forced_drop",
                                                       "sibling_forced_drop_blocks", "episodes",
                                                       "episodes_hard_floor", "pad_reports", "pad_drops",
-                                                      "pad_drop_blocks", "pad_waits", "pad_none")},
+                                                      "pad_drop_blocks", "pad_waits", "pad_none", "age_chains")},
+                "max_age_s": self.keep_max_age_s,
                 **({"flow": self.keep_flow_stats()} if self.keep_flow else {})}
 
     def _lazy_landed(self, rid: str, key: str, nbytes: int = 0) -> None:
@@ -8202,13 +8236,14 @@ def effective_line(d: "Directory") -> str:
     GPU, GiB/s; null: not fixed), pool (TRTLLM_KV_POOL); then the directory's own: load_is_move, pull_source_rule,
     gen_move, the hold valve (hold_valve, hold_committed, hold_bind_per_rank, hold_share, hold_s), keep_on (keep_on_gen
     in effect: pull_lazy), its marks (keep_low_water_gib, keep_early_band_gib), its flow balance (keep_flow_on: in
-    effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s) and its backstops (keep_pad_release)."""
+    effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s) and its backstops (keep_pad_release,
+    keep_max_age_s)."""
     eff = {"component": "directory", "writeback": d.gen_writeback, "keep_on_gen": bool(d.keep_on_gen),
            "pull_gibps_fixed": float(d.pull_gibps_fixed) or None, "pool": os.environ.get("TRTLLM_KV_POOL", ""),
            "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on()}
     for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
               "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
-              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release"):
+              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -8267,6 +8302,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["keep_flow"] = False  # the keep's flow balance off: the watermark alone, as before
     if os.environ.get("TRTLLM_KV_POOL_KEEP_PAD_RELEASE", "").strip() == "0" and "keep_pad_release" not in options:
         options["keep_pad_release"] = False  # the pad dummy's backstop off
+    age = os.environ.get("TRTLLM_KV_POOL_KEEP_MAX_AGE_S", "").strip()
+    if age and "keep_max_age_s" not in options:
+        options["keep_max_age_s"] = float(age)  # the keep's age cap (item 11c: 300 s; 0: none)
     for key in ("keep_flow_rho", "keep_flow_hyst", "keep_flow_h_s", "keep_flow_tau_s"):
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:
