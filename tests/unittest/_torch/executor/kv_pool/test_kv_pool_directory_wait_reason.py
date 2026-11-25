@@ -38,7 +38,7 @@ def test_landing_gen_a_chain_handed_off_its_gen_end_not_in():
     p.lookup("r2", chain("r1", 12, c))
     b, _ = p.bind("r2", 8)
     assert b["status"] == "wait" and b["wait"][0] == 0 and b["wait"][2:] == ["landing_gen", True]
-    assert b["eta_s"] == b["wait"][1] and p.d.counts["bind_wait_no_eta"] == 1
+    assert b["eta_s"] == b["wait"][1] and p.d.counts["bind_no_eta_waits"] == 1
 
 
 def test_landing_ctx_a_context_ranks_own_write_not_landed():

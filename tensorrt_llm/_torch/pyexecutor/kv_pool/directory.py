@@ -4204,7 +4204,7 @@ class Directory:
             wait_s = 0.0
         no_eta = resume > ready and (any(noeta[:keep]) or win_noeta)  # (past `ready`: a guess, no landing or pull)
         if no_eta:
-            self._count("lookup_wait_no_eta")
+            self._count("lookup_no_eta_waits")
         self._count("lookup_resume" if resume else "lookup_miss")
         if resume > ready:
             self._count("lookup_wait")
@@ -4487,7 +4487,7 @@ class Directory:
             self._count("bind_wait")
             self._count(f"bind_wait_{why}")  # (bind_wait_by on the stats line: what it waited for, by owner)
             if wait[3]:
-                self._count("bind_wait_no_eta")
+                self._count("bind_no_eta_waits")  # (not bind_wait_*: bind_wait_by is by reason)
         vwin_sigs = [unit.win.sigs] if vwin is not None else []
         extra = {"victim_reads": vreads, "victim_win": vwin} if self.victims is not None else {}
         if greads:  # every gen read's booking: when it may start, by when it is covered at its rank's egress rate
