@@ -211,7 +211,10 @@ DEP16 group scheduled empty batches). A keep rank whose room says pad_short -- n
 pool group without room for the attention-DP pad dummy -- gets its oldest kept chain by the pool's LRU with nothing
 in flight (no pull, no move) released at once: dropped whole, its segments lost, its rank told to release them
 (keep_pad_drops, _blocks; as keep_sibling_forced_drop does), one chain a report and none while a chain that left
-it is not in a report yet (keep_pad_waits; keep_pad_none: no such chain).
+it is not in a report yet (keep_pad_waits; keep_pad_none: no such chain). It depends on the pulls moving: a chain
+whose pull is in flight is never released (I77), so with every kept chain's pulls in flight it can only wait -- and
+in A02 S1 the pulls were the ones the directory starved (TRTLLM_KV_POOL_DIR_PRIORITY=1: landed / sig frames queued
+behind bulk input), so the backstop is fully effective only once line S's fix that never starves result frames is in.
 
 The keep's age cap (`keep_max_age_s`, item 11c, 300 s, TRTLLM_KV_POOL_KEEP_MAX_AGE_S, 0: off; A02 S1's oldest holds
 reached 1,264-1,581 s): a chain kept that long after its decode ended is taken as the watermark takes one, whatever
@@ -6695,7 +6698,9 @@ class Directory:
         """`keep_pad_release`: rank `key`'s room says the attention-DP pad dummy does not fit (pad_short) -- its
         oldest kept chain by the pool's LRU with nothing in flight (no pull task, no move) is dropped whole now, its
         segments lost, its rank told to release them; none while a chain that left the rank is not in a report yet
-        (its pages are on their way)."""
+        (its pages are on their way). With every kept chain's pulls in flight it can only wait (keep_pad_none): in
+        A02 S1 the directory starved those pulls' landed / sig frames (TRTLLM_KV_POOL_DIR_PRIORITY=1), so this is
+        fully effective only with line S's fix that never starves result frames."""
         self._count("keep_pad_reports")
         held = self._lazy_held.get(key, {})
         freed = self._lazy_freed.setdefault(key, {})
