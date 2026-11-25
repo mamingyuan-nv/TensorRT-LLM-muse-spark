@@ -71,6 +71,29 @@ def landed(p: Pool, order: dict):
             "read_s": 0.01, "mover": "m0"})
 
 
+def test_held_chains_ask_for_a_plan_once_a_minute():
+    """lazy_recheck_s (60 s): a held chain's plan is a safety ask -- its rank never writes, the movers pull it when the
+    room is short, it releases on the landings' task-0 rows -- so 200 held chains asking as answered make ~3.3 plans/s
+    (3,300: ~55/s; 2226414 at 5 s: ~660/s on the directory's thread, ahead of the ranks' room and gen_end)."""
+    import heapq
+    p = pool(segments=64)
+    n = 200
+    for i in range(n):
+        finished(p, f"r{i}", n=4, gen=i % 2, first_page=4 * i)
+    due = [(p.t, f"r{i}") for i in range(n)]
+    heapq.heapify(due)
+    asks, start = 0, p.t
+    while due[0][0] < start + 600.0:
+        at, rid = heapq.heappop(due)
+        p.t = max(p.t, at)
+        plan = p.plan(rid, gen=int(rid[1:]) % 2)
+        assert plan["status"] == "ok" and plan["left"] == 4
+        asks += 1
+        heapq.heappush(due, (p.t + plan["wait_s"], rid))
+    assert asks <= n * (600.0 / 60.0 + 1) and p.d.counts["plan_asks_held"] == asks
+    print(f"\n[held plans] {n} held chains: {asks / 600.0:.2f} plans/s over 600 s")
+
+
 def test_a_finished_chain_stays_on_its_rank_until_the_rank_is_short():
     p = pool()
     c = finished(p, "r1")

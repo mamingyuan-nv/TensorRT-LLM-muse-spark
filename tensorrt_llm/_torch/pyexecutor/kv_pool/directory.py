@@ -156,9 +156,10 @@ selected, every short group would be back at its high mark (lazy_band above), ea
 average per held request; their segments are pulled chain after chain by the pull machinery above (pacing, egress,
 quiet, checks; landed -> task-0 releases). Nothing else queues a pull. Never a drop: a held chain goes only by landing
 or for its own reasons (lost, superseded, a failed check); the room valve never takes a unit with held parts, and a
-pull with no room waits for host eviction. A held request asks for a plan every `lazy_recheck_s` (its pulls may give
-way). The stats line: lazy_held_bytes (now and a series), held_finished, lazy_pull_binding (fa / win / both per
-chain selected), lazy_pulls, lazy_pull_bytes, lazy_pull_latency_s (shortness began -> the chain landed), lazy_reads.
+pull with no room waits for host eviction. A held request asks for a plan every `lazy_recheck_s` (60 s: a safety ask,
+counted plan_asks_held -- nothing it is told is new; 5 s was 2226414's ~660 plans/s). The stats line:
+lazy_held_bytes (now and a series), held_finished, lazy_pull_binding (fa / win / both per chain selected), lazy_pulls,
+lazy_pull_bytes, lazy_pull_latency_s (shortness began -> the chain landed), lazy_reads.
 
 Keep on gen (`keep_on_gen`, pull_lazy, TRTLLM_KV_POOL_KEEP_ON_GEN=1; design 89 section 2.8, the coordinator 11-23):
 the chains held on the ranks are the pool's like its ends. Each held chain is marked reclaimable / demotable
@@ -523,7 +524,10 @@ DEFAULTS = {
     #                         safety ask: its rank releases on the landings' task-0 rows; 0: plan_eta_s, as before)
     "lazy_low": 0.10,  # pull_lazy: a rank's free share in a pool group under max(this, its need) is short ...
     "lazy_band": 0.10,  # ... until this much above that (the colleague's keep.py: 10 % / 20 %)
-    "lazy_recheck_s": 5.0,  # pull_lazy: a held finished request asks for a plan this often (its pulls may give way)
+    "lazy_recheck_s": 60.0,  # pull_lazy: a held finished request asks for a plan this often -- a safety ask: nothing
+    #                          in its answer is new (its rank never writes; the movers pull it when the rank's room
+    #                          is short; it releases on the landings' task-0 rows). 2226414: 3,300 held chains at 5 s
+    #                          were ~660 plans/s on the directory's thread, ahead of their ranks' room and gen_end
     "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
     #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
@@ -5575,6 +5579,7 @@ class Directory:
         wait_s = self.plan_wait_s if left or not pulled else max(self.plan_eta_s, 0.0 if req.ended else due)
         if pulled and not left and req.ended and self.gen_writeback == "pull_lazy":
             wait_s = self.lazy_recheck_s  # held until its rank needs the room
+            self._count("plan_asks_held")
         elif pulled and not left and req.ended and self.gen_writeback == "pull" and self.pull_recheck_s > 0:
             wait_s = self.pull_recheck_s  # a safety ask: its rank releases on the landings' task-0 rows
         left += pulled
