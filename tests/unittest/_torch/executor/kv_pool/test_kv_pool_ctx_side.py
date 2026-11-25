@@ -1998,11 +1998,19 @@ def test_t15a_a_no_eta_wait_on_a_deep_cut_misses_at_once_and_binds_again_below_i
         assert w.pool.counts.get("bind_nonEta_miss") == 1 and w.pool.counts.get("bind_nonEta_miss_landing_gen") == 1
         answer, max_end = t15_run_again(w, 50, 550)
         assert max_end == 6 and (answer.resume, answer.ready, answer.wait_s) == (6, 6, 0.0)
+        assert w.reads_held() == 0  # the missed bind's grant went back with its load_done: nothing pinned by a miss
         t15_bind(w, 50, hashes, 6)
         result = t15_load(w, 50, hashes, 6)
-        assert result.ok and result.pages == 6 + len(snapshot_blocks(6))
+        assert result.ok and result.pages == 6 + len(snapshot_blocks(6)) and w.pool.counts["bind_waits"] == 0
+        # Until the outbox runs, the directory still counts this load's reads (its load_done is queued, as every
+        # load's): the grants holding reads are exactly this bind's -- nothing of the missed bind -- and none after.
+        held = {gid: len(g.reads) for gid, g in w.d.grants.items() if g.reads}
+        assert set(held) <= set(w.pool._state(50).grants) and sum(held.values()) == w.reads_held()
+        w.pump()
+        assert w.reads_held() == 0
+        assert [f["grant"] for f in w.sent("load_done") if f["rid"] == "550"][-len(w.pool._state(50).grants):] == \
+            list(w.pool._state(50).grants)
         assert w.pool.counts.get("cut_restarts") == 1 and w.pool.counts.get("cut_held") == 1
-        assert w.pool.counts["bind_waits"] == 0 and w.reads_held() == 0
         assert w.pool._state(50).tl.cuts == [[6, "landing_gen"]]
     finally:
         w.close()
@@ -2033,7 +2041,7 @@ def test_t15b_a_shallow_cut_without_an_eta_waits_up_to_its_cap_then_misses(lands
         else:  # behaviour first (the reverse run fails here), the counters last
             assert time.monotonic() - started >= 0.2 and not result.ok and "bind miss: block 6" in result.reason
             _answer, max_end = t15_run_again(w, 51, 551)
-            assert max_end == 6 and getattr(w.pool._state(51), "cut_restarts", 0) == 1
+            assert max_end == 6 and getattr(w.pool._state(51), "cut_restarts", 0) == 1 and w.reads_held() == 0
             assert w.pool.counts.get("bind_nonEta_miss") == 1
         assert w.pool.counts.get("bind_nonEta_wait") == 1
     finally:
@@ -2062,7 +2070,7 @@ def test_t15c_the_egress_schedules_give_up_holds_the_restart_below_the_waited_bl
         assert not result.ok and "wait_timeout" in result.reason and w.pool.counts["bind_waits"] == 0
         assert w.pool.counts.get("egress_gave_up") == 1 and w.pool.counts.get("cut_held") == 1
         answer, max_end = t15_run_again(w, 52, 552)
-        assert max_end == 6 and answer.resume == 6
+        assert max_end == 6 and answer.resume == 6 and w.reads_held() == 0
     finally:
         w.close()
 
@@ -2090,6 +2098,7 @@ def test_t15d_short_grants_are_cuts_held_after_cut_restart_max():
             result = t15_load(w, 53, hashes, 6)
             assert not result.ok and "short" in result.reason
             _answer, max_end = t15_run_again(w, 53, 553)
+            assert w.reads_held() == 0  # each short grant went back
             ends.append(max_end)
         assert ends == [11] * restart_max + [5] and w.pool.counts.get("cut_held") == 1
         assert w.pool.answer(53).resume <= 5
