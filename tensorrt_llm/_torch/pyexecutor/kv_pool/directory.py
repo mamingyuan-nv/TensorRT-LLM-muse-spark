@@ -8084,7 +8084,8 @@ class DirectoryServer:
     def __init__(self, directory: Directory, host: str = "0.0.0.0", port: int = 0, address_file: str = "",
                  tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
                  freeze_s: float = 2.0, record: Optional["_Recorder"] = None, priority_inputs: bool = False,
-                 bulk_slice_s: float = 0.002, bulk_age_s: float = 0.05, dispatch_slice_s: float = 0.005):
+                 bulk_slice_s: float = 0.002, bulk_age_s: float = 0.05, dispatch_slice_s: float = 0.005,
+                 judge_queued: bool = False, judge_lag_s: float = 5.0):
         self.directory = directory
         self._took = getattr(directory, "_took", None) or (lambda key, dt: None)  # (a test's stand-in may time nothing)
         self._waited = getattr(directory, "_waited", None) or (lambda key, dt: None)
@@ -8105,6 +8106,10 @@ class DirectoryServer:
         # Each frame's wait is timed (queue_us urgent, bulk: read to handled).
         self.priority_inputs, self.bulk_slice_s = bool(priority_inputs), float(bulk_slice_s)
         self.bulk_age_s, self.dispatch_slice_s = float(bulk_age_s), float(dispatch_slice_s)
+        # judge_queued (off by default; env TRTLLM_KV_POOL_DIR_JUDGE_QUEUED=1, with priority_inputs): a tick's deadlines
+        # judged as of the oldest frame still queued -- never more than judge_lag_s before now (an answer that never
+        # comes still times out, at most that late, whatever stays queued)
+        self.judge_queued, self.judge_lag_s = bool(judge_queued), float(judge_lag_s)
         self._urgent: List[Tuple[int, str]] = []  # heaps of (arrival of a link's head frame, link)
         self._bulk: List[Tuple[int, str]] = []
         self._arrival = itertools.count()
@@ -8189,13 +8194,16 @@ class DirectoryServer:
         return oldest if oldest != float("inf") else None
 
     def _run_tick(self) -> None:
-        """The directory's tick, its clocks held at now -- its deadlines judged as of the oldest frame still queued
-        (`Directory._judge_at`): an answer that came before a deadline is never timed out for waiting in this queue
-        (2226414: landed past the 30 s pull deadline while queued, timed out as unsafe). Recorded with it (j)."""
+        """The directory's tick, its clocks held at now. judge_queued: its deadlines judged as of the oldest frame
+        still queued, judge_lag_s before now at the most (`Directory._judge_at`): an answer that came before a deadline
+        is never timed out for waiting in this queue (2226414: landed past the 30 s pull deadline while queued, timed
+        out as unsafe), one that never comes still is. Recorded with it (j)."""
         at = (time.monotonic(), time.time())
-        judge = self._oldest_queued()
-        if judge is not None and judge >= at[0]:
-            judge = None
+        judge = self._oldest_queued() if self.judge_queued else None
+        if judge is not None:
+            judge = max(judge, at[0] - self.judge_lag_s)
+            if judge >= at[0]:
+                judge = None
         if self.record is not None:  # (with the tables' digest before it: a replay's check)
             t0 = time.perf_counter()
             rec = {"k": "tick", "t": at[0], "w": at[1], "d": self.directory.digest()}
@@ -8649,7 +8657,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                        int(args.record_gib * (1 << 30))) if args.record else None
     server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record,
                              priority_inputs=os.environ.get("TRTLLM_KV_POOL_DIR_PRIORITY", "").strip() == "1",
-                             bulk_age_s=float(os.environ.get("TRTLLM_KV_POOL_DIR_BULK_AGE_S", "") or 0.05))
+                             bulk_age_s=float(os.environ.get("TRTLLM_KV_POOL_DIR_BULK_AGE_S", "") or 0.05),
+                             judge_queued=os.environ.get("TRTLLM_KV_POOL_DIR_JUDGE_QUEUED", "").strip() == "1")
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
     gc_probe()

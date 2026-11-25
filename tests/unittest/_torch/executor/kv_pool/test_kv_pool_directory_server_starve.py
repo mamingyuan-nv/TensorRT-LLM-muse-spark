@@ -196,15 +196,9 @@ def test_a_tick_judges_deadlines_as_of_the_oldest_frame_still_queued():
     from directory_fakes import Pool, chain, kp
 
     def pulling():
-        p = Pool(gen_writeback="pull", pullers=("m0", ), quiet_s=0.0)
-        c = chain("a", 4)
-        p.prefill("r1", c, hit=0)
-        p.handoff("r1", c, 0)
-        p.gen_end("r1", 0, generation=1, pages={"1": list(range(4))})
-        p.tick(0.1)
-        orders = [m for d, m, _ in p.box if m.get("op") == "pull"]
-        assert orders and p.d.tasks[orders[0]["task"]].state == "pulling"
-        return p, orders[0], p.d.tasks[orders[0]["task"]]
+        p, order, t = _pulling_pool()
+        assert t.state == "pulling"
+        return p, order, t
 
     p, order, t = pulling()
     p.t = t.deadline + 5.0
@@ -223,8 +217,10 @@ def test_a_tick_judges_deadlines_as_of_the_oldest_frame_still_queued():
 
 
 def test_the_server_ticks_with_its_oldest_queued_frame_and_records_it(monkeypatch):
-    """The server's tick hands the directory the read time of the oldest frame still queued (both lanes' heads), and
-    records it with the tick (j) for a replay; none queued: none."""
+    """judge_queued (TRTLLM_KV_POOL_DIR_JUDGE_QUEUED=1; off by default): the server's tick hands the directory the
+    read time of the oldest frame still queued (both lanes' heads), judge_lag_s before now at the most -- an answer
+    that never comes still times out, whatever stays queued --, and records it with the tick (j) for a replay; none
+    queued: none. Off: never."""
     clock = _Clock()
     monkeypatch.setattr(kd, "time", types.SimpleNamespace(perf_counter=clock, monotonic=clock, time=time.time,
                                                           sleep=time.sleep, process_time=time.process_time))
@@ -241,21 +237,79 @@ def test_the_server_ticks_with_its_oldest_queued_frame_and_records_it(monkeypatc
             return [0]
 
     d = _Judged(clock)
-    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True)
-    server.record = types.SimpleNamespace(put=lambda rec, payload=b"": recs.append(rec))
-    try:
-        mv, ctx = kd._Conn(socket.socketpair()[0], "mv"), kd._Conn(socket.socketpair()[0], "ctx")
-        server._conns.update(mv=mv, ctx=ctx)
-        clock.t = 10.0
-        server._enqueue(mv, {"op": "landed", "peer": "mv", "id": 1}, b"")
-        clock.t = 12.0
-        server._enqueue(ctx, {"op": "bind", "peer": "ctx", "id": 2}, b"")
-        clock.t = 13.0
-        server._run_tick()
-        assert seen == [10.0] and recs[-1]["j"] == 10.0 and d._judge_at is None
-        while server._urgent or server._bulk:
-            server._dispatch()
-        server._run_tick()
-        assert seen == [10.0, None] and "j" not in recs[-1]
-    finally:
-        server.close()
+    for judge_queued in (False, True):
+        seen.clear()
+        server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True,
+                                    judge_queued=judge_queued)
+        server.record = types.SimpleNamespace(put=lambda rec, payload=b"": recs.append(rec))
+        try:
+            mv, ctx = kd._Conn(socket.socketpair()[0], "mv"), kd._Conn(socket.socketpair()[0], "ctx")
+            server._conns.update(mv=mv, ctx=ctx)
+            clock.t = 10.0
+            server._enqueue(mv, {"op": "landed", "peer": "mv", "id": 1}, b"")
+            clock.t = 12.0
+            server._enqueue(ctx, {"op": "bind", "peer": "ctx", "id": 2}, b"")
+            clock.t = 13.0
+            server._run_tick()
+            if not judge_queued:
+                assert seen == [None] and "j" not in recs[-1]  # (off: as before)
+                continue
+            assert seen == [10.0] and recs[-1]["j"] == 10.0 and d._judge_at is None
+            clock.t = 100.0  # (that frame never handled: the judgement lags judge_lag_s at the most)
+            server._run_tick()
+            assert seen == [10.0, 100.0 - server.judge_lag_s] and recs[-1]["j"] == 95.0
+            while server._urgent or server._bulk:
+                server._dispatch()
+            server._run_tick()
+            assert seen == [10.0, 95.0, None] and "j" not in recs[-1]
+        finally:
+            server.close()
+
+
+def _pulling_pool(path=None):
+    from directory_fakes import Pool, chain
+    p = Pool(gen_writeback="pull", pullers=("m0", ), quiet_s=0.0, record=path or "")
+    c = chain("a", 4)
+    p.prefill("r1", c, hit=0)
+    p.handoff("r1", c, 0)
+    p.gen_end("r1", 0, generation=1, pages={"1": list(range(4))})
+    p.tick(0.1)
+    order = [m for d, m, _ in p.box if m.get("op") == "pull"][0]
+    return p, order, p.d.tasks[order["task"]]
+
+
+def test_a_record_without_j_replays_as_before_and_one_with_j_as_its_live_ticks_judged(tmp_path):
+    """A record of before (no j: every tick judged as of now) replays as it did -- 0 mismatched ticks; one whose tick
+    judged as of an earlier time (j: the pull past its deadline left pulling) replays the same judgement, 0 mismatched
+    -- and the same record without its j does not (the replay would time the pull out: its landing, which landed
+    live, is stale there)."""
+    for judged in (False, True):
+        path = str(tmp_path / f"rec_{judged}.gz")
+        p, order, t = _pulling_pool(path)
+        p.t = t.deadline + 5.0
+        if judged:  # (the live server's tick: its record carries j, the directory judges as of it)
+            j = t.deadline - 0.1
+            p.rec.put({"k": "tick", "t": p.t, "w": p.t, "d": p.d.digest(), "j": j})
+            p.d._judge_at = j
+            p.box += p.d.tick()
+            p.d._judge_at = None
+        else:
+            p.tick(0.0)
+        assert (t.tid in p.d.tasks) == judged  # (judged back: still pulling; else timed out, retired)
+        p.send({"op": "landed", "peer": "mv:m0", "task": order["task"], "rid": order["rid"],
+                "version": order["version"], "group": order["group"], "pages": len(order["pages"]), "pull": "read",
+                "ok": True, "mismatch": [], "mismatch_pages": 0, "bad": [], "bad_pages": 0, "nonfinite": 0,
+                "read_s": 0.01, "mover": "m0"})  # (its answer, read before the deadline)
+        assert p.d.counts.get("pull_landed", 0) == int(judged)
+        p.tick(0.1)  # (a tick after it: its digest checks what the judgement left)
+        p.rec.close()
+        got = kd.replay(path)
+        assert got["_diverged"] is None and got["_mismatched_ticks"] == 0 and got["_checked_ticks"] >= 3, got
+    stripped = str(tmp_path / "rec_stripped.gz")
+    records = list(kd.read_recording(str(tmp_path / "rec_True.gz")))
+    w = kd._Recorder(stripped, {k: v for k, v in records[0][0].items() if k != "k"})
+    for rec, payload in records[1:]:
+        if rec.get("k") in ("msg", "tick", "gone"):
+            w.put({k: v for k, v in rec.items() if k != "j"}, payload)
+    w.close()
+    assert kd.replay(stripped)["_mismatched_ticks"] >= 1  # (the j is what the replay judged by)
