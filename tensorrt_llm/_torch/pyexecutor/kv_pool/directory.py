@@ -1172,6 +1172,7 @@ class Directory:
         self._pushed: Optional[set] = None  # `_evict_oldest`: the arenas whose heaps its eviction pushed into
         self._lat: Dict[str, list] = {}  # op -> [the last 4096 times in handle (s), the most since the start]
         self._iv: Dict[str, list] = {}  # op -> [n, s, the most] since the last stats line (msg_us n / s / max_iv)
+        self._conflict: Optional[Tuple[str, int, int]] = None  # `_sigs_in`'s first disagreement: (writer, lo, hi)
         #: the server's recorder (`_Recorder`, its `stats()` on the stats line as `record`; None: not recording)
         self.recorder = None
         #: where the directory says a fault of its own measurement (the server's log; stderr without one)
@@ -4889,11 +4890,15 @@ class Directory:
             mine = blob[(lo - first) * SIG_BYTES:(hi - first) * SIG_BYTES]
             have = s.known & mask
             if have == mask:  # another writer signed all of these: they must agree, block by block
+                if s.sigs[i0 * SIG_BYTES:i1 * SIG_BYTES] != mine and ok:
+                    self._conflict = self._differs(s, i0, i1, mine)  # (the first disagreement: `_on_sig`'s log)
                 ok = ok and s.sigs[i0 * SIG_BYTES:i1 * SIG_BYTES] == mine
                 continue
             for i in range(i0, i1) if have else ():
                 if s.known >> i & 1 and s.sigs[i * SIG_BYTES:(i + 1) * SIG_BYTES] != \
                         mine[(i - i0) * SIG_BYTES:(i - i0 + 1) * SIG_BYTES]:
+                    if ok:
+                        self._conflict = self._differs(s, i0, i1, mine)
                     ok = False
             if s.rid == req.rid:
                 keep = bytearray(s.sigs)
@@ -4906,6 +4911,14 @@ class Directory:
                     self._repull(s)  # signed late (after its gen_end): the movers' to pull now
                     self._readable_now(s)
         return ok
+
+    @staticmethod
+    def _differs(s: "_Seg", i0: int, i1: int, mine: bytes) -> Tuple[str, int, int]:
+        """(the row's writer, its first and last block + 1 whose registered signature differs from `mine`'s) of the
+        overlap [i0, i1) of row `s` -- a conflict's numbers for its log."""
+        bad = [i for i in range(i0, i1) if s.known >> i & 1 and
+               s.sigs[i * SIG_BYTES:(i + 1) * SIG_BYTES] != mine[(i - i0) * SIG_BYTES:(i - i0 + 1) * SIG_BYTES]]
+        return (s.rid, s.start + bad[0], s.start + bad[-1] + 1) if bad else (s.rid, s.start + i0, s.start + i1)
 
     def _on_sig(self, msg: dict, payload: bytes) -> None:
         rid = str(msg.get("rid"))
@@ -4926,8 +4939,15 @@ class Directory:
             self._count("sig_refused")
             self._bad_new(req, "sig")
             return
+        self._conflict = None
         if not self._sigs_in(req, first, sigs):
             self._count("sig_conflict")
+            n = self.counts["sig_conflict"]
+            if n <= 20 or n & (n - 1) == 0:  # (said for the first 20, then at every power of two)
+                other, lo, hi = self._conflict or ("?", -1, -1)
+                self.say(f"[kv-pool directory] sig_conflict {n}: request {rid} (context peer {req.peer}) signed blocks "
+                         f"[{first}, {first + len(sigs)}) differently from writer {other} at [{lo}, {hi}): its new "
+                         "end is void")
             self._bad_new(req, "sig_conflict")
             return
         for t in list(req.tasks.values()):

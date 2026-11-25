@@ -518,6 +518,8 @@ def test_a_landing_that_does_not_match_the_writer_is_refused_never_re_signed(abl
 
 def test_a_second_writer_must_match_the_first_writers_signatures():
     p = Pool()
+    said = []
+    p.d.say = said.append
     c1 = chain("s", 8)
     p.turn("r1", c1)
     c2 = chain("s", 12, c1)
@@ -528,6 +530,8 @@ def test_a_second_writer_must_match_the_first_writers_signatures():
     p.send({"op": "sig", "peer": "mv:m0", "rid": "r2", "group": FA, "pages": 12, "meta": {"first": 0}, "ok": True,
             "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0}, kp.pack_u64(sigs))
     assert p.d.counts["sig_conflict"] == 1
+    assert said == ["[kv-pool directory] sig_conflict 1: request r2 (context peer ctx0) signed blocks [0, 12) "
+                    "differently from writer r1 at [3, 4): its new end is void"]  # (rate-limited: the first 20)
     p.win("r2", b["write"])
     p.handoff("r2", c2, 0)
     assert p.unit(c2, 12) is None and p.seg(c2, 8) is None  # its new end is void
