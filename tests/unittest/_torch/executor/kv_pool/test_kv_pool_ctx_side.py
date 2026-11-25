@@ -2022,20 +2022,20 @@ def test_t15b_a_shallow_cut_without_an_eta_waits_up_to_its_cap_then_misses(lands
         w.pump()
         started = time.monotonic()
         t15_bind(w, 51, hashes, 10)
-        assert w.pool._state(51).bind_answer is None and w.pool.counts["bind_waits"] == 1  # waiting, past 0.05 s
-        assert w.pool.counts.get("bind_nonEta_wait") == 1
+        assert w.pool._state(51).bind_answer is None and w.pool.counts["bind_waits"] == 1  # waiting
         if lands:
             w.gen.land(str(urid), {b: data[(FA, b)] for b in range(6, 10)})
         assert wait_for(lambda: w.pool._state(51).bind_answer is not None, pump=w.pump)
         result = t15_load(w, 51, hashes, 10)
-        if lands:
-            assert result.ok and result.pages == 10 + len(snapshot_blocks(10))
-            assert w.pool.counts.get("bind_nonEta_miss", 0) == 0 and w.pool._state(51).max_end == 11
-        else:
+        if lands:  # (the old code waits and loads too: this one tells the rule apart by its counters alone)
+            assert result.ok and result.pages == 10 + len(snapshot_blocks(10)) and w.pool._state(51).max_end == 11
+            assert w.pool.counts.get("bind_nonEta_miss", 0) == 0
+        else:  # behaviour first (the reverse run fails here), the counters last
             assert time.monotonic() - started >= 0.2 and not result.ok and "bind miss: block 6" in result.reason
-            assert w.pool.counts.get("bind_nonEta_miss") == 1 and w.pool.counts.get("bind_nonEta_wait") == 1
             _answer, max_end = t15_run_again(w, 51, 551)
-            assert max_end == 6
+            assert max_end == 6 and getattr(w.pool._state(51), "cut_restarts", 0) == 1
+            assert w.pool.counts.get("bind_nonEta_miss") == 1
+        assert w.pool.counts.get("bind_nonEta_wait") == 1
     finally:
         w.close()
 

@@ -274,24 +274,27 @@ def test_t15_an_in_pass_load_that_failed_at_a_cut_keeps_the_pool_past_the_restar
     """Next sha, invariant 2 by cost (the pool's CUT_BY_COST_ENV): a request whose in-pass load failed at a cut --
     `restart_makes_progress`: its restart resumes below the block it could not use, every later cut lower still --
     keeps the pool past INPASS_RESTART_REUSE_MAX instead of recomputing its whole prompt; one whose failure was no
-    cut recomputes past the bound as before. The reverse run (426ad8678f, no such question asked) recomputes."""
+    cut recomputes past the bound as before. The reverse run (426ad8678f: neither the switch nor the question; the
+    names here by their literal value) recomputes."""
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
     from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side
 
-    monkeypatch.setenv(pe.INPASS_RESTART_KEEPS_POOL_ENV, "1")
+    monkeypatch.setenv("TRTLLM_KV_POOL_INPASS_RESTART_KEEPS_POOL", "1")
+    reuse_max = getattr(pe, "INPASS_RESTART_REUSE_MAX", 2)
     cuts = {2: True, 3: False}
     monkeypatch.setattr(ctx_side, "active",
                         lambda: SimpleNamespace(restart_makes_progress=lambda rid: cuts.get(rid, False)))
     ex = executor({2: False, 3: False})
     seen = []
-    ex._free_request_resources = lambda r: seen.append((r.py_request_id, r.py_pool_restart))
+    ex._free_request_resources = lambda r: seen.append((r.py_request_id, getattr(r, "py_pool_restart", None)))
     cut, plain = Request(2, ticket="t2"), Request(3, ticket="t3")
-    for _ in range(pe.INPASS_RESTART_REUSE_MAX + 2):
+    for _ in range(reuse_max + 2):
         ex._restart_failed_landings([cut])
         ex._restart_failed_landings([plain])
-    assert [k for r, k in seen if r == 2] == [True] * (pe.INPASS_RESTART_REUSE_MAX + 2)
-    assert [k for r, k in seen if r == 3] == [True] * pe.INPASS_RESTART_REUSE_MAX + [False, False]
-    assert 2 not in ex.kv_connector_manager.no_offer and 3 in ex.kv_connector_manager.no_offer
+    assert [k for r, k in seen if r == 2] == [True] * (reuse_max + 2)
+    assert 2 not in ex.kv_connector_manager.no_offer
+    assert [k for r, k in seen if r == 3] == [True] * reuse_max + [False, False]
+    assert 3 in ex.kv_connector_manager.no_offer
 
 
 def test_without_the_switch_a_failed_in_pass_load_still_recomputes(monkeypatch):
