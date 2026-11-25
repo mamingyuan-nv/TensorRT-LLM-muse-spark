@@ -152,3 +152,22 @@ def test_the_end_that_superseded_it_lost_makes_it_the_end_of_its_line_again():
     assert not u2.live and u1.live and u1.superseded is None and p.d.counts["superseded_restored"] == 1
     assert not p.d._sup and not p.d._sup_room and not p.d._sup_of
     assert p.lookup("r3", chain("x", 12, c1))["resume"] == 8
+
+
+def test_rows_that_become_a_kept_ends_own_are_its_room_and_its_arenas_first_eviction():
+    """r1's end kept, its rows [0, 8) shared with r2's end (which superseded it). r2's end goes as a superseded end
+    itself would (no restore: the line goes on below it) -- [0, 8) are r1's own now: their grains are free room in
+    their arena too, and r1's end is that arena's first eviction (2233610-era hole: a kept end evictable there but
+    in no list of that arena, a window dropped with it to evict)."""
+    p, c1, u1 = superseded(True)
+    u2 = p.unit(chain("a", 12, c1), 12)
+    rows = [s for s in u1.path if s.units == {u1.uid, u2.uid}]
+    assert rows and not [s for s in u1.path if s.units == {u1.uid}]
+    arena = rows[0].host.arena
+    assert arena is not u1.win.host.arena and p.d._superseded_top(arena) is None
+    assert p.d._free_room(arena) == arena.free
+    p.d._void(u2, "superseded")
+    assert u1.live and u1.superseded is not None and all(s.units == {u1.uid} for s in rows)
+    assert p.d._free_room(arena) == arena.free + sum(n for s in rows for _, _, n in s.host.runs)
+    assert p.d._superseded_top(arena) is u1
+    p.d.check_invariants()

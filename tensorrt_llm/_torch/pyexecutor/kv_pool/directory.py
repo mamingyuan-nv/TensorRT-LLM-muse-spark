@@ -3442,6 +3442,8 @@ class Directory:
             s.units.discard(u.uid)
             if not s.units and self.segs.get(s.key) is s:
                 self._drop_seg(s, cause)
+            elif self._sup_of and len(s.units) == 1 and s.host is not None:  # (keep_superseded: a row only a kept
+                self._sup_own(next(iter(s.units)), s.host)  # end uses now is its room too, and in its arena's list)
         parent = u.parent if u.parent is not None and u.parent.live else None
         if parent is not None:
             parent.kids.discard(u.uid)
@@ -3784,6 +3786,17 @@ class Directory:
             self._sup.setdefault(key, OrderedDict())[u.uid] = u
             self._sup_room[key] = self._sup_room.get(key, 0) + n
         self._count("superseded_kept")
+
+    def _sup_own(self, uid: int, h: _Host) -> None:
+        """A row on host copy `h` became the superseded end `uid`'s own (the other end on it went): if `uid` is kept,
+        its grains are its room in `h`'s arena too, and it is in that arena's kept list (O(1))."""
+        room = self._sup_of.get(uid)
+        if room is None:
+            return
+        key, n = h.arena.key, sum(k for _, _, k in h.runs)
+        room[key] = room.get(key, 0) + n
+        self._sup_room[key] = self._sup_room.get(key, 0) + n
+        self._sup.setdefault(key, OrderedDict())[uid] = self.units[uid]
 
     def _unsupersede(self, u: _Unit) -> None:
         """`u` is no superseded end kept any more: a fork hangs from it (an end again), the end that superseded it
