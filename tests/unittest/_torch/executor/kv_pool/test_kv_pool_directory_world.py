@@ -2493,11 +2493,13 @@ TIGHT = dict(lazy=True, pullers="gen", segments={"g0": 4}, sessions=24, every_so
 #: (I41 ablated), chains land on their source machine though another could take them (source).
 LRU = dict(pull=True, every_source=True, numas={"c0": 2, "c1": 2}, segments={"c0": 3, "c1": 3},
            options={"gen_move": False})  # (its exposure tuned without gen moves: the random worlds have them)
-#: ... and its I40 ablation's: 32 sessions, every option the default (gen moves too). With 12, the I40 ablation shows
+#: ... and its I40 ablation's: 40 sessions, every option the default (gen moves too). With 12, the I40 ablation shows
 #: on 6-7 of 8 seeds only since pulls take the generation machine's free room before any eviction (pull_source_rule
-#: room: fewer evictions choose among arenas), also under the old rule and the old pacing; with 32 on all 8. That is no
-#: weaker coverage: the `lru` check depends on neither, and the LRU world and the I41 ablation (8 of 8) run with 12.
-LRU_I40 = dict(LRU, sessions=32, options={})
+#: room: fewer evictions choose among arenas), also under the old rule and the old pacing; with 32 on all 8 -- 7 since
+#: the move bridge (a taken chain read from its old rank: fewer recomputes, fewer evictions to choose), 8 again with
+#: 36 or 40. That is no weaker coverage: the `lru` check depends on neither, and the LRU world and the I41 ablation
+#: (8 of 8) run with 12.
+LRU_I40 = dict(LRU, sessions=40, options={})
 #: The chase world (I51): 10 sessions of their own, each turn at once on the other rank, reading its last turn's
 #: blocks there; pre-copies slow (d2h): an end and the one it continued often complete on one landing (2-9 times a
 #: seed)
