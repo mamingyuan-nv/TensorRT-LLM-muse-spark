@@ -331,7 +331,8 @@ LAZY_OPTS = dict(gen_writeback="pull_lazy", lazy_recheck_s=0.1, lazy_series_s=0.
 #: demotion), and only the first generation machine's mover landing pulls, into KEEP_SEGMENTS a NUMA node (its arenas
 #: fill, so old held chains are dropped, not only demoted; the context machines' keep their windows and loads)
 KEEP_LOW_PAGES, KEEP_BAND_PAGES = 3, 2
-KEEP_OPTS = dict(keep_on_gen=True, demote_small_tokens=0)
+KEEP_OPTS = dict(keep_on_gen=True, demote_small_tokens=0, keep_max_age_s=0.0, keep_max_share=0.0)  # (backstops off:
+#                                                  the watermark's own rules; the directory world runs them on too)
 KEEP_SEGMENTS = 1
 #: ... and its orphans: every KEEP_ORPHAN_EVERY steps from KEEP_ORPHAN_FROM a client of its own takes one turn of
 #: KEEP_ORPHAN_BLOCKS on generation rank 0
@@ -2102,10 +2103,17 @@ class World:
                                   f"({r.passes if r is not None else '-'} passes): its pages were not the one copy")
         self.count("load_moves")
 
+    def _keep_over(self, rep: dict, key: str) -> float:
+        """keep_max_share (item 11d): the FA pages a rank's room says it keeps past keep_max_share of its pool (<=
+        0: under it, or no cap)."""
+        if self.d.keep_max_share <= 0 or rep["total_pages"] <= 0:
+            return 0.0
+        return rep["held_finished_pages"] - self.d.keep_max_share * rep["total_pages"]
+
     def _lazy_selected(self, e: dict) -> None:
         """pull_lazy: a chain is selected only while its rank's room as the directory heard it is short in a pool
-        group (lazy_eager); never before an older held finished chain of its rank (lazy_order); under one room, at
-        most as many chains as that room asks for (lazy_count)."""
+        group, or (keep_on_gen) keeps past its cap (lazy_eager); never before an older held finished chain of its
+        rank (lazy_order); under one room, at most as many chains as that room asks for (lazy_count)."""
         rid, key = str(e["rid"]), str(e["gen"])
         rep = self.d._room.get(key)
         low, band = self.d.lazy_low, self.d.lazy_band
@@ -2116,11 +2124,15 @@ class World:
             if self.keep and not g and total > 0:  # keep_on_gen's FA marks: bytes -- the low water, the band's top
                 lo = max(self.d.keep_low_water_gib * (1 << 30) / self.d.fa_page_bytes, float(rep["need_pages"]))
                 top = lo + self.d.keep_early_band_gib * (1 << 30) / self.d.fa_page_bytes
-                if free >= top:
+                over = self._keep_over(rep, key)  # (item 11d: past the rank's keep cap)
+                if free >= top and over <= 0:
                     continue
                 short = True
-                want = max(want, math.ceil(((lo if free < lo else top) - free) / (pages / n)) if n and pages else
-                           1 << 30)
+                if over > 0:
+                    want = max(want, math.ceil(over / (pages / n)) if n and pages else 1 << 30)
+                if free < top:
+                    want = max(want, math.ceil(((lo if free < lo else top) - free) / (pages / n)) if n and pages
+                               else 1 << 30)
                 continue
             mark = max(low, rep[f"{g}need_pages"] / total) if total > 0 else 0.0
             if total <= 0 or free >= mark * total:

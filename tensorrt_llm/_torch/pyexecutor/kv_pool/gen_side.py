@@ -268,6 +268,8 @@ __all__ = [
     "idle_reserve",
     "is_dummy",
     "lazy_refusal",
+    "keep_flow_on",
+    "keep_pad_release_on",
     "lost_ack_on",
     "pool_groups",
     "pool_rid",
@@ -376,6 +378,23 @@ LOST_ACK_ENV = "TRTLLM_KV_POOL_GEN_LOST_ACK"
 #: The stats line's keep_release says, a step, the chains closed, the ranges released, their ms (p50 / p99) and how
 #: many steps a row waited, and whether an admission waited on pages a release left undone.
 KEEP_SAMPLES = 4096
+#: KEEP_ENV with pull_lazy: the keep's flow balance (the directory's keep_flow, the coordinator 11-24), on unless
+#: KEEP_FLOW_ENV is 0. Each `room` report carries admit_bps -- D, the full-attention bytes this rank's admissions took
+#: a second (each request's prompt full blocks as `on_received` registers them: this rank's own, never a share of
+#: the instance's), an EWMA of KEEP_FLOW_TAU_S_ENV (KEEP_FLOW_TAU_S, the directory's measured egress uses the same)
+#: over the room samples' intervals -- and grow_bps: its live decodes (registered, not held) x the decode model's
+#: tokens a second x the FA bytes of a token. The directory keeps H seconds of both free on this rank and pauses its
+#: keep while D > rho x E; its precopy_plan answers say E and the pause (`keep_flow`), shown on the stats lines.
+KEEP_FLOW_ENV = "TRTLLM_KV_POOL_KEEP_FLOW"
+#: KEEP_ENV with pull_lazy: the pad dummy's backstop (item 11b; A02 S1 2221403: 25,273 "Cannot allocate ADP pad dummy"
+#: while kept chains filled the ranks), on unless KEEP_PAD_RELEASE_ENV is 0 (the directory reads it too). A room sample
+#: of a rank with no live request (registered, not held) and held finished chains, where some pool group has fewer
+#: free pages (and pages back soon) than the pad dummy's (`idle_reserve`), notes the dummy's pages as that group's
+#: need (Room.need, as a refused admission's) and its report says pad_short: the directory releases the rank's oldest
+#: kept chain by the pool's LRU at once (counted pad_short_samples, pad_short_reports here).
+KEEP_PAD_RELEASE_ENV = "TRTLLM_KV_POOL_KEEP_PAD_RELEASE"
+KEEP_FLOW_TAU_S_ENV = "TRTLLM_KV_POOL_KEEP_FLOW_TAU_S"
+KEEP_FLOW_TAU_S = 45.0
 LOST_HOLD_S_ENV = "TRTLLM_KV_POOL_GEN_LOST_HOLD_S"  # (5 s) the longest such a request's pages wait for that answer
 #: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
 #: 21:51-22:52: ~0.65 us a block at the start, ~0.85 after 20-30 min; 3.5 ms for a 4,100-block request). A rank's
@@ -540,6 +559,16 @@ def idle_reserve(groups: "PoolGroups", tokens_per_block: int, tokens: int) -> Di
     for pg in groups.win:
         out[int(pg)] = IDLE_RESERVE_WINDOW_PAGES
     return out
+
+
+def keep_pad_release_on() -> bool:
+    """KEEP_PAD_RELEASE_ENV: on unless 0 (it takes effect with KEEP_ENV and pull_lazy only)."""
+    return os.environ.get(KEEP_PAD_RELEASE_ENV, "").strip() != "0"
+
+
+def keep_flow_on() -> bool:
+    """KEEP_FLOW_ENV: on unless 0 (it takes effect with KEEP_ENV and pull_lazy only)."""
+    return os.environ.get(KEEP_FLOW_ENV, "").strip() != "0"
 
 
 def lost_ack_on() -> bool:
@@ -1528,7 +1557,8 @@ class GenPool:
     (the copy thread's first call: its CUDA device) and `copy_sync` (waits for the copy stream: a failed batch's
     drain) go to D2HPush; `release_budget_s`: RELEASE_BUDGET_ENV (0: off), `close_s_per_block` its prediction until
     measured; `ablate` (tests only): GEN_ABLATIONS switched off; `fit_need`: FIT_NEED_ENV (pull_lazy only);
-    `lost_ack`: LOST_ACK_ENV."""
+    `lost_ack`: LOST_ACK_ENV; `keep_flow`, `keep_flow_tau_s`: KEEP_FLOW_ENV and KEEP_FLOW_TAU_S_ENV (with
+    `keep_on_gen` in pull_lazy only: the room reports' D and G); `pad_release`: KEEP_PAD_RELEASE_ENV (the same)."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
@@ -1543,7 +1573,8 @@ class GenPool:
                  copy_sync: Optional[Callable[[], None]] = None, release_budget_s: float = 0.0,
                  close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = (), fit_need: bool = False,
                  lost_ack: bool = False, idle_reserve_tokens: int = IDLE_RESERVE_TOKENS,
-                 pad_takeovers: Optional[Callable[[], int]] = None, keep_on_gen: bool = False):
+                 pad_takeovers: Optional[Callable[[], int]] = None, keep_on_gen: bool = False,
+                 keep_flow: bool = False, keep_flow_tau_s: float = KEEP_FLOW_TAU_S, pad_release: bool = False):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1704,6 +1735,17 @@ class GenPool:
         self.groups = groups
         self.room = Room(groups) if self.lazy else None
         self._room_at = float("-inf")
+        #: KEEP_FLOW_ENV: this rank's admitted FA bytes since the last room sample (under the lock), D and G (bytes/s)
+        #: at the last one, and the directory's (E bytes/s, paused) from its last precopy_plan answer
+        self.keep_flow = bool(keep_flow) and self.keep_on_gen and self.lazy
+        self.keep_flow_tau_s = max(1e-3, float(keep_flow_tau_s))
+        self._admit_new = 0
+        self._admit_at = clock()  # (D's first interval starts with the pool)
+        self._admit_bps = 0.0
+        self._grow_bps = 0.0
+        self._live_n = 0
+        self._flow_dir: Optional[Tuple[int, bool, float]] = None
+        self.pad_release = bool(pad_release) and self.keep_on_gen and self.lazy  # KEEP_PAD_RELEASE_ENV
         self._room_free: Dict[int, int] = {}  # pool group -> free pages at the last sample
         self._util_hist: Dict[int, np.ndarray] = {}  # pool group -> room samples by its used share (%, 101 bins)
         self._held_extra: Dict[int, int] = {}  # pool group -> what held requests keep besides prompt blocks (_Req)
@@ -1862,6 +1904,8 @@ class GenPool:
             with self._lock:
                 self._reqs[rid] = st
                 self._by_urid[urid] = st
+                if self.keep_flow:
+                    self._admit_new += blocks * self.page_bytes  # (D: what this rank itself admitted)
                 self._inbox.append(("register", st))
                 self._count("received")
                 self._cv.notify_all()
@@ -2526,6 +2570,10 @@ class GenPool:
             held = dict(self._held_extra)
             held[self.groups.fa] = held.get(self.groups.fa, 0) + self._held_blocks
             finished = len(self._held)
+            live = max(0, len(self._reqs) - finished)  # (registered, not held)
+            if self.keep_flow:
+                admitted, self._admit_new = self._admit_new, 0
+                self._live_n = live
             if "room_deferred_held" not in self.ablate:
                 # requests whose holds ended -- landed or given up, their closes this step or later (the close
                 # budget): their pages come back by themselves, so they are free soon, never held finished chains
@@ -2538,9 +2586,19 @@ class GenPool:
                         if pg in held:
                             held[pg] = max(0, held[pg] - k)
                     finished = max(0, finished - n)
+        if self.keep_flow:
+            self._flow_sample(now, admitted)
+        pad = self.pad_release and live == 0 and finished > 0 and self._pad_short(now, stats)
         fields = self.room.report(now, stats, held, finished)
         if fields is None:
             return
+        if pad:
+            fields["pad_short"] = 1
+            self._count("pad_short_reports")
+        if self.keep_flow:
+            flow = {"admit_bps": int(self._admit_bps), "grow_bps": int(self._grow_bps)}
+            fields.update(flow)
+            self.room.last.update(flow)
         self._count("room_reports")
         fa_short = fields["free_pages"] < fields["need_pages"]
         if fields["win_free_pages"] < fields["win_need_pages"]:
@@ -2550,6 +2608,33 @@ class GenPool:
         with self._lock:
             self._outbox.append(("room", fields))
             self._cv.notify_all()
+
+    def _pad_short(self, now: float, stats: Mapping[int, Tuple[int, int]]) -> bool:
+        """KEEP_PAD_RELEASE_ENV, at a room sample of a rank with no live request and held finished chains: the pool
+        groups where the pad dummy does not fit (`stats`: free pages with those back soon) take its pages as their
+        need -- the room report says so (pad_short)."""
+        short = False
+        for pg, want in self.idle_reserve.items():
+            if pg in stats and int(stats[pg][1]) < want:
+                self.room.need(pg, want, now)
+                short = True
+        if short:
+            self._count("pad_short_samples")
+        return short
+
+    def _flow_sample(self, now: float, admitted: int) -> None:
+        """KEEP_FLOW_ENV, at a room sample (executor thread): D, the EWMA of this rank's admitted FA bytes a second
+        over the samples' intervals (weight 1 - exp(-dt / tau)), and G, its live decodes' growth now."""
+        dt = now - self._admit_at
+        if dt <= 0:
+            with self._lock:
+                self._admit_new += admitted  # (the same instant: counted at the next sample)
+            return
+        self._admit_bps += (1.0 - math.exp(-dt / self.keep_flow_tau_s)) * (admitted / dt - self._admit_bps)
+        self._admit_at = now
+        step = max(1e-6, float(self.model.step_s))
+        self._grow_bps = self._live_n * float(self.model.tok_per_step) / step * self.page_bytes / max(
+            1, self.tokens_per_block)
 
     def _log_step(self, now: float, pieces) -> None:
         """The per-step log's line for this step (the executor thread: a few appends, a block write a second)."""
@@ -3562,6 +3647,13 @@ class GenPool:
         quota = float(reply.get("quota_bps") or 0.0)
         if quota > 0:
             self._quota_bps = quota  # the schedule's rate
+        flow = reply.get("keep_flow")
+        if self.keep_flow and isinstance(flow, (list, tuple)) and len(flow) >= 2:
+            try:
+                self._flow_dir = (int(flow[0]), bool(flow[1]),  # (the directory's E, pause and paused seconds:
+                                  float(flow[2]) if len(flow) > 2 else 0.0)  # the stats lines')
+            except (TypeError, ValueError):
+                self._count("keep_flow_bad")
         for row in reply.get("tasks") or ():
             tid, version, first, count, machine, numa, runs = row
             t = _Task(int(tid), int(version), st, int(first), int(count), str(machine), int(numa),
@@ -3880,7 +3972,18 @@ class GenPool:
                                    "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
                 "groups": {"fa": self.groups.fa, "win": list(self.groups.win),
                            "window_layers": list(self.groups.window_layers)},
-                "room": self.room.last}
+                "room": self.room.last,
+                **({"keep_flow": self._flow_fields()} if self.keep_flow else {})}
+
+    def _flow_fields(self) -> dict:
+        """KEEP_FLOW_ENV: D, G (GiB/s), the live decodes G counts, and the directory's E, pause and paused seconds in
+        all (None before its first precopy_plan answer said them)."""
+        gib = float(1 << 30)
+        e = self._flow_dir
+        return {"D_gibps": round(self._admit_bps / gib, 3), "grow_gibps": round(self._grow_bps / gib, 3),
+                "live": self._live_n, "tau_s": self.keep_flow_tau_s,
+                "E_gibps": None if e is None else round(e[0] / gib, 3), "keep_paused": None if e is None else e[1],
+                "keep_paused_s": None if e is None else e[2]}
 
     def _report(self, final: bool = False) -> None:
         """Every REPORT_INTERVAL_S (and at close): the JSON stats line, then the readable line (which starts a new
@@ -3904,11 +4007,21 @@ class GenPool:
         with self._lock:
             pull_wait, close_wait = self._held_split_locked()
         waiting = "kept (pulled when the rank is short of room)" if self.lazy else "awaiting their pulls"
+        flow = ""
+        if self.keep_flow:
+            f = self._flow_fields()
+            flow = (f"; keep flow: D {f['D_gibps']:.3f} GiB/s admitted (EWMA {self.keep_flow_tau_s:g} s), decode "
+                    f"growth {f['grow_gibps']:.3f} GiB/s ({f['live']} live), E "
+                    + ("unknown" if f["E_gibps"] is None else
+                       f"{f['E_gibps']:.3f} GiB/s, keep {'paused' if f['keep_paused'] else 'on'}, paused "
+                       f"{f['keep_paused_s']:.0f} s in all")
+                    + " (the directory's)")
         return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages = "
                 f"{pull_wait} {waiting} + {close_wait} awaiting their close, p99 "
                 f"{p99} over {len(samples)} steps); step quota epoch {self._quota_epoch}: {self._quota_bytes:.0f} B "
                 f"= {self._step_pages} pages a step (rate {self._quota_bps / (1 << 30):.2f} GiB/s); decode model step "
-                f"{self.model.step_s * 1e3:.1f} ms, {self.model.tok_per_step:.2f} tokens/step; executor thread {calls}")
+                f"{self.model.step_s * 1e3:.1f} ms, {self.model.tok_per_step:.2f} tokens/step{flow}; executor thread "
+                f"{calls}")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -4020,6 +4133,8 @@ def create_for_executor(executor) -> Optional[GenPool]:
     fit_need = fit_need_on(writeback)
     lost_ack = lost_ack_on()
     keep_on_gen = keep_on()
+    keep_flow = keep_flow_on() and keep_on_gen and writeback == "pull_lazy"
+    pad_release = keep_pad_release_on() and keep_on_gen and writeback == "pull_lazy"
     idle_tokens = 1 + int(getattr(executor, "max_total_draft_tokens", 0) or 0)  # the pad dummy's (idle reserve)
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
@@ -4109,6 +4224,8 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    in_flight=in_flight, copy_thread_init=lambda: bind_thread_device(device_index),
                    copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s,
                    fit_need=fit_need, lost_ack=lost_ack, idle_reserve_tokens=idle_tokens, keep_on_gen=keep_on_gen,
+                   keep_flow=keep_flow, keep_flow_tau_s=_env_float(KEEP_FLOW_TAU_S_ENV, KEEP_FLOW_TAU_S),
+                   pad_release=pad_release,
                    pad_takeovers=lambda: int(getattr(executor, "_adp_pad_reserve_takeovers", 0) or 0))
     directory.on_landed = pool.on_directory_message
     budget = f"{budget_s * 1e3:g} ms a step" if budget_s else "off"
@@ -4117,13 +4234,15 @@ def create_for_executor(executor) -> Optional[GenPool]:
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
          f"{described['kind'] if described else 'none'}, write-back {writeback}, close budget {budget}, fit need "
          f"{'on' if fit_need else 'off'}, lost ack {'on' if lost_ack else 'off'}, keep "
-         f"{'on' if keep_on_gen else 'off'}, route held pool "
+         f"{'on' if keep_on_gen else 'off'}, keep flow {'on' if keep_flow else 'off'}, pad release "
+         f"{'on' if pad_release else 'off'}, route held pool "
          f"{'on' if os.environ.get(ROUTE_HELD_POOL_ENV, '').strip() == '1' else 'off'}"
          + ("" if groups is None else f" (pool groups: full attention {groups.fa}, window {list(groups.win)}; window "
                                       f"layer groups {list(groups.window_layers)} released at holds: "
                                       f"{'on' if release_window else 'off'})"))
     _log("info", f"rank {rank}: effective " + json.dumps(
         {"component": "gen", "rank": int(rank), "writeback": writeback, "keep_on_gen": bool(keep_on_gen),
+         "keep_flow": keep_flow, "keep_pad_release": pad_release,
          "pull_gibps_fixed": _env_float(PULL_GIBPS_FIXED_ENV, 0.0) or None,
          "pool": os.environ.get("TRTLLM_KV_POOL", ""),
          "route_held_pool": os.environ.get(ROUTE_HELD_POOL_ENV, "").strip() == "1"}, sort_keys=True))
