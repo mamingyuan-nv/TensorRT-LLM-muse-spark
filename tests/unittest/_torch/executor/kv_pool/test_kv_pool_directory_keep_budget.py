@@ -13,18 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """kv_pool/directory.py's dirty-byte budget (`keep_budget`, TRTLLM_KV_POOL_KEEP_BUDGET=1; design 94 section 11): one
-book per generation rank for pull's holds and pull_lazy's keeps, one test an event:
+book per container -- each generation rank, each context rank -- for pull's holds and pull_lazy's keeps, one test an
+event:
 
-- bind: a candidate's private bytes are bound onto the least occupied rank until its hand-off; a bind is inclusive
-  while any rank is paused, or when that rank's dirty bytes with the chain's pass its budget B = FA - K - clean bytes
-  in decode;
-- hand-off: D and Q take its bytes, K its peak; a hand-off to a paused rank or past its budget is inclusive;
+- bind: no guess of the rank -- never inclusive for the budget; its context rank's book counts its new blocks (dirty:
+  only there) and its loaded prefix (clean: the host keeps it) until the hand-off or its loss;
+- moved (load-is-move): moves nothing -- the host keeps the prefix till the hand-off decides;
+- hand-off: D and Q take its bytes, K its peak; the prefix moves to the rank only if its dirty bytes with the prefix
+  and the delta stay within its budget B = FA - K - clean bytes in decode, else the host keeps it and the delta alone
+  is the rank's;
 - gen_end: the decode's pages leave the live ones (an inclusive chain's clean bytes give the budget back);
-- landing: E is the landed pull bytes a second while pulls have work, else the cap; layer 1 pauses at D > rho x E;
-- tick: D decays, a paused rank resumes; pull mode's hold FIFO counts a leak by cause and drops at its due time;
-- room: answered with the rank's pulls in flight and their expected landings;
-- pull_lazy: a chain ending on a paused rank is not kept.
-The directory's debug audit (every tick) holds each book's bound and live to its requests."""
+- landing: E is the landed pull bytes a second while pulls have work, else the cap;
+- tick: pull mode's hold FIFO counts a leak by cause and drops at its due time;
+- room: answered with the rank's pulls in flight and their expected landings (negative once overdue).
+No rank pauses with the budget on (keep_flow's pause neither). The directory's debug audit (every tick) holds each
+book to its requests."""
 
 __extra_import_path__ = ["."]
 
@@ -42,8 +45,7 @@ FA = 40  # each rank's FA pool, pages (1 MiB a page here)
 
 def pool(**options) -> Pool:
     """Pull mode with the budget on, m0's mover pulling; P = 1 MiB/s (one page a second: E's cap), no quiet part;
-    D's kernel and E's EWMA over 1000 s (no rank pauses unless a test asks), K's decay over 100 s; FA pools of 40
-    pages."""
+    D's kernel and E's EWMA over 1000 s, K's decay over 100 s; FA pools of 40 pages."""
     options.setdefault("gen_writeback", "pull")
     options.setdefault("keep_budget", True)
     options.setdefault("quiet_s", 0.0)
@@ -98,61 +100,25 @@ def room(p: Pool, gen: int = 0):
                    "win_held_finished_pages": 0, "held_finished": 0})
 
 
-def test_a_candidate_is_bound_onto_the_least_occupied_rank_until_its_hand_off():
-    """Rank 0 decodes 8 pages, rank 1 nothing: a new 4-block chain is a candidate bound onto rank 1 (4 MiB there);
-    its hand-off moves it from bound to the rank's backlog, a request that goes before it takes its bound along."""
+def test_a_bind_never_guesses_and_its_context_rank_s_book_holds_it_until_its_hand_off():
+    """Every rank paused-worthy or past its budget makes no bind inclusive: rank 0 holds 30 dirty pages of its 40, a
+    new 16-block chain is still a candidate. Its context rank's book: 16 MiB dirty (new blocks, only in its HBM) till
+    the hand-off; a continuing turn's loaded prefix is clean there (the host keeps it). A request lost before its
+    hand-off leaves the book."""
     p = pool()
-    handed(p, "r0", 8, gen=0)
-    _, b = bind_new(p, "r1", 4)
-    assert not b.get("fa_write") and book(p, 1).bound == 4 * MIB and book(p, 0).bound == 0
-    assert p.d.reqs["r1"].bound_at == ("g", 1)
-    c1 = chain("r1", 4)
-    p.sign("r1", c1, 0, 4)
+    handed(p, "r0", 30, gen=0)
+    handed(p, "r9", 30, gen=1)
+    c, b = bind_new(p, "r1", 16)
+    assert not b.get("fa_write") and p.d._kb_ctx == {"ctx0": [16 * MIB, 0]}
+    assert p.d.reqs["r1"].ctx_dirty == 16 * MIB
+    p.sign("r1", c, 0, 16)
     p.win("r1", b["write"])
-    p.handoff("r1", c1, 0, gen=1)
-    assert book(p, 1).bound == 0 and p.d._kb_dirty(("g", 1), book(p, 1)) == 4 * MIB
-    assert book(p, 1).live == 4 and p.d.reqs["r1"].live_on == ("g", 1)
-    bind_new(p, "r2", 3)
-    assert book(p, 1).bound == 3 * MIB  # (rank 1: 4 live pages, rank 0: 8)
+    p.handoff("r1", c, 0, gen=0)
+    assert p.d._kb_ctx == {} and p.d.reqs["r1"].ctx_dirty == 0
+    bind_new(p, "r2", 5)
     p.lost("r2", side="ctx", peer="ctx0")
-    p.tick(0.0)  # (the audit: every book's bound is its requests')
-    assert book(p, 1).bound == 0
-
-
-def test_a_bind_is_inclusive_while_any_rank_is_paused_and_a_candidate_once_it_resumed():
-    """D's kernel over 10 s: a 12-page hand-off to rank 1 makes its D 1.2 MiB/s > 0.8 x E (1 MiB/s): paused. A bind
-    then is inclusive (the context rank writes it) whatever rank it would go to; D decays under 0.8 x 0.9 x E after
-    10 x ln(1.2 / 0.72) = 5.1 s, and a tick resumes the rank."""
-    p = pool(keep_flow_tau_s=10.0)
-    handed(p, "r0", 12, gen=1)
-    assert book(p, 1).paused and p.d.counts["kb_pauses"] == 1 and math.isclose(view(p, 1)[0], 1.2 * MIB)
-    _, b = bind_new(p, "r1", 4)
-    assert b["fa_write"] and p.d.counts["kb_bind_inclusive_paused_chains"] == 1
-    assert p.d.counts["kb_bind_inclusive_paused_bytes"] == 4 * MIB and book(p, 0).bound == book(p, 1).bound == 0
-    p.tick(5.0)
-    assert book(p, 1).paused
-    p.tick(0.2)
-    assert not book(p, 1).paused and p.d.counts["kb_resumes"] == 1
-    _, b = bind_new(p, "r2", 4)
-    assert not b.get("fa_write") and book(p, 0).bound == 4 * MIB
-
-
-def test_a_bind_is_inclusive_when_its_rank_has_no_budget_left_for_it():
-    """Each rank decodes 12 dirty pages, so K = Q = 12 MiB on each: B = 40 - 12 - 0 = 28 MiB. The least occupied
-    rank (a tie: rank 0) takes a 16-block chain (12 + 16 = 28 <= 28: a candidate), and then a 1-block one is past it
-    (12 + 16 + 1 > 28): inclusive by the budget."""
-    p = pool()
-    handed(p, "r0", 12, gen=0)
-    handed(p, "r9", 12, gen=1)
-    k = view(p, 0)[3]
-    assert k == 12 * MIB and p.d._kb_budget(("g", 0), book(p, 0)) == (FA - 12) * MIB
-    _, b = bind_new(p, "r1", 16)
-    assert not b.get("fa_write") and book(p, 0).bound == 16 * MIB
-    _, b = bind_new(p, "r2", 1)
-    assert not b.get("fa_write") and book(p, 1).bound == 1 * MIB  # (rank 1 is the least occupied now)
-    _, b = bind_new(p, "r3", 16)
-    assert b["fa_write"] and p.d.counts["kb_bind_inclusive_budget_chains"] == 1
-    assert p.d.counts["kb_bind_inclusive_budget_bytes"] == 16 * MIB
+    p.tick(0.0)  # (the audit: every context book is its requests')
+    assert p.d._kb_ctx == {} and not any(k.startswith("kb_bind") for k in p.d.counts)
 
 
 def test_k_is_the_hand_offs_backlog_drained_at_e_and_its_decayed_peak():
@@ -169,29 +135,9 @@ def test_k_is_the_hand_offs_backlog_drained_at_e_and_its_decayed_peak():
     assert math.isclose(q, 10 * MIB) and math.isclose(k, 16 * MIB * math.exp(-0.06))
 
 
-def test_a_hand_off_to_a_paused_rank_moves_nothing_of_its_prefix():
-    """r1's 8 blocks landed on the host. r2 continues them, bound while no rank is paused; rank 1 pauses before r2's
-    hand-off to it: inclusive -- r1's private segments stay the host's, counted kb_handoff_inclusive_paused."""
-    p = pool(keep_flow_tau_s=10.0)
-    c1 = handed(p, "r1", 8, gen=0)
-    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
-    for m in pulls(p):
-        landed(p, m)
-    assert p.seg(c1, 0).owner == "host"
-    p.t += 100.0
-    p.tick(0.0)
-    c2 = chain("r2", 12, c1)
-    p.prefill("r2", c2, max_new=1)
-    handed(p, "r9", 12, gen=1)  # rank 1 paused now
-    assert book(p, 1).paused
-    p.handoff("r2", c2, 8, gen=1)
-    assert p.seg(c1, 0).owner == p.seg(c1, 4).owner == "host"
-    assert p.d.counts["kb_handoff_inclusive_paused_chains"] == 1 and p.d.counts["sel_hold_chains"] == 1
-
-
 def test_a_hand_off_past_its_rank_s_budget_moves_nothing_of_its_prefix():
-    """As above, rank 1 not paused but holding 30 dirty pages of its 40 (K 30 MiB too): r2's prefix (8 pages) would
-    pass its budget -- inclusive by the budget."""
+    """r1's 8 blocks landed on the host; rank 1 holds 30 dirty pages of its 40 (K 30 MiB too): r2's prefix (8 pages)
+    and delta (4) would pass its budget -- inclusive: the host keeps the prefix, the delta alone is the rank's."""
     p = pool()
     c1 = handed(p, "r1", 8, gen=0)
     p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
@@ -201,7 +147,8 @@ def test_a_hand_off_past_its_rank_s_budget_moves_nothing_of_its_prefix():
     p.prefill("r2", c2, max_new=1)
     handed(p, "r9", 30, gen=1)
     p.handoff("r2", c2, 8, gen=1)
-    assert p.seg(c1, 0).owner == "host" and p.d.counts["kb_handoff_inclusive_budget_chains"] == 1
+    assert p.seg(c1, 0).owner == "host" and p.d.counts["kb_handoff_inclusive_chains"] == 1
+    assert p.seg(chain("r2", 12, c1), 8).owner == "gen"  # (its delta: the rank's either way)
 
 
 def test_an_inclusive_chain_in_decode_is_clean_and_its_gen_end_gives_the_budget_back():
@@ -211,16 +158,16 @@ def test_an_inclusive_chain_in_decode_is_clean_and_its_gen_end_gives_the_budget_
     p.d._state("g")["theta"] = 1e30  # (every chain scores under it: inclusive)
     handed(p, "r0", 12)
     b0 = book(p)
-    assert p.d._kb_dirty(("g", 0), b0) == 0 and p.d._kb_clean_live(("g", 0), b0) == 12 * MIB
+    assert p.d._kb_dirty(("g", 0)) == 0 and p.d._kb_clean_live(("g", 0), b0) == 12 * MIB
     assert p.d._kb_budget(("g", 0), b0) == 16 * MIB
     p.gen_end("r0", generation=3, pages={"1": [-1] * 12})
     assert b0.live == 0 and p.d._kb_budget(("g", 0), b0) == 28 * MIB
 
 
-def test_e_is_the_landed_egress_while_the_rank_s_pulls_have_work_and_a_starved_rank_pauses():
-    """E's EWMA and D's kernel over 10 s. r0's 7 pages end on rank 0 (D 0.7 MiB/s < 0.8 x E): two pull tasks go out
-    and none lands for 5 s -- the pulls had work: E = 1 MiB/s x e^(-0.5), D decayed alike (not paused). 3 pages more
-    arrive: D = 0.7 x e^(-0.5) + 0.3 = 0.72 > 0.8 x E = 0.49 -- paused. Both pulls land: E takes their 7 MiB."""
+def test_e_is_the_landed_egress_while_the_rank_s_pulls_have_work():
+    """E's EWMA and D's kernel over 10 s. r0's 7 pages end on rank 0: two pull tasks go out and none lands for 5 s --
+    the pulls had work: E = 1 MiB/s x e^(-0.5), D decayed alike; no rank pauses with the budget. Both pulls land: E
+    takes their 7 MiB."""
     p = pool(keep_flow_tau_s=10.0)
     handed(p, "r0", 7)
     p.gen_end("r0", generation=3, pages={"1": list(range(50, 57))})
@@ -229,9 +176,8 @@ def test_e_is_the_landed_egress_while_the_rank_s_pulls_have_work_and_a_starved_r
     p.tick(5.0)
     d, meas, _, _ = view(p)
     assert math.isclose(meas, MIB * math.exp(-0.5)) and math.isclose(d, 0.7 * MIB * math.exp(-0.5))
-    assert not book(p).paused
     handed(p, "r1", 3)
-    assert book(p).paused
+    assert not p.d._keep_paused(("g", 0)) and not any(k.startswith("kb_pause") for k in p.d.counts)
     p.t += 1.0
     for m in orders:
         landed(p, m)
@@ -304,14 +250,47 @@ def test_a_hold_that_lands_leaves_the_fifo_uncounted():
     assert not book(p).holds and not p.d.counts.get("kb_hold_leaks")
 
 
-def test_pull_lazy_a_chain_ending_on_a_paused_rank_is_not_kept():
-    """pull_lazy with keep_on_gen: rank 0 paused by its own hand-off (12 pages at tau 10 s) -- the chain's decode
-    ends there: not kept, its pulls queued at once (keeps_refused), as layer 1 in pull_lazy."""
-    p = pool(gen_writeback="pull_lazy", keep_on_gen=True, keep_flow_tau_s=10.0, demote_small_tokens=0)
+@pytest.mark.parametrize("budget", [False, True])
+def test_pull_lazy_keep_flow_s_pause_is_off_with_the_budget(budget):
+    """pull_lazy with keep_on_gen and keep_flow: rank 0's room says D 100 MiB/s, past 0.8 x E (1 MiB/s) -- keep_flow
+    pauses its keep and a chain ending there is not kept (keeps_refused). With the budget on nothing pauses: kept."""
+    p = pool(gen_writeback="pull_lazy", keep_on_gen=True, keep_budget=budget, demote_small_tokens=0)
     handed(p, "r0", 12)
-    assert book(p).paused
+    p.send({"op": "room", "peer": "gen0", "total_pages": FA, "free_pages": FA, "need_pages": 0,
+            "held_finished_pages": 0, "win_total_pages": 0, "win_free_pages": 0, "win_need_pages": 0,
+            "win_held_finished_pages": 0, "held_finished": 0, "admit_bps": 100 * MIB, "grow_bps": 0})
     p.gen_end("r0", generation=3, pages={"1": list(range(50, 62))})
-    assert p.d.counts["keeps_refused"] == 1 and pulls(p)
+    assert p.d.counts.get("keeps_refused", 0) == (0 if budget else 1)
+
+
+def test_load_is_move_moves_nothing_at_moved_and_the_hand_off_decides_with_its_rank():
+    """Load-is-move with the budget: r2 continues r1's 8 blocks (on the host). Its `moved` releases no host copy
+    (kb_moves_deferred); handed to rank 0 (room for 12 pages) the prefix moves then -- the host copy goes, the rank owns
+    it. r3 continues r1' the same way but its rank holds 30 dirty pages of its 40: the host keeps the prefix, its delta
+    alone is the rank's. Until each hand-off, the context rank's book holds the prefix clean and the delta dirty."""
+    p = pool(load_is_move=True)
+    for rid, gen in (("r1", 0), ("s1", 1)):
+        c = handed(p, rid, 8, gen=gen)
+        p.gen_end(rid, gen=gen, generation=3, pages={"1": list(range(50, 58))})
+        for m in [m for m in pulls(p) if m["rid"] == rid]:
+            landed(p, m)
+        assert p.seg(c, 0).owner == "host"
+    c1, cs = chain("r1", 8), chain("s1", 8)
+    c2 = chain("r2", 12, c1)
+    b = p.prefill("r2", c2, max_new=1)
+    assert b["hit"] == 8 and p.d._kb_ctx == {"ctx0": [4 * MIB, 8 * MIB]}
+    p.send({"op": "moved", "peer": "ctx0", "rid": "r2", "grants": [b["grant"]]})
+    assert p.d.counts["kb_moves_deferred"] == 1 and p.seg(c1, 0).owner == "host" and p.seg(c1, 0).host is not None
+    p.handoff("r2", c2, 8, gen=0)
+    assert p.seg(c1, 0).owner == p.seg(c1, 4).owner == "gen" and p.seg(c1, 0).rid == "r2"
+    handed(p, "r9", 30, gen=1)
+    c3 = chain("s3", 12, cs)
+    b = p.prefill("s3", c3, max_new=1)
+    p.send({"op": "moved", "peer": "ctx0", "rid": "s3", "grants": [b["grant"]]})
+    p.handoff("s3", c3, 8, gen=1)
+    assert p.seg(cs, 0).owner == p.seg(cs, 4).owner == "host" and p.seg(c3, 8).owner == "gen"
+    assert p.d.counts["kb_handoff_inclusive_chains"] == 1 and p.d._kb_ctx == {}
+    p.tick(0.0)
 
 
 def test_the_stats_line_shows_each_rank_s_book():
@@ -320,5 +299,5 @@ def test_the_stats_line_shows_each_rank_s_book():
     st = p.d.stats()["keep_budget"]
     r = st["ranks"]["g/0"]
     assert st["on"] and r["dirty_gib"] == round(12 * MIB / GIB, 3) and r["budget_gib"] == round(28 * MIB / GIB, 3)
-    assert r["paused"] is False and r["E_gibps"] == round(MIB / GIB, 3) and st["paused_ranks"] == 0
+    assert r["E_gibps"] == round(MIB / GIB, 3) and st["ctx"] == {} and st["host_dup_gib"] == 0.0
     assert "kv-pool directory" in kd.effective_line(p.d) and '"keep_budget": true' in kd.effective_line(p.d)

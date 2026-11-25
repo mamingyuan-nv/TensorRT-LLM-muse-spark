@@ -245,34 +245,35 @@ pages and whatever the other ranks keep. Bridge copies go first (`_keep_bridges_
 `_release_bridges(rank, pages)`, line S's, where it has one) under the low water and for the pad dummy.
 
 The dirty-byte budget (`keep_budget`, both pull modes, TRTLLM_KV_POOL_KEEP_BUDGET=1, off by default; design 94
-section 11, the coordinator 11-24 for E'). A dirty byte is one whose only copy is a generation rank's HBM: in pull
-mode a load-is-move prefix and a delta from their hand-off on, held after the decode until its pull lands; in pull_lazy
-the same, kept after it. Each of them leaves the rank over its NIC at its egress E, so pull's holds and pull_lazy's
-keeps are one book per rank (`_Budget`, O(1) at every event): dirty = its pages not landed (its backlog: decoding,
-held, kept) + the private bytes of the candidates a bind predicted onto it; its budget B = its FA pool (its hello's
-fa_pool_pages) - K - its clean bytes in decode (its decodes' pages the host has too), K its reserve: Q, its own
-hand-offs' bytes drained at E (every hand-off: the admissions the reserve is for), and K = Q's peak decayed over
-keep_budget_tau_k_s -- with dirty <= B, free + clean finished pages stay >= K and no admission waits on a
-write-back. D, its hand-offs' bytes a second (an exponential kernel of keep_flow_tau_s), and E = min(P x (1 - quiet
-share), its landed pull bytes a second while its pulls have work -- an EWMA of keep_flow_tau_s, the cap while they
-have none) make layer 1 in both modes: the rank pauses at D > keep_flow_rho x E, resumes at D <= keep_flow_rho x (1
-- keep_flow_hyst) x E (checked at its hand-offs, landings and rooms and at every tick). A bind's chain (it does not
-know its rank) is predicted inclusive -- its context rank writes it, nothing of it moves -- while any rank is paused,
-or when the rank the router's held-KV key would place it on (the least occupied: decode, held and bound pages; ties
-by (instance, rank)) has dirty + the chain's private bytes > B; else it is a candidate, its private bytes bound onto
-that rank until its hand-off. A hand-off's chain to a paused rank, or one past its budget with it, is inclusive
-(nothing of its prefix moves; its delta is the rank's, late); in pull_lazy a chain ending on a paused rank is not
-kept (`_keep_refuse`). These replace the hold valve's bind and hand-off rules (hold_share / hold_s, hold_committed,
-hold_bind_per_rank) and keep_flow's pause while it is on; the watermark, its caps and keep_flow's band stay as set.
-Pull mode: every hold -- a decode's end with pages not landed -- goes into its rank's FIFO with its expected landing
-(the rank's held bytes at its cap, and a check); one still holding 3 x that later is counted as a leak by what it
-waits for (kb_hold_leaks_<in_flight | taken | sig | queued | gen_read>), and max(3 x that, keep_budget_hold_floor_s)
-later its blocks with nothing in flight are dropped -- their units void, the rank told to release them -- counted
-kb_hold_timeout_drops, _bytes, _tokens (layer 3 in pull mode: in-flight blocks end with their pull, lost after
-max_attempts). Every room (pull_lazy's, and pull mode's with the budget on) is answered `room_eta`: the rank's pulls
-in flight, [rid, first block, pages, seconds to its expected landing, negative once overdue], for its fit check. Counted kb_bind_inclusive_
-<paused | budget>_chains / _bytes, kb_handoff_inclusive_<paused | budget>_chains / _bytes, kb_pauses, kb_resumes,
-kb_room_etas; the stats line's keep_budget has every rank's dirty bytes against its budget, K, Q, D, E and pause.
+section 11, the coordinator 11-24 for E'). A dirty byte is one whose only copy is a GPU's HBM: a context rank's new
+blocks till its hand-off, then a generation rank's -- held after the decode until its pull lands (pull), kept after it
+(pull_lazy) -- and a prefix moved onto that rank. Each of them leaves its rank over its NIC, so pull's holds and
+pull_lazy's keeps are one book per container, kept in O(1) at every event: per generation rank (`_Budget`) dirty =
+its pages not landed (decoding, held, kept: its backlog) and clean = its decodes' pages the host has too; per context
+rank (`_kb_ctx`) dirty = its bound requests' new blocks, clean = the prefixes they loaded; the host's duplicate is the
+two clean counts. A generation rank's budget B = its FA pool (its hello's fa_pool_pages) - K - its clean bytes in
+decode, K its reserve: Q, its own hand-offs' bytes drained at E (every hand-off: the admissions the reserve is for),
+and K = Q's peak decayed over keep_budget_tau_k_s -- with dirty <= B, free + clean finished pages stay >= K and no
+admission waits on a write-back; E = min(P x (1 - quiet share), its landed pull bytes a second while its pulls have
+work -- an EWMA of keep_flow_tau_s, the cap while they have none); D, its hand-offs' bytes a second (an exponential
+kernel of keep_flow_tau_s), is a readout beside it. No rank pauses (layer 1 at the hand-off waited no less in the D
+and S1 replays and kept 1.5-5 % less: design 94 section 11.6), and keep_flow's pause is off while this is on. The bind
+does not guess the rank (load-is-move handed the rank ~92 % of a chain's bytes before its hand-off, so a rule at the
+bind could only guess): its delta is always the rank's, and with load_is_move its `moved` moves nothing -- the host
+keeps the prefix till the hand-off (counted kb_moves_deferred), as M1. The hand-off decides with the rank the request
+went to: dirty + the prefix and the delta <= B, the prefix moves (its host copy released: the rank's now); else the
+host keeps it, the rank's copy clean, its delta alone dirty (copy -> switch -> let go). These replace the hold valve's bind and hand-off rules
+(hold_share / hold_s, hold_committed, hold_bind_per_rank) and keep_flow's pause while it is on; the watermark, its
+caps and keep_flow's band stay as set. Pull mode: every hold -- a decode's end with pages not landed -- goes into its
+rank's FIFO with its expected landing (the rank's held bytes at its cap, and a check); one still holding 3 x that
+later is counted as a leak by what it waits for (kb_hold_leaks_<in_flight | taken | sig | queued | gen_read>), and
+max(3 x that, keep_budget_hold_floor_s) later its blocks with nothing in flight are dropped -- their units void, the
+rank told to release them -- counted kb_hold_timeout_drops, _bytes, _tokens (layer 3 in pull mode: in-flight blocks
+end with their pull, lost after max_attempts). Every room (pull_lazy's, and pull mode's with the budget on) is
+answered `room_eta`: the rank's pulls in flight, [rid, first block, pages, seconds to its expected landing, negative
+once overdue], for its fit check. Counted kb_handoff_inclusive_chains / _bytes, kb_moves_deferred, kb_room_etas;
+the stats line's keep_budget has every container's dirty and clean bytes, each generation rank's budget, K, Q, D
+and E.
 
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
@@ -1210,8 +1211,8 @@ class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
-                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at", "committed", "bound_at", "live_on",
-                 "live_pages")
+                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at", "committed", "ctx_dirty", "ctx_clean",
+                 "live_on", "live_pages")
 
     def __setattr__(self, name: str, value) -> None:
         if name in _REQ_REST_FIELDS:
@@ -1249,20 +1250,18 @@ class _Task:
 
 class _Budget:
     """`keep_budget`: one generation rank's book (design 94 section 11), every field as of `at` (`_kb_advance`).
-    bound: the private bytes of the candidates a bind predicted onto it, not handed off; live: the FA pages of its
-    decodes not ended (every block handed to it, dirty or clean); d: D, the bytes its hand-offs bring a second (an
-    exponential kernel of keep_flow_tau_s); meas, out, busy: its measured write-back egress (an EWMA of keep_flow_tau_s
-    of its landed pull bytes over the intervals its pulls had work, else its cap), the bytes landed since `at`, and
-    whether it had work at `at`; q, k: its fluid backlog -- its hand-offs drained at E -- and K, the backlog's peak
-    decayed over keep_budget_tau_k_s; paused, paused_s: layer 1 (D > rho x E); holds: pull mode's FIFO of its holds
+    live: the FA pages of its decodes not ended (every block handed to it, dirty or clean); d: D, the bytes its
+    hand-offs bring a second (an exponential kernel of keep_flow_tau_s; a readout); meas, out, busy: its measured
+    write-back egress (an EWMA of keep_flow_tau_s of its landed pull bytes over the intervals its pulls had work, else
+    its cap), the bytes landed since `at`, and whether it had work at `at`; q, k: its fluid backlog -- its hand-offs
+    drained at E -- and K, the backlog's peak decayed over keep_budget_tau_k_s; holds: pull mode's FIFO of its holds
     by their decode end, [ended, rid, leak at, due, leaked]; eta, eta_tail: its pulls in flight, tid -> [rid, first,
     count, expected landing], and the last such landing (its pulls drain one after the other)."""
-    __slots__ = ("bound", "live", "d", "meas", "out", "busy", "q", "k", "at", "paused", "paused_s", "holds", "eta",
-                 "eta_tail")
+    __slots__ = ("live", "d", "meas", "out", "busy", "q", "k", "at", "holds", "eta", "eta_tail")
 
     def __init__(self, at: float, cap: float):
-        self.bound, self.live, self.d, self.meas, self.out, self.busy = 0, 0, 0.0, cap, 0, False
-        self.q, self.k, self.at, self.paused, self.paused_s = 0.0, 0.0, at, False, 0.0
+        self.live, self.d, self.meas, self.out, self.busy = 0, 0.0, cap, 0, False
+        self.q, self.k, self.at = 0.0, 0.0, at
         self.holds: deque = deque()
         self.eta: Dict[int, list] = {}
         self.eta_tail = at
@@ -1462,7 +1461,9 @@ class Directory:
         self._keep_timeouts: Dict[str, int] = {}  # keep_timeout_drop: a selected chain -> its pulls' timeouts in a row
         self._keep_timeout_dead: set = set()  # ... a chain dropped so: its pulls in flight end in a loss, no retry
         self._kb: Dict[Tuple[str, int], _Budget] = {}  # keep_budget: gen (instance, rank) -> its book
-        self._kb_paused_n = 0  # ... how many of them are paused now (layer 1)
+        #: ... context rank (its hello's name) -> [dirty, clean] bytes of its requests bound and not handed off: their
+        #: new blocks (only in its HBM) and the prefix it loaded (the host keeps it till the hand-off decides)
+        self._kb_ctx: Dict[str, List[int]] = {}
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
@@ -2316,11 +2317,11 @@ class Directory:
             self._held_total * self.fa_page_bytes > self._hold_budget_sum() or self._keep_pause_over()
 
     def _keep_paused(self, key: Tuple[str, int]) -> bool:
-        """keep_flow: generation rank `key`'s keep is paused (D > rho x E); keep_budget: its layer 1 is (`_kb_flow`, in
-        both pull modes)."""
+        """keep_flow: generation rank `key`'s keep is paused (D > rho x E); never with keep_budget (its hand-off decides
+        by the rank's budget: the D wave and S1 replays waited no less with the pause, and kept less, design 94
+        section 11.6)."""
         if self._kb_on():
-            b = self._kb.get(key)
-            return b is not None and b.paused
+            return False
         f = self._flow.get(f"{key[0]}/{key[1]}") if self._flow and self._keep_flow_on() else None
         return f is not None and f["paused"]
 
@@ -2343,10 +2344,7 @@ class Directory:
 
     def _uncommit(self, req: _Req) -> None:
         self._bound_private -= req.committed
-        b = self._kb.get(req.bound_at) if req.bound_at is not None else None
-        if b is not None:
-            b.bound -= req.committed
-        req.committed, req.bound_at = 0, None
+        req.committed = 0
 
     def _hold_budget(self, key: Tuple[str, int]) -> float:
         """A generation rank's hold budget, bytes: min(hold_share of its FA pool -- its hello's fa_pool_pages, when
@@ -2440,38 +2438,16 @@ class Directory:
         if dt <= 0:
             return
         b.d, b.meas, b.q, b.k, b.busy = self._kb_view(key, b, now)
-        if b.paused:
-            b.paused_s += dt
         b.out, b.at = 0, now
-
-    def _kb_flow(self, key: Tuple[str, int], b: _Budget, now: float) -> None:
-        """Layer 1 (both pull modes): rank `key` pauses at D > keep_flow_rho x E and resumes at D <= keep_flow_rho x
-        (1 - keep_flow_hyst) x E, E = min(P x (1 - quiet share), its measured egress) -- a paused rank takes no
-        dirty byte: a bind predicts inclusive while any rank is paused, a hand-off to it is inclusive, and in pull_lazy
-        a chain ending there is not kept (`_keep_refuse`). Counted kb_pauses / kb_resumes."""
-        self._kb_advance(key, b, now)
-        e = min(self._kb_cap(key), b.meas)
-        if not b.paused and b.d > self.keep_flow_rho * e:
-            b.paused = True
-            self._kb_paused_n += 1
-            self._count("kb_pauses")
-        elif b.paused and b.d <= self.keep_flow_rho * (1.0 - self.keep_flow_hyst) * e:
-            b.paused = False
-            self._kb_paused_n -= 1
-            self._count("kb_resumes")
-        else:
-            return
-        self._event("kb_pause" if b.paused else "kb_resume", gen=key, D=b.d, E=e)
-        self._hold_check(key)
 
     def _kb_backlog(self, key: Tuple[str, int]) -> int:
         st = self._inst.get(key[0])
         return st["backlog"].get(key[1], 0) if st is not None else 0
 
-    def _kb_dirty(self, key: Tuple[str, int], b: _Budget) -> int:
+    def _kb_dirty(self, key: Tuple[str, int]) -> int:
         """Rank `key`'s dirty bytes: the only copy of them is its HBM -- its pages not landed (decoding, held, kept:
-        its backlog) and the private bytes of the candidates bound onto it, not handed off."""
-        return self._kb_backlog(key) * self.fa_page_bytes + b.bound
+        its backlog)."""
+        return self._kb_backlog(key) * self.fa_page_bytes
 
     def _kb_clean_live(self, key: Tuple[str, int], b: _Budget) -> int:
         """Rank `key`'s clean bytes in decode: its decodes' pages the host has too (an inclusive chain's, the prefix
@@ -2488,38 +2464,37 @@ class Directory:
         return fa - (b.k if k is None else k) - self._kb_clean_live(key, b)
 
     def _kb_over(self, key: Tuple[str, int], private: int) -> bool:
-        """A hand-off's chain of `private` bytes to rank `key` is inclusive: the rank is paused (layer 1), or its
-        dirty bytes with the chain's would pass its budget. Counted kb_handoff_inclusive_<paused | budget>."""
+        """A hand-off's chain of `private` bytes (the prefix it would move and its delta) to rank `key` is inclusive --
+        the host keeps the prefix, the delta alone is the rank's: its dirty bytes with the chain's would pass its
+        budget. Counted kb_handoff_inclusive_chains / _bytes."""
         if key not in self.gen_peers:
             return False
         b = self._kb_get(key)
         self._kb_advance(key, b, self.clock())
-        why = "paused" if b.paused else "budget" if self._kb_dirty(key, b) + private > self._kb_budget(key, b) else ""
-        if why:
-            self._count(f"kb_handoff_inclusive_{why}_chains")
-            self._count(f"kb_handoff_inclusive_{why}_bytes", private)
-        return bool(why)
+        if self._kb_dirty(key) + private <= self._kb_budget(key, b):
+            return False
+        self._count("kb_handoff_inclusive_chains")
+        self._count("kb_handoff_inclusive_bytes", private)
+        return True
 
-    def _kb_bind(self, private: int) -> Tuple[bool, str, Optional[Tuple[str, int]]]:
-        """A bind's chain of `private` bytes (it does not know its rank yet): inclusive while any rank is paused (it
-        could go there, and a paused rank takes no dirty byte), or when the rank the router's held-KV key would place
-        it on -- the least occupied: its decodes' pages, its held ones and what is bound onto it, ties by (instance,
-        rank) -- has no budget left for it. (over, why, that rank)."""
-        if not self.gen_peers:
-            return False, "", None
-        if self._kb_paused_n > 0:
-            return True, "paused", None
-        now, best = self.clock(), None
-        for key in self.gen_peers:
-            b = self._kb_get(key)
-            self._kb_advance(key, b, now)
-            occ = (b.live + self._held.get(key, 0)) * self.fa_page_bytes + b.bound
-            if best is None or (occ, key) < best[:2]:
-                best = (occ, key, b)
-        _, key, b = best
-        if self._kb_dirty(key, b) + private > self._kb_budget(key, b):
-            return True, "budget", key
-        return False, "", key
+    def _kb_bind_ctx(self, req: _Req, new: int, prefix: int) -> None:
+        """A bind's bytes on its context rank's book until its hand-off (or its loss): `new`, the blocks it computes
+        -- only in its HBM till then: dirty --, and `prefix`, those it loads from the pool -- the host keeps its copy
+        till the hand-off decides: clean (bytes)."""
+        req.ctx_dirty, req.ctx_clean = new, prefix
+        book = self._kb_ctx.setdefault(req.peer, [0, 0])
+        book[0] += new
+        book[1] += prefix
+
+    def _kb_unbind(self, req: _Req) -> None:
+        if req.ctx_dirty or req.ctx_clean:
+            book = self._kb_ctx.get(req.peer)
+            if book is not None:
+                book[0] -= req.ctx_dirty
+                book[1] -= req.ctx_clean
+                if not book[0] and not book[1]:
+                    del self._kb_ctx[req.peer]
+            req.ctx_dirty = req.ctx_clean = 0
 
     def _kb_handoff(self, req: _Req, n: int, now: float) -> None:
         """A hand-off of `n` blocks on its rank's book: D and Q take its bytes (every hand-off, inclusive or not: the
@@ -2536,7 +2511,7 @@ class Directory:
         if not req.ended and req.live_on is None:
             b.live += n
             req.live_on, req.live_pages = key, n
-        self._kb_flow(key, b, now)
+        self._kb_advance(key, b, now)
 
     def _kb_unlive(self, req: _Req) -> None:
         """`req`'s decode ended (or it went): its pages leave its rank's live ones."""
@@ -2573,7 +2548,7 @@ class Directory:
         b = self._kb.get(key)
         if b is not None:
             b.out += nbytes  # (in the interval that ends now)
-            self._kb_flow(key, b, self.clock())
+            self._kb_advance(key, b, self.clock())
 
     def _kb_room(self, key: Tuple[str, int], peer: str, now: float) -> None:
         """A room of rank `key`: its layer 1 now, and its pulls in flight answered (`room_eta`): [rid, first block,
@@ -2582,7 +2557,7 @@ class Directory:
         if key not in self.gen_peers:
             return
         b = self._kb_get(key)
-        self._kb_flow(key, b, now)
+        self._kb_advance(key, b, now)
         for tid in [x for x in b.eta if x not in self.tasks]:
             del b.eta[tid]  # (a task that ended without an answer: its mover left)
         self._send(peer, {"op": "room_eta", "eta": [
@@ -2638,18 +2613,21 @@ class Directory:
             q.popleft()
 
     def _kb_tick(self, now: float) -> None:
-        """keep_budget at a tick: every rank's layer 1 (D decays without hand-offs) and, in pull mode, its hold FIFO."""
+        """keep_budget at a tick: every rank's book brought to now and, in pull mode, its hold FIFO."""
         for key in sorted(self.gen_peers):
             b = self._kb_get(key)
-            self._kb_flow(key, b, now)
+            self._kb_advance(key, b, now)
             if b.holds:
                 self._kb_holds(key, b, now)
 
     def kb_stats(self) -> dict:
-        """keep_budget's part of the stats line (read only): per rank its dirty bytes against its budget, K, D, E,
-        the parts of its dirty bytes (bound, held), its live and clean-in-decode pages, layer 1 (paused, its
-        seconds), its holds in the FIFO and pulls in flight; the counters: binds and hand-offs made inclusive by
-        reason, pauses, hold leaks by cause and timeout drops."""
+        """keep_budget's part of the stats line (read only), one entry per container: each generation rank (`ranks`:
+        its dirty bytes against its budget, K, Q, D, E, its held dirty bytes, its clean bytes in decode, layer 1 --
+        paused, its seconds --, its holds in the FIFO and pulls in flight), each context rank (`ctx`: its requests'
+        dirty bytes -- new blocks only in its HBM -- and clean ones -- the prefixes it loaded, the host keeping them
+        till the hand-off) and the host (`host_dup_gib`: the bytes it keeps that a GPU holds too -- the contexts'
+        clean bytes and the generation ranks' clean bytes in decode); the counters: hand-offs made inclusive by
+        reason, moves deferred to the hand-off, pauses, hold leaks by cause and timeout drops."""
         now, gib = self.clock(), float(1 << 30)
         ranks = {}
         for key in sorted(self.gen_peers):
@@ -2659,19 +2637,21 @@ class Directory:
             d, meas, q, k, _ = self._kb_view(key, b, now)
             budget = self._kb_budget(key, b, k)
             ranks[f"{key[0]}/{key[1]}"] = {
-                "dirty_gib": round(self._kb_dirty(key, b) / gib, 3),
+                "dirty_gib": round(self._kb_dirty(key) / gib, 3),
                 "budget_gib": None if math.isinf(budget) else round(budget / gib, 3), "k_gib": round(k / gib, 3),
                 "q_gib": round(q / gib, 3), "D_gibps": round(d / gib, 3),
-                "E_gibps": round(min(self._kb_cap(key), meas) / gib, 3), "paused": b.paused,
-                "paused_s": round(b.paused_s + (now - b.at if b.paused else 0.0), 3),
-                "bound_gib": round(b.bound / gib, 3),
+                "E_gibps": round(min(self._kb_cap(key), meas) / gib, 3),
                 "held_gib": round(self._held.get(key, 0) * self.fa_page_bytes / gib, 3),
                 "clean_live_gib": round(self._kb_clean_live(key, b) / gib, 3), "holds": len(b.holds),
                 "pulls_in_flight": len(b.eta)}
+        ctx = {peer: {"dirty_gib": round(d / gib, 3), "clean_gib": round(c / gib, 3)}
+               for peer, (d, c) in sorted(self._kb_ctx.items())}
+        dup = sum(c for _, c in self._kb_ctx.values()) + sum(self._kb_clean_live(k, b) for k, b in self._kb.items())
         c = self.counts
         return {"on": self._kb_on(), "tau_k_s": self.keep_budget_tau_k_s,
-                "hold_floor_s": self.keep_budget_hold_floor_s, "paused_ranks": self._kb_paused_n,
-                **{k[3:]: v for k, v in sorted(c.items()) if k.startswith("kb_")}, "ranks": ranks}
+                "hold_floor_s": self.keep_budget_hold_floor_s,
+                "host_dup_gib": round(dup / gib, 3),
+                **{k[3:]: v for k, v in sorted(c.items()) if k.startswith("kb_")}, "ranks": ranks, "ctx": ctx}
 
     def _predict(self, req: _Req, unit: Optional[_Unit], walk: List[Tuple[_Seg, int]], want: int,
                  max_new: int) -> str:
@@ -2698,11 +2678,11 @@ class Directory:
                 worst = (private * expect - theta, inst, expect, theta)
         margin, inst, expect, theta = worst
         # the hold valve: the ranks together holding past their budgets (a bind does not know its rank yet) -- or,
-        # with hold_committed, what they will hold once the decodes in flight end; keep_budget: a paused rank, or
-        # the rank the chain would go to past its dirty-byte budget with it (`_kb_bind`)
-        kb, why, target = self._kb_on(), "", None
+        # with hold_committed, what they will hold once the decodes in flight end; keep_budget: no guess here -- its
+        # hand-off decides with the rank it went to (`_kb_over`), the host keeping the prefix till then
+        kb = self._kb_on()
         if kb:
-            over, why, target = self._kb_bind(private) if private > 0 else (False, "", None)
+            over = False
         elif self.hold_bind_per_rank:  # no rank has room for it within its own budget
             over = private > 0 and self._hold_no_rank_room(private)
         else:
@@ -2718,10 +2698,7 @@ class Directory:
             self._pause_bind[req.rid] = self.clock()  # (its context rank's writes: `_fa_writes`)
         if held and margin >= 0:
             self._count("sel_hold_predicted_chains")  # inclusive for the hold budget alone
-            if over and kb:
-                self._count(f"kb_bind_inclusive_{why}_chains")
-                self._count(f"kb_bind_inclusive_{why}_bytes", private)
-            elif over and self.hold_bind_per_rank:
+            if over and self.hold_bind_per_rank:
                 self._count("valve_bind_per_rank_chains")
                 self._count("valve_bind_per_rank_bytes", private)
                 self._valve_bind[req.rid] = self.clock()  # (its context rank's writes: `_fa_writes`)
@@ -2731,11 +2708,10 @@ class Directory:
         if side == "candidate":
             req.committed = private
             self._bound_private += private
-            if target is not None:  # keep_budget: on its target's book until its hand-off
-                req.bound_at = target
-                self._kb_get(target).bound += private
+        if kb:  # its context rank's book: what only it holds (the new blocks), what the host keeps too (the prefix)
+            self._kb_bind_ctx(req, max(0, req.n - end) * self.fa_page_bytes, end * self.fa_page_bytes)
         self._event("predict", rid=req.rid, instance=inst, side=side, private=private, expect_s=expect, theta=theta,
-                    new=max(0, req.n - end), held=held, why=why, target=target)
+                    new=max(0, req.n - end), held=held)
         return side
 
     def _selective(self, req: _Req, moving: List[_Seg], delta: int, expected: float, copy_mode: bool,
@@ -3996,6 +3972,7 @@ class Directory:
         if req is not None:
             req.dead = True
             self._uncommit(req)
+            self._kb_unbind(req)
             self._kb_unlive(req)
         self._resv_free(rid)  # nothing of it is pulled any more
         self._by_segment.discard(rid)
@@ -4022,7 +3999,7 @@ class Directory:
         r.gone_why = ""  # what of its writes went before its hand-off: win_no_room, fa_no_room, win_failed, win_refused
         r.handed_at = None  # when it handed off
         r.committed = 0  # a candidate bound and not handed off: its predicted private bytes (`hold_committed`)
-        r.bound_at = None  # keep_budget: the rank its bind predicted it onto (its book's bound has `committed`)
+        r.ctx_dirty = r.ctx_clean = 0  # keep_budget: its bytes in its context rank's book (`_kb_bind_ctx`)
         r.live_on, r.live_pages = None, 0  # keep_budget: the rank it decodes on, its pages there (handed, not ended)
         self.reqs[rid] = r
         return r
@@ -5555,6 +5532,9 @@ class Directory:
         if not self.load_is_move or req is None or req.handed or req.dead or req.verify_bad or self._tombstoned(rid):
             self._count("moved_ignored")
             return
+        if self._kb_on():  # keep_budget: the host keeps the prefix (and a keeper stays on its rank) till the hand-off
+            self._count("kb_moves_deferred")  # decides with the rank it goes to (`_selective`, `_kb_over`), as M1
+            return
         src = req.resume.uid if req.resume is not None else None
         used = self._ranges(msg.get("used"))
         if used is None:
@@ -5769,6 +5749,7 @@ class Directory:
         now = self.clock()
         self._writes_due(req, now)
         self._uncommit(req)  # (its private bytes are the rank's backlog now, or nobody's: inclusive)
+        self._kb_unbind(req)
         gen = msg.get("gen") or ["", -1, ""]
         req.gen = (str(gen[0]), int(gen[1]), str(gen[2]) if len(gen) > 2 else "")
         req.gen_peer = req.gen_peer or self.gen_peers.get((req.gen[0], req.gen[1]))
@@ -7278,7 +7259,7 @@ class Directory:
             inst, rank = key.rsplit("/", 1)
             self._hold_check((inst, int(rank)))
 
-    def _keep_refuse(self, req: _Req, key: str, owned: List[_Seg], f: Optional[dict]) -> None:
+    def _keep_refuse(self, req: _Req, key: str, owned: List[_Seg], f: dict) -> None:
         """keep_flow: rank `key`'s keep is paused (D > rho x E) as `req`'s decode ended: its chain is not kept --
         selected at once, its segments queued for their pulls as pull mode queues them at gen_end; its rank releases
         them as they land (task-0 rows, cause pull). Counted keeps_refused."""
@@ -7287,11 +7268,9 @@ class Directory:
             return
         sel[req.rid] = self.clock()
         self._flow_end.setdefault(key, set()).add(req.rid)
-        if f is not None:  # (keep_budget: layer 1's pause is its book's, `_kb_flow`)
-            f["refused"] += 1
+        f["refused"] += 1
         self._count("keeps_refused")
-        self._event("keep_refused", gen=key, rid=req.rid, D=f["D"] if f is not None else None,
-                    E=f["E"] if f is not None else None)
+        self._event("keep_refused", gen=key, rid=req.rid, D=f["D"], E=f["E"])
         q = None
         for x in sorted(owned, key=lambda y: y.start):
             if self._pullable(x) and self._pull_only(x):
@@ -7970,10 +7949,7 @@ class Directory:
         self.egress.forget(skey)
         b = self._kb.pop(key, None)
         if b is not None:  # keep_budget: its book goes; requests still on it are on none
-            self._kb_paused_n -= int(b.paused)
             for r in self.reqs.values():
-                if r.bound_at == key:
-                    r.bound_at = None
                 if r.live_on == key:
                     r.live_on, r.live_pages = None, 0
         self._held_total -= self._held.pop(key, 0)
@@ -8675,18 +8651,20 @@ class Directory:
             bound = sum(r.committed for r in self.reqs.values())
             assert self._bound_private == bound and all(r.committed == 0 for r in self.reqs.values() if r.handed), \
                 f"bound private {self._bound_private} != {bound} (or a handed request still committed)"
-            kb_bound: Dict[Tuple[str, int], int] = {}  # keep_budget: every book's bound and live from its requests
-            kb_live: Dict[Tuple[str, int], int] = {}
+            kb_live: Dict[Tuple[str, int], int] = {}  # keep_budget: every book's live pages from its requests ...
+            kb_ctx: Dict[str, List[int]] = {}  # ... and every context rank's dirty and clean bytes
             for r in self.reqs.values():
-                if r.bound_at is not None:
-                    kb_bound[r.bound_at] = kb_bound.get(r.bound_at, 0) + r.committed
+                if r.ctx_dirty or r.ctx_clean:
+                    assert not r.handed, f"{r.rid} handed off, still on its context rank's book"
+                    book = kb_ctx.setdefault(r.peer, [0, 0])
+                    book[0] += r.ctx_dirty
+                    book[1] += r.ctx_clean
                 if r.live_on is not None:
                     assert r.handed and not r.ended, f"{r.rid} live on {r.live_on}, not a live decode"
                     kb_live[r.live_on] = kb_live.get(r.live_on, 0) + r.live_pages
             for k, b in self._kb.items():
-                assert b.bound == kb_bound.get(k, 0) and b.live == kb_live.get(k, 0), \
-                    f"keep_budget {k}: bound {b.bound} live {b.live} != {kb_bound.get(k, 0)} {kb_live.get(k, 0)}"
-            assert self._kb_paused_n == sum(b.paused for b in self._kb.values()), "keep_budget's paused ranks drifted"
+                assert b.live == kb_live.get(k, 0), f"keep_budget {k}: live {b.live} != {kb_live.get(k, 0)}"
+            assert self._kb_ctx == kb_ctx, f"keep_budget's context books {self._kb_ctx} != {kb_ctx}"
         for k, (_, r, _) in self._bridges.items():  # a bridge: a live copy of a live segment's old rank
             x = self.segs.get(k)
             assert x is not None and x.bridge is not None and x.bridge.live and x.bridge.bridge == k, \

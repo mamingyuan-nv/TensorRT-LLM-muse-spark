@@ -2908,23 +2908,22 @@ def _kb_world(seed: int, fa: int, **world) -> "World":
 @pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
 def test_a_pull_world_with_the_dirty_byte_budget_keeps_every_invariant(seed):
     """keep_budget in pull mode: every check holds -- `hold` among them: no chain exclusive to a rank its hand-off found
-    paused or past its budget, no candidate bound while the bind found one -- and the directory's audit holds every
-    book's bound and live to its requests; ranks paused and resumed, binds and hand-offs went inclusive by layer 1
-    and by the budget."""
+    past its budget -- and the directory's audit holds every book (each rank's live pages, each context rank's dirty
+    and clean bytes) to its requests; no bind went inclusive for the budget (it does not guess the rank) and some
+    hand-offs did."""
     w = _kb_world(seed, 64, options=KB)
     c = w.d.counts
-    assert c.get("kb_pauses") and c.get("kb_resumes") and c.get("kb_bind_inclusive_paused_chains"), c
-    assert c.get("kb_bind_inclusive_budget_chains") or c.get("kb_handoff_inclusive_budget_chains"), c
-    assert w.stats.get("hold_binds", 0) > 0 and w.d.stats()["keep_budget"]["on"], w.stats
+    assert c.get("kb_handoff_inclusive_chains") and w.stats.get("hold_handoffs"), (c, w.stats)
+    assert not w.stats.get("hold_binds") and w.d.stats()["keep_budget"]["on"], w.stats
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_a_keep_world_with_the_dirty_byte_budget_keeps_every_check(seed):
-    """keep_budget in pull_lazy with keep_on_gen: every keep check holds; layer 1 refused keeps (their chains selected
-    at their decode's end) and every room was answered with the rank's pulls in flight."""
+    """keep_budget in pull_lazy with keep_on_gen: every keep check holds, nothing paused a keep, and every room was
+    answered with the rank's pulls in flight."""
     w = _kb_world(seed, LAZY_FA, **dict(KEEP, options=dict(KEEP_OPTS, **KB)))
     c = w.d.counts
-    assert c.get("keeps_refused") and c.get("kb_pauses") and c.get("kb_room_etas"), c
+    assert not c.get("keeps_refused") and c.get("kb_room_etas"), c
     assert w.d.stats()["lazy_held_bytes"] == {}, w.d.stats()["lazy_held_bytes"]
 
 
