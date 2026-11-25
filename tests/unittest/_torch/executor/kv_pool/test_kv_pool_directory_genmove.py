@@ -14,7 +14,8 @@
 # limitations under the License.
 """Gen moves (kv_pool/directory.py, pull mode, `gen_move`): a next turn that binds before the last turn's chain
 landed reads that end from the rank still holding it; what only that end uses goes along with the load -- never
-pulled from there -- and at the turn's exclusive hand-off it is the new rank's, the old rank releasing it. An
+pulled from there -- and at the turn's exclusive hand-off it is the new rank's, the old rank releasing it once the
+new rank's copy is readable (its gen_end; until then the old copy is the move bridge, readable for other lanes). An
 inclusive hand-off or a lost turn leaves it where it is, pulled from there."""
 
 __extra_import_path__ = ["."]
@@ -73,13 +74,13 @@ def test_a_next_turn_takes_the_chain_along_from_the_rank_still_holding_it():
     for s in (0, 4):
         x = p.seg(c1, s)
         assert x.owner == kp.GEN and x.rid == "r2" and x.gen[1] == 1 and x.move_by is None
-    assert releases(p, "gen0", "r1") == [[0, 4], [4, 4]]  # rank 0 lets go of r1's chain: never pulled from there
-    assert "r1" not in p.d.reqs and p.d._held.get(("g", 0), 0) == 0
-    st = p.d.stats()
-    assert st["gen_move_release_s"]["n"] == 2 and p.d.counts["gen_moved_bytes"] == 8 * p.d.fa_page_bytes
+    assert not releases(p, "gen0", "r1") and p.d.bridge_pages("g/0") == 8  # (readable there until rank 1's is)
+    assert p.d._held.get(("g", 0), 0) == 0 and p.d.counts["gen_moved_bytes"] == 8 * p.d.fa_page_bytes
     assert not p.d.counts.get("load_host_blocks") and p.d.counts["gen_read_blocks"] == 8  # (all from gen)
     quiet_off(p)
     p.gen_end("r2", 1, generation=2, pages={"1": list(range(100, 112))})
+    assert releases(p, "gen0", "r1") == [[0, 4], [4, 4]]  # rank 0 lets go of r1's chain: never pulled from there
+    assert "r1" not in p.d.reqs and p.d.stats()["gen_move_release_s"]["n"] == 2
     p.tick(0.1)
     assert not pulls(p, 0) and sorted(m["source"]["pages"][0] for m in pulls(p, 1)) == [100, 104, 108]
 
@@ -156,8 +157,9 @@ def lazy_m4(**options) -> Pool:
 @pytest.mark.parametrize("at", ["moved", "handoff"])
 def test_a_keeper_moves_with_the_next_turns_load(at):
     """r1 is a keeper on rank 0. r2 continues it: with its `moved` (its loads verified, a pass ran) the keeper is
-    r2's at once -- rank 0 releases it, cause moved, M4's one copy -- and rank 1's at r2's hand-off; without a
-    `moved` before it, at the hand-off. Never pulled from rank 0."""
+    r2's at once -- M4: r2's context pages its copy -- and rank 1's at r2's hand-off; without a `moved` before it, at
+    the hand-off. Rank 0 releases it, cause moved, once rank 1's copy is readable (r2's gen_end: until then rank 0's
+    is the move bridge). Never pulled from rank 0."""
     p = lazy_m4()
     c1 = chain("a", 8)
     ended(p, "r1", c1, gen=0)
@@ -172,11 +174,12 @@ def test_a_keeper_moves_with_the_next_turns_load(at):
     if at == "moved":
         p.send({"op": "moved", "peer": "ctx0", "rid": "r2", "grants": [b["grant"]]})
         assert p.seg(c1, 0).owner == kp.CTX and p.d.counts["gen_move_m4_blocks"] == 8
-        assert releases(p, "gen0", "r1") == [[0, 4], [4, 4]] and "r1" not in p.d.reqs
     p.handoff("r2", c2, 8, gen=1)
     for x in (p.seg(c1, 0), p.seg(c1, 4)):
         assert x.owner == kp.GEN and x.rid == "r2" and x.gen[1] == 1
-    assert releases(p, "gen0", "r1") == [[0, 4], [4, 4]] and not pulls(p)
+    assert not releases(p, "gen0", "r1") and "r1" in p.d.reqs  # (the bridge: rank 0's copy readable meanwhile)
+    p.gen_end("r2", 1, generation=2, pages={"1": list(range(100, 112))})
+    assert releases(p, "gen0", "r1") == [[0, 4], [4, 4]] and "r1" not in p.d.reqs and not pulls(p)
     assert p.d.counts["gen_moved_blocks"] == 8 and p.d.counts.get("gen_move_left_blocks", 0) == 0
 
 

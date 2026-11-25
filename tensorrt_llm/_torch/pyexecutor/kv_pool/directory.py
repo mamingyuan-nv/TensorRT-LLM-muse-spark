@@ -1028,7 +1028,7 @@ class _Host:
 
 class _Seg:
     __slots__ = ("key", "start", "n", "hashes", "sigs", "known", "owner", "rid", "gen", "state", "version", "host",
-                 "units", "last_use", "task", "move_by", "attempt", "gencopy", "since", "held", "book")
+                 "units", "last_use", "task", "move_by", "attempt", "gencopy", "since", "held", "book", "bridge")
 
     def __setattr__(self, name: str, value) -> None:
         if name in _REST_FIELDS:
@@ -1090,12 +1090,14 @@ class _GenCopy:
     """A generation rank's HBM copy of blocks [first, first + len(pages)) its request owns, readable from that
     request's first gen_end (which names the pages) until they land (P1CAL 2125845: on gen and not landed is a
     readable location). `readers`: gen_reads not done (load_done); while there are any, the rank's release of these
-    pages -- a `landed` note, ok or given up -- waits in `pending` (I16)."""
-    __slots__ = ("rid", "gen", "generation", "first", "pages", "readers", "pending", "live")
+    pages -- a `landed` note, ok or given up -- waits in `pending` (I16). `bridge`: the key of the segment it is
+    the move bridge of (`Directory._bridge`: the segment a load took along, its new owner's copy not readable yet),
+    else None."""
+    __slots__ = ("rid", "gen", "generation", "first", "pages", "readers", "pending", "live", "bridge")
 
     def __init__(self, rid: str, gen: Tuple[str, int], generation, first: int, pages: List[int]):
         self.rid, self.gen, self.generation, self.first, self.pages = rid, gen, generation, first, pages
-        self.readers, self.pending, self.live = 0, None, True
+        self.readers, self.pending, self.live, self.bridge = 0, None, True, None
 
 
 class _Task:
@@ -1251,6 +1253,10 @@ class Directory:
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
         self._room: Dict[str, dict] = {}  # pull_lazy: gen "instance/rank" -> its last `room`
+        #: move bridges: a segment's key -> (since, its old rank "instance/rank", its taker's bind time or None): the
+        #: old rank's copy of a segment a load took along, readable until the new owner's copy is (`_bridge`)
+        self._bridges: Dict[bytes, Tuple[float, str, Optional[float]]] = {}
+        self._bridge_s = 0.0  # the ended bridges' seconds (dup_move_bridge.seconds)
         self._lazy_held: Dict[str, Dict[str, float]] = {}  # gen -> rid -> gen_end time: its held finished chains
         self._lazy_sel: Dict[str, Dict[str, float]] = {}  # gen -> selected rid -> when the shortness taking it began
         self._lazy_short: Dict[str, float] = {}  # gen -> when its current shortness began
@@ -1427,6 +1433,82 @@ class Directory:
         if t0 is not None:
             self._move_release.append(self.clock() - t0)
         self._note(s.rid, tid, s.start, s.n, ok, False, cause=cause)
+
+    def _bridge(self, s: _Seg, t0: Optional[float] = None) -> None:
+        """A load takes gen-held `s` along: its old rank's copy stays readable -- the move bridge -- until the new
+        owner's copy is (its gen_end attaches it, or `s` lands: `_end_bridge` "replaced"), the old rank needs the
+        room ("pressure", `_release_bridges`), or `s` or the old request goes ("lost"); then that rank releases it
+        (I16), as a move's release always did. A duplicate meanwhile, counted dup_move_bridge (`bridge_stats`).
+        2221403: without it a readable row a load took was unreadable for that request's whole decode -- the
+        conversation's other lanes waited on landing_gen, timed out and recomputed. `t0`: the taker's bind time."""
+        cp, s.gencopy = s.gencopy, None
+        if cp is None or not cp.live:  # (no readable copy to keep: released now, as before)
+            s.gencopy = cp
+            self._release(s, 0, False, "moved", t0)
+            return
+        if s.bridge is not None:  # (moved again before the first move's copy was readable: the older bridge goes)
+            self._end_bridge(s, "replaced")
+        s.bridge, cp.bridge = cp, s.key
+        self._bridges[s.key] = (self.clock(), "/".join(map(str, cp.gen)), t0)
+        self._count("dup_move_bridges")
+        self._count("dup_move_bridge_bytes_total", s.n * self.fa_page_bytes)
+
+    def _end_bridge(self, s: _Seg, why: str, done: bool = True) -> None:
+        """`s`'s move bridge ends (`why`: replaced, pressure, lost): its old rank releases those pages (a task-0 row,
+        cause moved, or lost with the segment) once their gen reads are done (I16); its request may be done now
+        (`done`; not while it is being killed)."""
+        cp, s.bridge = s.bridge, None
+        since, _, t0 = self._bridges.pop(s.key, (self.clock(), "", None))
+        self._bridge_s += max(0.0, self.clock() - since)
+        self._count(f"dup_move_bridge_released_{why}")
+        if cp is None:
+            return
+        cp.live, cp.bridge = False, None
+        dest, cause = self._gen_dest(cp.rid), "lost" if why == "lost" else "moved"
+        if cp.readers and "I16" not in self.ablate:
+            cp.pending = (dest, 0, False, cause, t0)
+            self._count("release_held")
+            return
+        if t0 is not None:
+            self._move_release.append(self.clock() - t0)
+        self._note(cp.rid, 0, cp.first, len(cp.pages), False, False, dest, cause=cause)
+        src = self.reqs.get(cp.rid)
+        if src is not None and done:
+            src.gencopies = [x for x in src.gencopies if x.live or x.readers or x.pending]
+            self._maybe_done(src)
+
+    def bridge_pages(self, key: str) -> int:
+        """The FA pages of rank "instance/rank" that are move bridges now (duplicates its keep holds: dup_move_bridge;
+        the keep's stats line shows them)."""
+        return sum(self.segs[k].n for k, (_, r, _) in self._bridges.items() if r == key and k in self.segs)
+
+    def _release_bridges(self, key: str, pages: int) -> int:
+        """Rank "instance/rank" needs room (the keep's hooks: its FA low water, an admission's pad): its move bridges
+        go first, oldest first, until `pages` FA pages are given up (or none is left); the FA pages given up. A
+        reader that would have read one waits for the new owner's copy instead -- never the rank's admission held for
+        a duplicate."""
+        freed = 0
+        for k, (_, r, _) in sorted(self._bridges.items(), key=lambda kv: kv[1][0]):
+            if freed >= pages:
+                break
+            seg = self.segs.get(k)
+            if r != key or seg is None or seg.bridge is None:
+                continue
+            freed += seg.n
+            self._end_bridge(seg, "pressure")
+        if freed:
+            self._count("dup_move_bridge_pressure_pages", freed)
+        return freed
+
+    def bridge_stats(self) -> dict:
+        """dup_move_bridge: the bridges now (segments, bytes), their seconds so far (ended and live), the reads they
+        served, and why the ended ones ended."""
+        now, c = self.clock(), self.counts
+        live = [(self.segs[k].n, since) for k, (since, _, _) in self._bridges.items() if k in self.segs]
+        return {"segments": len(live), "bytes": sum(n for n, _ in live) * self.fa_page_bytes,
+                "seconds": round(self._bridge_s + sum(now - t for _, t in live), 3),
+                "made": c.get("dup_move_bridges", 0), "reads": c.get("dup_move_bridge_reads", 0),
+                "released": {w: c.get(f"dup_move_bridge_released_{w}", 0) for w in ("replaced", "pressure", "lost")}}
 
     def _refund(self, g: _Grant) -> None:
         """Grant `g`'s gen-read bookings back to their ranks' egress buckets (never read: returned, or its reader
@@ -2844,6 +2926,8 @@ class Directory:
         t = s.task
         if t is not None:
             self._drop_part(t, s)
+        if s.bridge is not None:  # its old rank's copy goes with it
+            self._end_bridge(s, "lost")
         if s.owner == GEN and s.rid is not None:
             if t is not None and t.kind == "pre" and t.state == "planned" and self.tasks.get(t.tid) is t and not tid:
                 tid = self._unplan(t)
@@ -2922,6 +3006,8 @@ class Directory:
                 self._void(u, cause)
 
     def _set_owned(self, s: _Seg) -> None:
+        if s.bridge is not None:  # landed: readable from the host, the old rank's copy goes
+            self._end_bridge(s, "replaced")
         if s.state != OWNED:
             s.state = OWNED
             done, more = [], []
@@ -3156,7 +3242,23 @@ class Directory:
         t.host = None
         t.task = None
         t.gencopy = None
+        t.bridge = None
         self.segs[t.key] = t
+        bc = s.bridge
+        if bc is not None:  # the tail's bridged pages: a bridge of their own on the same rank, since the same time
+            t.bridge = tb = _GenCopy(bc.rid, bc.gen, bc.generation, t.start, bc.pages[k:])
+            bc.pages = bc.pages[:k]
+            tb.readers, tb.pending, tb.live, tb.bridge = bc.readers, bc.pending, bc.live, t.key
+            self._bridges[t.key] = self._bridges[s.key]
+            src = self.reqs.get(bc.rid)
+            if src is not None:
+                src.gencopies.append(tb)
+            for g in self.grants.values():
+                if any(x is bc for x in g.gen_reads):
+                    g.gen_reads.append(tb)
+            for cps in self._pull_reads.values():
+                if any(x is bc for x in cps):
+                    cps.append(tb)
         cp = s.gencopy
         if cp is not None:  # the tail's pages are a copy of their own, read by the same readers
             t.gencopy = tc = _GenCopy(cp.rid, cp.gen, cp.generation, t.start, cp.pages[k:])
@@ -3261,7 +3363,7 @@ class Directory:
         s.state = LANDING
         self._bump(s)
         s.host, s.units, s.last_use, s.task, s.move_by, s.attempt = None, set(), now, None, None, 0
-        s.gencopy, s.since, s.held = None, now, False
+        s.gencopy, s.since, s.held, s.bridge = None, now, False, None
         self.segs[s.key] = s
         self._gone.pop(s.key, None)
         if owner == GEN:
@@ -3372,7 +3474,8 @@ class Directory:
 
     def _maybe_done(self, req: _Req) -> None:
         if req.handed and req.ended and not req.tasks and not self._gen_owned(req, (GEN, CTX)) and \
-                not any(cp.readers or cp.pending for cp in req.gencopies) and not self._owes_drain(req):
+                not any(cp.readers or cp.pending or (cp.live and cp.bridge is not None) for cp in req.gencopies) and \
+                not self._owes_drain(req):
             self._tombstone(req.rid, "done")
 
     def _owes_drain(self, req: _Req) -> bool:
@@ -3431,6 +3534,10 @@ class Directory:
             self._lose(s, "lost")
         if req.unit is not None and req.unit.live and req.unit.pending:
             self._void(req.unit, "tail_lost")  # its parts still landing went with the request
+        for cp in list(req.gencopies):  # its move bridges go with it: the new owners' copies are the ones to wait for
+            seg = self.segs.get(cp.bridge) if cp.live and cp.bridge is not None else None
+            if seg is not None and seg.bridge is cp:
+                self._end_bridge(seg, "lost", done=False)
         self._drop_unused(req)
         self._tombstone(req.rid, why)
 
@@ -3688,15 +3795,15 @@ class Directory:
 
     def _gen_move(self, s: _Seg, req: _Req, src: Optional[int]) -> None:
         """At its exclusive hand-off the request owns `s`, which the rank that decoded the end it continues still
-        held, not landed: the old rank releases it (once its gen reads are done, I16), never pulled from there; it
-        lands from the request's rank like the rest of its chain."""
+        held, not landed: never pulled from the old rank now, it lands from the request's rank like the rest of its
+        chain; the old rank's copy stays readable until the new one is (`_bridge`), then is released (I16)."""
         old = self.reqs.get(s.rid)
         self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n,
                     load_move=False, gen_move=True, src=s.rid, gen=[str(s.gen[0]), int(s.gen[1])])
         moved_from = s.gen  # (the rank it moves off)
         self._backlog_add(s, -s.n)  # (off the old rank's backlog, and its held pages)
-        if "I43" not in self.ablate:  # not needed from that rank any more (once its gen reads are done, I16)
-            self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
+        if "I43" not in self.ablate:  # not needed from that rank once the new owner's copy is readable (I16)
+            self._bridge(s, self._gen_move_t0.get(req.rid))
         else:
             s.gencopy = None
         s.owner, s.rid, s.gen, s.task, s.attempt, s.since = GEN, req.rid, req.gen, None, 0, self.clock()
@@ -3765,13 +3872,14 @@ class Directory:
 
     def _gen_to_ctx(self, s: _Seg, req: _Req) -> None:
         """Load-is-move (M4) of a gen-held segment the bind took along: the context request's verified pages are its
-        one copy now -- its old rank releases it (once its gen reads are done, I16), and it lands only through the
-        request's generation rank after the hand-off (`_to_gen`, a load-is-move segment)."""
+        copy now, and it lands only through the request's generation rank after the hand-off (`_to_gen`, a
+        load-is-move segment); its old rank's copy stays readable until that rank's is (`_bridge`), then is
+        released (I16)."""
         old = self.reqs.get(s.rid)
         moved_from = s.gen  # (the rank it moves off)
         self._backlog_add(s, -s.n)
         if "I43" not in self.ablate:
-            self._release(s, 0, False, "moved", self._gen_move_t0.get(req.rid))
+            self._bridge(s, self._gen_move_t0.get(req.rid))
         else:
             s.gencopy = None
         s.owner, s.rid, s.gen, s.task, s.attempt, s.since = CTX, req.rid, None, None, 0, self.clock()
@@ -4016,7 +4124,7 @@ class Directory:
             if all_host:
                 host = fa
             where = s.host.machine if s.host is not None else self.victims.where(s.key) if vic else \
-                self.peers.get(self.gen_peers.get(s.gencopy.gen), {}).get("machine", "") if gen else ""
+                self.peers.get(self.gen_peers.get(self._readable_copy(s).gen), {}).get("machine", "") if gen else ""
             segs.append([s.start, k, s.owner, where, s.version, round(w, 3)])
             if k < s.n:
                 break
@@ -4217,7 +4325,8 @@ class Directory:
                     if gen == "ready":  # on gen, not landed: read where it is, a read count holds the pages
                         # booked on its GPU's egress behind the reads booked before (never a `wait`: 2221403's 256 MiB
                         # a round trip timed out every gen-held tail past ~20 k blocks) -- the answer says when
-                        key = "/".join(map(str, s.gencopy.gen))
+                        cp = self._readable_copy(s)  # (its owner's copy, or its move bridge)
+                        key = "/".join(map(str, cp.gen))
                         nbytes = s.n * self.fa_page_bytes
                         at_s, done_s = self.egress.reserve(key, nbytes, now)
                         g.egress.append((key, nbytes))
@@ -4226,7 +4335,7 @@ class Directory:
                             self._count("gen_egress_queued")
                             self._count("gen_egress_queued_us", int(at_s * 1e6))
                         rows_before = len(greads)
-                        if self._in_quiet(str(s.gencopy.gen[0])):  # reads go on in quiet: part of the baseline
+                        if self._in_quiet(str(cp.gen[0])):  # reads go on in quiet: part of the baseline
                             self._count("gen_reads_in_quiet_bytes", s.n * self.fa_page_bytes)
                         src = self.reqs.get(s.rid)
                         if self.gen_writeback == "pull_lazy" and src is not None and src.ended:
@@ -4344,9 +4453,13 @@ class Directory:
                     **extra)
 
     def _gen_read(self, g: _Grant, s: _Seg, rows: list) -> None:
-        """`s` read from its gen rank's HBM by grant `g`: its copy's read count holds those pages until load_done
-        (I16); consecutive segments of one copy's generation go in one gen_reads row."""
-        cp = s.gencopy
+        """`s` read from its gen rank's HBM by grant `g` -- its owner's copy, or its move bridge
+        (`_readable_copy`): that copy's read count holds those pages until load_done (I16); consecutive segments of
+        one copy's generation go in one gen_reads row."""
+        cp = self._readable_copy(s)
+        if cp is s.bridge:
+            self._count("dup_move_bridge_reads")
+            self._count("dup_move_bridge_read_blocks", s.n)
         cp.readers += 1
         g.gen_reads.append(cp)
         inst, rank = cp.gen
@@ -4605,6 +4718,8 @@ class Directory:
         arena; None for a host copy (a host arena: the copy engine, never a reported source)."""
         if s.owner == GEN and s.gencopy is not None:
             return "gen", f"{s.gencopy.gen[0]}/{s.gencopy.gen[1]}"
+        if s.bridge is not None:  # (read from its move bridge: the old rank's HBM)
+            return "gen", f"{s.bridge.gen[0]}/{s.bridge.gen[1]}"
         if s.owner == VICTIM:
             return "victim", self._lender_of(s.key)
         if s.owner == HOST and s.host is not None and s.host.arena.owner is not None:
@@ -5610,6 +5725,8 @@ class Directory:
             if len(mine) == s.n and min(mine) >= 0:
                 s.gencopy = _GenCopy(req.rid, gen, generation, s.start, list(mine))
                 req.gencopies.append(s.gencopy)
+                if s.bridge is not None:  # the new owner's copy is readable: the old rank's goes now
+                    self._end_bridge(s, "replaced")
                 attached.append(s)
                 self._count("gen_copies")
                 if self.gen_writeback == "pull" or (self.gen_writeback == "pull_lazy" and "I23" in self.ablate):
@@ -6646,10 +6763,19 @@ class Directory:
         elif s.gencopy is not None and s.gen is not None and self._pull_wanted(s):
             self._pull_queue.setdefault("/".join(map(str, s.gencopy.gen)), deque()).append(s)
 
+    def _readable_copy(self, s: _Seg) -> Optional[_GenCopy]:
+        """The gen copy a reader reads `s` from: its owner's (GEN, live), else its move bridge -- the old rank's copy
+        of a segment a load took along, while the new owner's is not readable (`_bridge`); None."""
+        if s.owner == GEN and s.gencopy is not None and s.gencopy.live:
+            return s.gencopy
+        b = s.bridge
+        return b if b is not None and b.live and s.owner in (GEN, CTX) else None
+
     def _gen_readable(self, s: _Seg) -> Optional[str]:
-        """'ready': a gen rank holds `s` and its gen_end named the pages, every block signed by its writer (a gen
-        read is checked against those signatures before use); 'unsigned': the same, a signature not in yet; None."""
-        if s.owner != GEN or s.gencopy is None or not s.gencopy.live:
+        """'ready': a gen rank holds `s` and its gen_end named the pages (its owner's, or its move bridge's), every
+        block signed by its writer (a gen read is checked against those signatures before use); 'unsigned': the
+        same, a signature not in yet; None."""
+        if self._readable_copy(s) is None:
             return None
         if self._src_q and self._seg_quarantined(s):
             return None  # its rank's HBM was reported unreadable: not offered until it proves readable (I84)
@@ -6659,6 +6785,7 @@ class Directory:
         """What the generation rank must keep: its segments that did not land, and the pages of landed or given-up
         ones whose release waits for the gen_reads still reading them (I16)."""
         spans = [[s.start, s.n] for s in self._gen_owned(req)]
+        spans += [[cp.first, len(cp.pages)] for cp in req.gencopies if cp.live and cp.bridge is not None]  # bridges
         if "I16" not in self.ablate:
             spans += [[cp.first, len(cp.pages)] for cp in req.gencopies if not cp.live and (cp.readers or cp.pending)]
         return sorted(spans)
@@ -6859,6 +6986,13 @@ class Directory:
             return
         for name in self.GEN_KEY_TABLES:
             getattr(self, name).pop(skey, None)
+        for k in [k for k, (_, r, _) in self._bridges.items() if r == skey]:  # its copies are gone with it
+            since = self._bridges.pop(k)[0]
+            self._bridge_s += max(0.0, self.clock() - since)
+            seg = self.segs.get(k)
+            if seg is not None and seg.bridge is not None:
+                seg.bridge.live, seg.bridge.bridge, seg.bridge = False, None, None
+            self._count("dup_move_bridge_released_lost")
         self.egress.forget(skey)
         self._held_total -= self._held.pop(key, 0)
         self._over.discard(key)
@@ -7310,6 +7444,7 @@ class Directory:
                 "cpu_ms_per_handoff": round(sum(c[1] for c in self.cpu.values()) * 1e3 /
                                             max(1, counts.get("in_handoff", 0)), 3),
                 "record": self.recorder.stats() if self.recorder is not None else None,
+                "dup_move_bridge": self.bridge_stats(),
                 "msg_us": msg_us, "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
                                                        max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
@@ -7539,6 +7674,13 @@ class Directory:
             bound = sum(r.committed for r in self.reqs.values())
             assert self._bound_private == bound and all(r.committed == 0 for r in self.reqs.values() if r.handed), \
                 f"bound private {self._bound_private} != {bound} (or a handed request still committed)"
+        for k, (_, r, _) in self._bridges.items():  # a bridge: a live copy of a live segment's old rank
+            x = self.segs.get(k)
+            assert x is not None and x.bridge is not None and x.bridge.live and x.bridge.bridge == k, \
+                f"bridge {k.hex()} without its copy"
+            assert x.owner in (GEN, CTX) and r == "/".join(map(str, x.bridge.gen)), f"bridge {k.hex()}: {x.owner}, {r}"
+        for x in self.segs.values():
+            assert x.bridge is None or x.key in self._bridges, f"segment {x.key.hex()}'s bridge not in the table"
         live = {f"{i}/{r}" for i, r in self.gen_peers}  # every table kept by rank: live ranks only (_forget_gen)
         for name in self.GEN_KEY_TABLES + ("egress",):
             keys = set(self.egress._b) | set(self.egress.granted) | set(self.egress.waits) if name == "egress" else \
