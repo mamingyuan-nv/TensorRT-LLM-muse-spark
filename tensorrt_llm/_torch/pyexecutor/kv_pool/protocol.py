@@ -51,6 +51,29 @@ Conventions of every message (the field catalog is `FIELDS`)
   cover its pages back to back (`split_pages` cuts them into per-page runs; a page may straddle two runs).
 - Payloads are binary: chains as 16 B hashes, signatures as 8 B little-endian xxh3_64 words (`pack_u64`).
 
+Per-page arrays ("cols v1", `COLS`): a peer that says `cols: 1` at hello (the directory: in its hello answer) takes its
+messages with every per-page / per-block integer list out of the JSON header and in the payload as typed little-endian
+arrays -- no per-page object on either end (2226008: the ctx processes' GC ran 2-3x off's; the directory spent 505 us
+decoding a gen_end's page lists). Rows stay in the header (a bind has tens); the arrays are named by the header's
+`cols` [[name, dtype, count], ...] in payload order, each from an 8-byte-aligned offset (zero padding between), dtype
+one of `COL_DTYPES`. A message's signatures are its first array, `sig` u64 (the payload's 8 B words as before, in the
+same order). One set of grain-run arrays a frame, `run_seg` / `run_off` / `run_cnt` u32 (one run = cnt grains from
+offset off of segment seg of the row's (machine, numa) arena -- as `[numa, seg, off, cnt]` today, the row naming the
+numa once), that every row of the frame indexes by `run_lo`, `run_n`; every array's length follows from the rows (a
+receiver checks it: ValueError, as for a malformed answer). `pack_cols` / `unpack_cols` (numpy views, no copy).
+The messages that carry cols (see FIELDS: "cols"):
+- bind answer: reads [first, count, machine, numa, move, run_lo, run_n]; win [end, machine, numa, pages, run_lo,
+  run_n]; gen_reads [first, count, instance, rank, generation, page_lo] -- FA page index of block first + k is
+  gen_page i32[page_lo + k]; fa_write [task, version, first, count, machine, numa, run_lo, run_n]; write {task,
+  version, end, machine, numa, pages, run_lo, run_n}; arrays sig, run_seg, run_off, run_cnt, gen_page.
+- gen_end: pages -> fa_page i32[blocks] and win_page i32 (the group's page indices, -1 as before); the header's
+  `pages` is {group: count}.
+- the directory's pull / copied to a mover and a context rank's sign / readback / pull tasks to its mover: pages
+  [first page run, ...] -> page_run_lo u32[pages + 1] (page p is runs [page_run_lo[p], page_run_lo[p + 1])) over
+  run_seg / run_off / run_cnt, with the task's numa in the header.
+- landed / verified batches from a mover: batch rows -> columns task u64, ok u8, nonfinite u8, bad_pages u32,
+  mismatch_pages u32 (a failed landing still goes alone, as JSON, with its details).
+
 The directory's stats line (`[kv-pool directory] {json}` every stats_every_s, and a full one at the end): its timing
 - `msg_us` {type: {p99, max, max_iv, n, s}}, per message type and the directory's own work: `tick`, `stats` (the
   server making and writing the line before), `encode` (packing an output frame; a push to many links packed once),
@@ -316,6 +339,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "predicts here whether the chain will be exclusive); payload: the chain (only when the lookup "
                  "may have expired). TRTLLM_KV_POOL_WIN_REASK: a write-only bind (hit 0, from 0) after a first "
                  "answer that carried no window write target asks for that target again -- no reads",
+        "cols": "with cols v1 (module doc): reads [first, count, machine, numa, move, run_lo, run_n], win [end, "
+                "machine, numa, pages, run_lo, run_n], gen_reads [first, count, instance, rank, generation, page_lo], "
+                "fa_write [task, version, first, count, machine, numa, run_lo, run_n], write {task, version, end, "
+                "machine, numa, pages, run_lo, run_n}; payload arrays sig u64 (as the answer's signatures), run_seg / "
+                "run_off / run_cnt u32 (Σ run_n of reads, win, fa_write, write), gen_page i32 (Σ count of gen_reads)",
         "answer": "status (ok|wait|gone), rid, grant, version, hit (granted end: smaller than asked = the load-"
                   "failure path), reads [[first, count, machine, numa, move 0|1, runs], ...] (from host grains) and "
                   "gen_reads [[first, count, instance, rank, generation, pages], ...] (from a gen rank's HBM: pages "
@@ -598,6 +626,53 @@ def unpack_u64(blob: bytes) -> List[int]:
     if len(blob) % SIG_BYTES:
         raise ValueError(f"{len(blob)} B of signatures is not whole 8 B words")
     return list(struct.unpack(f"<{len(blob) // SIG_BYTES}Q", blob))
+
+
+#: cols v1 (the module doc): the dtypes an array may have, little-endian, by their wire names
+COL_DTYPES = {"u64": "<u8", "i64": "<i8", "u32": "<u4", "i32": "<i4", "u16": "<u2", "u8": "u1"}
+COLS = 1  # the version a peer names at hello (`cols`)
+
+
+def pack_cols(header: Dict[str, Any], arrays: Sequence[Tuple[str, str, Any]]) -> Tuple[Dict[str, Any], bytes]:
+    """cols v1: (the header with `cols` [[name, dtype, count], ...], the payload) of `arrays` [(name, dtype, values),
+    ...] in that order (values: a numpy array or a sequence of ints), each from an 8-byte-aligned offset."""
+    import numpy as np
+    out, cols, off = [], [], 0
+    for name, dtype, values in arrays:
+        if dtype not in COL_DTYPES:
+            raise ValueError(f"cols: dtype {dtype!r} of {name!r} (one of {sorted(COL_DTYPES)})")
+        a = np.ascontiguousarray(values, dtype=COL_DTYPES[dtype])
+        pad = -off % 8
+        if pad:
+            out.append(bytes(pad))
+            off += pad
+        raw = a.tobytes()
+        out.append(raw)
+        off += len(raw)
+        cols.append([str(name), dtype, int(a.size)])
+    return dict(header, cols=cols), b"".join(out)
+
+
+def unpack_cols(header: Dict[str, Any], payload: bytes) -> Dict[str, Any]:
+    """cols v1: {name: a read-only numpy view into `payload`} of the header's `cols`; ValueError if they do not tile
+    the payload exactly (8-byte-aligned starts, zero padding)."""
+    import numpy as np
+    mv = memoryview(payload)
+    out, off = {}, 0
+    for spec in header.get("cols") or ():
+        name, dtype, count = str(spec[0]), str(spec[1]), int(spec[2])
+        if dtype not in COL_DTYPES or count < 0 or name in out:
+            raise ValueError(f"cols: bad entry {spec!r}")
+        off += -off % 8
+        dt = np.dtype(COL_DTYPES[dtype])
+        end = off + count * dt.itemsize
+        if end > len(payload):
+            raise ValueError(f"cols: {name} [{off}, {end}) past the payload's {len(payload)} B")
+        out[name] = np.frombuffer(mv[off:end], dtype=dt)
+        off = end
+    if off != len(payload):
+        raise ValueError(f"cols: the arrays end at {off} B, the payload has {len(payload)}")
+    return out
 
 
 def split_pages(runs: Sequence[Sequence[int]], pages: int, grains_per_page: int) -> List[List[List[int]]]:
