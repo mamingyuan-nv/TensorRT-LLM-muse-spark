@@ -344,8 +344,8 @@ if __package__ in (None, ""):  # run by path (as mover.py): this directory is th
     _SPEC.loader.exec_module(_PKG)
     __package__ = "kv_pool"
 
-from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QUARANTINED, G_READ,  # noqa: E402
-                       G_RELEASED, G_WRITING, HASH_BYTES, HOST, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, LANDING,
+from .protocol import (BATCH_OP, CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QUARANTINED,  # noqa: E402
+                       G_READ, G_RELEASED, G_WRITING, HASH_BYTES, HOST, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, LANDING,
                        LARGE_FRAME_BYTES, LEAVING, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, VICTIM, WAIT,
                        grains_for, pack_frame, pack_u64, split_pages)
 from .victim import INVARIANTS as VICTIM_INVARIANTS  # noqa: E402
@@ -3975,7 +3975,8 @@ class Directory:
                 "fa_pool_pages": int(msg.get("fa_pool_pages") or 0) if role == "gen" else 0,
                 "device": int(msg.get("device", -1) if msg.get("device") is not None else -1) if role == "gen" else -1,
                 "writeback": bool((msg.get("export") or {}).get("writeback")) if role == "mover" else False,
-                "pull_parts": bool((msg.get("export") or {}).get("pull_parts")) if role == "mover" else False}
+                "pull_parts": bool((msg.get("export") or {}).get("pull_parts")) if role == "mover" else False,
+                "batch_frames": bool(msg.get("batch_frames"))}  # (it takes several messages in one frame: BATCH_OP)
         if role == "mover":
             export = msg.get("export")
             if export is not None:
@@ -8022,7 +8023,7 @@ def replay(path: str, profile: Optional[str] = None, top: int = 40, stats_s: Opt
 
 
 class _Conn:
-    __slots__ = ("sock", "peer", "inbuf", "out", "closed", "queue", "eof", "queued")
+    __slots__ = ("sock", "peer", "inbuf", "out", "closed", "queue", "eof", "queued", "writing")
 
     def __init__(self, sock: socket.socket, peer: str):
         self.sock, self.peer, self.inbuf, self.out, self.closed = sock, peer, bytearray(), deque(), False
@@ -8030,6 +8031,7 @@ class _Conn:
         self.queue: Deque[Tuple[int, dict, bytes, Optional[bytes], float]] = deque()
         self.eof = False  # (its link closed while frames of it wait: closed once they are handled)
         self.queued = False  # (its head is in one of the server's heaps)
+        self.writing = False  # (the selector watches it for writing: output it could not take at once)
 
 
 #: The bulk inputs: the movers' and generation ranks' results -- landings, verdicts, signatures, windows landed, a
@@ -8039,6 +8041,8 @@ class _Conn:
 #: arrival order; one that waited bulk_age_s goes before them all (2226414: a plan flood ahead of a rank's room and
 #: gen_end, landings ahead of a mover's sigs -- landed past 30 s, sigs past 10 s).
 BULK_OPS = frozenset(("landed", "verified", "precopy_plan", "sig", "win_landed", "gen_end", "room"))
+#: A link's queued frames one sendmsg takes at most (its iovec; IOV_MAX is 1024).
+WRITE_IOV = 64
 
 
 class DirectoryServer:
@@ -8093,7 +8097,8 @@ class DirectoryServer:
         self._ids = itertools.count(1)
         self._stop = False
         self.counts = {"accepted": 0, "closed": 0, "eof_partial_frames": 0, "frames_in": 0, "frames_out": 0,
-                       "frames_shared": 0, "undeliverable": 0, "bulk_aged": 0}
+                       "frames_shared": 0, "undeliverable": 0, "bulk_aged": 0, "messages_out": 0, "batch_frames": 0,
+                       "send_calls": 0}
         if address_file:
             tmp = f"{address_file}.tmp.{os.getpid()}"
             with open(tmp, "w") as f:
@@ -8311,51 +8316,90 @@ class DirectoryServer:
                 self.directory._let_go_clock()
 
     def _route(self, out: Iterable[Tuple[str, dict, bytes]]) -> None:
-        """Each output packed and written to its link; a message object sent to several links (Directory._announce)
-        packed once, its frame shared. The packing and the writing are timed into the directory's stats ("encode",
-        "send": msg_us, us_per_msg, cpu_s), the directory's CPU gate sees them."""
+        """Each output packed and written to its link -- every link once a call, what one handling sent it in one
+        write (nothing waits for a later one). A message object sent to several links (Directory._announce) packed
+        once, its frame shared; a link's other messages of this call in a row, to a peer that takes them
+        (`batch_frames` at its hello), go as one frame (BATCH_OP: msgs, lens; the payloads in turn). The packing
+        and the writing are timed into the directory's stats ("encode", "send": msg_us, us_per_msg, cpu_s), the
+        directory's CPU gate sees them; counted frames_out (on the wire), messages_out, batch_frames."""
+        out = list(out)
+        uses: Dict[int, int] = {}
+        for _, msg, _ in out:
+            uses[id(msg)] = uses.get(id(msg), 0) + 1
+        peers = getattr(self.directory, "peers", None) or {}
         packed: Dict[int, Tuple[dict, bytes, bytes]] = {}  # id(msg) -> (msg, payload, frame): `out` holds them alive
+        runs: Dict[str, list] = {}  # link -> its items in order: a frame, or a list of (msg, payload) to merge
         for dest, msg, payload in out:
             c = self._conns.get(dest)
             if c is None or c.closed:
                 self.counts["undeliverable"] += 1
                 continue
+            items = runs.setdefault(dest, [])
+            self.counts["messages_out"] += 1
+            if uses[id(msg)] == 1 and peers.get(dest, {}).get("batch_frames"):
+                if items and isinstance(items[-1], list):
+                    items[-1].append((msg, payload))
+                else:
+                    items.append([(msg, payload)])
+                continue
             hit = packed.get(id(msg))
             if hit is not None and hit[0] is msg and hit[1] is payload:
-                frame = hit[2]
+                items.append(hit[2])
                 self.counts["frames_shared"] += 1
-            else:
-                t0 = time.perf_counter()
-                frame = pack_frame(msg, payload)
-                self._took("encode", time.perf_counter() - t0)
-                packed[id(msg)] = (msg, payload, frame)
-            c.out.append(frame)
-            self.counts["frames_out"] += 1
+                continue
+            t0 = time.perf_counter()
+            frame = pack_frame(msg, payload)
+            self._took("encode", time.perf_counter() - t0)
+            packed[id(msg)] = (msg, payload, frame)
+            items.append(frame)
+        for dest, items in runs.items():
+            c = self._conns[dest]
+            for item in items:
+                if isinstance(item, list):
+                    t0 = time.perf_counter()
+                    if len(item) == 1:
+                        item = pack_frame(item[0][0], item[0][1])
+                    else:
+                        item = pack_frame({"op": BATCH_OP, "msgs": [m for m, _ in item],
+                                           "lens": [len(p) for _, p in item]}, b"".join(bytes(p) for _, p in item))
+                        self.counts["batch_frames"] += 1
+                    self._took("encode", time.perf_counter() - t0)
+                c.out.append(item)
+                self.counts["frames_out"] += 1
             self._write(c)
 
     def _write(self, c: _Conn) -> None:
-        """What the link takes of its queued frames now; a frame cut short stays as a memoryview of its rest (no copy
-        of the rest at each partial send: a 20.8 MB answer, 256 KiB a send, copied 78 times before)."""
+        """What the link takes of its queued frames now, in one call (sendmsg: up to WRITE_IOV of them); a frame cut
+        short stays as a memoryview of its rest (no copy of the rest at each partial send: a 20.8 MB answer,
+        256 KiB a send, copied 78 times before). The selector is told only when the link's need to write changes."""
         t0 = time.perf_counter()
         while c.out:
-            buf = c.out[0]
+            bufs = list(itertools.islice(c.out, WRITE_IOV))
             try:
-                n = c.sock.send(buf)
+                n = c.sock.sendmsg(bufs) if len(bufs) > 1 else c.sock.send(bufs[0])
             except (BlockingIOError, InterruptedError):
                 n = 0
             except OSError:
                 self._close(c)
                 self._took("send", time.perf_counter() - t0)
                 return
-            if n < len(buf):
-                c.out[0] = (buf if isinstance(buf, memoryview) else memoryview(buf))[n:]
-                break
-            c.out.popleft()
+            self.counts["send_calls"] += 1
+            sent = n
+            while c.out and sent >= len(c.out[0]):
+                sent -= len(c.out[0])
+                c.out.popleft()
+            if sent:
+                buf = c.out[0]
+                c.out[0] = (buf if isinstance(buf, memoryview) else memoryview(buf))[sent:]
+            if n < sum(len(b) for b in bufs):
+                break  # (the link takes no more now)
         self._took("send", time.perf_counter() - t0)
-        try:
-            self._sel.modify(c.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if c.out else 0), c)
-        except (KeyError, ValueError, OSError):
-            pass
+        if bool(c.out) != c.writing:
+            c.writing = bool(c.out)
+            try:
+                self._sel.modify(c.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if c.out else 0), c)
+            except (KeyError, ValueError, OSError):
+                pass
 
     def _close(self, c: _Conn) -> None:
         if c.closed:

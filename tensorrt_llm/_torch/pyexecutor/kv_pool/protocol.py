@@ -88,6 +88,11 @@ STATUSES = (OK, WAIT, GONE, REFUSED, UNKNOWN)
 ROLES = ("ctx", "gen", "mover")
 SIG_BYTES = 8
 
+#: Several messages to one peer in one frame (the directory's output of one handling, to a peer that said
+#: batch_frames at its hello): {"op": BATCH_OP, "msgs": [header, ...], "lens": [payload bytes, ...]}, the payloads in
+#: turn -- taken as the messages they are, in their order.
+BATCH_OP = "batch"
+
 #: The message catalog: op -> (sender -> receiver, what it does). Field names are the contract; `directory.py`
 #: validates them in debug mode.
 MESSAGES: Dict[str, Tuple[str, str]] = {
@@ -154,6 +159,8 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
                    "rank's hand-off copies, once registered before serving (the victim lender's when it lends)"),
     "copy_done": ("directory -> ctx rank", "increment 8: a hand-off's copy is no longer read (the chain landed, the "
                   "copy stopped mattering, or ctx_copy_s passed): its pages go back to the tree's priority"),
+    BATCH_OP: ("directory -> a peer that said batch_frames", "several messages to it of one handling, in one frame "
+               "(msgs, lens; their payloads in turn): taken as the messages they are, in their order"),
 }
 
 #: at most this many chains in one host_prefix
@@ -237,7 +244,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "machine_role ctx|gen from the mover's config: a reader caps its reads from a gen machine at "
                  "24 GB/s, M0c 2122981; rank_areas {slot (device index): {ring, check}}: the staging ring and "
                  "check area the mover carved for each context rank of this machine, inside `reserved`; "
-                 "writeback true: this mover takes M1b write-back pulls into its arena), name, "
+                 "writeback true: this mover takes M1b write-back pulls into its arena), name, batch_frames "
+                 "(true: this peer takes several messages in one frame, BATCH_OP -- the client always says so), "
                  "gen_source (a generation rank whose KV pool other machines may read, the data-path seam: kind "
                  "nixl -- its own NIXL agent over rc, not the cache transceiver's --, name, desc (hex agent "
                  "description), spans [[base, bytes, device], ...], regions {fa group: [[base, stride, size], "

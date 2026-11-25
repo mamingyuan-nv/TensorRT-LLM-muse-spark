@@ -48,7 +48,7 @@ import threading
 import time
 from typing import Callable, Dict, Optional, Tuple
 
-from .protocol import FRAME, LARGE_FRAME_BYTES, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, UNKNOWN, pack_frame
+from .protocol import BATCH_OP, FRAME, LARGE_FRAME_BYTES, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, UNKNOWN, pack_frame
 
 __all__ = ["DirectoryClient", "DirectoryRefused", "connect", "resolve_address"]
 
@@ -123,9 +123,10 @@ class DirectoryClient:
         self.closed = False
         self.counts = dict.fromkeys(("sent", "send_failed", "answers", "unknown_timeout", "unknown_closed",
                                      "late_answers", "grants_returned", "plans_returned", "pushes",
-                                     "push_errors"), 0)
+                                     "push_errors", "batch_frames"), 0)
         self._reader = threading.Thread(target=self._read_loop, name="kvpool-directory-client", daemon=True)
         self._reader.start()
+        hello.setdefault("batch_frames", True)  # (this reader takes several messages in one frame: BATCH_OP)
         answer = self.request("hello", role=self.role, machine=self.machine, timeout=connect_timeout_s, **hello)
         if answer.get("status") != OK:
             self.close()
@@ -254,6 +255,15 @@ class DirectoryClient:
             self.send("copied", rid=rid, drained=tids)  # ... then nothing of this process writes them any more
             self.counts["plans_returned"] += 1
 
+    def _dispatch_batch(self, msg: dict, payload: bytes) -> None:
+        """Several messages in one frame (the directory's output of one handling to this link, BATCH_OP): each
+        dispatched as the message it is, its payload its slice, in their order."""
+        self.counts["batch_frames"] += 1
+        off = 0
+        for sub, n in zip(msg.get("msgs") or (), msg.get("lens") or ()):
+            self._dispatch(sub, payload[off:off + int(n)])
+            off += int(n)
+
     def _dispatch(self, msg: dict, payload: bytes) -> None:
         if "re" not in msg:
             self.counts["pushes"] += 1
@@ -311,7 +321,10 @@ class DirectoryClient:
                 msg = json.loads(bytes(buf[FRAME.size:FRAME.size + hlen]))
                 payload = bytes(buf[FRAME.size + hlen:end])
                 del buf[:end]
-                self._dispatch(msg, payload)
+                if msg.get("op") == BATCH_OP:
+                    self._dispatch_batch(msg, payload)
+                else:
+                    self._dispatch(msg, payload)
             self._expire()
         self._broken()
 
