@@ -4137,6 +4137,8 @@ class Directory:
         all_ready = True
         resume_unit = None
         resume_tail = ready_tail = None  # the own tails of the ends whose windows resume / ready read
+        noeta: List[bool] = []  # per row of segs: not readable and nothing of it on its way (no_eta)
+        win_noeta = False  # the resume end's window not landed and nobody writing it
         for s, k in walk:
             if self._src_q and self._seg_quarantined(s):
                 self._count("lookup_source_quarantined")
@@ -4156,6 +4158,7 @@ class Directory:
             where = s.host.machine if s.host is not None else self.victims.where(s.key) if vic else \
                 self.peers.get(self.gen_peers.get(self._readable_copy(s).gen), {}).get("machine", "") if gen else ""
             segs.append([s.start, k, s.owner, where, s.version, round(w, 3)])
+            noeta.append(not (owned or vic or gen == "ready") and (gen == "unsigned" or s.task is None))
             if k < s.n:
                 break
             u = self.by_end.get(s.hashes[-HB:])
@@ -4169,6 +4172,7 @@ class Directory:
                 continue
             resume, keep, resume_tail = fa, len(segs), u.win.tail
             wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
+            win_noeta = not win_owned and u.win.task is None
             if all_ready and win_owned:
                 ready, ready_tail = fa, u.win.tail
         point = min(fa, max_end)
@@ -4183,6 +4187,7 @@ class Directory:
                 win_owned = u.win.state == OWNED
                 resume, keep, resume_unit, resume_tail = point, len(segs), u, u.win.tail
                 wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
+                win_noeta = not win_owned and u.win.task is None
                 self._count("rollback_lookups")
                 if all_ready and win_owned:
                     ready, ready_tail = point, u.win.tail
@@ -4190,6 +4195,9 @@ class Directory:
                 self._union_needed(point, resume, deeper, tail, max(0, int(msg.get("window", 0) or 0)))
         if ready == resume:
             wait_s = 0.0
+        no_eta = resume > ready and (any(noeta[:keep]) or win_noeta)  # (past `ready`: a guess, no landing or pull)
+        if no_eta:
+            self._count("lookup_wait_no_eta")
         self._count("lookup_resume" if resume else "lookup_miss")
         if resume > ready:
             self._count("lookup_wait")
@@ -4199,7 +4207,7 @@ class Directory:
         if ready and ready_tail is not None:
             extra["ready_tail"] = ready_tail
         self._reply(msg, OK, rid=rid, blocks=n, fa=fa, host=host, resume=resume, ready=ready, wait_s=round(wait_s, 3),
-                    segs=segs[:keep], **extra)
+                    no_eta=no_eta, segs=segs[:keep], **extra)
 
     @staticmethod
     def _walk_to(walk: List[Tuple["_Seg", int]], point: int) -> List[Tuple["_Seg", int]]:
@@ -4390,9 +4398,10 @@ class Directory:
                         continue
                     if gen == "unsigned":  # its writer's sig is not in yet (the mover's own connection): wait
                         self._count("gen_read_wait_sig")
-                        wait, why = [s.start, self.sig_eta_s, "sig"], "gen_unsigned"
+                        wait, why = [s.start, self.sig_eta_s, "sig", True], "gen_unsigned"  # (no landing ETA)
                     elif s.state == LANDING and "I5" not in self.ablate:
-                        wait, why = [s.start, round(self._eta(s), 3), f"landing_{s.owner}"], f"landing_{s.owner}"
+                        wait = [s.start, round(self._eta(s), 3), f"landing_{s.owner}", s.task is None]  # (no ETA:
+                        why = f"landing_{s.owner}"  # no pre-copy or pull of it on its way -- gen_eta_s a guess)
                     else:
                         hit = s.start  # gone since the lookup: shorter (the load-failure path)
                     break
@@ -4433,7 +4442,7 @@ class Directory:
                     vwin = self.victims.win_read(want, w, g)
                     vpages.append((w, w.pages))
                 elif "I5" not in self.ablate:
-                    wait, why = [want, self.win_eta_s, "window"], "window"
+                    wait, why = [want, self.win_eta_s, "window", w.task is None], "window"  # (no ETA: no write of it)
                 else:
                     hit = 0
         else:
@@ -4470,6 +4479,8 @@ class Directory:
         if wait is not None:
             self._count("bind_wait")
             self._count(f"bind_wait_{why}")  # (bind_wait_by on the stats line: what it waited for, by owner)
+            if wait[3]:
+                self._count("bind_wait_no_eta")
         vwin_sigs = [unit.win.sigs] if vwin is not None else []
         extra = {"victim_reads": vreads, "victim_win": vwin} if self.victims is not None else {}
         if greads:  # every gen read's booking: when it may start, by when it is covered at its rank's egress rate
