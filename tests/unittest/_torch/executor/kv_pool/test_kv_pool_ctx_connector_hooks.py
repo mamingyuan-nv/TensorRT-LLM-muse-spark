@@ -991,6 +991,48 @@ def test_t16_an_in_pass_failure_counts_the_chunk_its_failed_pass_computed(store_
         w.close()
 
 
+def test_t17_the_leader_tells_the_pool_the_blocks_a_commit_rebased_after_its_books_named_their_page(
+        store_config, monkeypatch):
+    """The pool's books name a block's page at its load (the first pass's view of the prefix) or its save; the next
+    view -- a later pass's, or the final pages at request_finished -- in which a booked full-attention block sits on
+    another page shows a commit's rebase onto the rank's own reuse tree (another byte version): the leader tells the
+    pool (note_rebased), each booked block checked once after the commit that could rebase it, the window groups
+    never."""
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args())
+        scheduler._worker = PoolWorker(w.pool)
+        tokens = list(range(13 * TPB + 2))
+        request = make_request(1, tokens, urid=801)
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        scheduler.reserve_prefix(request, 0, 7)
+
+        def view(fa, win=None):
+            current = [None, None]
+            current[FA], current[WIN] = list(fa), list(win if win is not None else range(50, 64))
+            return current
+
+        def a_pass(current, position, chunk):
+            request.context_current_position, request.context_chunk_size = position, chunk
+            scheduler.build_connector_meta(SchedulerOutput(new_requests=[RequestData(
+                request_id=1, new_tokens=tokens, new_block_ids=[], computed_position=position,
+                num_scheduled_tokens=chunk, current_block_ids_by_layer_group=current)]))
+
+        pages = list(range(14))
+        a_pass(view(pages), 4 * TPB, 4 * TPB)  # its first pass: blocks 0-3 are its prefix as loaded
+        assert w.pool._state(1).rebased == set()
+        moved = list(pages)
+        moved[2] = 40  # a commit put block 2 on another page; the window group's pages move as they always do
+        a_pass(view(moved, range(70, 84)), 8 * TPB, 4 * TPB)
+        assert w.pool._state(1).rebased == {2}
+        moved[9] = 41  # the last commit: block 9, which the second pass ([8, 12)) saved, rebased too
+        scheduler.request_finished_by_layer_group(request, view(moved))  # the final pages
+        assert w.pool._state(1).rebased == {2, 9}
+    finally:
+        w.close()
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the reference arm (TRTLLM_KV_POOL_REFERENCE): the store written through, every pool load compared with it
 

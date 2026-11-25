@@ -2164,3 +2164,95 @@ def test_t15_the_no_eta_wait_limit_is_the_lesser_of_its_cap_and_the_recompute():
     assert kc.bind_wait_limit(eta_on, 0.3, 5.0, 10, tpb) == pytest.approx(0.3)  # ETA past 0.32 s: give up now
     assert kc.bind_wait_limit(dataclasses.replace(eta_on, recompute_weight=100.0), 0.3, 5.0, 10, tpb) == \
         pytest.approx(5.8)  # weighted 32 s: waited 0.3 + 5 + 0.5
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T17 (next sha): the signature cross (KVCM rebase) leaves the hand-off's `used`; lost windows asked again and named
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_t17_rebased_blocks_leave_the_handoffs_used_and_are_named(switch):
+    """A second turn loads [0, 6); a commit then rebases blocks 2 and 3 onto other pages of the rank's own tree
+    (note_rebased, from the connector's page views). With REBASED_HANDOFF they leave `used` and the hand-off names
+    them in `rebased`; counted loaded_but_rebased either way; off, the hand-off is as before."""
+    w = World(tunables=tun(rebased_handoff=switch))
+    try:
+        hashes = chain(10, 41)
+        w.store(hashes, 6)
+        result, _placed = second_turn(w, 41, hashes, 6, urid=541)
+        assert result.ok
+        w.pool.note_rebased(41, [2, 3])
+        assert w.pool.handoff(41, [("g", 0, 541)])
+        w.pump()
+        (h,) = [f for f in w.sent("handoff") if f["rid"] == "541"]
+        if switch:
+            assert h["used"] == [[0, 2], [4, 2]] and h["rebased"] == [[2, 2]]
+        else:
+            assert h["used"] == [[0, 6]] and "rebased" not in h
+        assert w.pool.counts["loaded_but_rebased"] == 2 and w.pool.counts["saved_but_rebased"] == 0
+        w.pool.note_rebased(41, [5])  # after the hand-off: only counted
+        assert w.pool.counts["rebased_after_handoff"] == 1
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("switch", [0, 2])
+def test_t17_a_window_not_whole_at_the_handoff_is_counted_by_cause_and_named(switch):
+    """A window snapshot one page short at the hand-off is given up (win_given_up_not_whole) and, with WIN_REASK,
+    named in the hand-off (win_abandoned: not_whole) so the directory registers no end it cannot resume."""
+    w = World(tunables=tun(win_reask=switch))
+    try:
+        hashes = chain(8, 42)
+        w.pool.lookup_ahead(42, 1042, hashes, 7)
+        w.pump()
+        w.pool.note_unit(42, 8, snapshot_blocks(8))
+        w.pump()
+        save_pass(w, 42, hashes, range(8), seed=15)
+        save_pass(w, 42, hashes, snapshot_blocks(8)[:3], seed=16, group=WIN, base=32)  # one window page missing
+        w.pool.complete_saves()
+        assert w.pool.handoff(42, [("g", 0, 1042)])
+        w.pump()
+        (h,) = [f for f in w.sent("handoff") if f["rid"] == "1042"]
+        assert w.pool.counts.get("win_given_up_not_whole") == 1 and w.pool.counts.get("win_abandoned_not_whole") == 1
+        assert h.get("win_abandoned") == ("not_whole" if switch else None)
+        assert w.unit(hashes, 8) is None
+    finally:
+        w.close()
+
+
+def test_t17_a_first_bind_without_a_window_target_is_asked_again_and_gets_it():
+    """WIN_REASK: the first answer of a write bind carries no window target (taken out here: the directory had no
+    room then) -- a write-only bind asks again after retry_max_s and the target comes (win_reasks, win_reask_got);
+    its window is saved whole and the new end registered."""
+    w = World(tunables=tun(win_reask=2, retry_max_s=0.01, retry_s=0.005))
+    try:
+        request = w.client.request
+        stripped = []
+
+        def first_without_write(op, payload=b"", **kw):
+            got = request(op, payload, **kw)
+            if op == "bind" and not stripped and got.get("write"):
+                stripped.append(got.pop("write"))
+            return got
+
+        w.client.request = first_without_write
+        hashes = chain(8, 43)
+        w.pool.lookup_ahead(43, 1043, hashes, 7)
+        w.pump()
+        w.pool.note_unit(43, 8, snapshot_blocks(8))
+        w.pump()
+        assert stripped and w.pool._state(43).write is None and w.pool.counts.get("win_reasks") == 1
+        assert wait_for(lambda: w.pool._state(43).write is not None, pump=w.pump)
+        assert w.pool.counts.get("win_reask_got") == 1
+        rebinds = [f for f in w.sent("bind") if f["rid"] == "1043"]
+        assert len(rebinds) == 2 and (rebinds[1]["hit"], rebinds[1]["from"]) == (0, 0)
+        save_pass(w, 43, hashes, range(8), seed=17)
+        save_pass(w, 43, hashes, snapshot_blocks(8), seed=18, group=WIN, base=32)
+        w.pool.complete_saves()
+        w.pump()
+        assert w.pool.handoff(43, [("g", 0, 1043)])
+        w.pump()
+        (h,) = [f for f in w.sent("handoff") if f["rid"] == "1043"]
+        assert "win_abandoned" not in h and not w.pool.counts.get("win_abandoned_no_target")
+    finally:
+        w.close()

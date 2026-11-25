@@ -36,7 +36,7 @@ import time
 import dataclasses
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
@@ -367,6 +367,8 @@ class _RequestState:
         "pool_unit",
         "pool_tail",
         "bind_at",
+        "book_pages",
+        "rebased",
     )
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
@@ -444,6 +446,12 @@ class _RequestState:
         self.pool_tail: Optional[int] = None
         #: (monotonic s, pass) when its prefix load was confirmed: `bind_to_start_ms` once it computes a later pass.
         self.bind_at: Optional[Tuple[float, int]] = None
+        #: TRTLLM_KV_POOL: per full-attention block booked since the last check, the page the pool's books name -- the
+        #: one its load wrote (the first pass's view of its prefix) or its save copied: a commit (at the end of the
+        #: pass that booked it) may rebase it once, so the next view checks it and lets it go -- and the blocks a commit
+        #: rebased onto another page (KVCM's own reuse tree: another byte version of the same tokens), told the pool
+        self.book_pages: Dict[int, int] = {}
+        self.rebased: Set[int] = set()
 
 
 #: Ledger discards kept for requests still to finish (the oldest dropped first).
@@ -1392,12 +1400,16 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 state.pages = {group: _int_list(indices) for group, indices in enumerate(current)}
             else:
                 self._record_pages(state, request_data)
+            if self._pool_books() and current:
+                self._check_books(state, current)
             if state.resume_block is None:
                 # The first chunk starts where the local cache and the store left off. Unlike
                 # `computed_position`, this counts the store's tokens too.
                 position = int(getattr(state.request, "context_current_position", 0) or 0)
                 state.resume_block = position // self._tokens_per_block
                 state.resume_tokens = position
+                if self._pool_books() and current:  # the prefix it starts from: the pages its load wrote, as now
+                    self._book(state, current, range(state.resume_block))
                 if state.resume_window is None and state.load_blocks:
                     # The synchronous offer this chunk runs with (a confirmed prefix load recorded its own).
                     state.resume_window = (
@@ -1420,16 +1432,21 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
             if self._config.role.saves:
                 undo.append((state, _save_progress(state)))
-                ordinals = [] if self._rebase_detect else None
+                ordinals = [] if self._rebase_detect or self._pool_books() else None
                 saves = self._saves_for(state, request_data, ordinals)
                 if saves.pages:
                     state.emitted_saves = True
                     metadata.saves.append(saves)
-                    if ordinals is not None:
+                    if ordinals is not None and self._rebase_detect:
                         state.recent_saves = [
                             (page.layer_group_id, block, page.page_index)
                             for page, block in zip(saves.pages, ordinals)
                         ]
+                    if ordinals is not None and self._pool_books():  # the pages its saves copy (and sign)
+                        windowed = self._windowed_groups()
+                        for page, block in zip(saves.pages, ordinals):
+                            if page.layer_group_id not in windowed:
+                                state.book_pages[int(block)] = int(page.page_index)
                 if self._fork is not None:
                     snapshot = self._fork.list_for(state, saves)
                     if snapshot is not None:
@@ -1645,6 +1662,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state = self._requests.get(request.request_id)
             if state is not None:
                 self._observe_pages(state, cache_block_ids_by_layer_group)
+        if self._pool_books() and cache_block_ids_by_layer_group:  # its final pages: the last commit's rebases
+            state = self._requests.get(request.request_id)
+            if state is not None:
+                self._check_books(state, cache_block_ids_by_layer_group)
         l1x = self._l1x()
         if l1x is not None:
             # Its blocks go back to the cold order, with the pages it ends on as the expected ones.
@@ -1753,6 +1774,47 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                     f"{state.request.request_id} were addressed with now belong to another block or request (a commit "
                     f"rebased them; {self._save_mode()}); totals {stats}"
                 )
+
+    def _pool_books(self) -> bool:
+        """TRTLLM_KV_POOL on a role that loads or saves: the pool's books name pages (book_pages)."""
+        return getattr(self, "_kv_pool", None) is not None and not self._config.capacity_only
+
+    def _book(self, state: _RequestState, current: Sequence[Sequence[int]], blocks) -> None:
+        """The pages of `blocks` in the full-attention groups' `current` view, as the pool's books name them."""
+        windowed = self._windowed_groups()
+        for group, indices in enumerate(current):
+            if group in windowed:
+                continue
+            for block in blocks:
+                if block < len(indices) and int(indices[block]) != BAD_PAGE_INDEX:
+                    state.book_pages.setdefault(int(block), int(indices[block]))
+
+    def _check_books(self, state: _RequestState, current: Sequence[Sequence[int]]) -> None:
+        """The blocks whose full-attention page is no longer the one the pool's books name: a commit rebased them onto
+        another page (KVCM's reuse tree -- another byte version of the same tokens), so the pool's loaded or signed
+        version is not what this request hands to its generation rank. Told to the pool once each
+        (`CtxPool.note_rebased`: they leave the hand-off's `used` and are named in its `rebased`)."""
+        if not state.book_pages:
+            return
+        windowed = self._windowed_groups()
+        fa = [indices for group, indices in enumerate(current) if group not in windowed]
+        if not fa:
+            return
+        indices = fa[0]
+        new = []
+        for block, page in state.book_pages.items():  # (only what the last pass booked: O(its blocks) a pass)
+            if block in state.rebased or block >= len(indices):
+                continue
+            now = int(indices[block])
+            if now != page and now != BAD_PAGE_INDEX:
+                new.append(block)
+        state.book_pages.clear()  # each booked block is checked once, after the commit that could rebase it
+        if new:
+            state.rebased.update(new)
+            pool = self._pool_to_release()
+            note = getattr(pool, "note_rebased", None) if pool is not None else None
+            if callable(note):
+                note(state.request.request_id, sorted(new))
 
     def pool_window_groups(self) -> Tuple[int, ...]:
         """Sliding-window layer groups, in the order lookup details carry them."""

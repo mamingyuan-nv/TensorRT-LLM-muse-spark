@@ -214,6 +214,17 @@ NONETA_WAIT_S_ENV = "TRTLLM_KV_POOL_NONETA_WAIT_S"
 RECOMPUTE_WEIGHT_ENV = "TRTLLM_KV_POOL_RECOMPUTE_WEIGHT"
 #: Restarts on short grants before the request's lookups are held below its last cut (max_end).
 CUT_RESTART_MAX = 2
+#: Set to 1 (default off) for the signature-cross fix (KVCM rebase, 11-24 2213994): the blocks a commit rebased onto
+#: another page of this rank's reuse tree after the pool's books named theirs (`note_rebased`, from the connector's
+#: page views) leave the hand-off's `used` and are named in its `rebased` [[first, count], ...] -- the pool keeps its
+#: host copy, the generation rank's copy (another byte version) is released as a duplicate, never pulled or attached
+#: under the pool's signature. Counted either way: loaded_but_rebased, saved_but_rebased.
+REBASED_HANDOFF_ENV = "TRTLLM_KV_POOL_REBASED_HANDOFF"
+#: Lost windows (11-24): N > 0 (default 0, off) -- a first bind answer without the new end's window write target is
+#: asked again (a write-only bind, hit 0) up to N times, TRTLLM_KV_POOL_RETRY_MAX-spaced, and a window that is not
+#: whole at the hand-off is named there (`win_abandoned`: its cause), so the directory registers no end it cannot
+#: resume. The causes are counted either way (win_given_up_<cause>, win_abandoned_<cause>).
+WIN_REASK_ENV = "TRTLLM_KV_POOL_WIN_REASK"
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
@@ -372,6 +383,8 @@ class CtxTunables:
     cut_by_cost: bool = False  # CUT_BY_COST_ENV
     noneta_wait_s: float = 2.0  # NONETA_WAIT_S_ENV
     recompute_weight: float = 1.0  # RECOMPUTE_WEIGHT_ENV
+    rebased_handoff: bool = False  # REBASED_HANDOFF_ENV
+    win_reask: int = 0  # WIN_REASK_ENV
     verify_timeout_s: float = 30.0
     write_wait_s: float = 0.02
     retry_s: float = 0.02  # first retry delay of an unanswered request; doubled up to retry_max_s
@@ -403,6 +416,8 @@ class CtxTunables:
                    cut_by_cost=os.environ.get(CUT_BY_COST_ENV, "0").strip() == "1",
                    noneta_wait_s=max(0.0, _env_float(NONETA_WAIT_S_ENV, 2.0)),
                    recompute_weight=max(0.0, _env_float(RECOMPUTE_WEIGHT_ENV, 1.0)),
+                   rebased_handoff=os.environ.get(REBASED_HANDOFF_ENV, "0").strip() == "1",
+                   win_reask=max(0, int(_env_float(WIN_REASK_ENV, 0.0))),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
                    check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)),
@@ -1322,6 +1337,10 @@ class _Req:
     cut_restarts: int = 0
     cut_last: bool = False
     noneta_waited: bool = False  # the current bind waited for a state without an ETA (counted once)
+    #: the full-attention blocks a commit rebased after the pool's books named their page (`note_rebased`; this run)
+    rebased: Set[int] = dataclasses.field(default_factory=set)
+    win_reasks: int = 0  # WIN_REASK_ENV: write-only binds sent for a missing window target (this run)
+    win_cause: str = ""  # why its window is not whole: the first give-up's cause (win_given_up_<cause>)
     # the new end (the chain's last block) and its window snapshot's blocks, in snapshot order (note_unit)
     end_block: Optional[int] = None
     win_blocks: Tuple[int, ...] = ()
@@ -1633,7 +1652,8 @@ class CtxPool:
             "rollback_resumes", "rollback_blocks",
             "dup_samples", "dup_queries", "dup_key_errors", "dup_walk_errors", "dup_query_failed",
             "dup_unsupported", "tokens_requests", "tokens_prompt", "tokens_tree", "tokens_computed",
-            "tokens_computed_discarded", "tokens_unbalanced", *(f"tokens_pool_{where}" for where in POOL_TOKEN_SOURCES)), 0)
+            "tokens_computed_discarded", "tokens_unbalanced", "loaded_but_rebased", "saved_but_rebased",
+            "rebased_after_handoff", *(f"tokens_pool_{where}" for where in POOL_TOKEN_SOURCES)), 0)
         if self.landed_after_h2d:  # LANDED_AFTER_H2D_ENV: its counters only with it
             self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
                                deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
@@ -2101,6 +2121,8 @@ class CtxPool:
                 self._write_timeline(job["st"])
             elif kind == "host_prefix":
                 self._run_host_prefix(job)
+            elif kind == "rewrite":
+                self._run_rewrite(rid, job)
             else:
                 self._run_bind(rid, job)
 
@@ -2241,6 +2263,43 @@ class CtxPool:
             heapq.heappush(self._timed, (now + max(delay, 0.0), next(self._seq), "bind", rid, again, b""))
             self._lock.notify_all()
 
+    def _run_rewrite(self, rid: int, job: dict) -> None:
+        """WIN_REASK_ENV (the directory thread): a write-only bind (hit 0, from 0) for the new end's window target its
+        first bind answer did not carry -- no reads, the request's targets as the directory has them now (a grant
+        nobody asked for goes back at once). A target that comes is the request's (`_take_targets_locked`); none, and
+        it is asked again while re-asks are left."""
+        with self._lock:
+            st = self._state(rid)
+            if st is None or st.write is not None or st.win_done or st.lost_sent:
+                return  # gone, or it has one (or its window is over) meanwhile
+        fields = {"rid": job["rid"], "hit": 0, "from": 0, "win_pages": job["win_pages"], "mode": job["mode"],
+                  "blocks": job["blocks"]}
+        if job.get("max_new") is not None:
+            fields["max_new"] = job["max_new"]
+        if job.get("win_tail") is not None:
+            fields["win_tail"] = job["win_tail"]
+        reply, body = self.directory.request("bind", b"", **fields)
+        status = reply.get("status")
+        got = None
+        if status in (OK, WAIT):
+            try:
+                got = DirectoryLink.parse_bind(reply, body, (self.fa_group, self.win_group),
+                                               (self._gpp[self.fa_group], self._gpp[self.win_group]))
+            except (ValueError, TypeError, IndexError, KeyError):
+                got = None
+        with self._lock:
+            st = self._state(rid)
+            grant = int(reply.get("grant") or 0) if status in (OK, WAIT) else 0
+            if grant:  # a write-only bind reads nothing: back at once
+                self.counts["stale_grants"] += 1
+                self._send_locked(rid, "load_done", rid=job["rid"], grant=grant, used=[])
+            if st is None or got is None:
+                return
+            had = st.write
+            self._take_targets_locked(st, got, dict(job, **{"from": 0}), rid)
+            if had is None and st.write is not None:
+                self.counts["win_reask_got"] = self.counts.get("win_reask_got", 0) + 1
+
     def _take_targets_locked(self, st: Optional[_Req], got: _BindReply, job: dict, rid: int) -> None:
         """Under self._lock: the write targets of a bind answer -- the request's, not the bind's (a bind asked again
         returns the same ones). A target this rank will not write -- its request gone, lost or refused, another
@@ -2294,6 +2353,14 @@ class CtxPool:
         if not dead and (st.write is not None or (job["from"] == 0 and job["win_pages"] > 0)):
             st.write_final = st.write is None  # a first-round answer without one: the directory had no room
             st.write_event.set()
+            if st.write is None and job["win_pages"] > 0 and st.win_reasks < self.tun.win_reask:
+                st.win_reasks += 1  # WIN_REASK_ENV: ask again for the target, a write-only bind, a little later
+                self.counts["win_reasks"] = self.counts.get("win_reasks", 0) + 1
+                again = {"rid": st.drid, "win_pages": job["win_pages"], "mode": job.get("mode", self.mode),
+                         "blocks": st.blocks, "max_new": st.max_new, "win_tail": st.win_tail}
+                heapq.heappush(self._timed, (self._clock() + self.tun.retry_max_s, next(self._seq), "rewrite",
+                                             st.rid, again, b""))
+                self._lock.notify_all()
 
     @staticmethod
     def _local_runs(st: _Req) -> Optional[Tuple[Tuple[int, int], ...]]:
@@ -3218,6 +3285,18 @@ class CtxPool:
             out, st.loaded_sigs = st.loaded_sigs, None
             return out
 
+    def note_rebased(self, rid: int, blocks: Sequence[int]) -> None:
+        """The connector saw a commit rebase `blocks` (full attention) onto another page after the pool's books named
+        theirs -- KVCM's own reuse tree swapped in another byte version of the same tokens (11-24 2213994: the pool's
+        loaded or signed version is then not what goes to the generation rank). Kept for the hand-off (REBASED_HANDOFF_ENV:
+        out of `used`, into `rebased`; counted either way); one after the hand-off is only counted."""
+        with self._lock:
+            st = self._state(rid)
+            if st is None:
+                self.counts["rebased_after_handoff"] += len(blocks)
+                return
+            st.rebased.update(int(b) for b in blocks)
+
     def note_discarded(self, tokens: int, cause: str) -> None:
         """A run of a request thrown away after it computed `tokens` context tokens (the connector's request_reset:
         `cause` verdict / paused / in_pass / restart): tokens_computed_discarded and tokens_computed_discarded_<cause>
@@ -3843,7 +3922,7 @@ class CtxPool:
             if task.st.unsigned_top is None or top > task.st.unsigned_top:
                 task.st.unsigned_top = top
         for st in step.windows:
-            self._give_up_window_locked(st, why, force=True)
+            self._give_up_window_locked(st, why, force=True, cause="dropped_step")
         for st, task in step.fa_tasks:
             if not st.lost_sent:
                 self._send_locked(st.rid, "copied", rid=st.drid, failed=[task])
@@ -4059,7 +4138,8 @@ class CtxPool:
                         win_pages.add(slot)
                     except Exception as exc:  # noqa: BLE001 - the window cannot be whole: given up, never wrong
                         with self._lock:
-                            self._give_up_window_locked(st, f"{type(exc).__name__}: {exc}")
+                            self._give_up_window_locked(st, f"{type(exc).__name__}: {exc}",
+                                                        cause="no_target" if write is None else "save_error")
         finally:
             ring.sort(key=lambda x: x[0])
             for block, runs in ring:  # one sign task per contiguous block range (`sig` meta first)
@@ -4093,7 +4173,7 @@ class CtxPool:
         """Under self._lock: a pass whose pages were not all written (or may be wrong): every window and FA write it
         touched is given up -- failed now, drained once nothing of this rank writes them."""
         for st, targets in step.touched:
-            self._give_up_window_locked(st, why, force=True)
+            self._give_up_window_locked(st, why, force=True, cause="pass_abandoned")
             for target in targets:
                 st.fa_reported.add(target)
                 if not st.lost_sent:
@@ -4289,6 +4369,8 @@ class CtxPool:
                 self.counts["win_signed"] += int(ok)
                 if not posted:
                     task.st.win_given_up = True
+                    task.st.win_cause = task.st.win_cause or "sign_refused"
+                    self.counts["win_given_up_sign_refused"] = self.counts.get("win_given_up_sign_refused", 0) + 1
                     self._fail_window_locked(task.st)
                 self._drained_locked(task.st)
 
@@ -4306,15 +4388,18 @@ class CtxPool:
             above += 1
         return 0 < above < len(written) and all(written[above:])
 
-    def _give_up_window_locked(self, st: _Req, why: str, force: bool = False) -> None:
+    def _give_up_window_locked(self, st: _Req, why: str, force: bool = False, cause: str = "other") -> None:
         """Under self._lock: the new end's window snapshot cannot be whole -- the directory fails its write task now
         (`copied` failed) and gets its grains back once nothing of this rank writes them (`copied` drained, a
         message of its own: the directory reads drained before failed). The new end is then not registered.
-        `force`: also a window marked whole whose sign task has not gone out (its last pass failed)."""
+        `force`: also a window marked whole whose sign task has not gone out (its last pass failed). `cause`:
+        win_given_up_<cause> (no_target, save_error, short_tail, not_whole, dropped_step, pass_abandoned)."""
         if st.win_done and not force:
             return
         st.win_done = st.win_given_up = True
+        st.win_cause = st.win_cause or cause
         self.counts["win_given_up"] += 1
+        self.counts[f"win_given_up_{cause}"] = self.counts.get(f"win_given_up_{cause}", 0) + 1
         _warn(self.counts["win_given_up"], f"request {st.drid}: {why}; its new end is not registered")
         if st.write is not None:
             self._fail_window_locked(st)
@@ -4380,9 +4465,16 @@ class CtxPool:
             if short:  # (the directory counts it and what later turns recompute for it)
                 self.counts["short_tail_ends"] += 1
                 self._give_up_window_locked(st, "the bottom of its window snapshot's rewind tail was never this "
-                                            "request's (fewer new blocks than the tail past its resume point)")
+                                            "request's (fewer new blocks than the tail past its resume point)",
+                                            cause="short_tail")
             elif st.write is not None and not st.win_done:
-                self._give_up_window_locked(st, "its window snapshot was not whole at the hand-off")
+                self._give_up_window_locked(st, "its window snapshot was not whole at the hand-off",
+                                            cause="not_whole")
+            abandoned = ""  # why its new end's window is not whole here: the directory must not register that end
+            if st.win_blocks and (st.win_given_up or (st.write is None and not st.win_done)):
+                abandoned = st.win_cause or "no_target"
+                key = f"win_abandoned_{abandoned}"
+                self.counts[key] = self.counts.get(key, 0) + 1
             self._settle_deferred_locked(st, "held back at the hand-off with its verdict or landing still pending")
             for i, target in enumerate(st.fa_writes):  # FA writes it did not write whole fail, then drain
                 if i not in st.fa_reported:
@@ -4399,9 +4491,20 @@ class CtxPool:
             loaded = st.loaded_end if st.loaded else 0
             signed = max(st.blocks if st.signed_low is None else st.signed_low,
                          0 if st.unsigned_top is None else st.unsigned_top + 1)  # every block from it on is signed
+            used = st.used
+            if st.rebased:  # a commit rebased them after the books named their page: another byte version goes to gen
+                used_blocks = {b for first, count in st.used for b in range(first, first + count)}
+                self.counts["loaded_but_rebased"] += len(st.rebased & used_blocks)
+                self.counts["saved_but_rebased"] += sum(1 for b in st.rebased if max(loaded, signed) <= b < st.blocks)
+                if self.tun.rebased_handoff:
+                    used = block_runs(used_blocks - st.rebased)
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
-                      "loaded": loaded, "signed_from": max(loaded, signed), "used": used_field(st.used),
+                      "loaded": loaded, "signed_from": max(loaded, signed), "used": used_field(used),
                       **({"short_tail": True} if short else {})}
+            if st.rebased and self.tun.rebased_handoff:
+                fields["rebased"] = used_field(block_runs(st.rebased))
+            if abandoned and self.tun.win_reask > 0:
+                fields["win_abandoned"] = abandoned
             local = self._local_runs(st)
             if local is not None:
                 fields["local"] = used_field(local)
@@ -4753,6 +4856,7 @@ class CtxPool:
                 self._send_locked(st.rid, "lost", rid=st.drid, why=str(reason or "restart"), side="ctx",
                                   drained=st.writes_inflight <= 0 and st.signs_inflight <= 0, scope="moved")
             st.move_blocks, st.computed, st.moved_sent = 0, False, False
+            st.rebased, st.win_reasks, st.win_cause = set(), 0, ""
             st.used_pass, st.used, st.local_first, st.computed_from = (), (), None, None
             st.pool_blocks = {}
             st.early_published = 0
