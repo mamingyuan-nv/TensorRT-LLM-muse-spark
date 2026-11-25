@@ -193,6 +193,11 @@ BIND_WAIT_S_ENV = "TRTLLM_KV_POOL_BIND_WAIT_S"  # segments still landing, waited
 EGRESS_SCHEDULE_ENV = "TRTLLM_KV_POOL_EGRESS_SCHEDULE"
 EGRESS_WAIT_MAX_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MAX_S"  # a liveness guard on a bind's wait (60 s: the load deadline)
 EGRESS_WAIT_MARGIN_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MARGIN_S"  # on top of eta_s (0.5 s)
+#: Set to 1 (default off; with EGRESS_SCHEDULE_ENV) for re-binding a waiting bind at the answer's eta_s instead of
+#: after its wait_s (`rebind_delay`; no eta_s: wait_s): at least retry_s (20 ms), at most the wait budget left. The
+#: directory's 1' (91a125ebdd) says eta_s == wait_s on a pure wait, and on a partial grant eta_s = max(wait_s, the gen
+#: reads' done_s): no re-bind before the granted reads can end. Counted as bind_rebind_at_eta.
+REBIND_AT_ETA_ENV = "TRTLLM_KV_POOL_EGRESS_REBIND_AT_ETA"
 #: The context's compute per prompt token, to price a recompute against a wait (11-24 A02 S1: a 680 k-token prompt in
 #: ~46 s on one DEP4 rank: 6.8e-5 s per token).
 RECOMPUTE_S_PER_TOKEN_ENV = "TRTLLM_KV_POOL_RECOMPUTE_S_PER_TOKEN"
@@ -338,6 +343,14 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name}={raw!r} is not a number") from exc
 
 
+def rebind_delay(tun: "CtxTunables", wait_s: float, eta_s: Optional[float], remaining_s: float) -> float:
+    """When a waiting bind asks again: after the answer's wait_s -- with REBIND_AT_ETA_ENV under the egress schedule,
+    at the waited state's ETA when it has one -- at least retry_s (a remainder smaller than that, a float's rounding,
+    would spin; past the deadline, the next answer ends the wait), at most the wait budget left."""
+    step = float(eta_s) if tun.rebind_at_eta and tun.egress_schedule and eta_s is not None else float(wait_s)
+    return max(tun.retry_s, min(step, float(remaining_s)))
+
+
 def bind_wait_limit(tun: "CtxTunables", waited_s: float, eta_s: Optional[float], blocks: int,
                     tokens_per_block: int) -> float:
     """How long in all a bind may wait for its segments (EGRESS_SCHEDULE_ENV, next sha 1'): without the schedule or an
@@ -381,6 +394,7 @@ class CtxTunables:
     egress_schedule: bool = False  # EGRESS_SCHEDULE_ENV
     egress_wait_max_s: float = 60.0
     egress_wait_margin_s: float = 0.5
+    rebind_at_eta: bool = False  # REBIND_AT_ETA_ENV
     recompute_s_per_token: float = 6.8e-5
     cut_by_cost: bool = False  # CUT_BY_COST_ENV
     noneta_wait_s: float = 2.0  # NONETA_WAIT_S_ENV
@@ -414,6 +428,7 @@ class CtxTunables:
                    egress_schedule=os.environ.get(EGRESS_SCHEDULE_ENV, "0").strip() == "1",
                    egress_wait_max_s=_env_float(EGRESS_WAIT_MAX_S_ENV, 60.0),
                    egress_wait_margin_s=_env_float(EGRESS_WAIT_MARGIN_S_ENV, 0.5),
+                   rebind_at_eta=os.environ.get(REBIND_AT_ETA_ENV, "0").strip() == "1",
                    recompute_s_per_token=_env_float(RECOMPUTE_S_PER_TOKEN_ENV, 6.8e-5),
                    cut_by_cost=os.environ.get(CUT_BY_COST_ENV, "0").strip() == "1",
                    noneta_wait_s=max(0.0, _env_float(NONETA_WAIT_S_ENV, 2.0)),
@@ -2245,9 +2260,9 @@ class CtxPool:
                 if st.tl is not None:
                     st.tl.bind_waits += 1
                     st.tl.mark("bind_wait", now)
-                # At least retry_s later: a remainder of the budget smaller than that (a float's rounding) would
-                # spin; past the deadline, the next answer ends the wait.
-                delay = max(self.tun.retry_s, min(wait_s, st.bind_started + limit - now))
+                delay = rebind_delay(self.tun, wait_s, eta, st.bind_started + limit - now)
+                if self.tun.rebind_at_eta and self.tun.egress_schedule and eta is not None:
+                    self.counts["bind_rebind_at_eta"] = self.counts.get("bind_rebind_at_eta", 0) + 1
                 again = dict(job, **{"from": first})
             elif status == GONE and not job["chain"] and "chain" in str(reply.get("error", "")):
                 self.counts["bind_chain_again"] += 1  # the directory forgot the request: bind again with its chain

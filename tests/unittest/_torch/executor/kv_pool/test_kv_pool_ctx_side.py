@@ -2170,6 +2170,74 @@ def test_t15_the_no_eta_wait_limit_is_the_lesser_of_its_cap_and_the_recompute():
 # T17 (next sha): the signature cross (KVCM rebase) leaves the hand-off's `used`; lost windows asked again and named
 
 
+def test_t18_rebind_delay_is_the_eta_with_the_switch_and_wait_s_without():
+    """REBIND_AT_ETA_ENV (with the egress schedule): a waiting bind asks again at the waited state's ETA, at least
+    retry_s, at most the budget left; without an ETA, or off, or without the schedule, after the answer's wait_s."""
+    delay = getattr(kc, "rebind_delay", None) or (lambda t, wait_s, _eta, left: max(t.retry_s, min(wait_s, left)))
+    on = t15_tun(egress_schedule=True, rebind_at_eta=True, retry_s=0.02)
+    assert delay(on, 0.02, 1.5, 10.0) == 1.5
+    assert delay(on, 0.02, 1.5, 0.4) == 0.4  # the budget left caps it
+    assert delay(on, 0.02, 0.001, 10.0) == 0.02  # the floor
+    assert delay(on, 0.3, None, 10.0) == 0.3  # no ETA: the answer's wait_s
+    for off in (t15_tun(egress_schedule=True, retry_s=0.02), t15_tun(rebind_at_eta=True, retry_s=0.02)):
+        assert delay(off, 0.02, 1.5, 10.0) == 0.02  # today's cadence
+    assert getattr(kc, "REBIND_AT_ETA_ENV", "TRTLLM_KV_POOL_EGRESS_REBIND_AT_ETA") == \
+        "TRTLLM_KV_POOL_EGRESS_REBIND_AT_ETA"
+
+
+@pytest.mark.parametrize("cut_by_cost", [False, True])
+@pytest.mark.parametrize("shape", ["pure_wait", "partial_grant"])
+def test_t18_a_waiting_bind_asks_again_at_the_eta(shape, cut_by_cost):
+    """1' bind pacing, both shapes of the directory's (91a125ebdd) wait answer -- [0, 6) granted, block 6 still landing:
+      - a pure wait, eta_s == wait_s == 1.0 s (counting down): asked again once, at about 1.0 s;
+      - a partial grant, wait_s 0.2 s (block 6's ETA) and eta_s 1.5 s (the granted gen reads' done_s): asked again at
+        about 1.5 s, not at 0.2 s -- the segment lands by 0.1 s, so the reverse run (70380bb636: no switch, t15_tun
+        leaves it out) binds at 0.2 s and fails on when the answer came, not on a name.
+    Either way at most one re-bind more than the first, and all of [0, 10) loads."""
+    wait_at, eta_at = (1.0, 1.0) if shape == "pure_wait" else (0.2, 1.5)
+    w = World(tunables=t15_tun(egress_schedule=True, rebind_at_eta=True, cut_by_cost=cut_by_cost,
+                               recompute_s_per_token=1.0, bind_wait_s=0.05, retry_s=0.02))
+    try:
+        hashes, data, urid = t15_landing(w)
+        first_wait = []
+
+        def eta(got, _fields):
+            if got.get("wait"):
+                now = time.monotonic()
+                if not first_wait:
+                    first_wait.append(now)
+                left = first_wait[0] - now
+                wait = list(got["wait"])
+                wait[1] = max(0.0, left + wait_at)
+                if cut_by_cost:  # the next sha's wait says it has an ETA (no_eta false)
+                    wait = wait[:2] + [wait[2] if len(wait) > 2 else "landing_gen", False]
+                got["wait"] = wait
+                got["eta_s"] = max(wait[1], left + eta_at)
+
+        t15_edit_binds(w, eta)
+        w.pool.lookup_ahead(54, 554, hashes, 11)
+        w.pump()
+        t15_bind(w, 54, hashes, 10)
+        assert w.pool._state(54).bind_answer is None and first_wait  # waiting, with an ETA
+        land_at = wait_at - 0.1
+        landed, deadline = False, time.monotonic() + 10.0
+        while w.pool._state(54).bind_answer is None and time.monotonic() < deadline:
+            if not landed and time.monotonic() >= first_wait[0] + land_at:
+                w.gen.land(str(urid), {b: data[(FA, b)] for b in range(6, 10)})
+                landed = True
+            w.pump()
+            time.sleep(0.002)
+        answered_after = time.monotonic() - first_wait[0]
+        result = t15_load(w, 54, hashes, 10)
+        assert result.ok and result.pages == 10 + len(snapshot_blocks(10))
+        assert answered_after >= eta_at - 0.05, f"answered after {answered_after:.3f} s"
+        binds = [f for f in w.sent("bind") if str(f.get("rid")) == "554"]
+        assert len(binds) <= 3, f"{len(binds)} binds for one wait"  # the first, one at the ETA (one more on a race)
+        assert w.pool.counts.get("bind_rebind_at_eta", 0) >= 1
+    finally:
+        w.close()
+
+
 @pytest.mark.parametrize("switch", [False, True])
 def test_t17_rebased_blocks_leave_the_handoffs_used_and_are_named(switch):
     """A second turn loads [0, 6); a commit then rebases blocks 2 and 3 onto other pages of the rank's own tree
