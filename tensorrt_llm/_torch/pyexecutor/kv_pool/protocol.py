@@ -403,7 +403,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
     "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants} (stage pad: a "
                           "gen_reads piece checked in the landing pad before any use -- a failure voids the SOURCE "
                           "unit's objects and counts gen_read_bad, never verify_bad on the reader's request), ok, "
-                          "mismatch, mismatch_pages (page indices in grant order: FA pages, then window pages)"},
+                          "mismatch, mismatch_pages (page indices in grant order: FA pages, then window pages); a "
+                          "pad pull's: pull, timed_out (its read ran past its timeout: the rank retires the slice), "
+                          "meta {slice, gen} as the task named them (the reservation the answer is for)"},
     "pull_ended": {"->engine": "task (the pad pull's, answered `verified` pull unsafe with `ends`), rid, group, pages, "
                              "mover, pull unsafe, ended, ok false, error; the directory never hears it"},
     "sig": {"->dir": "the mover's result of signing new FA blocks: rid, group, pages, meta {first: block ordinal of "

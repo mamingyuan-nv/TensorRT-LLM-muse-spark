@@ -3354,14 +3354,15 @@ class World:
                     self.count(key, g.pool.counts.get(key, 0))
             for c in self.ctx:
                 self._check_token_ledger(c)
-                for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "pad_recovered", "remote_task_refused",
+                for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "pad_retired_bytes", "pad_late_answers",
+                            "pad_ended_kept", "remote_task_refused",
                             "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted",
                             "saves_queued"):
                     self.count(f"ctx_{key}", c.pool.counts[key])
-                if c.pool.pad.in_use():  # every read has ended by now: a slice retired for one is back (`stuck`)
-                    self.fail("stuck", f"{c.peer}: {c.pool.pad.in_use()} landing pad slices still out "
-                                       f"({c.pool.counts['pad_retired']} retired, {c.pool.counts['pad_recovered']} "
-                                       "back after their reads ended)")
+                retired = c.pool._retired_slices()  # (out for good: a GET of theirs may have landed late)
+                if c.pool.pad.in_use() != retired:  # every other slice is back by now (`stuck`)
+                    self.fail("stuck", f"{c.peer}: {c.pool.pad.in_use()} landing pad slices still out, {retired} "
+                                       "of them retired for good")
 
     def _check_token_ledger(self, c: "CtxRank") -> None:
         """The context rank's prompt-token ledger (its stats line's tokens_*) against the world's, over its hand-offs:
@@ -3620,19 +3621,21 @@ def test_a_pad_slice_whose_h2d_submit_failed_left_out_is_caught_on_every_seed(mo
 @pytest.mark.parametrize("seed", SEEDS)
 def test_with_late_and_unsafe_pad_pulls_the_world_keeps_every_invariant(seed):
     """The pad-fault arm (four pieces in flight): PAD_FAULT_STEPS' pulls answered late or unsafe -- no slice of theirs
-    goes back before their bytes landed (`pad_reuse`): a late one comes back with its answer, an unsafe one is
-    retired until its read has ended, then comes back with the mover's `pull_ended` (`stuck` at the end)."""
+    goes back while their bytes may still land (`pad_reuse`): each is retired for good -- neither the late answer nor
+    the mover's `pull_ended` brings it back (M4: no fence proves their GETs ended) -- and every other slice is back
+    at the drain (`stuck`)."""
     w = World(seed, pad_inflight=4, pad_faults=True).run()
     print(f"\n[world pad faults {seed}] {w.stats}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "pad_late", "pad_unsafe", "ctx_pad_retired")), w.stats
-    assert w.stats["ctx_pad_recovered"] == w.stats["ctx_pad_retired"] == w.stats["pad_ended"], w.stats
+    assert w.stats["ctx_pad_retired"] == w.stats["pad_late"] + w.stats["pad_unsafe"], w.stats
+    assert w.stats["ctx_pad_ended_kept"] == w.stats["pad_ended"], w.stats
 
 
 def test_a_pad_slice_given_back_while_its_read_may_still_write_it_is_caught_on_every_seed(monkeypatch):
     """The ablation (ctx_side.CtxPool._pad_may_still_write: never -- a slice whose pull is unanswered goes back when its
     loader gives up, one answered unsafe goes back too): the pad-fault arm's late and unsafe reads may still write
     slices given back -- `pad_reuse` catches it on all eight seeds."""
-    monkeypatch.setattr(kc.CtxPool, "_pad_may_still_write", staticmethod(lambda answered, fields, ended=False: False))
+    monkeypatch.setattr(kc.CtxPool, "_pad_may_still_write", staticmethod(lambda answered, fields: False))
     missed = []
     for seed in SEEDS:
         try:
@@ -3641,21 +3644,6 @@ def test_a_pad_slice_given_back_while_its_read_may_still_write_it_is_caught_on_e
         except Violation as v:
             assert v.check == "pad_reuse", v
     assert not missed, f"a pad slice given back while its read could still write it went uncaught on seeds {missed}"
-
-
-def test_a_pad_slice_left_retired_after_its_unsafe_read_ended_is_caught_on_every_seed(monkeypatch):
-    """The ablation (ctx_side.CtxPool._pad_after_ended: nothing -- the slice retired for a read answered unsafe stays
-    out after the mover's `pull_ended`, as before the follow-up): the pad-fault arm's unsafe reads leave slices out
-    for good -- `stuck` catches it at the drain on all eight seeds."""
-    monkeypatch.setattr(kc.CtxPool, "_pad_after_ended", lambda self, region: None)
-    missed = []
-    for seed in SEEDS:
-        try:
-            World(seed, pad_inflight=4, pad_faults=True).run()
-            missed.append(seed)
-        except Violation as v:
-            assert v.check == "stuck" and "landing pad slices still out" in str(v), v
-    assert not missed, f"a pad slice left retired after its unsafe read ended went uncaught on seeds {missed}"
 
 
 def test_a_pad_slice_reused_while_its_h2d_copies_are_queued_is_caught_on_every_seed(monkeypatch):

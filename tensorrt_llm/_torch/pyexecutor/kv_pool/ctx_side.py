@@ -1669,7 +1669,8 @@ class CtxPool:
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
             "kept", "kept_dropped", "evicted_states", "over_cap", "end_mismatch", "remote_task_refused",
             "targets_returned", "gen_read_loads", "gen_read_pages", "gen_read_bytes", "gen_read_pieces",
-            "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "pad_retired", "pad_recovered",
+            "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "pad_retired", "pad_retired_bytes",
+            "pad_ended_kept", "pad_late_answers", "pad_stale_answers", "pad_gen_mismatch",
             "reference_compared", "reference_bad",
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
@@ -1702,8 +1703,7 @@ class CtxPool:
         if self.load_liveness:  # LOAD_LIVENESS_ENV: its counters only with it
             self.counts.update(load_deadline_recompute=0, load_deadline_recompute_blocks=0,
                                load_deadline_recompute_tokens=0, load_deadline_age=0, load_deadline_unanswered=0,
-                               unreadable_reported=0, slices_retired=0, slices_recovered_late=0,
-                               pad_ended_kept=0, pad_floor_recompute=0,
+                               unreadable_reported=0, slices_retired=0, pad_floor_recompute=0,
                                fences=0, fence_failed=0, slices_recovered_fence=0)
         if self.timeline:
             self.counts.update(timelines=0, timeline_errors=0)
@@ -2893,9 +2893,13 @@ class CtxPool:
         its slice free again once those copies ran -- later pieces are read and checked while it is copied. Returns (the
         H2D tickets, None) or (the tickets, (reason, reoffer)) -- nothing unchecked was copied; a bad check reached
         the directory from the mover itself (its `verified`, meta stage "pad": the source's objects are voided there,
-        this request's new end stays acceptable). A slice the mover may still write is never reused: one whose answer
-        did not come in time is freed by its late answer, one whose read the mover could not stop (`pull` "unsafe")
-        is retired (`pad_retired`) until the mover's `pull_ended` says that read has ended (`pad_recovered`)."""
+        this request's new end stays acceptable). Each slice is taken under a reservation generation (RegionPool): the
+        pull's answer names it (meta slice, gen) and is taken only for that reservation, and its bytes are copied H2D
+        only while the slice is still out under it. A slice the mover may still write is never reused: one whose pull
+        went unanswered in time, was answered `unsafe`, or ran past its timeout (`timed_out`) is retired for good
+        (`_retire_slice`, pad_retired and its bytes counted) -- no late answer and no `pull_ended` brings it back,
+        neither proves the read's GETs ended (NIXL's release is not a fence); only a fence of its source would
+        (reserved, PAD_FENCE_ENV)."""
         if not items:
             return [], None
         self.counts["gen_read_loads"] += 1
@@ -2932,58 +2936,31 @@ class CtxPool:
         failure = None
 
         def free(p: dict, abandon: bool = False) -> None:
-            """The piece's slice back, once: now if the mover answered, else (`abandon`) with its late answer; while
-            the answer says the read may still write it, retired -- back with the mover's `pull_ended`.
-            LOAD_LIVENESS_ENV: a slice whose pull went unanswered (abandoned) or was answered unsafe is retired for good
-            (`_retire`, listed by source): only a late answer that its read did not write brings it back."""
+            """The piece's slice back, once -- when the mover answered that its read wrote all it ever will (read,
+            failed, void, refused) and within its timeout; otherwise (`abandon` with no answer yet, an answer unsafe or
+            timed out) retired for good."""
             with p["lock"]:
-                hold = self._pad_may_still_write(p["done"].is_set(), p["fields"], p["ended"])
-                abandoned = abandon and not p["done"].is_set() and hold
-                if abandoned:
-                    p["abandoned"] = True
-                    listed, p["listed"] = p["listed"], True
-                elif p["freed"]:
+                if p["freed"] or p["retired"]:
                     return
+                retire = self._pad_may_still_write(p["done"].is_set(), p["fields"])
+                if retire:
+                    p["retired"] = True
+                    p["abandoned"] = abandon and not p["done"].is_set()
                 else:
                     p["freed"] = True
-                    unsafe = hold and p["done"].is_set()
-                    p["retired"] = unsafe
-                    listed = p["listed"]
-                    if self.load_liveness and unsafe:
-                        p["listed"] = True
-            if abandoned:
-                if self.load_liveness and not listed:
-                    self._retire(p)
-                return
-            if listed and not unsafe:  # its late answer: its read did not write -- off the retired list, back
-                self._unretire(p)
-            elif self.load_liveness and unsafe and not listed:  # answered unsafe in time: retired for good
-                self._retire(p)
-            if unsafe:
-                with self._lock:
-                    self.counts["pad_retired"] += 1
-                _warn(self.counts["pad_retired"], f"rank {self.rank}: a pull of {p['source']}'s HBM "
-                      "may still write its landing pad slice: that slice is retired"
-                      + (" until the read has ended" if (p["fields"] or {}).get("ends") else ""))
+            if retire:
+                self._retire_slice(p)
             else:
-                if listed:  # back after its late answer
-                    self._pad_once_retired.add(p["region"].index)
                 self.pad.release(p["region"])
 
         def ended(p: dict) -> None:
-            """The mover's `pull_ended`: the piece's read, answered unsafe, has ended -- a retired slice back.
-            LOAD_LIVENESS_ENV: not back -- the transport does not promise that read stopped (pad_ended_kept)."""
-            if self.load_liveness:
-                with p["lock"]:
-                    p["ended"] = True
-                with self._lock:
-                    self.counts["pad_ended_kept"] += 1
-                return
+            """The mover's `pull_ended`: the read answered unsafe has ended as far as the mover can tell -- counted
+            (pad_ended_kept); its slice stays retired (closing endpoints and letting the transfer go stop no GET the
+            NIC posted)."""
             with p["lock"]:
                 p["ended"] = True
-                back, p["retired"] = p["retired"], False
-            if back:
-                self._pad_after_ended(p["region"])
+            with self._lock:
+                self.counts["pad_ended_kept"] += 1
 
         def finish(p: dict) -> Optional[tuple]:
             started = self._clock()
@@ -3035,6 +3012,11 @@ class CtxPool:
                        "gen_read_nonfinite" if fields.get("bad_pages") else "gen read check refused")
                 return f"{why}: {fields.get('first') or fields.get('error') or fields}", False
             region = p["region"]
+            if not self.pad.holds(region):  # (never: the slice is this piece's until its H2D copies ran)
+                with self._lock:
+                    self.counts["pad_gen_mismatch"] += 1
+                return (f"landing pad slice {region.index} is no longer out under reservation {region.gen}: its bytes "
+                        "are not this piece's", True)
             if prof:
                 self._gen_cpu_add("check", c1, w1)
                 c1, w1 = time.thread_time(), time.perf_counter()
@@ -3103,18 +3085,24 @@ class CtxPool:
                 source = f"{key[1]}/{key[2]}" if victim else f"{key[0]}/{key[1]}"
                 p = {"piece": piece, "key": key, "region": region, "done": threading.Event(), "fields": None,
                      "abandoned": False, "freed": False, "retired": False, "ended": False, "lock": threading.Lock(),
-                     "group": group, "source": source, "listed": False}
+                     "group": group, "source": source}
 
                 def on_result(op, fields, _payload, p=p):
                     if op == "pull_ended":  # after an answer with `ends`: its read has ended
                         ended(p)
                         return
+                    meta, region = fields.get("meta") or {}, p["region"]
+                    if meta.get("slice") != region.index or meta.get("gen") != region.gen:  # not this reservation's
+                        with self._lock:
+                            self.counts["pad_stale_answers"] += 1
+                        return
                     with p["lock"]:
                         p["fields"] = fields
                         p["done"].set()
-                        late = p["abandoned"] and not p["freed"]
-                    if late:
-                        free(p)
+                        late = p["retired"]
+                    if late:  # answered after its loader gave up: the slice stays retired
+                        with self._lock:
+                            self.counts["pad_late_answers"] += 1
 
                 gpp = self._gpp[group]
                 if victim:  # a lender's lent slots, each with the generation it landed at (I29: checked by the mover)
@@ -3126,7 +3114,8 @@ class CtxPool:
                 header = {"kind": "pull", "group": group, "rid": st.drid, "version": 0,
                           "pages": [[[numa, seg, first + j * gpp, gpp]] for j in range(len(piece))], "source": src,
                           "timeout_s": float(self.tun.gen_read_timeout_s),
-                          "meta": {"grants": sorted({row.grant for row, _k, _r in piece}), "stage": "pad"}}
+                          "meta": {"grants": sorted({row.grant for row, _k, _r in piece}), "stage": "pad",
+                                   "slice": region.index, "gen": region.gen}}
                 try:
                     p["task"] = self.mover.post(header, pack_u64([row.sigs[k] for row, k, _r in piece]), on_result)
                 except Exception as exc:  # noqa: BLE001 - never read, never used
@@ -3210,35 +3199,30 @@ class CtxPool:
               f"instead of being offered again ({n} so far)")
         return False
 
-    def _retire(self, p: dict) -> None:
-        """Piece `p`'s pad slice is retired for good (its pull unanswered, or answered unsafe): listed for its source
-        (slices_retired), back only with a late answer that its read did not write (`_unretire`) -- or, reserved
-        (PAD_FENCE_ENV), the mover's fence of the source (`_on_fence`)."""
+    def _retire_slice(self, p: dict) -> None:
+        """Piece `p`'s pad slice is retired for good -- its pull unanswered when its loader gave up, answered unsafe,
+        or past its timeout: a GET of it may still land -- counted (pad_retired, pad_retired_bytes, disclosed on the
+        stats line) and listed for its source; back only with a fence of the source (reserved, PAD_FENCE_ENV:
+        `_on_fence`)."""
         source = p["source"]
         with self._lock:
-            self.counts["slices_retired"] += 1
+            self.counts["pad_retired"] += 1
+            self.counts["pad_retired_bytes"] += int(p["region"].nbytes)
+            if self.load_liveness:
+                self.counts["slices_retired"] += 1
             listed = self._retired.setdefault(source, [])
             listed.append(p)
             ask = (self.pad_fence and len(listed) >= RETIRED_FENCE_SLICES and source not in self._fence_pending)
             if ask:
                 self._fence_pending.add(source)
                 covered = list(listed)
-            n = self.counts["slices_retired"]
-        _warn(n, f"rank {self.rank}: a pad slice is retired for good (a pull of {source}'s HBM unanswered or answered "
-              f"unsafe: it may still write it); {self._retired_slices()} of {len(self._pad_rows)} retired")
+            n = self.counts["pad_retired"]
+        why = ("unanswered" if p.get("abandoned") else "answered timed out" if (p["fields"] or {}).get("timed_out")
+               else "answered unsafe")
+        _warn(n, f"rank {self.rank}: a landing pad slice is retired for good (a pull of {source}'s HBM {why}: a GET "
+              f"of it may still land); {self._retired_slices()} of {len(self._pad_rows)} retired")
         if ask:
             self._ask_fence(p["key"], source, covered)
-
-    def _unretire(self, p: dict) -> None:
-        """A retired piece's late answer: its read did not write (read, failed, void, refused) -- off the list."""
-        with self._lock:
-            listed = self._retired.get(p["source"])
-            if listed is not None and any(q is p for q in listed):
-                listed[:] = [q for q in listed if q is not p]
-                if not listed:
-                    self._retired.pop(p["source"], None)
-                if self.load_liveness:
-                    self.counts["slices_recovered_late"] += 1
 
     def _retired_slices(self) -> int:
         with self._lock:
@@ -3251,7 +3235,7 @@ class CtxPool:
     def _pad_below_floor(self) -> Optional[Tuple[str, bool]]:
         """The failure of a pad load once the pad's usable slices (all but the retired ones) are below its floor --
         it recomputes (not re-offerable; counted pad_floor_recompute) -- or None. Logged once each time it falls
-        below, and once when it is back above (a late answer brought slices back)."""
+        below, and once when it is back above (a fence of a source brought slices back)."""
         total, retired, floor = len(self._pad_rows), self._retired_slices(), self._pad_floor()
         below = total > 0 and total - retired < floor
         with self._lock:
@@ -3316,20 +3300,13 @@ class CtxPool:
                 f"not fenced ({fields.get('error') or 'not ok'}): its slices stay retired"))
 
     @staticmethod
-    def _pad_may_still_write(answered: bool, fields: Optional[Mapping[str, Any]], ended: bool = False) -> bool:
-        """Whether the mover may still write a pull's pad slice: no answer yet (a loader that gave up waiting frees it
-        with the late answer), or an answer saying its read may still land (`pull` "unsafe": retired) and no
-        `pull_ended` since. The CPU world's ablation patches this: such a slice goes back at once."""
-        return not answered or ((fields or {}).get("pull") == "unsafe" and not ended)
-
-    def _pad_after_ended(self, region: Any) -> None:
-        """A slice retired for a read answered unsafe, back once the mover's `pull_ended` says that read has ended
-        (its endpoints closed, its transfer let go: nothing of it writes any more). Counted `pad_recovered`. The CPU
-        world's ablation patches this: the slice stays retired."""
-        self._pad_once_retired.add(region.index)
-        self.pad.release(region)
-        with self._lock:
-            self.counts["pad_recovered"] += 1
+    def _pad_may_still_write(answered: bool, fields: Optional[Mapping[str, Any]]) -> bool:
+        """Whether a GET of a pull may still land in its pad slice: no answer yet, or an answer saying its read may
+        still write (`pull` "unsafe") or ran past its timeout (`timed_out`: NIXL said DONE late -- its status is the
+        transfer's last request's, an earlier one may still be in flight). The CPU world's ablation patches this:
+        such a slice goes back at once."""
+        f = fields or {}
+        return not answered or f.get("pull") == "unsafe" or bool(f.get("timed_out"))
 
     def _pad_after_h2d(self, region: Any) -> Callable[[Any], None]:
         """The `then` of a checked piece's H2D copies: its pad slice back once they ran. The CPU world's ablation
@@ -3346,6 +3323,7 @@ class CtxPool:
         except Exception as exc:  # noqa: BLE001 - its copies cannot be shown run: never reused
             with self._lock:
                 self.counts["pad_retired"] += 1
+                self.counts["pad_retired_bytes"] += int(region.nbytes)
             _warn(self.counts["pad_retired"], f"rank {self.rank}: a landing pad slice whose H2D copies failed "
                   f"cannot be shown free ({type(exc).__name__}: {exc}): that slice is retired")
 
@@ -5063,7 +5041,8 @@ class CtxPool:
                 "gen_read_pad_s": round(self.wait_s["gen_read"], 3), "gen_read_bad": self.counts["gen_read_bad"],
                 "source_limits": self.limits.snapshot() if self.limits is not None else None,
                 "gen_read_loads": self.counts["gen_read_loads"], "pad_retired": self.counts["pad_retired"],
-                "pad_recovered": self.counts["pad_recovered"],
+                "pad_retired_bytes": self.counts["pad_retired_bytes"], "pad_retired_now": self._retired_slices(),
+                "pad_late_answers": self.counts["pad_late_answers"],
                 "reference_compared": self.counts["reference_compared"], "reference_bad": self.counts["reference_bad"],
                 "recomputed_owned_blocks": sum(self.recomputed_owned.values()),
                 "recomputed_owned_by_reason": dict(self.recomputed_owned),

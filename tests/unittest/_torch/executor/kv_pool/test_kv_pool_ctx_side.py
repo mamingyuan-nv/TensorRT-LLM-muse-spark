@@ -1664,10 +1664,11 @@ def test_without_a_gen_source_in_the_mover_a_gen_held_prefix_is_recomputed(monke
         w.close()
 
 
-def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice_until_its_read_has_ended(monkeypatch):
+def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice_for_good(monkeypatch):
     """A read that may still write its pad slice (`pull` "unsafe", answered with `ends`): the load fails and is offered
-    again, that slice stays out (pad_retired) while the read may still write it, and comes back with the mover's
-    `pull_ended` once the read has ended (pad_recovered) -- before, it was out for the rest of the run."""
+    again, and that slice is retired for good (pad_retired, its bytes counted) -- the mover's `pull_ended` does not
+    bring it back (closing the peer's endpoints and letting the transfer go stop no GET the NIC posted: NIXL's
+    release is not a fence)."""
     source = FakeGenSource()
     w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
     try:
@@ -1678,23 +1679,63 @@ def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice_until_its_read_ha
         result, _placed = second_turn(w, 5, hashes, 12, urid=505, window=False)
         assert not result.ok and result.reoffer and "could not be stopped" in result.reason
         c = w.pool.counts
-        assert (c["pad_retired"], c["pad_recovered"], c["gen_read_errors"]) == (1, 0, 1) and w.pool.pad.in_use() == 1
+        assert (c["pad_retired"], c["gen_read_errors"]) == (1, 1) and w.pool.pad.in_use() == 1
+        assert c["pad_retired_bytes"] == w.pool._pad_bytes and w.pool.stats()["pad_retired_now"] == 1
         unsafe, = [f for _h, f, _p in w.mover.ops("verified") if f["pull"] == "unsafe"]
         assert unsafe["ends"]
         w.pump()
         assert w.sent("load_done") and w.reads_held() == 0
-        time.sleep(3 * km.AFTER_UNSAFE_POLL_S)
-        assert w.pool.pad.in_use() == 1  # the read has not ended: still out
         source.ended[0].set()  # the mover closed its peer's endpoints and let go of the transfer
-        deadline = time.monotonic() + 10
-        while w.pool.pad.in_use() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert w.pool.pad.in_use() == 0 and c["pad_recovered"] == 1 and c["pad_retired"] == 1
-        assert w.mover.mover.stats()["pulls"]["ended"] == 1
-        both = [w.pool.pad.take(timeout=0) for _ in range(2)]  # both slices free for the next load
-        assert all(r is not None for r in both) and len({r.index for r in both}) == 2
-        for r in both:
-            w.pool.pad.release(r)
+        assert wait_for(lambda: c["pad_ended_kept"] == 1, timeout=10)
+        assert w.pool.pad.in_use() == 1 and w.mover.mover.stats()["pulls"]["ended"] == 1  # still retired
+        free = w.pool.pad.take(timeout=0)
+        assert free is not None and w.pool.pad.take(timeout=0) is None  # one slice left for the next load
+        w.pool.pad.release(free)
+    finally:
+        w.close()
+
+
+def test_a_pull_that_timed_out_retires_its_slice_and_its_late_get_never_reaches_a_later_load(monkeypatch):
+    """M4 (R1, LMCache's P2P release-on-timeout): the mover's read of a piece runs past its timeout -- NIXL says DONE
+    late, and its status is the transfer's last request's: a GET of it may still land -- answered `failed` with
+    `timed_out`: that slice is retired for good (pad_retired, its bytes counted) and the load is offered again. The
+    late GET's bytes then land in that slice while a later load's H2D copies are being submitted: the later load
+    never had the slice, and every page it loaded holds the source's bytes."""
+    source = FakeGenSource()
+    w = World(pad_grains=6, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
+    try:
+        hashes = chain(14, 36)
+        data = w.store(hashes, 12)
+        gen_held(w, monkeypatch, source, data, range(8, 12))
+        real_read, late = source.read, []
+
+        def read(instance, rank, generation, pages, dsts, timeout_s):
+            real_read(instance, rank, generation, pages, dsts, timeout_s)
+            if not late:  # the first read: DONE past its timeout (mover.NixlPullSource._transfer's TimeoutError)
+                late.append([(int(a), int(n)) for spans in dsts for a, n in spans])
+                raise TimeoutError("a NIXL read of its pages took over its timeout")
+
+        monkeypatch.setattr(source, "read", read)
+        result, _placed = second_turn(w, 5, hashes, 12, urid=505, window=False)
+        assert not result.ok and result.reoffer
+        c = w.pool.counts
+        timed, = [f for _h, f, _p in w.mover.ops("verified") if f.get("timed_out")]
+        assert timed["pull"] == "failed" and not timed["ok"]
+        assert c["pad_retired"] == 1 and c["pad_retired_bytes"] == w.pool._pad_bytes and w.pool.pad.in_use() == 1
+        w.pump()
+        real_submit, landed_late = kc.CtxPool._submit, []
+
+        def submit(self, copier, plan, *, source=None, then=None):
+            if then is not None:  # a checked piece's H2D copies: the late GET lands in the timed-out slice now
+                for address, n in late[0]:
+                    ctypes.memset(address, 0xDD, n)
+                landed_late.append(1)
+            return real_submit(self, copier, plan, source=source, then=then)
+
+        monkeypatch.setattr(kc.CtxPool, "_submit", submit)
+        again, placed = second_turn(w, 6, hashes, 12, urid=506, window=False)
+        assert again.ok and landed_late and all(landed(w, data, placed))
+        assert w.pool.pad.in_use() == 1 and c["pad_retired"] == 1  # the retired slice, never taken again
     finally:
         w.close()
 

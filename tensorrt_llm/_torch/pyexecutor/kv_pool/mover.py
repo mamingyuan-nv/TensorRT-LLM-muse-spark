@@ -28,7 +28,9 @@ Four task kinds, each over whole pages given as grain runs of this machine's are
   into that rank's landing pad through its GenSource (`NixlPullSource`: the NIC, its own NIXL agent), then the same
   comparison; answer `verified` with `pull` "read" (the check's verdict is the answer's), "refused" (not attempted),
   "failed" (nothing more is written) or "unsafe" (the read may still write the pad: the rank keeps that slice out;
-  with `ends`, a `pull_ended` follows once the read has ended, and the slice goes back then). Only the pads are ever
+  with `ends`, a `pull_ended` follows once the read has ended as far as the mover can tell -- the slice stays out
+  all the same: no fence proves its GETs stopped); `timed_out` when the read ran past its timeout_s (NIXL said DONE
+  late; its status is the transfer's last request's, so the rank retires that slice too). Only the pads are ever
   written (`pull_areas`); only a checked piece is copied H2D by the rank.
   With `land` (M1b's write-back, TRTLLM_KV_POOL_GEN_WRITEBACK=pull; only the directory orders it) the pull reads a
   generation rank's finished blocks into arena grains the directory reserved for them -- never a rank area -- and
@@ -1417,6 +1419,9 @@ class _Task:
     source: Optional[tuple] = None  # a pull's (instance, rank, generation, pages); a victim's ("victim", instance,
     # rank, group, [(slot, generation), ...])
     pull: str = "refused"  # a pull's PULL_STATES
+    #: its read ran past its timeout_s (NIXL said DONE late): answered `timed_out` -- its pad slice is retired (NIXL's
+    #: status is a transfer's last request's: an earlier GET may still land)
+    timed_out: bool = False
     read_s: float = 0.0
     trusted: bool = False  # submitted by the directory (a land pull is taken from it alone)
     ends: bool = False  # a pad pull answered unsafe whose read says when it ended: a `pull_ended` follows
@@ -1777,6 +1782,7 @@ class Mover:
                 task.reads = 1
         except Exception as exc:  # noqa: BLE001 - a read that failed: answered, never checked
             task.pull = self._pull_state(exc)
+            task.timed_out = isinstance(exc, TimeoutError)
             task.error = f"pull: {exc}" if task.pull == "unsafe" else f"pull: {type(exc).__name__}: {exc}"
             ended = getattr(exc, "ended", None) if task.pull == "unsafe" else None
         task.read_s = time.perf_counter() - started
@@ -2185,6 +2191,8 @@ class Mover:
         payload = b""
         if task.kind == "pull":
             fields.update(pull=task.pull, read_s=round(task.read_s, 6))
+            if task.timed_out:
+                fields["timed_out"] = True
             if h.get("land"):  # only the directory's land pulls are its business, whatever their outcome
                 fields["land"] = bool(task.trusted)
             if task.ends:  # (MoverLink keeps the rank's callback for the follow-up)

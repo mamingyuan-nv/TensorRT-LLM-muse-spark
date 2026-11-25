@@ -424,7 +424,27 @@ def test_region_pool_hands_out_free_regions_only():
     pool.release(a)
     with pytest.raises(KeyError):
         pool.release(a)
-    assert pool.take(timeout=0) == a
+    again = pool.take(timeout=0)
+    assert (again.index, again.address, again.gen) == (a.index, a.address, a.gen + 1)
+
+
+def test_a_region_is_released_and_held_only_under_the_reservation_it_was_taken_under():
+    """Each take is a new reservation of its region (Region.gen): a holder of an older one neither frees it (KeyError:
+    stale, the region stays out for its new holder) nor sees it held (`holds`) -- what a landing pad's reader checks
+    before it uses a slice's bytes."""
+    st = StreamOrderedCopies()
+    pool = kr.RegionPool([(Buf(PAGE).base, PAGE)], [copier(st)])
+    first = pool.take(timeout=0)
+    assert first.gen == 1 and pool.holds(first)
+    pool.release(first)
+    assert not pool.holds(first)
+    second = pool.take(timeout=0)
+    assert second.index == first.index and second.gen == 2 and pool.holds(second) and not pool.holds(first)
+    with pytest.raises(KeyError, match="stale"):
+        pool.release(first)
+    assert pool.in_use() == 1 and pool.holds(second)
+    pool.release(second)
+    assert pool.in_use() == 0
 
 
 def owner_arena(machine: str, drv: FakeCuMemDriver) -> ka.CuMemArena:

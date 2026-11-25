@@ -331,6 +331,38 @@ def test_a_read_that_fails_or_may_still_write_is_answered_without_a_check():
         arena.close()
 
 
+@pytest.mark.parametrize("native_on", [False, True])
+def test_a_read_done_past_its_timeout_is_answered_failed_and_timed_out(monkeypatch, native_on):
+    """NixlPullSource's TimeoutError -- the read said DONE, but past its timeout_s: its status is the transfer's last
+    request's, so a GET of it may still land -- answered failed (nothing checked) and `timed_out`, on both paths: the
+    rank retires that pad slice for good (ctx_side). A read that failed otherwise says no timed_out."""
+    if native_on and km.native_module()[0] is None:
+        pytest.skip("no native core here")
+    source = FakeGenSource()
+    _data, sigs = held(source, [1, 2])
+    arena, export, mover = rig(source)
+    mover.close()
+    mover = km.Mover(arena, small_layout(), threads=1, gen_source=source, pull_areas=km.pad_areas(export),
+                     native=native_on)
+    try:
+        real = source.read
+
+        def late(*a, **kw):
+            real(*a, **kw)
+            raise TimeoutError("a NIXL read of 2 pages of g/0 took over 5 s")
+
+        monkeypatch.setattr(source, "read", late)
+        op, fields, _ = mover.run(pull(export, [1, 2]), sigs, timeout=30)
+        assert (op, fields["pull"], fields["ok"], fields.get("timed_out")) == ("verified", "failed", False, True)
+        source.fail = 1
+        monkeypatch.setattr(source, "read", real)
+        op, fields, _ = mover.run(pull(export, [1, 2]), sigs, timeout=30)
+        assert fields["pull"] == "failed" and "timed_out" not in fields
+    finally:
+        mover.close()
+        arena.close()
+
+
 def test_a_pull_is_refused_without_a_source_outside_a_pad_or_with_its_pages_off():
     source = FakeGenSource()
     arena, export, mover = rig(source)

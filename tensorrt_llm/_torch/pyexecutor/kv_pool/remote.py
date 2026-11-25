@@ -1171,18 +1171,24 @@ class Region(NamedTuple):
     index: int
     address: int
     nbytes: int
+    gen: int = 0  # the reservation it was taken under (RegionPool.take; 0: never taken)
 
 
 class RegionPool:
-    """Fixed host regions the data plane reuses (a rank's read-back check area, ...). `take()` hands out a free one;
-    `release(region)` first waits, through every copier given, for each queued copy that reads or writes it (I3),
-    then frees it. The owner releases a region only once its consumer is done too (the mover's verdict)."""
+    """Fixed host regions the data plane reuses (a rank's read-back check area, its landing pad). `take()` hands out a
+    free one under a new reservation generation (`Region.gen`); `release(region)` first waits, through every copier
+    given, for each queued copy that reads or writes it (I3), then frees it -- only the reservation it was taken
+    under may (a stale one is refused: KeyError). `holds(region)` says whether that reservation is still the
+    region's: a reader checks it before it uses the bytes. The owner releases a region only once its consumer is
+    done too (the mover's verdict); one it never releases stays out for good (a landing pad slice a read may still
+    write: retired)."""
 
     def __init__(self, regions: Sequence[Tuple[int, int]], copiers: Sequence[BatchCopier]):
         self._regions = [Region(i, int(a), int(n)) for i, (a, n) in enumerate(regions)]
         self._copiers = list(copiers)
         self._free: Deque[Region] = deque(self._regions)
-        self._out: set = set()
+        self._out: Dict[int, int] = {}  # index -> the generation it is out under
+        self._gen = [0] * len(self._regions)
         self._cv = threading.Condition()
 
     def take(self, timeout: Optional[float] = None) -> Optional[Region]:
@@ -1190,18 +1196,29 @@ class RegionPool:
             if not self._cv.wait_for(lambda: self._free, timeout):
                 return None
             region = self._free.popleft()
-            self._out.add(region.index)
-            return region
+            self._gen[region.index] += 1
+            self._out[region.index] = self._gen[region.index]
+            return region._replace(gen=self._gen[region.index])
+
+    def holds(self, region: Region) -> bool:
+        """Whether `region` is out under the reservation it names (taken and not released since)."""
+        with self._cv:
+            return self._out.get(region.index) == region.gen
 
     def release(self, region: Region) -> None:
         with self._cv:
-            if region.index not in self._out:
+            out = self._out.get(region.index)
+            if out is None:
                 raise KeyError(f"region {region.index} is not out")
+            if out != region.gen:
+                raise KeyError(f"region {region.index} is out under reservation {out}, not {region.gen} (stale)")
         for copier in self._copiers:
             copier.guard(region.address, region.nbytes)
         with self._cv:
-            self._out.discard(region.index)
-            self._free.append(region)
+            if self._out.get(region.index) != region.gen:  # (released by another meanwhile: never freed twice)
+                raise KeyError(f"region {region.index} was released meanwhile")
+            del self._out[region.index]
+            self._free.append(self._regions[region.index])
             self._cv.notify()
 
     def in_use(self) -> int:

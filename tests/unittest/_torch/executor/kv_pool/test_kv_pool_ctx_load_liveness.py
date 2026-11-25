@@ -124,20 +124,26 @@ def test_with_the_switch_the_request_recomputes_names_the_source_and_never_reuse
         w.close()
 
 
-def test_a_late_answer_that_did_not_write_brings_a_retired_slice_back_a_late_unsafe_one_does_not(monkeypatch):
+def test_no_late_answer_brings_a_retired_slice_back_and_another_reservation_s_answer_is_not_taken(monkeypatch):
+    """M4 (R1): an unanswered pull's slice is retired for good -- a late answer, even one saying the read ended, and
+    the mover's `pull_ended` leave it out (neither proves the read's GETs stopped) --, and an answer naming another
+    reservation of the slice (meta slice, gen) is not the piece's: counted, never taken."""
     w, _source, hashes = world(monkeypatch, liveness=True, unanswered_max=9)
     try:
         lost = lose_pulls(w)
         attempt(w, 1, hashes, 603)
         c = w.pool.counts
-        assert c["slices_retired"] == 2 and w.pool.pad.in_use() == 2
-        (_h1, late_read), (_h2, late_unsafe) = lost
-        late_read("verified", {"pull": "read", "ok": True}, b"")  # it read and ended: nothing of it writes any more
-        assert w.pool.pad.in_use() == 1 and c["slices_recovered_late"] == 1
-        late_unsafe("verified", {"pull": "unsafe", "ok": False, "ends": True}, b"")
+        assert c["slices_retired"] == 2 and c["pad_retired"] == 2 and w.pool.pad.in_use() == 2
+        assert c["pad_retired_bytes"] == 2 * w.pool._pad_bytes
+        (h1, late_read), (h2, late_unsafe) = lost
+        late_read("verified", {"pull": "read", "ok": True, "meta": h1["meta"]}, b"")  # it read: still retired
+        assert w.pool.pad.in_use() == 2 and c["pad_late_answers"] == 1
+        other = dict(h2["meta"], gen=h2["meta"]["gen"] + 1)  # the slice's next reservation's
+        late_unsafe("verified", {"pull": "unsafe", "ok": False, "ends": True, "meta": other}, b"")
+        assert c["pad_stale_answers"] == 1 and c["pad_late_answers"] == 1
         late_unsafe("pull_ended", {}, b"")  # not a promise the read stopped: the slice stays out
-        assert w.pool.pad.in_use() == 1 and c["slices_recovered_late"] == 1 and c["pad_ended_kept"] == 1
-        assert w.pool.stats()["slices_retired_now"] == {"g/0": 1}
+        assert w.pool.pad.in_use() == 2 and c["pad_ended_kept"] == 1
+        assert w.pool.stats()["slices_retired_now"] == {"g/0": 2}
     finally:
         w.close()
 
@@ -151,11 +157,11 @@ def test_with_the_switch_a_pull_answered_unsafe_keeps_its_slice_for_good_past_pu
         c = w.pool.counts
         assert c["slices_retired"] == 1 and w.pool.pad.in_use() == 1
         assert [r[2] for r in unreadable_rows(w, 604)] == ["unsafe"]
-        source.ended[0].set()  # the mover's pull_ended follows (today: the slice back, pad_recovered)
+        source.ended[0].set()  # the mover's pull_ended follows: the slice stays retired
         deadline = time.monotonic() + 5
         while not c["pad_ended_kept"] and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert c["pad_ended_kept"] == 1 and c["pad_recovered"] == 0 and w.pool.pad.in_use() == 1
+        assert c["pad_ended_kept"] == 1 and w.pool.pad.in_use() == 1
     finally:
         w.close()
 
