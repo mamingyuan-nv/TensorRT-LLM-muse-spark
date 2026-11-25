@@ -1143,6 +1143,8 @@ class Directory:
         self._pushed: Optional[set] = None  # `_evict_oldest`: the arenas whose heaps its eviction pushed into
         self._lat: Dict[str, list] = {}  # op -> [the last 4096 times in handle (s), the most since the start]
         self._iv: Dict[str, list] = {}  # op -> [n, s, the most] since the last stats line (msg_us n / s / max_iv)
+        #: the server's recorder (`_Recorder`, its `stats()` on the stats line as `record`; None: not recording)
+        self.recorder = None
         #: where the directory says a fault of its own measurement (the server's log; stderr without one)
         self.say: Callable[[str], None] = lambda line: print(line, file=sys.stderr, flush=True)
         self.tombs: Dict[str, Tuple[float, str]] = {}
@@ -7226,6 +7228,7 @@ class Directory:
                 "cpu_s": round(sum(c[1] for c in self.cpu.values()), 3),  # (handle, tick, stats lines, encode, send)
                 "cpu_ms_per_handoff": round(sum(c[1] for c in self.cpu.values()) * 1e3 /
                                             max(1, counts.get("in_handoff", 0)), 3),
+                "record": self.recorder.stats() if self.recorder is not None else None,
                 "msg_us": msg_us, "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
                                                        max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
@@ -7498,13 +7501,27 @@ class _Recorder:
         import threading
         self.path, self.max_bytes = path, int(max_bytes)
         self.q: "queue.Queue" = queue.Queue(maxsize=queue_len)
-        self.counts = {"records": 0, "dropped_full": 0, "dropped_size": 0, "bytes": 0}
+        self.counts = {"records": 0, "dropped_full": 0, "dropped_size": 0, "bytes": 0, "write_s": 0.0,
+                       "write_max_s": 0.0}
         self._f = gzip.open(path, "wb", compresslevel=1)
         self._write({"k": "header", **header}, b"")
         self._t = threading.Thread(target=self._run, name="kv-pool-dir-record", daemon=True)
         self._t.start()
 
-    def put(self, rec: dict, payload: bytes = b"") -> None:
+    def put_msg(self, at: Sequence[float], raw: bytes, peer: str, payload: bytes = b"") -> None:
+        """A frame as it came: its header's JSON bytes and the peer the server set, handled at `at` -- the writer
+        splices them into the record line (`_write_raw`): nothing is encoded again, here or there."""
+        self.put(("msg", float(at[0]), float(at[1]), raw, str(peer)), payload)
+
+    def stats(self) -> dict:
+        """The stats line's `record`: what was written, what was dropped (record_dropped: a full queue or the size
+        cap), the queue now, and the writer thread's time (compressing and writing: off the serving thread)."""
+        c = dict(self.counts)
+        return {"records": c["records"], "bytes": c["bytes"], "record_dropped": c["dropped_full"] + c["dropped_size"],
+                "dropped_full": c["dropped_full"], "dropped_size": c["dropped_size"], "queue": self.q.qsize(),
+                "write_s": round(c["write_s"], 3), "write_max_s": round(c["write_max_s"], 6)}
+
+    def put(self, rec, payload: bytes = b"") -> None:
         if self.counts["bytes"] >= self.max_bytes:
             self.counts["dropped_size"] += 1
             return
@@ -7512,6 +7529,19 @@ class _Recorder:
             self.q.put_nowait((rec, payload))
         except Exception:  # queue.Full
             self.counts["dropped_full"] += 1
+
+    def _write_raw(self, t: float, w: float, raw: bytes, peer: str, payload: bytes) -> None:
+        """A frame's record line from its header's bytes: {"k":"msg","t":..,"w":..,"msg":{<header>,"peer":..},
+        "plen":..} -- what `read_recording` reads, the peer last (the server's, as msg["peer"] = it)."""
+        head = raw.rstrip()[:-1].rstrip()
+        msg = head + (b"" if head.endswith(b"{") else b",") + b'"peer":' + json.dumps(peer).encode() + b"}"
+        line = (b'{"k":"msg","t":' + repr(t).encode() + b',"w":' + repr(w).encode() + b',"msg":' + msg +
+                b',"plen":' + str(len(payload)).encode() + b"}\n")
+        self._f.write(line)
+        if payload:
+            self._f.write(payload)
+        self.counts["records"] += 1
+        self.counts["bytes"] += len(line) + len(payload)
 
     def _write(self, rec: dict, payload: bytes) -> None:
         line = json.dumps(dict(rec, plen=len(payload)), separators=(",", ":")).encode() + b"\n"
@@ -7526,7 +7556,16 @@ class _Recorder:
             item = self.q.get()
             if item is None:
                 break
-            self._write(*item)
+            t0 = time.perf_counter()
+            rec, payload = item
+            if isinstance(rec, tuple):
+                self._write_raw(*rec[1:], payload)
+            else:
+                self._write(rec, payload)
+            dt = time.perf_counter() - t0
+            self.counts["write_s"] += dt
+            if dt > self.counts["write_max_s"]:
+                self.counts["write_max_s"] = dt
         self._f.close()
 
     def close(self) -> None:
@@ -7750,6 +7789,7 @@ class DirectoryServer:
         self.log = log or self._logger.put
         if isinstance(directory, Directory):
             directory.say = self.log  # (its measurement's faults in this log)
+            directory.recorder = record
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, int(port)))
@@ -7849,6 +7889,8 @@ class DirectoryServer:
         self.counts["accepted"] += 1
 
     def _read(self, c: _Conn) -> None:
+        """What the link has (1 MiB at most a call); each whole frame in it parsed and handled -- or queued
+        (priority_inputs) --, its header's bytes kept for the recorder (`_Recorder.put_msg`)."""
         try:
             data = c.sock.recv(1 << 20)
         except (BlockingIOError, InterruptedError):
@@ -7880,8 +7922,9 @@ class DirectoryServer:
             end = FRAME.size + hlen + plen
             if len(c.inbuf) < end:
                 break
+            raw = bytes(c.inbuf[FRAME.size:FRAME.size + hlen])
             try:
-                msg = json.loads(bytes(c.inbuf[FRAME.size:FRAME.size + hlen]))
+                msg = json.loads(raw)
             except ValueError:
                 self._close(c)
                 return
@@ -7892,17 +7935,17 @@ class DirectoryServer:
                 self.log(f"[kv-pool directory] {c.peer}: a {end} B {msg.get('op')} frame in")
             msg["peer"] = c.peer
             if self.priority_inputs:
-                self._enqueue(c, msg, payload)
+                self._enqueue(c, msg, payload, raw)
                 continue
-            self._handle_frame(c, msg, payload)
+            self._handle_frame(c, msg, payload, raw)
 
-    def _enqueue(self, c: _Conn, msg: dict, payload: bytes) -> None:
-        c.queue.append((next(self._arrival), msg, payload))
+    def _enqueue(self, c: _Conn, msg: dict, payload: bytes, raw: Optional[bytes] = None) -> None:
+        c.queue.append((next(self._arrival), msg, payload, raw))
         if not c.queued:
             self._push_head(c)
 
     def _push_head(self, c: _Conn) -> None:
-        arrival, msg, _ = c.queue[0]
+        arrival, msg = c.queue[0][:2]
         heapq.heappush(self._bulk if msg.get("op") in BULK_OPS else self._urgent, (arrival, c.peer))
         c.queued = True
 
@@ -7921,18 +7964,21 @@ class DirectoryServer:
             if c is None or not c.queue:
                 continue
             c.queued = False
-            _, msg, payload = c.queue.popleft()
+            _, msg, payload, raw = c.queue.popleft()
             if not c.closed:
-                self._handle_frame(c, msg, payload)
+                self._handle_frame(c, msg, payload, raw)
             if c.queue:
                 self._push_head(c)
             elif c.eof:
                 self._close(c)
 
-    def _handle_frame(self, c: _Conn, msg: dict, payload: bytes) -> None:
+    def _handle_frame(self, c: _Conn, msg: dict, payload: bytes, raw: Optional[bytes] = None) -> None:
         at = (time.monotonic(), time.time())  # (the time it is handled at, and recorded with)
-        if self.record is not None:
-            self.record.put({"k": "msg", "t": at[0], "w": at[1], "msg": msg}, payload)
+        if self.record is not None:  # (its header's bytes as they came when the server has them: nothing encoded)
+            if raw is not None:
+                self.record.put_msg(at, raw, c.peer, payload)
+            else:
+                self.record.put({"k": "msg", "t": at[0], "w": at[1], "msg": msg}, payload)
         try:
             out = self._at(at, self.directory.handle, msg, payload)
         except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
@@ -8101,9 +8147,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--arenas", default=None, help="JSON {machine: export} known before their movers start")
     parser.add_argument("--options", default=None, help="JSON of directory options (DEFAULTS)")
     parser.add_argument("--debug", action="store_true", help="check the tables after every message")
-    parser.add_argument("--record", default=os.environ.get("TRTLLM_KV_POOL_DIR_RECORD", ""),
+    parser.add_argument("--record", default=os.environ.get("TRTLLM_KV_POOL_DIR_RECORD", "auto"),
                         help="write every input (frames, ticks, departures) to this gzip file (env "
-                             "TRTLLM_KV_POOL_DIR_RECORD; off by default) for --replay")
+                             "TRTLLM_KV_POOL_DIR_RECORD; default auto: directory_record.gz beside the address file, "
+                             "none without one; off or 0: no recording) for --replay")
     parser.add_argument("--record-gib", type=float,
                         default=float(os.environ.get("TRTLLM_KV_POOL_DIR_RECORD_GIB", "4") or 4),
                         help="stop recording past this many GiB written (uncompressed)")
@@ -8178,6 +8225,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with open(args.arenas) as f:
             arenas = json.load(f)
     directory = Directory(args.fingerprint, arenas=arenas, **options)
+    if args.record.strip().lower() in ("off", "0", "none", "no"):
+        args.record = ""
+    elif args.record.strip().lower() == "auto":  # every run records, beside its address file (none without one)
+        args.record = os.path.join(os.path.dirname(os.path.abspath(args.address_file)), "directory_record.gz") \
+            if args.address_file else ""
     record = _Recorder(args.record, {"fingerprint": args.fingerprint, "arenas": arenas, "options": options,
                                      "code": code_digest()},
                        int(args.record_gib * (1 << 30))) if args.record else None
