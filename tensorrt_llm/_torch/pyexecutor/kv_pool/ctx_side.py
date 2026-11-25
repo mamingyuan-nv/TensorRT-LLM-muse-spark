@@ -230,6 +230,13 @@ REBASED_HANDOFF_ENV = "TRTLLM_KV_POOL_REBASED_HANDOFF"
 #: whole at the hand-off is named there (`win_abandoned`: its cause), so the directory registers no end it cannot
 #: resume. The causes are counted either way (win_given_up_<cause>, win_abandoned_<cause>).
 WIN_REASK_ENV = "TRTLLM_KV_POOL_WIN_REASK"
+#: Set to 1 (default off; read by the executor -- an attention-DP context server with late binding): a request's one
+#: lookup is issued when it enters the shared waiting queue, by the rank predicted to bind it
+#: (adp_router.predict_bind_ranks), so the directory's reply latency hides behind the queue wait (`early_lookup`). At
+#: the bound rank's gate the early chain is checked against the bound request's own (early_hash_mismatch, must stay 0)
+#: and the 5 ms gate hold is left only to answers still outstanding there (gate_hold_outstanding_unanswered) and to
+#: requests bound to another rank than predicted, which ask as before (gate_hold_outstanding_misbound).
+EARLY_LOOKUP_ENV = "TRTLLM_KV_POOL_EARLY_LOOKUP"
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
@@ -1346,6 +1353,8 @@ class _Req:
     answer: Optional[LookupAnswer] = None
     queued: bool = False  # a lookup is queued or in flight
     asked_at: float = 0.0
+    early: bool = False  # EARLY_LOOKUP_ENV: looked up from the waiting queue, before it was bound (`early_lookup`)
+    early_checked: bool = False  # the bound request's chain was checked against the early one (its first gate)
     unknown: int = 0  # consecutive unanswered lookups
     #: CUT_BY_COST_ENV (and the egress schedule's give-up): the current bind's cut (block, reason, held: this rank gave
     #: the wait up -- its lookups resume at most at the block at once), taken by its failed load; the restarts after
@@ -1812,6 +1821,8 @@ class CtxPool:
             del self._req[old.rid]
             self._kept.pop(old.rid, None)
             self.counts["evicted_states"] += 1
+            if old.early and not old.early_checked:
+                self.counts["early_evicted"] = self.counts.get("early_evicted", 0) + 1
             self._tombstone_locked(old.rid)
             self._end_locked(old, "evicted")
         return st
@@ -1849,6 +1860,75 @@ class CtxPool:
             heapq.heappush(self._lookups, (st.asked_at, next(self._seq), st.rid))
             self._lock.notify_all()
 
+    def early_lookup(self, rid: int, urid: Optional[int], hashes: Sequence[bytes], max_end: Optional[int]) -> bool:
+        """EARLY_LOOKUP_ENV (the executor thread, from the waiting queue): queue the lookup of a request not bound yet
+        that this rank is predicted to bind, from the chain its queue item hashes to. Nothing for a request this rank
+        knows already. Returns whether it was queued."""
+        with self._lock:
+            if self._state(rid) is not None:
+                return False
+            st = self._new_state(rid, urid, hashes, max_end)
+            st.early = True
+            self.counts["early_lookups"] = self.counts.get("early_lookups", 0) + 1
+        self.lookup_ahead(rid, urid, ())
+        return True
+
+    def drop_early(self, rid: int) -> bool:
+        """EARLY_LOOKUP_ENV: the request was bound to another rank than predicted: its early state here goes (only a
+        lookup's: nothing bound, granted or written). Returns whether one went."""
+        with self._lock:
+            st = self._state(rid)
+            if st is None or not st.early or st.early_checked or st.bind_id or st.grants:
+                return False
+            del self._req[st.rid]
+            self._kept.pop(st.rid, None)
+            self.counts["early_dropped_misbound"] = self.counts.get("early_dropped_misbound", 0) + 1
+            return True
+
+    def note_early_skipped(self, n: int = 1) -> None:
+        """EARLY_LOOKUP_ENV: queue items this rank was predicted to bind but could not hash (LoRA, multimodal, no tokens
+        here): their gate asks as without the switch."""
+        with self._lock:
+            self.counts["early_skipped"] = self.counts.get("early_skipped", 0) + n
+
+    def note_early_misbound(self, n: int = 1) -> None:
+        """EARLY_LOOKUP_ENV: requests bound here that another rank was predicted to bind (and looked up): their gate
+        asks as without the switch."""
+        with self._lock:
+            self.counts["gate_hold_outstanding_misbound"] = self.counts.get("gate_hold_outstanding_misbound", 0) + n
+
+    def _check_early(self, st: _Req, rid: int, urid: Optional[int],
+                     ask: Callable[[], Tuple[Sequence[bytes], int]]) -> Optional[_Req]:
+        """The first gate of an early-looked-up request: its own chain (the connector's `ask`) against the early one.
+        Equal: the state goes on (early_answer_used when its answer is in, gate_hold_outstanding_unanswered when not).
+        Different: the early state goes and the request is asked again from its own chain (early_hash_mismatch: the
+        queue item hashed to another chain than the request -- a bug to fix, never a wrong offer). Returns the state
+        to go on with, None when it went."""
+        hashes, max_end = ask()
+        chain = b"".join(bytes(h) for h in hashes)
+        n = len(chain) // HASH_BYTES
+        end = max(0, n - 1 if max_end is None else min(int(max_end), n))
+        with self._lock:
+            if self._state(rid) is not st:
+                return self._state(rid)
+            st.early_checked = True
+            if chain != st.chain or end != st.max_end:
+                self.counts["early_hash_mismatch"] = self.counts.get("early_hash_mismatch", 0) + 1
+                _warn(self.counts["early_hash_mismatch"], f"rank {self.rank}: request {rid}: its queue item hashed to "
+                      f"another chain than the bound request ({len(st.chain) // HASH_BYTES} blocks, max_end "
+                      f"{st.max_end} early; {n}, {end} bound): asked again from its own")
+                del self._req[st.rid]
+                self._kept.pop(st.rid, None)
+                stale = None
+            else:
+                stale = st
+                key = "early_answer_used" if st.answer is not None else "gate_hold_outstanding_unanswered"
+                self.counts[key] = self.counts.get(key, 0) + 1
+        if stale is None:
+            self.lookup_ahead(rid, urid, hashes, max_end)
+            return self._state(rid)
+        return stale
+
     def answer(self, rid: int) -> Optional[LookupAnswer]:
         with self._lock:
             st = self._state(rid)
@@ -1867,6 +1947,14 @@ class CtxPool:
         for rid, urid, ask in items:
             with self._lock:
                 st = self._state(rid)
+                early = st is not None and st.early and not st.early_checked
+            if early:
+                st = self._check_early(st, rid, urid, ask)  # EARLY_LOOKUP_ENV: its first gate
+                if st is not None and st.queued and st.answer is None and not st.early:
+                    waiting.append(int(rid))  # asked again from its own chain just now
+                    continue
+            with self._lock:
+                st = self._state(rid)
                 if st is not None:
                     self._kept.pop(st.rid, None)  # it came back
                 if st is not None and st.answer is not None:
@@ -1874,6 +1962,8 @@ class CtxPool:
                         continue
                     st.answer = None  # stale: ask again before it is admitted
                     self.counts["answer_expired"] += 1
+                    if st.early:
+                        self.counts["early_answer_expired"] = self.counts.get("early_answer_expired", 0) + 1
             if st is None:
                 hashes, max_end = ask()
                 self.lookup_ahead(rid, urid, hashes, max_end)
@@ -5208,6 +5298,14 @@ def load_copy_engine(device_index: Optional[int], environ=os.environ):
     if why is not None:
         raise RuntimeError(f"{LOAD_DRIVER_COPY_ENV}=1: the driver batch copy failed its host-to-device self-test: {why}")
     return engine
+
+
+def early_lookup_on(environ=os.environ) -> bool:
+    """EARLY_LOOKUP_ENV: 0 (default) or 1."""
+    raw = (environ.get(EARLY_LOOKUP_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{EARLY_LOOKUP_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
 
 
 def load_plan_numpy_on(environ=os.environ) -> bool:

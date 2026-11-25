@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum
@@ -142,7 +142,7 @@ from .scheduler.adp_router import (CTX_LATE_BIND_ENV, GEN_FIT_BIND_ENV,
                                    gen_fit_bind,
                                    gen_fit_bind_max_rounds,
                                    gen_fit_room_of_gate, late_bind_room,
-                                   unplaced_requests)
+                                   predict_bind_ranks, unplaced_requests)
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -731,6 +731,38 @@ KV_STEP_GUARD_ENV = "TLLM_KV_STEP_GUARD"
 DEFAULT_ADP_VERDICT_REPORT_S = 0.0
 
 
+def _queue_item_prompt_len(item) -> int:
+    """A queue item's prompt tokens (0 when it carries none here)."""
+    req = getattr(item, "request", None)
+    tokens = getattr(req, "input_token_ids", None) if req is not None else None
+    if tokens is None or len(tokens) == 0:
+        tokens = getattr(req, "input_token_ids_array", None) if req is not None else None
+    return 0 if tokens is None else len(tokens)
+
+
+def _queue_item_chain(item, tokens_per_block: int):
+    """(chain hashes, max_end, disaggregated id) of a queued request as the KV connector hashes the bound request
+    (mooncake_store.keys.BlockHashChain in its ReuseScope: the cache salt, text only), or None for one whose scope the
+    queue item does not tell alike (LoRA, multimodal) or that carries no tokens here. The bound request's gate checks
+    the chain against its own (CtxPool._check_early)."""
+    req = getattr(item, "request", None)
+    if req is None or getattr(req, "lora_config", None) is not None:
+        return None
+    if getattr(req, "multimodal_input", None) is not None:
+        return None
+    tokens = getattr(req, "input_token_ids", None)
+    if tokens is None or len(tokens) == 0:
+        tokens = getattr(req, "input_token_ids_array", None)
+    if tokens is None or len(tokens) == 0:
+        return None
+    from .connectors.mooncake_store.keys import BlockHashChain, ReuseScope
+    chain = BlockHashChain(tokens_per_block, scope=ReuseScope(cache_salt=getattr(req, "cache_salt", None)))
+    hashes = list(chain.extend(tokens))
+    params = getattr(req, "py_disaggregated_params", None)
+    urid = getattr(params, "disagg_request_id", None) if params is not None else None
+    return hashes, (len(tokens) - 1) // tokens_per_block, None if urid is None else int(urid)
+
+
 class PyExecutor:
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -863,6 +895,13 @@ class PyExecutor:
         # ROUND2 section 1: pad a rank whose whole batch waits on async KV loads; per-rank forward-verdict counters.
         self._adp_pad_pending_load = (self.enable_attention_dp and os.environ.get(ADP_PAD_PENDING_LOAD_ENV, "0") == "1")
         self._adp_skip_idle_forward = adp_skip_idle_forward(self.enable_attention_dp)
+        # TRTLLM_KV_POOL_EARLY_LOOKUP (kv_pool/ctx_side.EARLY_LOOKUP_ENV): a queued request's lookup from the rank
+        # predicted to bind it (`_issue_early_lookups`); `_early_owner`: queue item id -> that rank, every rank alike.
+        self._early_lookup = False
+        self._early_owner: "OrderedDict[int, int]" = OrderedDict()
+        if self.enable_attention_dp and os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off"):
+            from .kv_pool.ctx_side import early_lookup_on
+            self._early_lookup = early_lookup_on()
         self._adp_verdict_report_s = (float(os.environ.get(ADP_VERDICT_REPORT_ENV, DEFAULT_ADP_VERDICT_REPORT_S))
                                       if self.enable_attention_dp else 0.0)
         self._kv_step_guard = os.environ.get(KV_STEP_GUARD_ENV, "0") == "1"
@@ -7811,6 +7850,63 @@ class PyExecutor:
             attach_py_objects_to_requests(new_requests, py_request_objects)
 
         waiting_queue.add_requests(new_requests)
+        return new_requests
+
+    #: EARLY_LOOKUP_ENV: queue item ids whose predicted rank is kept (oldest dropped first).
+    _EARLY_OWNER_CAP = 65536
+
+    def _issue_early_lookups(self, items, all_rank_states, room) -> None:
+        """EARLY_LOOKUP_ENV (every rank, the same queue items and states): predict the rank late binding will bind each
+        new queued request to (adp_router.predict_bind_ranks), remember it, and on that rank queue the request's
+        directory lookup now, from the chain its queue item hashes to (`_queue_item_chain`), so the reply arrives
+        while it waits in the queue. Items this rank cannot hash are counted (early_skipped)."""
+        from .kv_pool import ctx_side
+        pool = ctx_side.active()
+        if pool is None:
+            return
+        owners = predict_bind_ranks(all_rank_states, room,
+                                    [(item.id, _queue_item_prompt_len(item)) for item in items])
+        me = self.dist.tp_rank
+        mine, skipped = [], 0
+        for item in items:
+            owner = owners.get(int(item.id))
+            if owner is None:
+                continue
+            self._early_owner[int(item.id)] = owner
+            if owner == me:
+                mine.append(item)
+        while len(self._early_owner) > self._EARLY_OWNER_CAP:
+            self._early_owner.popitem(last=False)
+        tpb = int(getattr(pool, "tokens_per_block", 0) or 0)
+        for item in mine:
+            made = _queue_item_chain(item, tpb) if tpb > 0 else None
+            if made is None:
+                skipped += 1
+                continue
+            hashes, max_end, urid = made
+            pool.early_lookup(int(item.id), urid, hashes, max_end)
+        if skipped:
+            pool.note_early_skipped(skipped)
+
+    def _settle_early_owners(self, all_ranks_new_requests) -> None:
+        """EARLY_LOOKUP_ENV, after the (identical) placement: a request bound to another rank than predicted is counted
+        there (gate_hold_outstanding_misbound: its gate asks as without the switch) and its early state goes from the
+        predicted rank (drop_early)."""
+        from .kv_pool import ctx_side
+        pool = ctx_side.active()
+        me = self.dist.tp_rank
+        misbound = 0
+        for rank, placed in all_ranks_new_requests.items():
+            for item in placed:
+                owner = self._early_owner.pop(int(item.id), None)
+                if owner is None or owner == rank:
+                    continue
+                if rank == me:
+                    misbound += 1
+                if owner == me and pool is not None:
+                    pool.drop_early(int(item.id))
+        if misbound and pool is not None:
+            pool.note_early_misbound(misbound)
 
     def _get_request_admission_capacity(self) -> int:
         """Return the maximum number of distinct requests admitted at once."""
@@ -8275,11 +8371,19 @@ class PyExecutor:
             all_rank_states = None
 
         # 2. Fetch and enqueue to waiting queue
-        self._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests)
+        enqueued = self._fetch_and_enqueue_requests(waiting_queue,
+                                                    total_num_live_requests)
 
         # 3. Pop requests from waiting queue
         # (getattr: executors built without __init__, as in unit-test harnesses, have late binding off)
         late_slots = getattr(self, "_ctx_late_bind", 0)
+        if (enqueued and late_slots and all_rank_states is not None
+                and getattr(self, "_early_lookup", False)):
+            # Before the pop: a request bound this very round still asks ahead of its gate.
+            self._issue_early_lookups(
+                enqueued, all_rank_states,
+                late_bind_room(all_rank_states, late_slots,
+                               getattr(self, "_ctx_late_bind_park", 0)))
         late_room = (late_bind_room(all_rank_states, late_slots, getattr(self, "_ctx_late_bind_park", 0))
                      if late_slots and all_rank_states is not None else None)
         num_waiting = len(waiting_queue)
@@ -8351,6 +8455,8 @@ class PyExecutor:
                 self.request_broadcaster.deliver_placed_requests(
                     all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
+            if getattr(self, "_early_owner", None):
+                self._settle_early_owners(all_ranks_new_requests)
 
             all_new_flat = [
                 req for reqs in all_ranks_new_requests.values() for req in reqs

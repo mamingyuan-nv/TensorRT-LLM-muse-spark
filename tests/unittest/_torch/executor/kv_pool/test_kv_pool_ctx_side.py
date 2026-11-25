@@ -2238,6 +2238,99 @@ def test_t18_a_waiting_bind_asks_again_at_the_eta(shape, cut_by_cost):
         w.close()
 
 
+# ---- T19 (EARLY_LOOKUP_ENV): a queued request's lookup ahead of its binding, checked at its gate ----
+# Built so the reverse run (the code before the switch) fails on behaviour: without `early_lookup` the early state is a
+# plain lookup_ahead, whose answer the gate takes as it is.
+
+
+def t19_early(w, rid, urid, hashes, max_end):
+    early = getattr(w.pool, "early_lookup", None)
+    if early is not None:
+        early(rid, urid, hashes, max_end)
+    else:
+        w.pool.lookup_ahead(rid, urid, hashes, max_end)
+
+
+def t19_lookups(w, urid):
+    return [f for f in w.sent("lookup") if f["rid"] == str(urid)]
+
+
+def test_t19_an_early_answer_is_used_at_the_gate_without_a_second_lookup_or_a_wait():
+    w = World(tunables=tun(admit_wait_s=0.5))
+    try:
+        hashes = chain(14, 1)
+        w.store(hashes, 10)
+        t19_early(w, 61, 561, hashes, 13)
+        w.pump()
+        assert w.pool.answer(61) is not None and (w.pool.answer(61).resume, w.pool.answer(61).ready) == (10, 10)
+        started = time.monotonic()
+        assert w.pool.pending([(61, 561, lambda: (hashes, 13))]) == set()
+        assert time.monotonic() - started < 0.25  # no gate wait: the answer was in
+        assert len(t19_lookups(w, 561)) == 1
+        assert w.pool.counts.get("early_lookups") == 1 and w.pool.counts.get("early_answer_used") == 1
+    finally:
+        w.close()
+
+
+def test_t19_a_queue_item_that_hashed_to_another_chain_is_asked_again_from_its_own():
+    """The early lookup asked for another chain than the bound request's (a scope the queue item did not tell alike):
+    the gate drops it (early_hash_mismatch) and asks from the request's own chain -- never offering the other chain's
+    answer."""
+    w = World(tunables=tun(admit_wait_s=0.5))
+    try:
+        hashes = chain(14, 1)
+        w.store(hashes, 10)
+        t19_early(w, 62, 562, chain(14, 77), 13)  # nothing stored under it: resume 0
+        w.pump()
+        assert w.pool.answer(62).resume == 0
+        w.pool.pending([(62, 562, lambda: (hashes, 13))])
+        w.pump()
+        assert w.pool.answer(62) is not None and w.pool.answer(62).resume == 10  # behaviour first: its own answer
+        assert len(t19_lookups(w, 562)) == 2
+        assert w.pool.counts.get("early_hash_mismatch") == 1 and not w.pool.counts.get("early_answer_used")
+    finally:
+        w.close()
+
+
+def test_t19_an_answer_still_outstanding_at_the_gate_is_waited_for_and_counted_once_asked():
+    w = World(tunables=tun(admit_wait_s=0.0))
+    try:
+        hashes = chain(14, 1)
+        w.store(hashes, 10)
+        t19_early(w, 63, 563, hashes, 13)  # not pumped: no answer yet
+        assert w.pool.pending([(63, 563, lambda: (hashes, 13))]) == {63}
+        w.pump()
+        assert len(t19_lookups(w, 563)) == 1 and w.pool.answer(63).resume == 10  # one lookup, not two
+        assert w.pool.counts.get("gate_hold_outstanding_unanswered") == 1
+    finally:
+        w.close()
+
+
+def test_t19_a_request_bound_elsewhere_drops_its_early_state_and_a_checked_one_stays():
+    w = World()
+    try:
+        hashes = chain(14, 1)
+        assert w.pool.early_lookup(64, 564, hashes, 13) and not w.pool.early_lookup(64, 564, hashes, 13)
+        assert w.pool.drop_early(64) and w.pool._state(64) is None
+        assert w.pool.counts.get("early_dropped_misbound") == 1
+        w.pool.early_lookup(65, 565, hashes, 13)
+        w.pump()
+        w.pool.pending([(65, 565, lambda: (hashes, 13))])
+        assert not w.pool.drop_early(65) and w.pool._state(65) is not None  # bound here: checked, kept
+        w.pool.note_early_misbound(2)
+        w.pool.note_early_skipped()
+        assert w.pool.counts.get("gate_hold_outstanding_misbound") == 2 and w.pool.counts.get("early_skipped") == 1
+    finally:
+        w.close()
+
+
+def test_t19_the_switch_parses():
+    on = getattr(kc, "early_lookup_on", lambda environ: False)
+    assert not on({}) and on({"TRTLLM_KV_POOL_EARLY_LOOKUP": "1"})
+    with pytest.raises(ValueError):
+        on({"TRTLLM_KV_POOL_EARLY_LOOKUP": "yes"})
+
+
 @pytest.mark.parametrize("switch", [False, True])
 def test_t17_rebased_blocks_leave_the_handoffs_used_and_are_named(switch):
     """A second turn loads [0, 6); a commit then rebases blocks 2 and 3 onto other pages of the rank's own tree
