@@ -2044,6 +2044,10 @@ class _OkVerdicts:
             self._send("verified", {"rid": k, "ok": True, "tasks": int(tasks), "pages": int(pages)}, b"")
 
 
+#: A mover's ok landings to the directory in batches (`_OkLandings`): "1" on, off by default.
+LANDED_BATCH_ENV = "TRTLLM_KV_POOL_MOVER_LANDED_BATCH"
+
+
 class _OkLandings:
     """The ok landings (`landed`, ok: landing checks and land pulls whose every page checked) bound for the directory,
     merged: one `landed` message carries them as `batch` -- each its own row, every field it had but the mover's
@@ -2115,8 +2119,9 @@ class MoverServer:
         self.path = path
         self._directory = directory
         self._ok = _OkVerdicts(lambda op, f, p: self._directory(op, f, p) if self._directory is not None else None)
+        # (TRTLLM_KV_POOL_MOVER_LANDED_BATCH=1; off by default: each landing its own message, as before)
         self._landed_ok = _OkLandings(lambda op, f, p: self._directory(op, f, p) if self._directory is not None
-                                      else None)
+                                      else None) if os.environ.get(LANDED_BATCH_ENV, "").strip() == "1" else None
         self._ring_bytes = int(ring_bytes)
         self._stuck_s = float(stuck_s)
         self._conns: List[_Conn] = []
@@ -2302,7 +2307,8 @@ class MoverServer:
         idle = 0.0001
         while not self._closed:
             self._ok.flush(due=True)
-            self._landed_ok.flush(due=True)
+            if self._landed_ok is not None:
+                self._landed_ok.flush(due=True)
             busy = False
             with self._lock:
                 conns = [c for c in self._conns if not c.broken]
@@ -2377,7 +2383,7 @@ class MoverServer:
             if fields.get("pull") in (None, "read") or fields.get("land"):
                 if op == "verified" and fields.get("ok") and not fields.get("error") and not fields.get("mismatch"):
                     self._ok.add(fields)  # (counted there alone: merged per request, `_OkVerdicts`)
-                elif _OkLandings.mergeable(op, fields, payload):
+                elif self._landed_ok is not None and _OkLandings.mergeable(op, fields, payload):
                     self._landed_ok.add(fields)  # (each its own row of one message, `_OkLandings`)
                 else:
                     directory(op, fields, payload)
@@ -2421,7 +2427,8 @@ class MoverServer:
         for t in self._threads:
             t.join(timeout=5.0)
         self._ok.flush()  # (what was merged goes before the link does)
-        self._landed_ok.flush()
+        if self._landed_ok is not None:
+            self._landed_ok.flush()
         self.refuse_held("the mover closed before its arena was there")
         with self._lock:
             conns, self._conns = self._conns, []

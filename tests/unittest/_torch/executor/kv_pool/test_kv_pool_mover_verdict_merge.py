@@ -18,8 +18,9 @@
 nothing with an ok one but count it. A mover now merges a request's ok checks into one message -- `tasks`, `pages` --
 at FLUSH_N of them or FLUSH_S after the first; a failed check still goes at once with its pages; the directory counts
 the merged ones as before (verified_ok by task) and their pages. D (53daddba60) took ~40,000 `landed` in 300 s, one
-message each: a mover's ok landings now go as one `landed` with a `batch` of rows -- each the landing it is, the
-directory takes them in order, to the same tables and the same release rows -- and anything else alone, at once."""
+message each: with TRTLLM_KV_POOL_MOVER_LANDED_BATCH=1 (off by default) a mover's ok landings go as one `landed` with
+a `batch` of rows -- each the landing it is, the directory takes them in order, to the same tables and the same
+release rows -- and anything else alone, at once."""
 
 __extra_import_path__ = ["."]
 
@@ -55,6 +56,7 @@ def test_the_server_merges_ok_verdicts_and_sends_a_failed_one_at_once():
     server = km.MoverServer.__new__(km.MoverServer)  # (its directory reply alone: no socket, no rings)
     server._directory = lambda op, f, p: told.append((op, f))
     server._ok = km._OkVerdicts(lambda op, f, p: server._directory(op, f, p))
+    server._landed_ok = None  # (landed batches off: the default)
     reply = server._to_directory()[0]
     for _ in range(3):
         reply("verified", {"rid": "r1", "ok": True, "pages": 64, "meta": {"grants": [7]}}, b"")
