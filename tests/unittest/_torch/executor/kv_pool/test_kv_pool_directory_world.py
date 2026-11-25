@@ -90,8 +90,9 @@ Checked at the moment it happens:
             nothing a reader still read (I16; only a lost request's pages go under their readers)
   gensig    every gen read comes with its block's writer signature (a late sig makes the bind wait, never read)
   orphan    no allocated grain without an owner -- row, window, task, grant or quarantine entry -- at any check
-  egress    what bind grants from a gen GPU's HBM, all readers together, stays within rate x window + burst; a
-            pull (M1b, odd seeds) leaves at least half of the burst for the reads
+  egress    what bind grants from a gen GPU's HBM, all readers together, is scheduled within rate x window + burst:
+            each gen_reads row's done_s no earlier than the world's own bucket covers it (bookings in turn, the
+            bucket in debt for the ones behind); a pull (M1b, odd seeds) leaves at least half of the burst
   quiet     no pull of a gen GPU's HBM is granted in its instance's quiet part (the write-back pauses; reads go on)
   pace      a gen GPU's pulls stay within the instance's budget P x window + its bucket (max(a pull task, P x
             pull_burst_s) + P x quiet_s: a burst and what a quiet part held back)
@@ -173,6 +174,7 @@ import heapq
 import math
 import random
 from collections import deque
+from typing import Optional
 
 import numpy as np
 import pytest
@@ -477,6 +479,7 @@ class World:
         self.hbm = {}  # (rank, page) -> (request, block): what each generation rank's HBM pages hold
         self.hbm_gone = {}  # (rank, page) -> "dir" (released as the directory said) | "lost" (its request was lost)
         self.egress = {}  # rank -> [bytes banked, at]: its GPU's egress as the world counts what bind grants
+        self.booked = {}  # grant -> [(rank, bytes)]: its gen reads' bookings (given back when it returns unread)
         self.pulling = {}  # (rid, block) -> the pull task that last wrote it
         self.moved = {}  # rid -> blocks of the segments that moved to it at its hand-off (with their signatures)
         self.paced = {}  # rank -> [bytes banked, at]: its pulls at the instance's budget P, as the world counts them
@@ -617,6 +620,10 @@ class World:
         owners = [self.d.units[uid].key for o, _ in parts if isinstance(o, kd._Seg) for uid in o.units
                   if uid in self.d.units] + [o.unit.key for o, _ in parts if isinstance(o, kd._Win) and o.unit]
         missed = self._missed() if op == "handoff" and r is not None and r.computed is not None else None
+        if op == "load_done":  # a grant returned unread gives its gen reads' bookings back, as the directory does
+            for rank, nbytes in self.booked.pop(int(msg.get("grant") or 0), []) if msg.get("used") == [] else ():
+                self._egress(rank, -nbytes, done_s=0.0)
+            self.booked.pop(int(msg.get("grant") or 0), None)
         out = self.d.handle(msg, payload)
         if op == "bind" and self.d._src_q:
             self._check_quarantine(rid, out)
@@ -817,8 +824,13 @@ class World:
                     rows = [self.d.segs.get(r.chain[x[0] * H:(x[0] + 1) * H]) for x in m.get("reads") or () if x[4]]
                     if rows:
                         self.pinned.setdefault(r.rid, []).extend(x for x in rows if x is not None)
-                    for row in m.get("gen_reads") or ():  # every reader together within each gen GPU's egress
-                        self._egress(row[3], row[1] * PAGE_BYTES)
+                    at = m.get("gen_read_at") or []
+                    if m.get("gen_reads") and len(at) != len(m["gen_reads"]):
+                        self.fail("egress", f"{r.rid}'s bind answers {len(m['gen_reads'])} gen reads with "
+                                            f"{len(at)} schedules")
+                    for row, when in zip(m.get("gen_reads") or (), at):  # every reader together, scheduled
+                        self._egress(row[3], row[1] * PAGE_BYTES, done_s=when[1])
+                        self.booked.setdefault(int(m.get("grant") or 0), []).append((row[3], row[1] * PAGE_BYTES))
                     blocks = [b for row in m.get("gen_reads") or () for b in range(row[0], row[0] + row[1])]
                     if blocks:  # every gen read comes with its block's writer signature, checked before use
                         got = kp.unpack_u64(p)[-len(blocks):]
@@ -889,16 +901,26 @@ class World:
                                           "writer's")
             self.send("dir", dest, m, p)
 
-    def _egress(self, rank: int, nbytes: int, pull: bool = False) -> None:
-        """The gen GPU's egress as the world counts it: within rate x window + burst, all readers together; a pull
-        leaves at least half of the burst (reads first)."""
-        level, at = self.egress.get(rank, (self.d.egress.burst, self.t))
-        level = min(self.d.egress.burst, level + (self.t - at) * self.d.egress.rate) - nbytes
-        if level < (self.d.egress.burst / 2 if pull else 0) - 1e-6:
-            self.fail("egress", f"gen rank {rank}'s {'pulls' if pull else 'reads'} exceed "
-                                f"{OPTS['gen_egress_bps']:.0f} B/s x the window + {OPTS['gen_egress_burst']:.0f} B "
-                                f"(level {level:.0f} B after)")
-        self.egress[rank] = (level, self.t)
+    def _egress(self, rank: int, nbytes: int, pull: bool = False, done_s: Optional[float] = None) -> None:
+        """The gen GPU's egress as the world counts it (its own bucket: OPTS' rate -- the ceiling the directory must
+        keep, whatever it is set to -- and the directory's burst), all readers together: a bind's gen read is booked
+        -- the bucket may go into debt -- and its row's `done_s` may not come before the bucket covers it; a pull is
+        taken only from what is there and leaves at least half of the burst (reads first)."""
+        rate, burst = OPTS["gen_egress_bps"], self.d.egress.burst
+        level, at = self.egress.get(rank, (burst, self.t))
+        level = min(burst, level + (self.t - at) * rate)
+        if nbytes < 0:  # (a booking given back: into the bucket, at most the burst)
+            self.egress[rank] = (min(burst, level - nbytes), self.t)
+            return
+        if pull:
+            if level - nbytes < burst / 2 - 1e-6:
+                self.fail("egress", f"gen rank {rank}'s pulls exceed {rate:.0f} B/s x the window + {burst / 2:.0f} B "
+                                    f"(level {level - nbytes:.0f} B after)")
+        elif done_s is None or done_s < (nbytes - level) / rate - 1e-6:
+            self.fail("egress", f"gen rank {rank}'s reads exceed {rate:.0f} B/s x the window + {burst:.0f} B: "
+                                f"{nbytes} B covered by {max(0.0, (nbytes - level) / rate):.6f} s, scheduled done "
+                                f"{done_s} s")
+        self.egress[rank] = (level - nbytes, self.t)
 
     def _pull_live(self, tid, me: int) -> bool:
         """Task `tid` (the last pull of a block) is another pull still in flight."""
@@ -2447,7 +2469,7 @@ COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits"
 ROOMY_COVERAGE = {"superseded": 3, "gen_read_wait_sig": 3}
 #: and in each gen write-back mode (d2h: even seeds, the ranks' own copies failing and checked; pull: odd ones --
 #: where reads rarely wait, pulls keep half the bucket for them -- the pulls')
-COVERAGE_MODE = {False: ("gen_egress_waits", "refused_mismatch", "failed_copy_failed", "failed_copy_timeout",
+COVERAGE_MODE = {False: ("gen_egress_queued", "refused_mismatch", "failed_copy_failed", "failed_copy_timeout",
                          "failed_check_timeout", "unplanned_tasks"),
                  True: ("pull_tasks", "pull_landed", "pull_refused", "pull_failed", "pull_unsafe", "pull_timeout",
                         "pull_bad", "void_tail_pull_bad", "pull_quiet_waits")}
@@ -2864,6 +2886,8 @@ def test_the_room_valve_on_its_landing_index_decides_as_over_every_unit(kind):
     if kind != "lazy":  # (the valve's index does not depend on early demotion; with it the LRU takes demoted
         world = dict(world, options=dict(world.get("options", {}), early_demote=False))  # predecessors first and
         #                  these worlds' valve never runs -- pull_lazy has no valve, and its `pinned` needs demotion)
+    if kind == "pull_every_event":  # (a tighter gen machine: at PULL_SEGMENTS the valve looks on one seed at most --
+        world = dict(world, segments=dict(PULL_SEGMENTS, g0=8))  # none since binds book gen reads, never waiting)
     for seed in SEEDS:
         every = dict(world, options=dict(world.get("options", {}), void_index=False))
         counts = {}
