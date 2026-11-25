@@ -5637,6 +5637,20 @@ class Directory:
             self._check(t)
 
     def _on_landed(self, msg: dict, payload: bytes) -> None:
+        """A check's answer, or a mover's ok ones merged (`batch`, mover._OkLandings: each row the landing it is, in
+        its order, from that mover -- counted landed_batches, landed_batched)."""
+        batch = msg.get("batch")
+        if batch is None:
+            self._landed_one(msg, payload)
+            return
+        self._count("landed_batches")
+        self._count("landed_batched", len(batch))
+        peer, mover = msg.get("peer"), msg.get("mover")
+        for row in batch:
+            if isinstance(row, dict):
+                self._landed_one(dict(row, peer=peer, mover=mover), b"")
+
+    def _landed_one(self, msg: dict, payload: bytes) -> None:
         """A check's answer -- from the task's checker only (its mover, or a device landing's writer, which sends the
         mover's verdict on its read-back): another peer's `landed` naming the task is ignored (landed_wrong_sender),
         whatever its id collided with."""

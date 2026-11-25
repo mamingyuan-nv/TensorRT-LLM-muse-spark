@@ -420,7 +420,8 @@ def test_an_engine_attaches_gets_the_arena_by_fd_and_its_results_back():
             time.sleep(0.005)
         answers = {op: fields for op, fields, _ in to_directory}  # each worker thread replies on its own
         assert sorted(answers) == ["landed", "sig", "verified"]
-        assert answers["landed"]["task"] == 77 and answers["landed"]["ok"] and answers["verified"]["ok"]
+        landed = answers["landed"]["batch"]  # (an ok landing goes in its mover's next batch, _OkLandings)
+        assert [r["task"] for r in landed] == [77] and landed[0]["ok"] and answers["verified"]["ok"]
         assert server.counts == {"attached": 1, "refused": 1, "tasks": 2, "copied": 1, "ignored": 1, "stuck": 0}
         mine.close()
     finally:

@@ -427,7 +427,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "are freed and the pull retried (once: a second failure loses the blocks, no generation rank "
                  "writes in pull modes); unsafe or no answer -> the grains stay quarantined to that mover "
                  "(an unsafe answer keeps them until that mover's next answer on the same task -- it sends one "
-                 "more landed, pull failed, once the read really ended -- or until its link closes)",
+                 "more landed, pull failed, once the read really ended -- or until its link closes); or a mover's "
+                 "ok ones merged: batch [{the fields of one landing but mover}, ...], mover -- each row taken as "
+                 "the landing it is, in its order (only ok rows, no payload: a failed one goes alone, at once)",
         "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry(, cause)], ...] (cause, task-0 "
                  "rows only, optional: pull -- a pull of them landed --, moved -- a next turn's load took them "
                  "along (gen_move) --, lost -- the pool gave them up): ok -> the host owns "

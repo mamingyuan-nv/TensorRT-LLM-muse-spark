@@ -2044,6 +2044,56 @@ class _OkVerdicts:
             self._send("verified", {"rid": k, "ok": True, "tasks": int(tasks), "pages": int(pages)}, b"")
 
 
+class _OkLandings:
+    """The ok landings (`landed`, ok: landing checks and land pulls whose every page checked) bound for the directory,
+    merged: one `landed` message carries them as `batch` -- each its own row, every field it had but the mover's
+    name, said once -- sent once FLUSH_N gathered or FLUSH_S after the first (the server's poll loop flushes, and its
+    close). The directory takes each row as the landing it is (Directory._on_landed). Anything else -- a refusal, a
+    mismatch, an error, a payload, a pull's unsafe end -- goes at once as before (D, 53daddba60: ~40,000 landed in
+    300 s, one message each, ~210 us of the directory's thread apiece)."""
+
+    FLUSH_N = 128
+    FLUSH_S = 0.02
+
+    def __init__(self, send: Reply):
+        self._send = send
+        self._lock = threading.Lock()
+        self._rows: List[dict] = []
+        self._first = 0.0
+        self._mover: Optional[str] = None
+        self.counts = {"merged_landings": 0, "merged_landing_messages": 0}
+
+    @staticmethod
+    def mergeable(op: str, fields: dict, payload: bytes) -> bool:
+        return (op == "landed" and fields.get("ok") is True and not fields.get("error") and not payload and
+                not fields.get("mismatch_pages") and not fields.get("bad_pages") and not fields.get("ends") and
+                fields.get("pull") in (None, "read"))
+
+    def add(self, fields: dict) -> None:
+        row = {k: v for k, v in fields.items() if k != "mover"}
+        with self._lock:
+            if not self._rows:
+                self._first = time.monotonic()
+            self._rows.append(row)
+            self._mover = fields.get("mover", self._mover)
+            full = len(self._rows) >= self.FLUSH_N
+        if full:
+            self.flush()
+
+    def flush(self, due: bool = False) -> None:
+        """Send the merged rows: all of them, or only once the first is FLUSH_S old (`due`)."""
+        with self._lock:
+            if not self._rows or (due and time.monotonic() - self._first < self.FLUSH_S):
+                return
+            rows, self._rows = self._rows, []
+        self.counts["merged_landings"] += len(rows)
+        self.counts["merged_landing_messages"] += 1
+        fields = {"batch": rows, "ok": True}
+        if self._mover is not None:
+            fields["mover"] = self._mover
+        self._send("landed", fields, b"")
+
+
 class MoverServer:
     """The mover's side of its UNIX socket and task rings: attaches engines, polls their rings, submits their tasks,
     answers each on its connection and to the directory; takes the directory's `copied` (`on_directory`).
@@ -2065,6 +2115,8 @@ class MoverServer:
         self.path = path
         self._directory = directory
         self._ok = _OkVerdicts(lambda op, f, p: self._directory(op, f, p) if self._directory is not None else None)
+        self._landed_ok = _OkLandings(lambda op, f, p: self._directory(op, f, p) if self._directory is not None
+                                      else None)
         self._ring_bytes = int(ring_bytes)
         self._stuck_s = float(stuck_s)
         self._conns: List[_Conn] = []
@@ -2250,6 +2302,7 @@ class MoverServer:
         idle = 0.0001
         while not self._closed:
             self._ok.flush(due=True)
+            self._landed_ok.flush(due=True)
             busy = False
             with self._lock:
                 conns = [c for c in self._conns if not c.broken]
@@ -2324,6 +2377,8 @@ class MoverServer:
             if fields.get("pull") in (None, "read") or fields.get("land"):
                 if op == "verified" and fields.get("ok") and not fields.get("error") and not fields.get("mismatch"):
                     self._ok.add(fields)  # (counted there alone: merged per request, `_OkVerdicts`)
+                elif _OkLandings.mergeable(op, fields, payload):
+                    self._landed_ok.add(fields)  # (each its own row of one message, `_OkLandings`)
                 else:
                     directory(op, fields, payload)
 
@@ -2366,6 +2421,7 @@ class MoverServer:
         for t in self._threads:
             t.join(timeout=5.0)
         self._ok.flush()  # (what was merged goes before the link does)
+        self._landed_ok.flush()
         self.refuse_held("the mover closed before its arena was there")
         with self._lock:
             conns, self._conns = self._conns, []

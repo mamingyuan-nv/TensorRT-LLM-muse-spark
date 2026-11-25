@@ -144,6 +144,11 @@ def test_only_the_directory_orders_a_land_pull_and_never_into_a_rank_area():
         arena.close()
 
 
+def landings(told):
+    """What the server told the directory, a batch of ok landings (mover._OkLandings) row by row."""
+    return [(op, r) for op, f in told for r in (f["batch"] if "batch" in f else [f])]
+
+
 def test_the_server_takes_land_pulls_from_the_directory_and_tells_it_every_outcome(tmp_path):
     source = FakeGenSource()
     arena, _export, mover = rig(source)
@@ -157,8 +162,8 @@ def test_the_server_takes_land_pulls_from_the_directory_and_tells_it_every_outco
             msg = {k: v for k, v in writeback([1, 2], task=20 + fail).items() if k != "kind"}
             server.on_directory(dict(msg, op="pull"), sigs)
             assert done.acquire(timeout=10)
-        assert [(op, f["task"], f["pull"], f["ok"]) for op, f in told] == [("landed", 20, "read", True),
-                                                                           ("landed", 21, "failed", False)]
+        assert [(op, f["task"], f["pull"], f["ok"]) for op, f in landings(told)] == [
+            ("landed", 20, "read", True), ("landed", 21, "failed", False)]
         assert server.counts["pulls"] == 2
     finally:
         server.close()
@@ -215,7 +220,7 @@ def test_a_pull_lazy_mover_starts_and_serves_land_pulls_as_pull(monkeypatch, tmp
         msg = {k: v for k, v in writeback([1, 2], task=30).items() if k != "kind"}
         server.on_directory(dict(msg, op="pull"), sigs)
         assert done.acquire(timeout=10)
-        assert [(op, f["task"], f["pull"], f["ok"]) for op, f in told] == [("landed", 30, "read", True)]
+        assert [(op, f["task"], f["pull"], f["ok"]) for op, f in landings(told)] == [("landed", 30, "read", True)]
         assert [grain(arena, [0, 0, 2 * j, 1]) for j in (0, 1)] == [data[1], data[2]]
     finally:
         server.close()
