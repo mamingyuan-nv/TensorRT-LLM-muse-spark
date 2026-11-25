@@ -7,6 +7,8 @@ import importlib.util
 import os
 import sys
 
+import time
+
 import pytest
 
 # The module imports only the standard library (torch and the logger lazily), so it is loaded from its file: the test
@@ -414,6 +416,51 @@ def test_gc_pauses_are_summed_by_generation_and_charged_to_their_phase():
     # Before the sub-timer and phase parts, which readouts parse to the end of the line.
     assert summary.index("gc n/ms/max") < summary.index("phase mean/p90/max ms:")
     assert "stall lines" not in summary  # stall lines off
+
+
+def test_gc_pauses_are_summed_by_the_thread_that_ran_them():
+    """Each collection is also charged to the thread that ran it (its name, trailing numbers dropped): two loader
+    threads' gen-0 pauses group as one kind, the main thread's gen-2 apart; the GC part readouts parse is unchanged
+    up to its `gc ms/step by phase` piece."""
+    import threading
+
+    timer, clock, cpu, lines = _stall_timer(window=1, stall_ms=0.0)
+    timer.gc_installed = True
+    timer.begin(0)
+
+    def collect(gen, ms):
+        timer.gc_callback("start", {"generation": gen})
+        clock.advance(ms)
+        timer.gc_callback("stop", {"generation": gen})
+
+    for name in ("kvpool-load-0-1", "kvpool-load-0-2"):
+        t = threading.Thread(target=collect, args=(0, 2.0), name=name)
+        t.start()
+        t.join()
+    collect(2, 50.0)
+    timer.mark("head")
+    timer.end()
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert "gc ms/step by phase: head 54.00; gc by thread n/ms/max: " in summary
+    part = summary.split("gc by thread n/ms/max: ", 1)[1]
+    assert part.startswith("MainThread gen2 1/50.0/50.0 | kvpool-load gen0 2/4.0/2.0")
+
+
+def test_the_gc_callback_costs_microseconds_per_collection():
+    """The hook's cost per collection (its start and stop: two clock reads, the thread's name, two dict updates),
+    measured on this machine; at D's pool-arm rate (gen0 66-81 + gen1 6-7 + gen2 0.5-0.7 a minute per process) it is
+    printed as a share of a minute -- negligible."""
+    timer = hpt.HostPhaseTimer(1, rank=0, log=lambda line: None)
+    n = 20000
+    t0 = time.perf_counter()
+    for _ in range(n):
+        timer.gc_callback("start", {"generation": 0})
+        timer.gc_callback("stop", {"generation": 0})
+    per = (time.perf_counter() - t0) / n
+    per_min = 90 * per  # ~90 collections a minute per process (D's pool arm, all generations)
+    print(f"\n[gc hook] {per * 1e6:.2f} us per collection; at 90 a minute {per_min * 1e6:.1f} us a minute "
+          f"({per_min / 60 * 100:.6f} % of wall)")
+    assert per < 50e-6
 
 
 def test_without_stall_lines_no_cpu_clock_is_read():
