@@ -380,7 +380,8 @@ def test_a_tick_finds_the_host_tail_once_for_every_short_rank(monkeypatch):
     assert len(p.d._room) == 32 and p.d.counts.get("keep_episodes") == 32 and held >= 3000, held
     tops = []
     heap_top = kd.Directory._heap_top
-    monkeypatch.setattr(kd.Directory, "_heap_top", lambda self, a: (tops.append(a.key), heap_top(self, a))[1])
+    monkeypatch.setattr(kd.Directory, "_heap_top",
+                        lambda self, a, **kw: (tops.append(a.key), heap_top(self, a, **kw))[1])
     took = []
     for _ in range(3):
         tops.clear()

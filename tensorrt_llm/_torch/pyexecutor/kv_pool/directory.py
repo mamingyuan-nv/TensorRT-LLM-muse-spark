@@ -420,7 +420,7 @@ import socket
 import sys
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -597,6 +597,13 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "keep_superseded": False,  # (TRTLLM_KV_POOL_KEEP_SUPERSEDED=1) an end a successor that landed whole supersedes
+    #                            stays -- window and the rows only it uses -- as the pool's lowest-priority unit: its
+    #                            grains count as free room (`_free_room`), any allocation that needs them evicts it
+    #                            first, before any live end or FA a live end needs (`_take_superseded`,
+    #                            `_superseded_top`: O(1) a take, nothing written back), and until then a fork at its
+    #                            end (a parallel sub-agent, a retry) resumes from its window (superseded_hits); off: it
+    #                            goes at once (I13), as before. On, I13's retire is that eviction
     "move_bridge": False,  # (TRTLLM_KV_POOL_MOVE_BRIDGE=1) a gen-held readable segment a load takes along keeps its
     #                        old rank's copy readable until the new owner's is (`_bridge`; dup_move_bridge); off: the
     #                        old rank releases it at the move, as before (2221403: other lanes waited on landing_gen)
@@ -1201,8 +1208,9 @@ class _Win:
 
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
-                 "live", "order", "client", "succ", "forked", "early", "early_key", "demoted")  # order: its place in
-#          the pool's LRU (`_order`); client: its last use by a client -- a lookup, bind, load_done or decode end;
+                 "live", "order", "client", "succ", "forked", "early", "early_key", "demoted", "superseded")  # order:
+#          its place in the pool's LRU (`_order`); client: its last use by a client -- a lookup, bind, load_done or
+#          decode end; superseded: the end that superseded it while it stays (`keep_superseded`), else None;
 #          succ: live ends that continue it, not completed; forked: two ends below it once; early / early_key: the end
 #          (block, key) it demoted while readable whole, till it landed whole; demoted: the end that demoted it
 
@@ -1432,6 +1440,12 @@ class Directory:
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
         self._room: Dict[str, dict] = {}  # pull_lazy: gen "instance/rank" -> its last `room`
+        #: keep_superseded: per arena, the superseded ends kept with grains there, oldest kept first -- the first an
+        #: allocation there evicts (`_superseded_top`); their grains there (free room to every decision,
+        #: `_free_room`); per kept end, its grains per arena as it was kept (what its going takes off `_sup_room`)
+        self._sup: Dict[Tuple[str, int], "OrderedDict[int, _Unit]"] = {}
+        self._sup_room: Dict[Tuple[str, int], int] = {}
+        self._sup_of: Dict[int, Dict[Tuple[str, int], int]] = {}
         #: the tick's deadlines judged as of this (monotonic, the clock's base), not now: when the oldest frame still
         #: queued in the server was read (`DirectoryServer._run_tick`, recorded as the tick's j); None: now
         self._judge_at: Optional[float] = None
@@ -2022,10 +2036,40 @@ class Directory:
         self._inflow[a.key] = self._inflow.get(a.key, 0) + need * GRAIN_BYTES
         return a, a.alloc(pages, gpp)
 
-    @staticmethod
-    def _fit(cands: Sequence[Tuple[GrainArena, float]], need: int) -> Optional[GrainArena]:
-        fits = [(a.free * w, a) for a, w in cands if a.free >= need]
-        return max(fits, key=lambda x: (x[0], x[1].key))[1] if fits else None
+    def _fit(self, cands: Sequence[Tuple[GrainArena, float]], need: int) -> Optional[GrainArena]:
+        """The candidate with the most weighted free room that holds `need` grains, or None. keep_superseded: the
+        superseded ends kept there are free room (`_free_room`) -- the arena chosen evicts the ones it needs first
+        (`_take_superseded`); one whose kept ends are read now and so cannot free enough is passed over."""
+        if not self._sup_room:
+            fits = [(a.free * w, a) for a, w in cands if a.free >= need]
+            return max(fits, key=lambda x: (x[0], x[1].key))[1] if fits else None
+        fits = [(self._free_room(a) * w, a) for a, w in cands if self._free_room(a) >= need]
+        for _, a in sorted(fits, key=lambda x: (x[0], x[1].key), reverse=True):
+            if a.free >= need or self._take_superseded(a, need, cands):
+                return a
+        return None
+
+    def _free_room(self, a: GrainArena) -> int:
+        """`a`'s free grains, and with keep_superseded the grains of the superseded ends kept there: room nothing
+        else needs, which any allocation takes first (`_fit`)."""
+        return a.free + self._sup_room.get(a.key, 0) if self._sup_room else a.free
+
+    def _take_superseded(self, a: GrainArena, need: int, cands: Sequence[Tuple[GrainArena, float]] = ()) -> bool:
+        """keep_superseded: evict the superseded ends kept in `a`, oldest kept first and nobody reading them, until `a`
+        has `need` free grains -- only when they free that much (else none goes). True: it has."""
+        q = self._sup.get(a.key)
+        short, take = need - a.free, []
+        for u in q.values() if q else ():
+            if self._evictable(u):
+                take.append(u)
+                short -= self._sup_of[u.uid][a.key]
+                if short <= 0:
+                    break
+        if short > 0:
+            return False
+        for u in take:
+            self._evict(u, "local", a.machine, a, [c for c, _ in cands])
+        return a.free >= need
 
     def _evict_in_order(self, cands: Sequence[Tuple[GrainArena, float]], need: int) -> Optional[GrainArena]:
         """I40 / I7 ablated: the candidate first by weight and key evicts until it fits, then the next."""
@@ -2047,7 +2091,10 @@ class Directory:
             tops = [(u.order, -weight[k], k, a, u) for k, (u, a) in top.items() if u is not None]
             if not tops:
                 return None
-            if near:
+            sup = [t for t in tops if t[4].superseded is not None] if self._sup else ()
+            if sup:  # (keep_superseded: a superseded end kept in any candidate goes before every live end)
+                pick = min(sup, key=lambda t: t[:3])
+            elif near:
                 oldest = min(t[0] for t in tops)
                 pick = min((t for t in tops if t[0] <= oldest + self.lru_near_s), key=lambda t: (t[1], t[0], t[2]))
             else:
@@ -3219,7 +3266,7 @@ class Directory:
         into. With victim pages, a part a lender holds is no obstacle unless a grant reads it: evicting the unit gives
         those pages back."""
         if not u.live or (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and
-                          not self._demoted(u)) or u.pending:
+                          not self._demoted(u) and u.superseded is None) or u.pending:
             return False
         if u.win.host is None:
             if self.victims is None or self.victims.held(u.win.key) is None or self.victims.reading(u.win.key):
@@ -3239,17 +3286,22 @@ class Directory:
         return (u.win.host is not None and u.win.host.arena is arena) or any(
             s.host is not None and s.host.arena is arena for s in self._own(u))
 
-    def _heap_top(self, arena: GrainArena) -> Optional[_Unit]:
+    def _heap_top(self, arena: GrainArena, superseded: bool = True) -> Optional[_Unit]:
         """The oldest whole leaf unit with grains in `arena` that nobody reads and nothing lands into (I7, I17), or
-        None. It stays in the heap (stale entries go: a unit voided, or touched since)."""
+        None. It stays in the heap (stale entries go: a unit voided, or touched since). keep_superseded: a superseded
+        end kept there first (`_superseded_top`) -- but with `superseded` False, the oldest live end."""
+        if self._sup and superseded:  # (keep_superseded: a superseded end kept goes before any live end)
+            sup = self._superseded_top(arena)
+            if sup is not None:
+                return sup
         heap = self._heaps.get(arena.key)
         skipped = []
         found = None
         while heap:
             item = heapq.heappop(heap)
             u = self.units.get(item[3])
-            if u is None or u.seq != item[2]:
-                self._entries -= 1
+            if u is None or u.seq != item[2] or u.superseded is not None:  # (a superseded end kept, touched by a
+                self._entries -= 1  # lookup since: `_sup` holds it, never the LRU)
                 continue
             if (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and not self._demoted(u)) or \
                     u.pending:
@@ -3301,12 +3353,18 @@ class Directory:
             sum(n for s in own if s.host is not None for _, _, n in s.host.runs)
         if self.record_events:  # the alternatives: what was evictable in any arena the allocation could use
             arenas = list(among) or ([arena] if arena is not None else [])
-            alts = [x.key for x in self.units.values()
+            alts = [x for x in self.units.values()
                     if x is not u and self._evictable(x) and (not arenas or any(self._touches(x, a) for a in arenas))]
             self._event("evict", key=u.key, end=u.end, how=how, machine=machine, last_use=u.last_use, uid=u.uid,
-                        alts=alts, removed=[s.key for s in own], rows=own, stranded=self._stranded(u),
-                        demoted=self._demoted(u),
+                        alts=[x.key for x in alts], removed=[s.key for s in own], rows=own, stranded=self._stranded(u),
+                        demoted=self._demoted(u), superseded=u.superseded is not None,
+                        alts_superseded=[x.key for x in alts if x.superseded is not None],
                         arena=list(arena.key) if arena is not None else None, among=len(arenas))
+        if u.superseded is not None:  # (a superseded end kept: the room it took goes back, never an LRU eviction)
+            self._count("superseded_evicted")
+            self._count("superseded_evicted_grains", grains)
+            self._void(u, "superseded")
+            return
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
         demoted = u.order < u.last_use  # (either demotion: its real age below stays its age, never evicted_young)
@@ -3359,6 +3417,9 @@ class Directory:
         if not u.live:
             return
         u.live = False
+        kept = u.superseded is not None
+        if kept:
+            self._unsupersede(u)
         self.units.pop(u.uid, None)
         if u.source is not None:  # it never completed: one end fewer continues its source (the pointer stays: the
             u.source.succ -= 1  # walk up the line of an end that continued this one passes through it, I51)
@@ -3380,6 +3441,10 @@ class Directory:
         parent = u.parent if u.parent is not None and u.parent.live else None
         if parent is not None:
             parent.kids.discard(u.uid)
+            if parent.superseded is u and not kept and cause != "superseded":  # (keep_superseded: the end that
+                self._unsupersede(parent)  # superseded it is lost -- its line ends there again, a live end in the
+                self._reorder(parent)  # LRU at its own age)
+                self._count("superseded_restored")
             if not parent.kids and not u.kids:
                 self._push(parent)  # a leaf again: evictable (`_heap_top` dropped it while it was not)
         for kid in list(u.kids):
@@ -3681,7 +3746,7 @@ class Directory:
         by, by_end, by_pending}, count `superseded`, then the end is voided (`superseded`)."""
         while src is not None:
             up = src.source
-            if src.live and src is not by:
+            if src.live and src is not by and src.superseded is None:  # (one kept superseded already: up the line)
                 if src.kids - {by.uid}:
                     if src.demoted is by:  # (one hangs from it since it was demoted: a branch point, an end again)
                         src.demoted = None
@@ -3691,10 +3756,54 @@ class Directory:
                 self._event("supersede", key=src.key, end=src.end, by=by.key, by_end=by.end, by_pending=by.pending,
                             by_uid=by.uid, by_rows=self._rows_now(by) if self.record_events and by.pending else None)
                 self._count("superseded")
-                self._void(src, "superseded")
+                if self.keep_superseded and src.win.host is not None and src.win.state == OWNED and not src.pending:
+                    self._keep_superseded(src, by)  # (the pool's lowest-priority unit from now on)
+                else:  # (off; on, an end not landed whole or whose window a lender holds: no room of its own to keep)
+                    self._void(src, "superseded")
             if "I51" in self.ablate:
                 return
             src = up
+
+    def _keep_superseded(self, u: _Unit, by: _Unit) -> None:
+        """keep_superseded: `u`, superseded by `by`, stays -- its window and the rows only it uses -- as the pool's
+        lowest-priority unit in every arena it has grains in (`_sup`, oldest kept first): free room to every decision
+        (`_free_room`), evicted first by any allocation that needs it (`_take_superseded`, `_heap_top`), and until
+        then a fork at its end resumes from its window."""
+        u.superseded = by
+        u.seq = next(self._hseq)  # (its entries in the LRU's heaps go stale: kept, it is no LRU unit -- `_sup` is)
+        room: Dict[Tuple[str, int], int] = {}
+        for h in [u.win.host] + [s.host for s in self._own(u)]:
+            if h is not None:
+                room[h.arena.key] = room.get(h.arena.key, 0) + sum(n for _, _, n in h.runs)
+        self._sup_of[u.uid] = room
+        for key, n in room.items():
+            self._sup.setdefault(key, OrderedDict())[u.uid] = u
+            self._sup_room[key] = self._sup_room.get(key, 0) + n
+        self._count("superseded_kept")
+
+    def _unsupersede(self, u: _Unit) -> None:
+        """`u` is no superseded end kept any more: a fork hangs from it (an end again), the end that superseded it
+        went (the end of its line again), or it goes itself. O(its arenas)."""
+        u.superseded = None
+        for key, n in self._sup_of.pop(u.uid, {}).items():
+            q = self._sup[key]
+            del q[u.uid]
+            if not q:
+                del self._sup[key]
+            left = self._sup_room[key] - n
+            if left:
+                self._sup_room[key] = left
+            else:
+                del self._sup_room[key]
+
+    def _superseded_top(self, arena: GrainArena) -> Optional[_Unit]:
+        """The superseded end kept longest with grains in `arena` that nobody reads now, or None (`_heap_top`: every
+        eviction there takes it before any live end). O(1) but for the ones being read, passed over."""
+        q = self._sup.get(arena.key)
+        for u in q.values() if q else ():
+            if self._evictable(u):
+                return u
+        return None
 
     @staticmethod
     def _stranded(u: _Unit) -> bool:
@@ -4660,6 +4769,7 @@ class Directory:
         resume_tail = ready_tail = None  # the own tails of the ends whose windows resume / ready read
         noeta: List[bool] = []  # per row of segs: not readable and nothing of it on its way (no_eta)
         win_noeta = False  # the resume end's window not landed and nobody writing it
+        resume_sup = False  # (the end whose window a resume reads: a superseded one kept, keep_superseded)
         for s, k in walk:
             if self._src_q and self._seg_quarantined(s):
                 self._count("lookup_source_quarantined")
@@ -4694,6 +4804,7 @@ class Directory:
             resume, keep, resume_tail = fa, len(segs), u.win.tail
             wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
             win_noeta = not win_owned and u.win.task is None
+            resume_sup = u.superseded is not None
             if all_ready and win_owned:
                 ready, ready_tail = fa, u.win.tail
         point = min(fa, max_end)
@@ -4709,6 +4820,7 @@ class Directory:
                 resume, keep, resume_unit, resume_tail = point, len(segs), u, u.win.tail
                 wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
                 win_noeta = not win_owned and u.win.task is None
+                resume_sup = u.superseded is not None
                 self._count("rollback_lookups")
                 if all_ready and win_owned:
                     ready, ready_tail = point, u.win.tail
@@ -4719,6 +4831,8 @@ class Directory:
         no_eta = resume > ready and (any(noeta[:keep]) or win_noeta)  # (past `ready`: a guess, no landing or pull)
         if no_eta:
             self._count("lookup_no_eta_waits")
+        if resume_sup:
+            self._count("superseded_hits")  # (a lookup resumes from a superseded end kept: keep_superseded)
         self._count("lookup_resume" if resume else "lookup_miss")
         if resume > ready:
             self._count("lookup_wait")
@@ -5999,7 +6113,7 @@ class Directory:
         u.uid, u.key, u.end, u.path, u.win = next(self._ids), key, req.n, path, req.win
         self._gone_end.pop(key, None)
         u.kids, u.rid, u.live, u.parent, u.source, u.succ, u.forked = set(), req.rid, True, None, None, 0, False
-        u.early = u.early_key = u.demoted = None
+        u.early = u.early_key = u.demoted = u.superseded = None
         for s in path[:-1]:
             p = self.by_end.get(s.hashes[-HB:])
             if p is not None and p.live and p.end == s.start + s.n:
@@ -6007,6 +6121,10 @@ class Directory:
         if u.parent is not None:
             u.parent.kids.add(u.uid)
             u.parent.forked |= len(u.parent.kids) > 1
+            if u.parent.superseded is not None:  # a fork at a superseded end it kept: an end again, a branch point
+                self._unsupersede(u.parent)  # (in the LRU at its own age once its last kid goes)
+                self._reorder(u.parent)
+                self._count("superseded_forked")
         for uid in path[-1].units:  # ends registered before it on its chain hang from it now (leaf-first eviction)
             x = self.units.get(uid)
             if x is not None and x.live and x.end > u.end and (x.parent is None or x.parent.end < u.end):
@@ -6654,7 +6772,7 @@ class Directory:
         else:
             whole = "I31" not in self.ablate and s.rid not in self._by_segment and \
                 need * self.fa_grains <= max(a.usable for a, _ in [*dests, *own])
-            held_back = any(a.free >= (need if whole else s.n) * self.fa_grains for m in busy
+            held_back = any(self._free_room(a) >= (need if whole else s.n) * self.fa_grains for m in busy
                             for a in self._arenas_of(m) if a.owner is None)
         last = [] if held_back else list(own)
         if not dests and not last:
@@ -7334,9 +7452,10 @@ class Directory:
             del left[rid]
 
     def _keep_room(self, rid: str) -> bool:
-        """Some puller's host arena has free room (no eviction) for what is left of `rid`'s chain, whole."""
+        """Some puller's host arena has free room (no eviction; a superseded end kept is free room, `_free_room`) for
+        what is left of `rid`'s chain, whole."""
         need = self._chain_rest(rid) * self.fa_grains
-        return any(a.owner is None and a.free >= need for m in self._pullers() for a in self._arenas_of(m))
+        return any(a.owner is None and self._free_room(a) >= need for m in self._pullers() for a in self._arenas_of(m))
 
     def _keep_take(self, key: str, rid: str, held: Dict[str, float], sel: Dict[str, float],
                    freed: Dict[str, float], tail: Optional[float], now: float, again: bool = False) -> bool:
@@ -7351,7 +7470,8 @@ class Directory:
         order = self._chain_order(rid, held)
         demote = "I68" not in self.ablate and (tail is not None and order > tail or self._keep_room(rid))
         if self.record_events:  # (with the free grains of the pullers' host arenas it decided on, for the tests)
-            free = {str(a.key): a.free for m in self._pullers() for a in self._arenas_of(m) if a.owner is None}
+            free = {str(a.key): self._free_room(a) for m in self._pullers() for a in self._arenas_of(m)
+                    if a.owner is None}
             self._event("keep_take", gen=key, rid=rid, demote=demote, order=order, tail=tail, free=free,
                         need=self._chain_rest(rid) * self.fa_grains, again=again)
         if demote:
@@ -7564,8 +7684,8 @@ class Directory:
         171,138 scans, 2.77 M heap pops in 486 ticks, 32 a tick. Counted host_tail_scans."""
         if self._tail_memo is not None:
             return self._tail_memo[0]
-        tops = [u for u in (self._heap_top(a) for m in self._pullers() for a in self._arenas_of(m)
-                            if a.owner is None) if u is not None]
+        tops = [u for u in (self._heap_top(a, superseded=False) for m in self._pullers() for a in self._arenas_of(m)
+                            if a.owner is None) if u is not None]  # (a superseded end kept: room, not the LRU's tail)
         tail = min((u.order for u in tops), default=None)
         self._count("host_tail_scans")
         if self._in_tick:
@@ -8406,6 +8526,7 @@ class Directory:
                 **({"sources": self.source_stats()} if self._src_q or self.counts.get("source_unreadable_reports")
                    else {}),
                 **(self.load_move_stats() if self.load_is_move else {}),
+                **({"superseded": self.superseded_stats()} if self.keep_superseded else {}),
                 **({"victims": self.victims.stats()} if self.victims is not None else {}),
                 "version": self._v, "precopy": self.precopy_stats(walks["oldest"]), "us_per_msg": per_msg,
                 "cpu_s": round(sum(c[1] for c in self.cpu.values()), 3),  # (handle, tick, stats lines, encode, send)
@@ -8416,6 +8537,15 @@ class Directory:
                 "msg_us": msg_us, "queue_us": self.queue_stats(line),
                 "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1), max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
+
+    def superseded_stats(self) -> dict:
+        """keep_superseded on the stats line: the superseded ends kept now and their grains (room nothing else needs),
+        and since the start -- kept, resumed from (hits), forked (an end again), restored (the end that superseded it
+        was lost), evicted (and their grains)."""
+        c = self.counts
+        return {"now": len(self._sup_of), "grains_now": sum(self._sup_room.values()),
+                **{k: c.get(f"superseded_{k}", 0) for k in ("kept", "hits", "forked", "restored", "evicted",
+                                                             "evicted_grains")}}
 
     def msg_stats(self) -> Dict[str, Dict[str, float]]:
         """Per message type (and "tick"), the time in `handle` (`tick`), us: p99 of its last 4096 and the most since
@@ -8620,6 +8750,15 @@ class Directory:
                         f"segment {x.key.hex()}: a context request's own copy with no live request moving it"
                     moved += x.n
             assert moved * self.fa_page_bytes == self._move_bytes, f"load-is-move bytes {self._move_bytes}"
+        kept = {u.uid for u in self.units.values() if u.superseded is not None}  # keep_superseded's books
+        assert kept == set(self._sup_of), f"superseded ends kept {sorted(kept)} / indexed {sorted(self._sup_of)}"
+        room: Dict[Tuple[str, int], int] = {}
+        for uid, by in self._sup_of.items():
+            for key, grains in by.items():
+                room[key] = room.get(key, 0) + grains
+                assert self._sup[key].get(uid) is self.units[uid], f"superseded end {uid} not kept in arena {key}"
+        assert room == self._sup_room and sum(map(len, self._sup.values())) == sum(map(len, self._sup_of.values())), \
+            f"superseded room {self._sup_room} / {room}"
         if not self.ablate:  # the generation ranks' backlog is their registered pages that did not land
             want: Dict[Tuple[str, int], int] = {}
             for x in self.segs.values():
@@ -9612,6 +9751,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK", "").strip() == "1" and "pull_plan_on_tick" not in options:
         options["pull_plan_on_tick"] = True  # pulls planned at the tick alone: landings and the rest ask for one
+    if os.environ.get("TRTLLM_KV_POOL_KEEP_SUPERSEDED", "").strip() == "1" and "keep_superseded" not in options:
+        options["keep_superseded"] = True  # a superseded end stays as the first eviction (forks served)
     if os.environ.get("TRTLLM_KV_POOL_MOVE_BRIDGE", "").strip() == "1" and "move_bridge" not in options:
         options["move_bridge"] = True  # a taken chain readable from its old rank until the new copy is
     if os.environ.get("TRTLLM_KV_POOL_EGRESS_BOOK", "").strip() == "0" and "egress_book" not in options:

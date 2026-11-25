@@ -93,6 +93,8 @@ Checked at the moment it happens:
   egress    what bind grants from a gen GPU's HBM, all readers together, is scheduled within rate x window + burst:
             each gen_reads row's done_s no earlier than the world's own bucket covers it (bookings in turn, the
             bucket in debt for the ones behind); a pull (M1b, odd seeds) leaves at least half of the burst
+  superseded  keep_superseded: no live end is evicted while a superseded end kept is evictable in an arena the
+            allocation could use (they go first, whatever their age)
   quiet     no pull of a gen GPU's HBM is granted in its instance's quiet part (the write-back pauses; reads go on)
   pace      a gen GPU's pulls stay within the instance's budget P x window + its bucket (max(a pull task, P x
             pull_burst_s) + P x quiet_s: a burst and what a quiet part held back)
@@ -1105,15 +1107,20 @@ class World:
                 if e["stranded"] and x.live and x.source is not None and x.source.uid == e["uid"]:
                     self.fail("leaf", f"evicted the end at {e['end']} as stranded, which the end at {x.end} "
                                       "continues (not landed yet)")
-            for x in () if e["stranded"] or e["demoted"] else self.d.units.values():  # I17: nothing registered
+            for x in () if e["stranded"] or e["demoted"] or e["superseded"] else self.d.units.values():  # I17: none
+                #  registered (a superseded end kept goes as it would have at its supersede: its successor's rows stay)
                 if x.live and x.end > e["end"]:  # descends from it on its chain (but a stranded or demoted end)
                     seg = next((s for s in x.path if s.start < e["end"] <= s.start + s.n), None)
                     i = e["end"] - 1 - seg.start if seg is not None else -1
                     if seg is not None and seg.hashes[i * H:(i + 1) * H] == e["key"]:
                         self.fail("leaf", f"evicted the end at {e['end']} while the end at {x.end} descends from it")
+            if not e["superseded"] and e["alts_superseded"]:  # (keep_superseded: kept ones before every live end)
+                self.fail("superseded", f"evicted the live end at {e['end']} while {len(e['alts_superseded'])} "
+                                        f"superseded ends kept were evictable ({e['how']})")
             mine = self._lru_age(e["key"])
-            others = [self._lru_age(k) for k in e["alts"]]  # (in every arena the allocation could use: the pool's one
-            if others and mine > min(others) + 1e-9:  # LRU, I40; a demoted end first by demote_predecessor_s)
+            others = [] if e["superseded"] else [self._lru_age(k) for k in e["alts"]]  # (in every arena the
+            if others and mine > min(others) + 1e-9:  # allocation could use: the pool's one LRU, I40; a demoted end
+                #                                       first by demote_predecessor_s; a superseded end kept first)
                 self.fail("lru", f"evicted an end last used at {mine:.2f} while one last used at {min(others):.2f} "
                                  f"was evictable ({e['how']}, {e['among']} candidate arenas)")
             if e["among"] > 1:
@@ -1147,7 +1154,7 @@ class World:
                 if branch:
                     break  # other ends hang from it: it stays, and so does the line above it
                 x = self.d.units.get(uid)
-                if x is not None and x.live:
+                if x is not None and x.live and x.superseded is None:  # (keep_superseded: kept, the first eviction)
                     self.fail("strand", f"the end at {x.end} stays, neither superseded nor a leaf, though the end at "
                                         f"{e['end']} that continued its line landed whole")
         elif kind == "supersede":  # (by one that landed whole: its line resumes there; or, I53, not yet)
@@ -2361,7 +2368,7 @@ class World:
             #     runs the pure LRU recipe: no early demotion, so windows pin -- its drops take what cannot land)
             live = [u for u in d.units.values() if u.live]
             pinned = sum(1 for u in live if u.kids and u.win.state == kp.OWNED and u.win.host is not None and
-                         not d._stranded(u) and not d._demoted(u))
+                         not d._stranded(u) and not d._demoted(u) and u.superseded is None)
             leaves = sum(1 for u in live if not u.kids)
             late = [u.uid for u in live if u.pending and u.source is not None and u.early is None and
                     "I53" not in d.ablate and d._readable_whole(u)] if d.early_demote else []
@@ -2604,6 +2611,52 @@ def test_a_world_with_the_move_bridge_keeps_every_invariant(kind):
         assert not w.d._bridges or all(k in w.d.segs for k in w.d._bridges)
     print(f"\n[move bridge] {kind}: {made} bridges, {reads} reads of them on {len(SEEDS)} seeds")
     assert made > 0
+
+
+#: keep_superseded's worlds: the random one, the roomy one (supersedes on every seed), the chase world (ends landing
+#: together, up the line), the lazy world (held chains, the host tail) and the LRU world (evictions among arenas)
+SUPERSEDED_WORLDS = {"world": dict(forced_sig_drops=True), "roomy": dict(roomy=True, sessions=8), "chase": CHASE,
+                     "lazy": dict(lazy=True), "lru": LRU}
+
+
+def _superseded_world(kind: str, seed: int) -> "World":
+    world = dict(SUPERSEDED_WORLDS[kind])
+    world["options"] = dict(world.get("options") or {}, keep_superseded=True)
+    return World(seed, **world)
+
+
+@pytest.mark.parametrize("kind", sorted(SUPERSEDED_WORLDS))
+def test_a_world_keeping_superseded_ends_keeps_every_invariant(kind):
+    """keep_superseded (TRTLLM_KV_POOL_KEEP_SUPERSEDED=1; off by default): an end a successor that landed whole
+    supersedes stays as the pool's lowest-priority unit. Every check holds on every seed -- no live end evicted while
+    a kept one was evictable (superseded), strand and pin as they were (a kept end is neither), the kept ends' books
+    (tables) --, ends are kept and evicted first, and the roomy and chase worlds resume at kept ends
+    (superseded_hits)."""
+    got = {k: 0 for k in ("superseded_kept", "superseded_evicted", "superseded_hits", "superseded_forked")}
+    for seed in SEEDS:
+        w = _superseded_world(kind, seed).run()
+        for k in got:
+            got[k] += w.d.counts.get(k, 0)
+        w.d.check_invariants()
+    print(f"\n[keep superseded] {kind}: {got} on {len(SEEDS)} seeds")
+    assert got["superseded_kept"] > 0, got
+    if kind in ("roomy", "chase"):
+        assert got["superseded_hits"] > 0, got
+
+
+def test_the_superseded_check_catches_a_live_end_evicted_past_a_kept_one(monkeypatch):
+    """The reverse: a directory that leaves its kept superseded ends to the LRU at their own age (no first take, not
+    its heaps' first) evicts live ends while kept ones were evictable -- the superseded check fails on some seed of the
+    LRU world."""
+    monkeypatch.setattr(kd.Directory, "_take_superseded", lambda self, a, need, cands=(): False)
+    monkeypatch.setattr(kd.Directory, "_superseded_top", lambda self, arena: None)
+    seen = {}
+    for seed in SEEDS:
+        try:
+            _superseded_world("lru", seed).run()
+        except Violation as exc:
+            seen[seed] = exc.check
+    assert "superseded" in seen.values(), seen
 
 
 @pytest.mark.parametrize("seed", SEEDS)
