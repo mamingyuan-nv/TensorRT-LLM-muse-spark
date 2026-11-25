@@ -3355,7 +3355,7 @@ class World:
             for c in self.ctx:
                 self._check_token_ledger(c)
                 for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "pad_retired_bytes", "pad_late_answers",
-                            "pad_ended_kept", "remote_task_refused",
+                            "pad_ended_kept", "pad_stale_answers", "remote_task_refused",
                             "rollback_resumes", "rollback_blocks", "short_tail_ends", "short_tail_noted",
                             "saves_queued"):
                     self.count(f"ctx_{key}", c.pool.counts[key])
@@ -3586,12 +3586,26 @@ def test_with_eight_pad_pieces_answered_out_of_order_the_world_keeps_every_invar
     assert w.pad_held_max == 8, w.pad_held_max
 
 
+@pytest.mark.parametrize("seed", SEEDS[:2])
+def test_pad_answers_handed_out_by_order_are_refused_by_the_reservation_they_name(monkeypatch, seed):
+    """The answers' routing ablated (pad_answer_fifo: each answer to the callback of the pull posted after its own, as
+    a link routing by place would), broken pieces every 20 steps: every answer names its own slice reservation (meta
+    slice, gen), so the piece it reaches refuses it (pad_stale_answers) -- that piece times out and its slice is
+    retired -- and no broken piece's bytes go ahead: the world keeps every invariant."""
+    monkeypatch.setattr(kc, "threading", flushing_threading())
+    monkeypatch.setitem(globals(), "PAD_FLIP_STEPS", tuple(range(20, 300, 20)))
+    w = World(seed, ablate={"pad_answer_fifo"}, pad_inflight=8, pad_flips=True, pad_shuffle=True).run()
+    assert w.stats["ctx_pad_stale_answers"] > 0 and w.stats["ctx_pad_retired"] > 0, w.stats
+
+
 def test_eight_pad_answers_handed_out_by_order_not_by_task_are_caught_on_every_seed(monkeypatch):
     """The ablation of the answers' routing (pad_answer_fifo: each answer to the callback of the pull posted after its
-    own, as a link routing by place would), broken pieces every 20 steps: a broken piece's refusal reaches another
-    piece and its own copy goes ahead on another's pass -- `pad` (or the bytes it loaded, `load`) catches it on all
-    eight seeds."""
+    own, as a link routing by place would) and of the reservation check that refuses them (ctx_side.CtxPool.
+    _pad_answer_for: every answer taken), broken pieces every 20 steps: a broken piece's refusal reaches another piece
+    and its own copy goes ahead on another's pass -- `pad` (or the bytes it loaded, `load`) catches it on all eight
+    seeds."""
     monkeypatch.setattr(kc, "threading", flushing_threading())
+    monkeypatch.setattr(kc.CtxPool, "_pad_answer_for", staticmethod(lambda region, fields: True))
     monkeypatch.setitem(globals(), "PAD_FLIP_STEPS", tuple(range(20, 300, 20)))  # more broken pieces to mis-route
     missed = []
     for seed in SEEDS:

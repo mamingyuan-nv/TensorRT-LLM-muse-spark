@@ -3091,8 +3091,7 @@ class CtxPool:
                     if op == "pull_ended":  # after an answer with `ends`: its read has ended
                         ended(p)
                         return
-                    meta, region = fields.get("meta") or {}, p["region"]
-                    if meta.get("slice") != region.index or meta.get("gen") != region.gen:  # not this reservation's
+                    if not self._pad_answer_for(p["region"], fields):  # another reservation's: never taken
                         with self._lock:
                             self.counts["pad_stale_answers"] += 1
                         return
@@ -3298,6 +3297,15 @@ class CtxPool:
         _log("info" if ok else "warning", f"rank {self.rank}: source {source} "
              + (f"fenced by the mover: {len(freed)} retired pad slices back" if ok else
                 f"not fenced ({fields.get('error') or 'not ok'}): its slices stay retired"))
+
+    @staticmethod
+    def _pad_answer_for(region: Any, fields: Mapping[str, Any]) -> bool:
+        """Whether a pull's answer is for the reservation of pad slice `region` the piece was posted under (its meta
+        slice, gen): another's is never taken -- a link handing answers to the wrong piece is refused here (counted
+        pad_stale_answers; that piece times out and its slice is retired). The CPU world's ablation patches this: every
+        answer taken."""
+        meta = fields.get("meta") or {}
+        return meta.get("slice") == region.index and meta.get("gen") == region.gen
 
     @staticmethod
     def _pad_may_still_write(answered: bool, fields: Optional[Mapping[str, Any]]) -> bool:
