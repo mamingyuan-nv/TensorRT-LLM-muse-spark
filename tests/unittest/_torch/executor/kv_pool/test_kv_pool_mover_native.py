@@ -647,6 +647,21 @@ def test_a_native_mover_dropped_unclosed_is_collected_and_its_core_and_thread_st
 
 
 @native
+def test_a_native_mover_starts_while_the_module_s_mover_name_is_replaced(monkeypatch):
+    """A factory in the module's place (as the world's scan test makes its movers): the mover starts its completion
+    loop by itself, never by the module's name."""
+    real = km.Mover
+    monkeypatch.setattr(km, "Mover", lambda *a, **kw: real(*a, **kw))
+    arena = ka.AnonArena.create("m0", {0: 2 * BIG_SEG}, segment_bytes=BIG_SEG, lock=False)
+    mover = km.Mover(arena, muse_layout(), threads=1, native=True)
+    try:
+        assert mover.run(task("sign", MFA, [[[0, 0, 0, 2]]], task=1), b"", timeout=30)[1]["ok"]
+    finally:
+        mover.close()
+        arena.close()
+
+
+@native
 def test_a_native_mover_alive_at_exit_has_its_core_stopped_by_the_exit_hook_and_the_process_exits_cleanly():
     import os
     import subprocess

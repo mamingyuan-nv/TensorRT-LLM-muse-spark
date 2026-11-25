@@ -1497,8 +1497,10 @@ class Mover:
                       for gid, plan in self.plans.items()}
             self._core = nat.MoverCore(groups, native_xxh3_table(), workers, self.pages_per_job, fastpass.CHUNK_BYTES,
                                        len(TASK_KINDS))
-            self._done_thread = threading.Thread(target=Mover._native_loop, args=(weakref.ref(self),
-                                                                                  self._core_closed),
+            # (the static loop by the instance -- never by the module's name `Mover`, which a test may replace with a
+            # factory -- and the mover by a weak reference)
+            self._done_thread = threading.Thread(target=self._native_loop, args=(weakref.ref(self),
+                                                                                 self._core_closed),
                                                  name="kvpool-mover-done", daemon=True)
             self._done_thread.start()
             #: a mover never closed -- dropped, or alive at the interpreter's exit (weakref.finalize runs at exit) --
