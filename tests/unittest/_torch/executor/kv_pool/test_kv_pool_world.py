@@ -3993,7 +3993,9 @@ def test_a_mismatch_evidence_read_into_the_tasks_own_pages_is_caught_on_every_se
     -- `freed` while the read is in flight, `late_landing` once its late bytes land -- caught on all eight seeds (the
     first pull_lazy arm of the seed that draws it; 11-23 on main: dep16, then M4 on dep16, then g1). Its exposure was
     tuned with the generation ranks' lost ack off (the pull_lazy default of World's gen_lost_ack): on, seed 5 went
-    uncaught, 11-23 (the answers' extra link traffic moves the trajectory)."""
+    uncaught, 11-23 (the answers' extra link traffic moves the trajectory). Since the move bridge (a taken chain's old
+    pages held until its new copy is readable: fewer pulls of released pages, fewer mismatches) seed 0 draws it only
+    in a busier g1 arm (16 sessions), the fifth."""
     real = km.Mover.mismatch_evidence
 
     def reread_in_place(self, task, sigs, mismatch):
@@ -4010,9 +4012,10 @@ def test_a_mismatch_evidence_read_into_the_tasks_own_pages_is_caught_on_every_se
     monkeypatch.setattr(km.Mover, "mismatch_evidence", reread_in_place)
     missed = []
     for seed in SEEDS:
-        for topology, m4 in (("dep16", False), ("dep16", True), ("g1", False), ("g1", True)):
+        for arm in (dict(topology="dep16"), dict(topology="dep16", load_is_move=True), dict(topology="g1"),
+                    dict(topology="g1", load_is_move=True), dict(topology="g1", sessions=16)):
             try:
-                World(seed, topology=topology, gen_writeback="pull_lazy", load_is_move=m4).run()
+                World(seed, gen_writeback="pull_lazy", **arm).run()
             except Violation as v:
                 assert v.check in ("freed", "late_landing"), v
                 break
