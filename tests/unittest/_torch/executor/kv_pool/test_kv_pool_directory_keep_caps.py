@@ -149,7 +149,8 @@ def test_one_rank_never_keeps_past_its_cap_while_the_others_are_empty(share):
     room(p, 0, held=8, held_pages=74, free=26)  # (10 pages of a gen move's bridge copies held on it too)
     assert p.d.keep_kept_pages("g/0") == 74 and p.d.counts["keep_cap_chains"] == 3
     st = p.d.keep_stats()
-    assert (st["cap_chains"], st["max_share"]) == (3, 0.7) and "bridge_pages" not in st  # (no bridges here)
+    assert (st["cap_chains"], st["max_share"]) == (3, 0.7)
+    assert not any((st.get("bridge_pages") or {}).values())  # (no bridges here: none, or 0 on every rank)
     assert not [m for d, m, _ in p.box if d.startswith("mv:") and m["op"] == "pull" and m["rid"] in ("c3", "c9")]
 
 
