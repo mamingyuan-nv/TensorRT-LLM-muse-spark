@@ -13,6 +13,8 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
+
 #include "mover_core.h"
 
 namespace nb = nanobind;
@@ -101,9 +103,63 @@ struct MoverCore {
     }
 };
 
+// a pull's descriptors (kvp::pull_descs) against one generation rank's registrations and this agent's own: built once
+// a peer, sorted and checked disjoint here (ValueError if not: the Python loop is the one that holds then)
+struct PullTables {
+    std::vector<kvp::Ivl> registered, chunks, spans;
+
+    static std::vector<kvp::Ivl> table(In<uint64_t> flat, size_t width, const char* what) {
+        if (flat.shape(0) % width) throw std::invalid_argument(std::string(what) + ": not whole rows");
+        std::vector<kvp::Ivl> v;
+        for (size_t k = 0; k < flat.shape(0); k += width)
+            v.push_back(kvp::Ivl{flat.data()[k], flat.data()[k + 1], width > 2 ? flat.data()[k + 2] : 0});
+        std::sort(v.begin(), v.end(), [](const kvp::Ivl& a, const kvp::Ivl& b) { return a.base < b.base; });
+        for (size_t k = 1; k < v.size(); ++k)
+            if (v[k - 1].base + v[k - 1].len > v[k].base)
+                throw std::invalid_argument(std::string(what) + ": intervals overlap");
+        return v;
+    }
+
+    PullTables(In<uint64_t> registered_, In<uint64_t> chunks_, In<uint64_t> spans_)
+        : registered(table(registered_, 2, "registered")), chunks(table(chunks_, 3, "chunks")),
+          spans(table(spans_, 3, "spans")) {}
+
+    // (local (n, 3), remote (n, 3), descriptors before the merge, an address no span holds or None)
+    nb::tuple descs(In<uint64_t> first, In<uint64_t> addr, In<uint64_t> len, In<int64_t> src_page,
+                    In<uint64_t> regions, bool merge) {
+        const size_t pages = src_page.shape(0);
+        if (first.shape(0) != pages + 1 || len.shape(0) != addr.shape(0) || regions.shape(0) % 3 ||
+            (pages && first.data()[pages] > addr.shape(0)))
+            throw std::invalid_argument("the pull's arrays differ in length");
+        std::vector<uint64_t> local, remote;
+        bool missing = false;
+        uint64_t at = 0;
+        size_t cut;
+        {
+            nb::gil_scoped_release unlocked;
+            cut = kvp::pull_descs((uint32_t)pages, first.data(), addr.data(), len.data(), src_page.data(),
+                                  regions.data(), regions.shape(0) / 3, registered, chunks, spans, merge, local,
+                                  remote, missing, at);
+        }
+        if (missing) return nb::make_tuple(nb::none(), nb::none(), cut, at);
+        const size_t n = local.size() / 3;
+        auto shaped = [n](std::vector<uint64_t>&& v) {
+            auto* heap = new std::vector<uint64_t>(std::move(v));
+            nb::capsule owner(heap, [](void* p) noexcept { delete static_cast<std::vector<uint64_t>*>(p); });
+            return nb::ndarray<nb::numpy, uint64_t, nb::ndim<2>>(heap->data(), {n, 3}, owner);
+        };
+        return nb::make_tuple(shaped(std::move(local)), shaped(std::move(remote)), cut, nb::none());
+    }
+};
+
 }  // namespace
 
 void kvp_bind_mover(nb::module_& m) {
+    nb::class_<PullTables>(m, "PullTables")
+        .def(nb::init<In<uint64_t>, In<uint64_t>, In<uint64_t>>(), nb::arg("registered"), nb::arg("chunks"),
+             nb::arg("spans"))
+        .def("descs", &PullTables::descs, nb::arg("first"), nb::arg("addr"), nb::arg("len"), nb::arg("src_page"),
+             nb::arg("regions"), nb::arg("merge"));
     nb::class_<MoverCore>(m, "MoverCore")
         .def(nb::init<const std::map<int, std::pair<uint64_t, std::vector<std::tuple<uint64_t, int32_t, uint32_t>>>>&,
                       uintptr_t, const std::map<int, std::pair<int, std::vector<int>>>&, uint32_t, uint64_t, int>(),

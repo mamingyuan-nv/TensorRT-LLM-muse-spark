@@ -104,7 +104,9 @@ Core::Core(std::map<int, GroupPlan> groups, const Xxh3* xxh3, std::map<int, std:
         auto node = std::make_unique<Node>();
         node->cpus = spec.second;
         Node* raw = node.get();
-        for (int i = 0; i < std::max(1, spec.first); ++i) raw->threads.emplace_back([this, raw] { work(raw); });
+        const int id = numa;
+        for (int i = 0; i < std::max(1, spec.first); ++i)
+            raw->threads.emplace_back([this, raw, id] { work(raw, id); });
         nodes_[numa] = std::move(node);
     }
 }
@@ -112,7 +114,9 @@ Core::Core(std::map<int, GroupPlan> groups, const Xxh3* xxh3, std::map<int, std:
 Core::~Core() { close(); }
 
 void Core::close() {
-    if (stop_.exchange(true)) return;
+    std::lock_guard<std::mutex> closing(close_mu_);  // a second caller returns once the first joined every worker
+    if (closed_) return;
+    stop_ = true;
     for (auto& [numa, node] : nodes_) {
         {
             std::lock_guard<std::mutex> g(node->mu);
@@ -122,6 +126,10 @@ void Core::close() {
     for (auto& [numa, node] : nodes_)
         for (auto& t : node->threads)
             if (t.joinable()) t.join();
+    closed_ = true;
+    {
+        std::lock_guard<std::mutex> g(done_mu_);
+    }
     done_cv_.notify_all();
 }
 
@@ -196,7 +204,9 @@ void Core::submit(uint64_t key, int kind, int group, uint32_t pages, const uint6
     }
 }
 
-void Core::work(Node* node) {
+void Core::work(Node* node, int numa) {
+    const std::string name = "kvpool-mvw" + std::to_string(numa);  // (as the Python path's kvpool-mover<numa>_<i>)
+    pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
     if (!node->cpus.empty()) {
         cpu_set_t set;
         CPU_ZERO(&set);

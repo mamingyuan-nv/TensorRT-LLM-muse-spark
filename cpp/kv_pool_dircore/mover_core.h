@@ -123,7 +123,7 @@ private:
         std::atomic<uint64_t> bytes{0}, jobs{0};
         std::atomic<int64_t> busy_ns{0};
     };
-    void work(Node* node);
+    void work(Node* node, int numa);
     void run_job(Node* node, Job& job);
     void finish(const std::shared_ptr<Task>& t);
 
@@ -133,6 +133,8 @@ private:
     uint64_t chunk_;
     std::map<int, std::unique_ptr<Node>> nodes_;
     std::atomic<bool> stop_{false};
+    std::mutex close_mu_;
+    bool closed_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
     std::deque<Done> done_;
@@ -143,5 +145,23 @@ private:
 };
 
 int64_t now_ns();
+
+// An address interval [base, base + len) with one more number (a registration's VMM chunk, a span's device).
+struct Ivl {
+    uint64_t base, len, aux;
+};
+
+// NixlPullSource._page_descs (mover.py), by arrays: page p of a pull lands in the runs [first[p], first[p + 1]) of
+// (addr, len) and is read from the source's regions (base + stride x src_page[p], size each, in order); each piece is
+// cut where a destination run or a region ends (_pair), where one of this agent's registrations ends (_local_cuts),
+// at the VMM chunk of the source registration holding it (_chunks), and takes the device of the source span holding
+// it (_Peer.device_of); with `merge`, neighbours on both sides inside one chunk and one registration go as one
+// (_merged). The same rows, in the same order. `registered`, `chunks`, `spans` sorted by base and disjoint (the
+// caller checks; where they are not, the Python loop is the only one that holds). Returns the rows before the merge;
+// `missing` is set to an address no span holds (the rows are then not to be used: _Peer.device_of raises).
+size_t pull_descs(uint32_t pages, const uint64_t* first, const uint64_t* addr, const uint64_t* len,
+                  const int64_t* src_page, const uint64_t* regions, size_t n_regions, const std::vector<Ivl>& registered,
+                  const std::vector<Ivl>& chunks, const std::vector<Ivl>& spans, bool merge,
+                  std::vector<uint64_t>& local, std::vector<uint64_t>& remote, bool& missing, uint64_t& missing_at);
 
 }  // namespace kvp
