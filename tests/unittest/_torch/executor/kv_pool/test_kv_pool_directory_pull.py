@@ -226,6 +226,28 @@ def test_a_pull_that_fails_again_loses_its_chain_and_the_rank_never_writes_it():
     assert p.plan("r1")["tasks"] == []
 
 
+def test_a_pull_that_times_out_twice_is_lost_and_its_grains_come_back_with_the_late_answers():
+    """No answer by its deadline: as unsafe -- its grains quarantined to the mover (its read may still write them), the
+    segment pulled again once (a timeout is an attempt: max_attempts 2) -- a second timeout loses it
+    (pull_lost_after_retry). The mover's late answers (the reads ended) give each pull's grains back: nothing stays
+    quarantined, nothing is orphaned."""
+    p = pool(max_attempts=2)
+    c = handed(p, n=4)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 54))})
+    orders = []
+    for _ in range(2):
+        m = [x for x, _ in pulls(p) if x["source"]["pages"][0] == 50][-1]
+        assert m not in orders
+        orders.append(m)
+        p.tick(p.d.tasks[m["task"]].deadline - p.t + 0.01)  # (no answer by its deadline)
+    assert p.d.counts["pull_timeout"] == 2 and p.d.counts["pull_lost_after_retry"] == 1
+    assert p.seg(c, 0) is None and not [x for x, _ in pulls(p) if x["source"]["pages"][0] == 50 and x not in orders]
+    assert sum(len(v) for v in p.d.quarantine.values()) >= 2
+    for m in orders:
+        landed(p, m, how="failed", ok=False)  # (late: each read has ended)
+    assert sum(len(v) for v in p.d.quarantine.values()) == 0 and p.d.orphan_bytes() == 0
+
+
 def test_pulls_yield_to_reads_and_stay_under_the_destinations_cap():
     """A 4 MiB pull is taken only while the bucket keeps at least half of its 12 MiB: two go, the third waits for the
     bucket; and at most 6 MiB in flight per destination: one more waits for that."""
