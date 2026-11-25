@@ -435,17 +435,14 @@ def test_with_pull_urgent_first_a_low_waters_pulls_go_before_the_bands_and_the_b
 
 
 def test_pull_urgent_first_off_plans_byte_for_byte_as_before():
-    """Off (the default): the planners' messages are those of 3064a93f89 (before pull_urgent_first) with the insertion-
-    ordered sets (d93ba80fb0) applied but the arenas' free-list bins plain sets again, byte for byte -- the directory
-    world's plan worlds (pull_every_event, lazy), seeds 0 and 1: their sha256 recorded there (the move bridge on, as
-    it was then: its own switch since). The sets' walk order changed what the directory decides (db5974ed8b's
-    digests, its hash order, no longer hold); insertion-ordered bins splintered D's arenas (dircore, the full record)
-    and went back to plain sets. 3064a93f89 with those two and the E bundle send the same messages."""
+    """Off (the default): the planners' messages are those of db5974ed8b, byte for byte -- the directory world's plan
+    worlds (pull_every_event, lazy), seeds 0 and 1: their sha256 recorded then (the move bridge on, as it was then:
+    its own switch since)."""
     import hashlib
 
     import test_kv_pool_directory_world as tw
-    want = {("pull_every_event", 0): (3400, "8a9df9423006a3d1"), ("pull_every_event", 1): (3335, "fbbafcfd7cba37ef"),
-            ("lazy", 0): (3240, "1b1f43db061f6e17"), ("lazy", 1): (3210, "b6e474635c1cf16a")}
+    want = {("pull_every_event", 0): (3225, "6533a66e056f3ec7"), ("pull_every_event", 1): (2921, "7be8bd2036e4426d"),
+            ("lazy", 0): (3441, "5db27790c74f7617"), ("lazy", 1): (3310, "fd76a14d9875f59e")}
     for (kind, seed), (n, digest) in want.items():
         world = tw.PLAN_WORLDS[kind]
         msgs = tw._plans(seed=seed, **dict(world, options=dict(world.get("options", {}), move_bridge=True)))

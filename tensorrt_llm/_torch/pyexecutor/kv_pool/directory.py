@@ -784,34 +784,6 @@ def _doc_fingerprint(doc) -> str:
 # grains
 
 
-class _OSet(dict):
-    """An insertion-ordered set: iteration in the order added, the same in every process -- decisions that walk one
-    (a segment's units, an end's kids, a free-list bin, the units a landing touched) do not depend on CPython's hash
-    table history or the process's hash seed, and the directory's native core makes the same ones (design 93 section
-    4.2). Compares equal to a set of the same members; `-` gives a set."""
-    __slots__ = ()
-
-    def __init__(self, items=()):
-        super().__init__((x, None) for x in items)
-
-    def add(self, x) -> None:
-        self[x] = None
-
-    def discard(self, x) -> None:
-        self.pop(x, None)
-
-    def __eq__(self, other) -> bool:
-        return self.keys() == (other.keys() if isinstance(other, dict) else other)
-
-    def __ne__(self, other) -> bool:
-        return not self == other
-
-    def __sub__(self, other) -> set:
-        return self.keys() - other
-
-    __hash__ = None
-
-
 class GrainArena:
     """The free list of one (machine, NUMA node): `segments` arena segments of `gps` grains each. Free extents
     [start, start + length) by start and by end, binned by bit length; an extent never crosses a segment."""
@@ -822,9 +794,6 @@ class GrainArena:
         self.state = np.zeros(self.segments * self.gps, np.uint8)
         self._len: Dict[int, int] = {}
         self._end: Dict[int, int] = {}
-        # (plain sets, not _OSet: an int's hash is itself, so their order is the same in every process; insertion
-        # order made take() hand out a bin's oldest extent first -- D's full record, dircore: from ~1.4 M inputs the
-        # host arenas splinter, 4.3 M grains free and no free run above 16 grains in most arenas at its end)
         self._bins: List[set] = [set() for _ in range(self.gps.bit_length() + 1)]
         self.free = 0
         self.shape = {"one_run": 0, "paged": 0, "fragmented": 0}
@@ -3088,7 +3057,7 @@ class Directory:
                 if parent is not None:
                     parent.kids.add(kid)
                     parent.forked |= len(parent.kids) > 1
-        u.kids = _OSet()
+        u.kids = set()
         if early_key is not None:
             self._restore(u)
         if parent is not None:
@@ -3468,7 +3437,7 @@ class Directory:
         s.n = k
         for f in ("owner", "rid", "gen", "state", "version", "last_use", "move_by", "attempt", "since", "held"):
             setattr(t, f, getattr(s, f))
-        t.units = _OSet(s.units)
+        t.units = set(s.units)
         t.host = None
         t.task = None
         t.gencopy = None
@@ -3592,7 +3561,7 @@ class Directory:
         s.owner, s.rid, s.gen = owner, req.rid, req.gen
         s.state = LANDING
         self._bump(s)
-        s.host, s.units, s.last_use, s.task, s.move_by, s.attempt = None, _OSet(), now, None, None, 0
+        s.host, s.units, s.last_use, s.task, s.move_by, s.attempt = None, set(), now, None, None, 0
         s.gencopy, s.since, s.held, s.bridge = None, now, False, None
         self.segs[s.key] = s
         self._gone.pop(s.key, None)
@@ -3867,7 +3836,7 @@ class Directory:
         (ids of parts: a multi-part pull's accepted ones): those parts alone, the task left to its caller."""
         now = self.clock()
         off = 0
-        touched = _OSet()
+        touched = set()
         keep_pull = t.kind == "pull" and self._keep_on() and self.keep_mark(t.rid) is not None  # a demote's
         for o, h in t.parts:
             n = h.pages
@@ -4958,7 +4927,7 @@ class Directory:
         self._close_grant(g)
         for kind, source, why, blocks in unreadable:
             self._source_unreadable(kind, source, why, blocks, g.rid)
-        for src in sorted(read_from - {(k, src) for k, src, _, _ in unreadable}):
+        for src in read_from - {(k, src) for k, src, _, _ in unreadable}:
             self._source_readable(src, "read")  # a clean read of it: readable again
 
     # ---- unreadable sources (load_done `unreadable`; the context ranks' TRTLLM_KV_POOL_LOAD_LIVENESS) ----
@@ -5466,7 +5435,7 @@ class Directory:
                     and (s.units == {src} or "I14" in self.ablate)]
         if used is None and (cand or gen_cand):
             self._count("handoff_moves_without_used")
-        moving = _OSet()
+        moving = set()
         for g, s in cand:
             if self._move_ok(g, s, used):
                 moving.add(s)
@@ -5687,7 +5656,7 @@ class Directory:
         u = _Unit()
         u.uid, u.key, u.end, u.path, u.win = next(self._ids), key, req.n, path, req.win
         self._gone_end.pop(key, None)
-        u.kids, u.rid, u.live, u.parent, u.source, u.succ, u.forked = _OSet(), req.rid, True, None, None, 0, False
+        u.kids, u.rid, u.live, u.parent, u.source, u.succ, u.forked = set(), req.rid, True, None, None, 0, False
         u.early = u.early_key = u.demoted = None
         for s in path[:-1]:
             p = self.by_end.get(s.hashes[-HB:])
