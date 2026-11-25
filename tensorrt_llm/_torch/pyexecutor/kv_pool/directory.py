@@ -629,7 +629,13 @@ DEFAULTS = {
     #                              reads first as ever; the P bucket serves urgent first (E: P 12 GB/s, 11-24)
     "pull_plan_on_tick": False,  # ... or (TRTLLM_KV_POOL_PULL_PLAN_ON_TICK=1) only at the tick: those inputs just
     #                              ask for one (counted pull_plans_deferred). D (53daddba60): 113,726 plans from
-    #                              landings, 68 % of its landed handling -- each a scan of every pull candidate
+    #                              landings, 68 % of its landed handling -- each a scan of every pull candidate. The
+    #                              tick's plan is the only one until the next: sized by the budgets, not a task cap
+    #                              (E 11-25: 8 tasks a 0.1 s tick held the whole pool's write-back at 2.4 GiB/s) --
+    #                              each rank's pulls up to its P bucket and the egress that refills before the next
+    #                              tick (`ahead`: the last tick's interval, at most pull_tick_ahead_s), the reads'
+    #                              reserve kept by then; every destination within its in-flight cap; urgent first
+    "pull_tick_ahead_s": 0.25,  # ... the most a tick plan looks ahead (a late tick does not open a longer burst)
     "pull_parts": False,  # item 7 (note 81): a pull task covers up to pull_parts_bytes of one chain -- consecutive
     #                       segments of one source rank into its reservation -- for a mover whose hello export says
     #                       pull_parts; it answers one landed with a verdict per part (TRTLLM_KV_POOL_PULL_PARTS=1).
@@ -640,7 +646,7 @@ DEFAULTS = {
     "pull_plan_max_tasks": 8,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing
     #                            or room then makes at once (the M1x3 microbench, x86: a plan that issued 25 tasks
     #                            took 2 ms; Grace runs the planner 2.6x slower: 8 keep a plan near 1.6 ms there);
-    #                            0: no cap
+    #                            0: no cap. Not a tick's plan with pull_plan_on_tick (its budgets size it)
     "pull_plan_hand_tasks": -1,  # ... a plan from a hand-off or a gen_end issues at most this many (-1: the plan's
     #                              cap, pull_plan_max_tasks: stage 2a's 16-task plans were most of their p99s, 2.9 /
     #                              4.4 ms on Grace), the rest at the next landing, room or tick; 0: none -- every
@@ -1066,6 +1072,14 @@ class GenEgress:
         self.waits[gen] = self.waits.get(gen, 0) + 1
         return (need - tokens) / self.rate
 
+    def charge(self, gen: str, nbytes: int, now: Optional[float] = None) -> None:
+        """Consume `nbytes` of `gen`'s egress now, into a debt if the bucket holds less (a tick plan's pulls: what
+        refills before the next tick pays it, `Directory._plan_pulls`)."""
+        self.granted[gen] = self.granted.get(gen, 0) + nbytes
+        if self.rate > 0:
+            now = self.clock() if now is None else now
+            self._b[gen] = [self.level(gen, now) - nbytes, now]
+
     def reserve(self, gen: str, nbytes: int, now: Optional[float] = None) -> Tuple[float, float]:
         """A gen read of `nbytes` booked on `gen`'s egress now, behind every one booked before it (the bucket goes
         into debt: the next booking starts later -- first come, first served): (at_s, done_s), seconds from now --
@@ -1342,6 +1356,8 @@ class Directory:
         self._inflight_m: Dict[str, int] = {}  # machine -> pull bytes in flight into it (pull_plan_cache)
         self._inflight_t: Dict[int, Tuple[str, int]] = {}  # pull task -> (its machine, its bytes)
         self._plan_at = -math.inf  # the last pull plan (pull_plan_gap_s)
+        self._tick_plan_at: Optional[float] = None  # pull_plan_on_tick: the last tick's plan (its interval: `ahead`)
+        self._pull_ahead = 0.0  # ... the plan running now looks this far ahead (0: an event's plan, as before)
         forget = (lambda old: self._rest.pop(old.rid, None)) if self._rest is not None else None
         self.peers: Dict[str, dict] = _Book()
         self.movers: Dict[str, str] = _Book()
@@ -6660,14 +6676,21 @@ class Directory:
             return False  # its gen_end named no page for it: pre-copied
         return bool(self._pullers())
 
-    def _plan_pulls(self, now: float, cap: Optional[int] = None) -> None:
+    def _plan_pulls(self, now: float, cap: Optional[int] = None, tick: bool = False) -> None:
         """M1b write-back: pull tasks for the gen-owned segments readable on their ranks, round-robin over the gen
         ranks: into the pulling mover's own machine (I15) with the most free grains and less than
         `pull_inflight_bytes` in flight; each takes its bytes from its gen GPU's egress only if the bucket stays at
         least half full (a gen_reads grant, the next turn's first token, never waits for a pull). Counted
-        pull_plans."""
+        pull_plans. `tick` with pull_plan_on_tick: the only plan until the next tick -- no task cap; a rank's pulls
+        may take the egress that refills until then (`ahead`, the last tick's interval), the reads' reserve left by
+        the next plan; bounded by each rank's P bucket and each destination's in-flight cap (pull_tick_tasks)."""
         self._plan_at = now
         self._count("pull_plans")
+        self._pull_ahead = 0.0
+        if tick and self.pull_plan_on_tick:
+            prev, self._tick_plan_at = self._tick_plan_at, now
+            self._pull_ahead = min(now - prev, self.pull_tick_ahead_s) if prev is not None and now > prev else 0.0
+            cap = 0  # (no task cap: the budgets size the plan)
         self._resv_trim()
         for rid in sorted(self._resv_grow_q):
             self._resv_grow(rid)
@@ -6687,8 +6710,10 @@ class Directory:
         if self.pull_urgent_first and self._pull_urgent:  # every rank's urgent pulls first, then the background
             issued = self._plan_queues("_pull_urgent", 0.5, now, cap, issued, pullers, inflight)
             issued = self._plan_queues("_pull_queue", 0.75, now, cap, issued, pullers, inflight)
-            return
-        self._plan_queues("_pull_queue", 0.5, now, cap, issued, pullers, inflight)
+        else:
+            issued = self._plan_queues("_pull_queue", 0.5, now, cap, issued, pullers, inflight)
+        if self._pull_ahead:
+            self._count("pull_tick_tasks", issued)
 
     def _plan_queues(self, which: str, keep: float, now: float, cap: float, issued: int,
                      pullers: Dict[str, str], inflight: Dict[str, int]) -> int:
@@ -6749,9 +6774,10 @@ class Directory:
                 if self._pull_level(key, inst, now) < nbytes:
                     busy.add(key)  # the instance's budget P: this rank's pulls wait
                     continue
-                if self.egress.rate > 0 and self.egress.level(key, now) - nbytes < self.egress.burst * keep:
-                    busy.add(key)  # reads first: this rank's pulls wait for the bucket
-                    continue
+                if self.egress.rate > 0 and self.egress.level(key, now) + self._pull_ahead * self.egress.rate - nbytes \
+                        < self.egress.burst * keep:
+                    busy.add(key)  # reads first: this rank's pulls wait for the bucket (a tick plan: as it will be by
+                    continue  # the next tick's)
                 near = self._pull_near(s) if self.pull_near else None
                 src = self._pull_source(s)
                 offered = [m for m in sorted(pullers) if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes]
@@ -6809,7 +6835,10 @@ class Directory:
                 more = self._pull_more(key, inst, q, s, arena, pullers[arena.machine], now, nbytes, inflight, keep)
                 nbytes += sum(x.n for x, _ in more) * self.fa_page_bytes
                 self._pull_b[key] = [self._pull_level(key, inst, now) - nbytes, now]
-                self.egress.take(key, nbytes, now)
+                if self._pull_ahead:
+                    self.egress.charge(key, nbytes, now)  # (into what refills before the next tick)
+                else:
+                    self.egress.take(key, nbytes, now)
                 if near:
                     tier = {4.0: "own", 2.0: "domain"}.get(near.get(arena.machine, 1.0), "elsewhere")
                     self._count(f"pull_near_{tier}")
@@ -7054,7 +7083,8 @@ class Directory:
             n = x.n * self.fa_page_bytes
             if total + n > self.pull_parts_bytes or r.pages < x.n or self._pull_level(key, inst, now) < total + n or \
                     inflight.get(arena.machine, 0) + total + n > self.pull_inflight_bytes or \
-                    (self.egress.rate > 0 and self.egress.level(key, now) - total - n < self.egress.burst * keep):
+                    (self.egress.rate > 0 and self.egress.level(key, now) + self._pull_ahead * self.egress.rate -
+                     total - n < self.egress.burst * keep):
                 break
             q.popleft()
             more.append((x, self._resv_take(s.rid, x.n)))
@@ -8124,7 +8154,7 @@ class Directory:
             for key in list(self._room):
                 self._lazy_check(key, now)
             self._lazy_sample()
-        self._plan_pulls(now)
+        self._plan_pulls(now, tick=True)
         self._revoke_done()
         self._stats_step()
         if self.victims is not None:

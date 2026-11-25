@@ -918,17 +918,18 @@ class World:
         """The gen GPU's egress as the world counts it (its own bucket: OPTS' rate -- the ceiling the directory must
         keep, whatever it is set to -- and the directory's burst), all readers together: a bind's gen read is booked
         -- the bucket may go into debt -- and its row's `done_s` may not come before the bucket covers it; a pull is
-        taken only from what is there and leaves at least half of the burst (reads first)."""
+        taken only from what is there and leaves at least half of the burst (reads first) -- a tick plan's (with
+        pull_plan_on_tick) by the next tick: less what refills until then."""
         rate, burst = OPTS["gen_egress_bps"], self.d.egress.burst
         level, at = self.egress.get(rank, (burst, self.t))
         level = min(burst, level + (self.t - at) * rate)
         if nbytes < 0:  # (a booking given back: into the bucket, at most the burst)
             self.egress[rank] = (min(burst, level - nbytes), self.t)
             return
-        if pull:
-            if level - nbytes < burst / 2 - 1e-6:
+        if pull:  # (a tick plan, pull_plan_on_tick: what refills before the next tick may pay it -- `_pull_ahead`)
+            if level - nbytes < burst / 2 - rate * self.d._pull_ahead - 1e-6:
                 self.fail("egress", f"gen rank {rank}'s pulls exceed {rate:.0f} B/s x the window + {burst / 2:.0f} B "
-                                    f"(level {level - nbytes:.0f} B after)")
+                                    f"(level {level - nbytes:.0f} B after, ahead {self.d._pull_ahead} s)")
         elif done_s is None or done_s < (nbytes - level) / rate - 1e-6:
             self.fail("egress", f"gen rank {rank}'s reads exceed {rate:.0f} B/s x the window + {burst:.0f} B: "
                                 f"{nbytes} B covered by {max(0.0, (nbytes - level) / rate):.6f} s, scheduled done "
@@ -3345,6 +3346,15 @@ def test_a_world_counts_the_chains_its_ranks_hold_past_their_decodes(kind):
     w.d.tick = watch
     w.run()
     assert most[0] > 0 and w.d.dup_gen_held_bytes() == {}, (most, w.d.dup_gen_held_bytes())
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_pull_world_planning_at_the_tick_keeps_every_check(seed):
+    """pull_plan_on_tick (pulls planned at the tick alone, each plan sized by the budgets): the pull world (M1b on
+    every seed) keeps every check -- egress (a tick plan takes at most what refills before the next tick), pace (P),
+    quiet --, the tick plans issued its pulls and every chain landed."""
+    w = World(seed, pull=True, options={"pull_plan_on_tick": True}).run()
+    assert w.d.counts.get("pull_tick_tasks") and w.d.counts.get("pull_plans_deferred"), w.d.counts
 
 
 def test_without_its_cap_the_cap_only_world_selects_nothing_before_the_drain(monkeypatch):
