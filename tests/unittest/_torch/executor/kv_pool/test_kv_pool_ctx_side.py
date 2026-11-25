@@ -1900,3 +1900,16 @@ def test_t8_the_bind_answer_carries_its_egress_schedule():
     assert plain.eta_s is None and plain.eta_bytes == 0 and plain.gen_at == ()
     with pytest.raises(ValueError, match="gen_read_at"):
         kc.DirectoryLink.parse_bind(dict(reply, gen_read_at=[[0, 1], [1, 2]]), kp.pack_u64([11, 12]), (FA, WIN), (2, 1))
+
+
+def test_the_bind_answer_wait_carries_what_it_waits_for_and_an_older_one_still_parses():
+    """A measurement (next sha, with 1'): `wait` [first, wait_s, reason] -- landing_ctx | landing_gen | sig | window
+    (| egress) -- is kept as the answer's wait_reason (a bind that times out counts bind_wait_timeout_<reason> and
+    names it in its why); an older directory's two-element wait reads as reason unknown, a ready answer as none."""
+    base = {"grant": 3, "hit": 0}
+    got = kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25, "landing_gen"]), b"", (FA, WIN), (2, 1))
+    assert got.wait == (7, 0.25) and got.wait_reason == "landing_gen"
+    old = kc.DirectoryLink.parse_bind(dict(base, wait=[7, 0.25]), b"", (FA, WIN), (2, 1))
+    assert old.wait == (7, 0.25) and old.wait_reason == "unknown"
+    ready = kc.DirectoryLink.parse_bind(base, b"", (FA, WIN), (2, 1))
+    assert ready.wait is None and ready.wait_reason == ""

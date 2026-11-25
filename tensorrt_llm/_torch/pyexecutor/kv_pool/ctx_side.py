@@ -712,6 +712,7 @@ class _BindReply:
     eta_s: Optional[float] = None  # the directory's: every gen read of the grant covered (or the waited segment's)
     eta_bytes: int = 0
     gen_at: Tuple[Tuple[float, float], ...] = ()  # `gen_read_at`, aligned with `gen` (relative s from the answer)
+    wait_reason: str = ""  # what `wait`'s block waits for (its third element; "unknown" from an older directory)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -895,7 +896,8 @@ class DirectoryLink:
         return _BindReply(grant, int(reply.get("hit") or 0), fa, win, (int(wait[0]), float(wait[1])) if wait else None,
                           write, fa_write, tuple(gen), tuple(victim), vwin,
                           eta_s=None if eta is None else float(eta), eta_bytes=int(reply.get("eta_bytes") or 0),
-                          gen_at=tuple((float(a), float(d)) for a, d in at))
+                          gen_at=tuple((float(a), float(d)) for a, d in at),
+                          wait_reason=(str(wait[2]) if len(wait) > 2 else "unknown") if wait else "")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2129,10 +2131,12 @@ class CtxPool:
                                         self.tokens_per_block)
                 if now - st.bind_started >= limit:
                     self.counts["bind_wait_timeout"] += 1
+                    key = f"bind_wait_timeout_{got.wait_reason or 'unknown'}"  # a measurement: by what it waited for
+                    self.counts[key] = self.counts.get(key, 0) + 1
                     if self.tun.egress_schedule and limit >= self.tun.egress_wait_max_s:
                         self.counts["egress_wait_capped"] += 1  # the liveness guard, not the cost, ended the wait
                     self._finish_bind_locked(st, "wait_timeout", f"block {first} still landing after "
-                                             f"{now - st.bind_started:.2f} s")
+                                             f"{now - st.bind_started:.2f} s ({got.wait_reason or 'unknown'})")
                     return
                 self.counts["bind_waits"] += 1
                 if st.tl is not None:
