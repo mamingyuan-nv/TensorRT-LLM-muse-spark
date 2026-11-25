@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""kv_pool on CPU: the directory server's recorder (T12).
+"""kv_pool on CPU: the directory server's own work on its stats line (T10) and its recorder (T12).
 
 The stats line timed the directory's handlers, the stats line itself and (483da5be9e) packing and writing frames;
 reading a link, parsing its frames and queuing them for the recorder went untimed, and the recorder's writer thread
@@ -44,6 +44,40 @@ def line_of(d) -> dict:
 
 def send(sock, msg, payload=b""):
     sock.sendall(kp.pack_frame(msg, payload))
+
+
+def test_recv_parse_and_record_are_timed_and_their_lines_add_up(tmp_path):
+    rec = kd._Recorder(str(tmp_path / "rec.gz"), {"fingerprint": FP, "arenas": None, "options": {}})
+    d = kd.Directory(FP, segment_blocks=4)
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=3600.0, record=rec)
+    a, b = socket.socketpair()
+    try:
+        c = kd._Conn(a, "mv0")
+        server._conns[c.peer] = c
+        a.setblocking(False)
+        lines = []
+        for i in range(3):
+            if i == 0:
+                send(b, {"op": "hello", "seq": 1, "role": "mover", "machine": "m0", "fingerprint": FP,
+                         "export": export("m0", 2, 64)})
+            send(b, {"op": "lookup", "seq": 10 + i, "rid": f"r{i}"}, chain(f"r{i}", 4))
+            time.sleep(0.01)
+            server._read(c)
+            lines.append(line_of(d))
+        lines.append(line_of(d))
+        for op in ("recv", "parse", "record", "lookup"):
+            per = [ln["msg_us"][op] for ln in lines]
+            assert all(x["n"] > 0 for x in per[:3]) and per[-1]["n"] == 0, (op, per)
+            n = sum(x["n"] for x in per)
+            s = math.fsum(x["s"] for x in per)
+            assert n == d.cpu[op][0] and math.isclose(s, d.cpu[op][1], rel_tol=1e-12, abs_tol=1e-15), op
+        assert sum(x["n"] for x in (ln["msg_us"]["parse"] for ln in lines)) == 4  # (4 frames)
+        st = lines[-1]["record"]
+        assert st["records"] + st["queue"] >= 5 and st["record_dropped"] == 0  # (the header, then four frames)
+    finally:
+        server.close()
+        b.close()
+        rec.close()
 
 
 def test_a_spliced_frame_replays_as_an_encoded_one(tmp_path):

@@ -7839,7 +7839,9 @@ class DirectoryServer:
                 next_tick = now + self.tick_s
                 at = (time.monotonic(), time.time())
                 if self.record is not None:  # (with the tables' digest before it: a replay's check)
+                    t0 = time.perf_counter()
                     self.record.put({"k": "tick", "t": at[0], "w": at[1], "d": self.directory.digest()})
+                    self._took("record", time.perf_counter() - t0)
                 self._route(self._at(at, self.directory.tick))
             if now >= next_stats:
                 next_stats = now + self.stats_s
@@ -7889,8 +7891,9 @@ class DirectoryServer:
         self.counts["accepted"] += 1
 
     def _read(self, c: _Conn) -> None:
-        """What the link has (1 MiB at most a call); each whole frame in it parsed and handled -- or queued
-        (priority_inputs) --, its header's bytes kept for the recorder (`_Recorder.put_msg`)."""
+        """What the link has (1 MiB at most a call), timed ("recv"); each whole frame in it parsed ("parse") and
+        handled -- or queued (priority_inputs) --, its header's bytes kept for the recorder (`_Recorder.put_msg`)."""
+        t0 = time.perf_counter()
         try:
             data = c.sock.recv(1 << 20)
         except (BlockingIOError, InterruptedError):
@@ -7913,7 +7916,9 @@ class DirectoryServer:
             self._close(c)
             return
         c.inbuf += data
+        self._took("recv", time.perf_counter() - t0)
         while len(c.inbuf) >= FRAME.size:
+            t1 = time.perf_counter()
             hlen, plen = FRAME.unpack_from(c.inbuf)
             if hlen > MAX_HEADER or plen > MAX_PAYLOAD:
                 self.log(f"[kv-pool directory] {c.peer}: a frame of {hlen} + {plen} B: closed")
@@ -7930,6 +7935,7 @@ class DirectoryServer:
                 return
             payload = bytes(c.inbuf[FRAME.size + hlen:end])
             del c.inbuf[:end]
+            self._took("parse", time.perf_counter() - t1)
             self.counts["frames_in"] += 1
             if end >= LARGE_FRAME_BYTES:
                 self.log(f"[kv-pool directory] {c.peer}: a {end} B {msg.get('op')} frame in")
@@ -7975,10 +7981,12 @@ class DirectoryServer:
     def _handle_frame(self, c: _Conn, msg: dict, payload: bytes, raw: Optional[bytes] = None) -> None:
         at = (time.monotonic(), time.time())  # (the time it is handled at, and recorded with)
         if self.record is not None:  # (its header's bytes as they came when the server has them: nothing encoded)
+            t0 = time.perf_counter()
             if raw is not None:
                 self.record.put_msg(at, raw, c.peer, payload)
             else:
                 self.record.put({"k": "msg", "t": at[0], "w": at[1], "msg": msg}, payload)
+            self._took("record", time.perf_counter() - t0)
         try:
             out = self._at(at, self.directory.handle, msg, payload)
         except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
