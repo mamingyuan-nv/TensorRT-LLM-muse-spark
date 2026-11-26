@@ -394,6 +394,7 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
       lookup_ttl_s whatever it writes, its grains freed at once: a prefill longer than that registers no end
   I53 (`early_demote`, off by default) an end readable whole supersedes the one it continued at once (no
       demotion): lost before it landed whole, it leaves neither end -- its next turn has nothing to resume at
+      (`early_supersede` does this on purpose: there the loss is its counted cost, superseded_early_lost)
   I54 a writer-side release -- `copied` drained, `lost` drained (I20), a stale `copied` -- frees grains quarantined
       to it as the checker of a check still running (a device arena: its writer checks its own write): they go back
       to the free list under the writer's read-back
@@ -610,6 +611,10 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "keep_anchor": None,  # (TRTLLM_KV_POOL_KEEP_ANCHOR=1 / 0) a first prompt's end (`anchor`) is never superseded:
+    #                      an LRU end of its own, stranded under its successor (anchor_kept) -- keep_superseded's
+    #                      anchor half on its own, so a run can keep anchors without keeping superseded tenants
+    #                      (99 6.14: tenants 58,853 kept, 8 hits). None: as keep_superseded, as before
     "keep_superseded": False,  # (TRTLLM_KV_POOL_KEEP_SUPERSEDED=1) an end a successor that landed whole supersedes
     #                            stays -- window and the rows only it uses -- as the pool's lowest-priority unit: its
     #                            grains count as free room (`_free_room`), any allocation that needs them evicts it
@@ -725,6 +730,15 @@ DEFAULTS = {
     #                        on. Off: kept unevictable until that end landed whole, as before
     "demote_predecessor_s": 600.0,  # ... ordered in the pool's LRU as if last used this much earlier (its real age
     #                                stays its age: eviction ages, evicted_young)
+    "early_supersede": False,  # (TRTLLM_KV_POOL_EARLY_SUPERSEDE=1) the end an end continued goes -- superseded, as at
+    #                           that end's landing (I13) -- once that end is readable whole where it is (window landed
+    #                           on the host, every row landed or gen-held with its pages named by a gen_end and signed),
+    #                           not only once it landed whole: no old end's window held through the pulls or a lazy
+    #                           hold (CTX_ROOFLINE 21: 192 GiB at s60). No eviction order changes (the user's LRU), the
+    #                           retire comes sooner. Its cost: that end lost before it landed whole (a pull failed, a
+    #                           keep dropped its chain, a lender took its pages back) leaves neither end to resume at --
+    #                           counted superseded_early_lost(_blocks), the I53 ablation's behavior made a switch. Over
+    #                           early_demote when both are on. Off: as before
     "evict_stranded": True,  # a stranded end (one end below it, not the end a live one continues: stranded_sources)
     #                       is the LRU's at its own age, as a leaf -- its window goes, its rows stay with the end
     #                       below (TRTLLM_KV_POOL_EVICT_STRANDED=0: only leaves, as before)
@@ -3609,7 +3623,9 @@ class Directory:
         if u.source is not None:  # it never completed: one end fewer continues its source (the pointer stays: the
             u.source.succ -= 1  # walk up the line of an end that continued this one passes through it, I51)
         early_key = u.early_key if u.early is not None and cause != "superseded" else None
-        if early_key is not None and "I53" in self.ablate:  # it superseded the end it continued at once, and goes
+        if early_key is not None and ("I53" in self.ablate or (self.early_supersede and not self._live_end(
+                early_key))):  # it superseded the end it continued at once (early_supersede: on purpose -- unless
+            #                  that end stays, an anchor or a tenant kept), and goes
             self._count("superseded_early_lost")  # before it landed whole: neither end is there to resume at
             self._count("superseded_early_lost_blocks", u.early)
         if self.by_end.get(u.key) is u:
@@ -3838,12 +3854,12 @@ class Directory:
         but the LRU's at their own age less demote_predecessor_s (`_order`), however many ends hang from them. Its
         landing supersedes them (I13); its loss before that restores them (`_void`, early_restored). I53 ablated:
         they go at once (a loss of `u` leaves neither)."""
-        if u is None or not self.early_demote or not u.live or u.source is None or not u.pending or \
-                u.early is not None or not self._readable_whole(u):
+        if u is None or not (self.early_demote or self.early_supersede) or not u.live or u.source is None or \
+                not u.pending or u.early is not None or not self._readable_whole(u):
             return
         u.early, u.early_key = u.source.end, u.source.key
-        if "I53" in self.ablate:
-            self._count("superseded_early")
+        if "I53" in self.ablate or self.early_supersede:  # (early_supersede: the retire now, on purpose -- its
+            self._count("superseded_early")  # loss before landing whole counted superseded_early_lost in `_void`)
             self._succeed(u)
             return
         rows = self._rows_now(u) if self.record_events else None
@@ -3897,7 +3913,7 @@ class Directory:
 
     def _readable_now(self, s: _Seg) -> None:
         """`s` became readable (its last sig, its gen pages): the ends on it may be readable whole now."""
-        if self.early_demote:
+        if self.early_demote or self.early_supersede:
             for uid in list(s.units):
                 self._early(self.units.get(uid))
 
@@ -3947,7 +3963,7 @@ class Directory:
                         self._event("restore", key=src.key, end=src.end, uid=src.uid)
                         self._reorder(src)
                     return  # a branch point other ends hang from
-                if self.keep_superseded and src.anchor:  # a first prompt's end: never superseded, an LRU end (stranded
+                if self._keeps_anchors() and src.anchor:  # a first prompt's end: never superseded, an LRU end (stranded
                     src.anchor = 2  # under `by` from now on: evict_stranded takes its window at its own age -- an
                     src.demoted = None  # early demotion by `by` ends with it)
                     self._count("anchor_kept")
@@ -3966,6 +3982,15 @@ class Directory:
             if "I51" in self.ablate:
                 return
             src = up
+
+    def _live_end(self, key) -> bool:
+        """An end registered under `key` lives (a kept anchor or tenant included)."""
+        x = self.by_end.get(key)
+        return x is not None and x.live
+
+    def _keeps_anchors(self) -> bool:
+        """keep_anchor, None: as keep_superseded -- a first prompt's end stays an LRU end past its successor."""
+        return bool(self.keep_superseded if self.keep_anchor is None else self.keep_anchor)
 
     def _keep_superseded(self, u: _Unit, by: _Unit) -> None:
         """keep_superseded: `u`, superseded by `by`, stays -- its window and the rows only it uses -- as the pool's
@@ -8901,6 +8926,10 @@ class Directory:
                 **audit,
                 "early_demote": {"demoted": counts.get("early_demoted", 0), "restored": counts.get("early_restored", 0),
                                  "evicted": counts.get("evicted_demoted_pred", 0)},
+                **({"early_supersede": {"superseded": counts.get("superseded_early", 0),
+                                        "lost": counts.get("superseded_early_lost", 0),
+                                        "lost_blocks": counts.get("superseded_early_lost_blocks", 0)}}
+                   if self.early_supersede else {}),
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
                 "lost_resume_points": counts.get("lost_resume_points", 0),
@@ -10303,6 +10332,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["stats_sliced"] = True  # the stats line in parts between inputs (off: at once, as before)
     if os.environ.get("TRTLLM_KV_POOL_EARLY_DEMOTE", "").strip() == "1" and "early_demote" not in options:
         options["early_demote"] = True  # an end readable whole demotes the one it continued (I53)
+    if os.environ.get("TRTLLM_KV_POOL_EARLY_SUPERSEDE", "").strip() == "1" and "early_supersede" not in options:
+        options["early_supersede"] = True  # an end readable whole supersedes the one it continued (its loss: counted)
+    anchor = os.environ.get("TRTLLM_KV_POOL_KEEP_ANCHOR", "").strip()
+    if anchor in ("0", "1") and "keep_anchor" not in options:
+        options["keep_anchor"] = anchor == "1"  # first prompts' ends kept as LRU ends, apart from keep_superseded
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK", "").strip() == "1" and "pull_plan_on_tick" not in options:
