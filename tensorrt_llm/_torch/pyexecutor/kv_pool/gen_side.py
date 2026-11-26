@@ -451,7 +451,10 @@ IDLE_RESERVE_WINDOW_PAGES = 2
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
 #: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
-NEED_HALF_LIFE_S = 10.0
+#: TRTLLM_KV_POOL_NEED_HALF_LIFE_S overrides it (> 0; E''-gamma's watermark sweep, design 99 section 6.15).
+NEED_HALF_LIFE_S = float(os.environ.get("TRTLLM_KV_POOL_NEED_HALF_LIFE_S", "").strip() or 10.0)
+if not NEED_HALF_LIFE_S > 0:
+    raise ValueError(f"TRTLLM_KV_POOL_NEED_HALF_LIFE_S {NEED_HALF_LIFE_S!r}: > 0")
 ROOM_STEP = 0.01
 ROOM_EVERY_S = 1.0
 ROOM_GAP_S = 0.1

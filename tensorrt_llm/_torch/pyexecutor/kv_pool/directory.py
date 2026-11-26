@@ -1388,6 +1388,8 @@ class Directory:
             raise ValueError(f"keep_budget_formula {self.keep_budget_formula!r}: 1 or 2")
         if not 0 < float(self.keep_budget_k_cap_share) <= 1:
             raise ValueError(f"keep_budget_k_cap_share {self.keep_budget_k_cap_share!r}: 0 < share <= 1")
+        if not (0 < float(self.lazy_low) < 1 and 0 <= float(self.lazy_band) < 1):
+            raise ValueError(f"lazy_low {self.lazy_low!r} / lazy_band {self.lazy_band!r}: 0 < low < 1, 0 <= band < 1")
         if self.keep_policy not in ("budget", "watermark"):
             raise ValueError(f"keep_policy {self.keep_policy!r}: budget or watermark")
         if self.home_last_taker and self.keep_policy != "watermark":
@@ -10320,6 +10322,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE", "").strip() == "1" and \
             "keep_budget_admit_reserve" not in options:
         options["keep_budget_admit_reserve"] = True  # B less the largest hand-off + the low water (default off)
+    for key in ("lazy_low", "lazy_band"):  # pull_lazy's share marks (E''-gamma's watermark sweep; 0.10 / 0.10)
+        v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
+        if v and key not in options:
+            options[key] = float(v)
     policy = os.environ.get("TRTLLM_KV_POOL_KEEP_POLICY", "").strip()
     if policy and "keep_policy" not in options:
         options["keep_policy"] = policy  # watermark: the share marks alone decide what a gen rank keeps (E''-gamma P1)

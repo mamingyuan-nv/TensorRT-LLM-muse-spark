@@ -120,6 +120,20 @@ def test_the_options_are_checked():
     with pytest.raises(ValueError):
         pool(keep_policy="lru")
     with pytest.raises(ValueError):
+        pool(lazy_low=0.0)
+    with pytest.raises(ValueError):
+        pool(lazy_band=1.0)
+
+
+@pytest.mark.parametrize("low,band,taken_rids", [(0.15, 0.10, ["c0", "c1"]), (0.10, 0.10, [])])
+def test_the_marks_are_options(low, band, taken_rids):
+    """lazy_low / lazy_band (TRTLLM_KV_POOL_LAZY_LOW / _BAND, the sweep's): at 12 free of 100, 15 / 25 is short and
+    takes up to 25 (2 chains: 12 + 16 = 28), 10 / 20 is not."""
+    p = pool(keep_policy="watermark", lazy_low=low, lazy_band=band, segments=8)
+    ten(p)
+    room(p, held=10, held_pages=80, free=12)
+    assert taken(p) == taken_rids
+    with pytest.raises(ValueError):
         pool(home_last_taker=True)  # (needs keep_policy watermark)
 
 
