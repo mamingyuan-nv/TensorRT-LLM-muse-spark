@@ -15,13 +15,15 @@
 """The directory's stalls (Grace 2148336: one `copied` 527 ms in Directory.handle): the cyclic collector's full passes
 over tables that held every retired task's hosts and rows for 15 minutes. What keeps a message short: clean retired
 tasks go after retired_clean_s, a dead unit and its window form no cycle (reference counts free them), the server
-freezes what survived out of the collector's passes (gc_probe, DirectoryServer's freeze), the LRU keeps each arena's
+freezes what survived out of the collector's passes (gc_probe, DirectoryServer's freeze_s), the LRU keeps each arena's
 heap top instead of rescanning; the stats line shows per message type p99 / max and the collector's pauses."""
 
 __extra_import_path__ = ["."]
 
 import gc
 import socket
+import threading
+import time
 
 import pytest
 from directory_fakes import FA, FP, Pool, chain, export, kd, kp
@@ -578,3 +580,42 @@ def test_gc_probe_freezes_what_exists_and_times_every_pause():
         kd.gc_unprobe()
         gc.unfreeze()
         gc.set_threshold(*thresholds)
+
+
+def test_stop_wakes_the_loop_at_once_and_only_a_server_given_freeze_s_freezes():
+    """11-26: a test's server (tick_s 3600) heard its stop() only at its select's timeout an hour later, and froze
+    whatever test ran by then (gc.freeze is process-wide). stop() wakes the loop whatever tick_s, a stopping server
+    never freezes, and freeze_s is off unless given (main() gives the production period)."""
+
+    def serving(tick_s: float, freeze_s):
+        srv = kd.DirectoryServer(kd.Directory(FP, segment_blocks=4), "127.0.0.1", 0, tick_s=tick_s, stats_s=3600.0,
+                                 log=lambda line: None, freeze_s=freeze_s)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        return srv, th
+
+    def stopped(srv, th) -> float:
+        t0 = time.monotonic()
+        srv.stop()
+        th.join(5)
+        assert not th.is_alive()
+        return time.monotonic() - t0
+
+    frozen = gc.get_freeze_count()
+    srv, th = serving(3600.0, 0.0)  # a freeze due on every round: its only round is the one stop() wakes
+    time.sleep(0.05)
+    assert stopped(srv, th) < 2.0 and gc.get_freeze_count() == frozen
+    srv, th = serving(0.01, None)  # ~10 rounds, none of them freezing
+    time.sleep(0.1)
+    stopped(srv, th)
+    assert gc.get_freeze_count() == frozen
+    fresh = [[] for _ in range(8)]  # noqa: F841 - tracked, young: what a freeze moves
+    srv, th = serving(0.01, 0.0)
+    try:
+        deadline = time.monotonic() + 5.0
+        while gc.get_freeze_count() == frozen and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert gc.get_freeze_count() > frozen
+    finally:
+        stopped(srv, th)
+        gc.unfreeze()

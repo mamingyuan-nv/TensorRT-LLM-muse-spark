@@ -369,6 +369,7 @@ class Mover:
     def join(self):
         for t in self._threads:
             t.join(10)
+            assert not t.is_alive()
 
     def close(self):
         self._stop.set()

@@ -280,6 +280,35 @@ def _holders(obj, own=(), limit: int = 12) -> List[str]:
         [f"{parts} of the world's own parts"]
 
 
+def _hidden_refs(obj) -> int:
+    """References to `obj` that no gc-visible object accounts for: a C-level holder, a running frame, or a referrer in
+    gc's permanent generation (gc.freeze), which gc.get_referrers does not walk. Measured against a probe held the
+    same way (a local here, one tracked referrer), so the call's own references cancel; a container holding obj twice
+    counts once (a lower bound)."""
+
+    def raw(o) -> int:
+        return sys.getrefcount(o) - len(gc.get_referrers(o))
+
+    probe = types.SimpleNamespace()
+    keep = [probe]  # noqa: F841 - its one tracked referrer, as `worlds` is the world's
+    return raw(obj) - raw(probe)
+
+
+def _is_frozen(obj) -> bool:
+    """`obj` is tracked yet in none of the generations gc.collect() walks: gc.freeze() moved it to the permanent
+    generation, where no collection frees its cycles and gc.get_referrers sees none of its referrers."""
+    return gc.is_tracked(obj) and not any(o is obj for o in gc.get_objects())
+
+
+def _thread_at(t: threading.Thread, frames: dict) -> str:
+    """`t`'s name and where it is: the caller of a wait (selectors, threading), not the wait."""
+    f = frames.get(t.ident)
+    while f is not None and f.f_back is not None and os.path.basename(f.f_code.co_filename) in ("selectors.py",
+                                                                                               "threading.py"):
+        f = f.f_back
+    return t.name + (f" at {f.f_code.co_name} ({os.path.basename(f.f_code.co_filename)}:{f.f_lineno})" if f else "")
+
+
 @pytest.fixture(autouse=True)
 def no_world_outlives_its_test():
     """A world is gone once its test ended. One that something outside it still keeps -- a daemon thread of one of
@@ -287,8 +316,12 @@ def no_world_outlives_its_test():
     until a later world's mmap fails with ENOMEM under the suite's address-space cap (prlimit --as, 6 GiB) and hides
     what failed first (11-23: 22 rollback worlds, behind pull_lazy worlds failed before their unsafe reads ended). The
     test that leaves one fails here instead, naming the threads it started that are still alive and what holds the
-    world."""
+    world. Also named: references gc cannot see, whether the world is in gc's permanent generation and how many objects
+    were frozen during the test (11-26: a directory server leaked by an earlier test, its stop() unheard for an hour,
+    froze a running world with gc.freeze), and where the threads alive before the test are. Only the freeze count is
+    taken on every test (a walk of the frozen objects: none in a test process); the rest on a failure alone."""
     before = set(threading.enumerate())
+    frozen_before = gc.get_freeze_count()
     yield
     for name in ("last_type", "last_value", "last_traceback", "last_exc"):
         if hasattr(sys, name):  # a failure's own frames keep its world (pytest drops them at the next test anyway)
@@ -306,11 +339,18 @@ def no_world_outlives_its_test():
     if worlds:
         left = [(w.seed, w.topology, sorted(w.ablate)) for w in worlds]
         held = _holders(worlds[0], own=(worlds, ))
+        hidden = _hidden_refs(worlds[0])
+        frozen = _is_frozen(worlds[0])
         LIVE_WORLDS.clear()  # each reported once: a later test's check sees only its own
         del worlds
+        froze = gc.get_freeze_count() - frozen_before
         started = sorted(t.name for t in threading.enumerate() if t not in before)
+        frames = sys._current_frames()
+        older = sorted(_thread_at(t, frames) for t in before if t is not threading.main_thread() and t.is_alive())
         pytest.fail(f"{len(left)} world(s) outlived the test by {WORLD_GONE_S:.0f} s, kept by something outside it: "
-                    f"{left} (held by: {held}; threads this test started still alive: {started})", pytrace=False)
+                    f"{left} (held by: {held}; references gc cannot see: {hidden}; in gc's permanent generation "
+                    f"(gc.freeze): {frozen}, objects frozen during this test: {froze}; threads this test started "
+                    f"still alive: {started}; other threads alive at its start: {older})", pytrace=False)
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import REWIND_TAIL_ENV  # noqa: E402

@@ -9715,15 +9715,21 @@ class _Conn:
 BULK_OPS = frozenset(("landed", "verified", "precopy_plan", "sig", "win_landed", "gen_end", "room"))
 #: A link's queued frames one sendmsg takes at most (its iovec; IOV_MAX is 1024).
 WRITE_IOV = 64
+#: The selector key of DirectoryServer's wake-up socket (`stop`).
+_WAKE = object()
 
 
 class DirectoryServer:
     """`directory` behind one TCP port: one selector loop on one thread, every connection TCP_NODELAY, frames
-    `protocol.FRAME`. The address ("host:port") goes to `address_file` atomically (written, then renamed)."""
+    `protocol.FRAME`. The address ("host:port") goes to `address_file` atomically (written, then renamed).
+
+    `stop()` from any thread ends `serve_forever` at once (a byte on a socket pair the selector watches), whatever
+    tick_s. freeze_s (None: off): every this often, gc.freeze() -- process-wide, so the process owner's policy: main()
+    turns it on beside gc_probe; a server inside another process (a test's) never freezes that process's objects."""
 
     def __init__(self, directory: Directory, host: str = "0.0.0.0", port: int = 0, address_file: str = "",
                  tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
-                 freeze_s: float = 2.0, record: Optional["_Recorder"] = None, priority_inputs: bool = False,
+                 freeze_s: Optional[float] = None, record: Optional["_Recorder"] = None, priority_inputs: bool = False,
                  bulk_slice_s: float = 0.002, bulk_age_s: float = 0.05, dispatch_slice_s: float = 0.005,
                  judge_queued: bool = False, judge_lag_s: float = 5.0, batch_frames: bool = False):
         self.directory = directory
@@ -9732,7 +9738,8 @@ class DirectoryServer:
         self.record = record  # every input to a file (`_Recorder`), off unless given
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
-        self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
+        # every freeze_s, what survived is frozen out of the collector's passes (None: never; the class doc)
+        self.freeze_s = None if freeze_s is None else float(freeze_s)
         self._line_at = 0.0  # when the stats line on its way began (stats_sliced)
         # priority_inputs (off by default; env TRTLLM_KV_POOL_DIR_PRIORITY=1): the frames read are queued per link,
         # each link's frames in their order. A link whose next frame is not bulk (BULK_OPS: the movers' and ranks'
@@ -9774,6 +9781,10 @@ class DirectoryServer:
         self.address = f"{name}:{self.port}"
         self._sel = selectors.DefaultSelector()
         self._sel.register(self._sock, selectors.EVENT_READ, None)
+        self._wake_r, self._wake_w = socket.socketpair()  # stop() writes a byte: the select returns at once
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._sel.register(self._wake_r, selectors.EVENT_READ, _WAKE)
         self._conns: Dict[str, _Conn] = {}
         self._ids = itertools.count(1)
         self._stop = False
@@ -9788,11 +9799,15 @@ class DirectoryServer:
 
     def stop(self) -> None:
         self._stop = True
+        try:
+            self._wake_w.send(b"x")
+        except OSError:  # (closed: the loop is over; full: a byte before it is unread, the loop awake either way)
+            pass
 
     def serve_forever(self) -> None:
         next_tick = time.monotonic() + self.tick_s
         next_stats = time.monotonic() + self.stats_s
-        next_freeze = time.monotonic() + self.freeze_s
+        next_freeze = float("inf") if self.freeze_s is None else time.monotonic() + self.freeze_s
         while not self._stop:
             waiting = bool(self._urgent or self._bulk)
             events = self._sel.select(timeout=0.0 if waiting else
@@ -9800,6 +9815,8 @@ class DirectoryServer:
             for key, mask in events:
                 if key.data is None:
                     self._accept()
+                    continue
+                if key.data is _WAKE:  # (stop(): the loop's condition ends it)
                     continue
                 c = key.data
                 if mask & selectors.EVENT_READ:
@@ -9826,8 +9843,11 @@ class DirectoryServer:
                 self.directory._took("stats", time.perf_counter() - t0)  # (on this one thread, as long as a message)
             if getattr(self.directory, "_line", None) is not None:
                 self._stats_parts(idle=not busy, now=now)
-            if now >= next_freeze:  # what survived since: out of every pass (the tables hold no cycles -- nothing
-                next_freeze = now + self.freeze_s  # frozen is garbage the reference counts would not free)
+            # What survived since: out of every pass (the tables hold no cycles -- nothing frozen is garbage the
+            # reference counts would not free). Never once stopping: whatever else the process runs by then is not
+            # the server's to freeze.
+            if now >= next_freeze and not self._stop:
+                next_freeze = now + self.freeze_s
                 gc.freeze()
         self.close()
 
@@ -10193,6 +10213,8 @@ class DirectoryServer:
         except (KeyError, ValueError):
             pass
         self._sock.close()
+        self._wake_r.close()
+        self._wake_w.close()
         self._sel.close()
 
     def flush_log(self) -> None:
@@ -10437,13 +10459,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     record = _Recorder(args.record, {"fingerprint": args.fingerprint, "arenas": arenas, "options": options,
                                      "code": code_digest()},
                        int(args.record_gib * (1 << 30))) if args.record else None
-    server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record,
+    server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record, freeze_s=2.0,
                              priority_inputs=os.environ.get("TRTLLM_KV_POOL_DIR_PRIORITY", "").strip() == "1",
                              bulk_age_s=float(os.environ.get("TRTLLM_KV_POOL_DIR_BULK_AGE_S", "") or 0.05),
                              judge_queued=os.environ.get("TRTLLM_KV_POOL_DIR_JUDGE_QUEUED", "").strip() == "1",
                              batch_frames=os.environ.get("TRTLLM_KV_POOL_DIR_BATCH_FRAMES", "").strip() == "1")
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
-    # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
+    # load, one message in ten), what exists by now frozen out of every pass and what survives every 2 s after it
+    # (the server's freeze_s), every pause timed (the stats line's gc).
     gc_probe()
 
     def _term(signum, frame):  # (the job's end: the last line, its full-table audit, still goes out)

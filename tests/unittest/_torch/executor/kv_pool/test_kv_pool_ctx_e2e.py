@@ -212,6 +212,7 @@ class Stack:
             mover.close()
         self.server.stop()
         self.server_thread.join(5)
+        assert not self.server_thread.is_alive()
         self.arenas.close()
         self.m0.close()
         self.m1.close()

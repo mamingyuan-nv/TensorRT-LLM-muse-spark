@@ -197,6 +197,7 @@ def test_a_real_client_gets_one_handlings_messages_in_one_frame_in_order():
     finally:
         server.stop()
         th.join(5)
+        assert not th.is_alive()
 
 
 def test_off_by_default_every_message_is_its_own_frame_and_send():
