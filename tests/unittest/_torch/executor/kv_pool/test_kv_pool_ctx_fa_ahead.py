@@ -451,6 +451,23 @@ def test_async_an_ask_that_cannot_be_sent_stops_the_asks_and_the_prefill_goes_on
         w.close()
 
 
+@pytest.mark.parametrize("max_num_tokens,tpb,k", [(8192, 32, 8), (8192, 64, 4), (8193, 32, 9), (16384, 32, 16),
+                                                   (31, 32, 1), (None, 32, 0), (0, 32, 0)])
+def test_k_unset_is_one_pass_s_segments_from_the_engine(max_num_tokens, tpb, k):
+    """FA_AHEAD_ENV unset: the segments one pass of max_num_tokens writes at most, ceil(ceil(tokens / tpb) / 32) --
+    the deployed 8192 tokens at 32 a block: 8 --, 0 (off) without the engine's max_num_tokens."""
+    assert kp.SEGMENT_BLOCKS == 32
+    assert kc.fa_ahead_segments(max_num_tokens, tpb) == k
+
+
+def test_k_set_in_the_environment_overrides_the_engine_s(monkeypatch):
+    monkeypatch.delenv(kc.FA_AHEAD_ENV, raising=False)
+    assert kc.CtxTunables.from_env().fa_ahead == 0 and kc.CtxTunables.from_env(fa_ahead=8).fa_ahead == 8
+    for raw, k in (("0", 0), ("3", 3), ("8", 8), ("", 8)):
+        monkeypatch.setenv(kc.FA_AHEAD_ENV, raw)
+        assert kc.CtxTunables.from_env(fa_ahead=8).fa_ahead == k, raw
+
+
 def test_the_async_switch_comes_from_the_environment(monkeypatch):
     monkeypatch.delenv(kc.FA_MORE_ASYNC_ENV, raising=False)
     assert not kc.CtxTunables.from_env().fa_more_async

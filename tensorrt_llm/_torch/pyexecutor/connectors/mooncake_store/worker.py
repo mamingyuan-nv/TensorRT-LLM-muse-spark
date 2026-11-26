@@ -1377,6 +1377,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._run_dir = pool.run_dir if pool is not None else None
         self._rank = mpi_rank()
         self._world_size = mpi_world_size()
+        # The engine's tokens a pass at most: pool mode's FA write-ahead covers one pass (kv_pool FA_AHEAD_ENV).
+        self._max_num_tokens = getattr(llm_args, "max_num_tokens", None)
         # The shard of the KV this rank's pages hold, as the key names it. Under
         # tensor parallelism rank r of W holds heads of shard r, so pages are
         # keyed per shard and a prefix is whole only when all W are stored.
@@ -2088,6 +2090,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             device_index=self._device_index,
             load_streams=self._pool_streams,
             save_stream=self._snapshot_stream,
+            max_num_tokens=self._max_num_tokens,
         )
         started = []
         for index in range(loaders):

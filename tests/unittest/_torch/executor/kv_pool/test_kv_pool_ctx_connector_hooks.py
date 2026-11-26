@@ -135,7 +135,7 @@ def llm_args(rewind_tokens=8, attention_dp=False):
         kv_cache_config=SimpleNamespace(tokens_per_block=TPB,
                                         block_reuse_config=SimpleNamespace(swa_endpoint_rewind_tokens=rewind_tokens)),
         tensor_parallel_size=1, pipeline_parallel_size=1, context_parallel_size=1, sparse_attention_config=None,
-        enable_attention_dp=attention_dp,
+        enable_attention_dp=attention_dp, max_num_tokens=8192,
         kv_connector_config=SimpleNamespace(connector="mooncake-store", mooncake_store=SimpleNamespace(run_dir=None)))
 
 
@@ -642,6 +642,7 @@ def test_the_pool_worker_makes_no_store_client_and_loads_on_its_own_threads(stor
         assert worker.kv_pool_registered and w.pool.counts["pre_pool_resets"] == 2  # on the pool's stats line
         assert started[0]["device_regions"](FA, 2) == [(0x2000 + 2 * (24 << 10), 24 << 10),
                                                         (0x2001 + 2 * (40 << 10), 40 << 10)]
+        assert started[0]["max_num_tokens"] == 8192  # (the engine's: FA write-ahead's default covers one pass)
         with pytest.raises(RuntimeError, match="existence probe"):
             worker._probe(["k"])
         with pytest.raises(RuntimeError, match="store load"):
@@ -792,10 +793,12 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch, 
                                             buffers=(KvCacheBufferRef(layer_id=gid, role="key"), ))
                               for n, dt in regions)))
         layout = KvCacheLayout(tokens_per_block=TPB, groups=tuple(groups), dtype=torch.float8_e4m3fn)
+        monkeypatch.delenv(kc.FA_AHEAD_ENV, raising=False)
         pool = kc.start_ctx_pool(kv_layout=layout, device_regions=w.device.regions, rank=3, device_index=None,
                                  load_streams=[SimpleNamespace(cuda_stream=11), SimpleNamespace(cuda_stream=12)],
-                                 save_stream=SimpleNamespace(cuda_stream=13))
+                                 save_stream=SimpleNamespace(cuda_stream=13), max_num_tokens=8192)
         assert kc.active() is pool and pool.mode == "unique" and pool.machine == "m0" and pool.rank == 3
+        assert pool.tun.fa_ahead == 64  # (FA_AHEAD_ENV unset: one pass of 8192 tokens at TPB 4 = 2048 blocks)
         assert attached == [("/run/kvpool/mover.sock", pool.layout.fingerprint(), 3, "ctx")]
         (address, role, machine, hello), = connected
         assert (address, role, machine) == ("/run/kvpool/directory.addr", "ctx", "m0")
