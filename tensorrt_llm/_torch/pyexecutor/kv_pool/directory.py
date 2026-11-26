@@ -1389,8 +1389,8 @@ class Directory:
             raise ValueError(f"keep_budget_formula {self.keep_budget_formula!r}: 1 or 2")
         if not 0 < float(self.keep_budget_k_cap_share) <= 1:
             raise ValueError(f"keep_budget_k_cap_share {self.keep_budget_k_cap_share!r}: 0 < share <= 1")
-        if not (0 < float(self.lazy_low) < 1 and 0 <= float(self.lazy_band) < 1):
-            raise ValueError(f"lazy_low {self.lazy_low!r} / lazy_band {self.lazy_band!r}: 0 < low < 1, 0 <= band < 1")
+        if not (0 <= float(self.lazy_low) < 1 and 0 <= float(self.lazy_band) < 1):  # (low 0: short by a need alone)
+            raise ValueError(f"lazy_low {self.lazy_low!r} / lazy_band {self.lazy_band!r}: 0 <= low < 1, 0 <= band < 1")
         if self.keep_policy not in ("budget", "watermark"):
             raise ValueError(f"keep_policy {self.keep_policy!r}: budget or watermark")
         if self.home_last_taker and self.keep_policy != "watermark":

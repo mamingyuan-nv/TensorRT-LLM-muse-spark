@@ -122,7 +122,8 @@ def test_the_options_are_checked():
     with pytest.raises(ValueError, match="needs home_last_taker"):
         pool(keep_policy="watermark")  # (the watermark alone: keepsim 2277024 had 60 % of the admissions wait)
     with pytest.raises(ValueError):
-        pool(lazy_low=0.0)
+        pool(lazy_low=-0.1)
+    pool(lazy_low=0.0)  # (short by a need alone: test_kv_pool_directory_keep_caps / gen_lazy_world use it)
     with pytest.raises(ValueError):
         pool(lazy_band=1.0)
 
