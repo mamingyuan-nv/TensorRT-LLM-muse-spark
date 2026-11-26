@@ -1929,6 +1929,18 @@ def test_t8_a_paced_gen_read_row_spreads_its_blocks_over_its_span():
     assert kc.paced_start(paced, 1, now=12.5) == 12.5  # late already: at once, never earlier than its share
 
 
+def test_t8_waiting_for_a_paced_start_never_sleeps_a_negative_time():
+    """wait_until reads the clock once: a due that passes between the caller's check and the sleep sleeps nothing
+    (2271134: time.sleep(due - time.monotonic()) raised "sleep length must be non-negative" and failed a load)."""
+    slept = []
+    ticks = iter([9.0, 10.5])  # the due (10.0) is ahead at the first read, behind at the second
+    assert kc.wait_until(10.0, clock=lambda: next(ticks), sleep=slept.append) is True and slept == [1.0]
+    assert kc.wait_until(10.0, clock=lambda: next(ticks), sleep=slept.append) is False and slept == [1.0]
+    assert kc.wait_until(10.0, clock=lambda: 10.0, sleep=slept.append) is False  # due now: no sleep
+    src = open(kc.__file__).read()
+    assert "time.sleep(due - time.monotonic())" not in src and "if wait_until(due):" in src
+
+
 def test_t8_the_bind_answer_carries_its_egress_schedule():
     """parse_bind reads eta_s / eta_bytes and gen_read_at (aligned with gen_reads); a misaligned schedule is refused."""
     gen = [[0, 2, "g", 0, 7, {str(FA): [5, 6]}]]

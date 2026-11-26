@@ -398,6 +398,18 @@ def bind_wait_limit(tun: "CtxTunables", waited_s: float, eta_s: Optional[float],
     return min(tun.egress_wait_max_s, max(tun.bind_wait_s, float(waited_s) + float(eta_s) + tun.egress_wait_margin_s))
 
 
+def wait_until(due: float, clock: Callable[[], float] = time.monotonic,
+               sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Sleep until `due` (on `clock`); True if it slept. The clock is read once: a due that passes between a check and
+    the sleep never makes a negative sleep (2271134, 11-25: "sleep length must be non-negative" failed a load, its
+    request restarted with a fresh lookup)."""
+    left = due - clock()
+    if left <= 0:
+        return False
+    sleep(left)
+    return True
+
+
 def paced_start(row: "GenRead", k: int, now: float) -> float:
     """When block k of a paced `gen_reads` row may be pulled: its share of the row's span [start, end] (the row's
     bytes spread evenly, never faster); `now` for an unpaced row."""
@@ -3129,9 +3141,8 @@ class CtxPool:
                 victim = key[0] == "victim"
                 if not victim and self.tun.egress_schedule:  # the answer's egress schedule: never ahead of it
                     due = max(paced_start(row, k, time.monotonic()) for row, k, _r in piece)
-                    if due > time.monotonic():
+                    if wait_until(due):
                         self.counts["egress_paced"] += 1
-                        time.sleep(due - time.monotonic())
                 group = key[3] if victim else self.fa_group
                 source = f"{key[1]}/{key[2]}" if victim else f"{key[0]}/{key[1]}"
                 p = {"piece": piece, "key": key, "region": region, "done": threading.Event(), "fields": None,
