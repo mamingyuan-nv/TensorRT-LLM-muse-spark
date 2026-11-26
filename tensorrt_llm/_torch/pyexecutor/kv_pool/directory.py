@@ -747,7 +747,12 @@ DEFAULTS = {
     #                           retire comes sooner. Its cost: that end lost before it landed whole (a pull failed, a
     #                           keep dropped its chain, a lender took its pages back) leaves neither end to resume at --
     #                           counted superseded_early_lost(_blocks), the I53 ablation's behavior made a switch. Over
-    #                           early_demote when both are on. Off: as before
+    #                           early_demote when both are on. "handoff" (=handoff): at once, when that end registers at
+    #                           its hand-off -- mainline's rule (its store deletes the old end when the new one is
+    #                           saved), readable or not (CTX_ROOFLINE 22.7: 152 GiB more at s60, 0 successors lost before
+    #                           landing; a first prompt's end stays under keep_anchor). Both modes count the turns that
+    #                           missed an end retired early: a bind whose rows past its resume point an end so retired
+    #                           would have served (superseded_early_fork, _blocks). Off: as before
     "evict_stranded": True,  # a stranded end (one end below it, not the end a live one continues: stranded_sources)
     #                       is the LRU's at its own age, as a leaf -- its window goes, its rows stay with the end
     #                       below (TRTLLM_KV_POOL_EVICT_STRANDED=0: only leaves, as before)
@@ -1418,6 +1423,8 @@ class Directory:
                              f"{self.keep_early_band_share!r}: 0 <= low < 1, 0 <= band < 1")
         if not (0 <= float(self.lazy_low) < 1 and 0 <= float(self.lazy_band) < 1):  # (low 0: short by a need alone)
             raise ValueError(f"lazy_low {self.lazy_low!r} / lazy_band {self.lazy_band!r}: 0 <= low < 1, 0 <= band < 1")
+        if self.early_supersede not in (False, True, "handoff"):
+            raise ValueError(f"early_supersede {self.early_supersede!r}: False, True (readable whole) or 'handoff'")
         if self.keep_policy not in ("budget", "watermark"):
             raise ValueError(f"keep_policy {self.keep_policy!r}: budget or watermark")
         if self.home_last_taker and self.keep_policy != "watermark":
@@ -1494,6 +1501,9 @@ class Directory:
         self._gone: "OrderedDict[bytes, Tuple[str, int]]" = OrderedDict()  # a lost row's key -> (miss reason,
         #                                                                     blocks), oldest first (`_remember`)
         self._gone_end: "OrderedDict[bytes, str]" = OrderedDict()  # a lost end's key -> miss reason
+        self._early_gone: "OrderedDict[bytes, int]" = OrderedDict()  # an end retired early (early_supersede)'s key ->
+        #                                                               its end, oldest first (superseded_early_fork)
+        self._by_early = False  # (set while `_succeed` runs for a retire early: `_supersede` remembers what it voids)
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
         self._evict_hist = [0] * (len(EVICT_AGE_EDGES) + 1)  # ... every one since the start, by EVICT_AGE_EDGES
         self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
@@ -3871,11 +3881,10 @@ class Directory:
         if u is None or not (self.early_demote or self.early_supersede) or not u.live or u.source is None or \
                 not u.pending or u.early is not None or not self._readable_whole(u):
             return
-        u.early, u.early_key = u.source.end, u.source.key
         if "I53" in self.ablate or self.early_supersede:  # (early_supersede: the retire now, on purpose -- its
-            self._count("superseded_early")  # loss before landing whole counted superseded_early_lost in `_void`)
-            self._succeed(u)
+            self._retire_early(u)  # loss before landing whole counted superseded_early_lost in `_void`)
             return
+        u.early, u.early_key = u.source.end, u.source.key
         rows = self._rows_now(u) if self.record_events else None
         src = u.source
         while src is not None:
@@ -3887,6 +3896,21 @@ class Directory:
                 self._event("demote", key=src.key, end=src.end, by=u.key, by_end=u.end, by_uid=u.uid, by_rows=rows)
                 self._reorder(src)  # (the LRU's now, first in line)
             src = src.source
+
+    def _retire_early(self, u: _Unit) -> None:
+        """`u`, still landing, retires the end it continued now (early_supersede: readable whole, or at its hand-off
+        in mode "handoff"; I53 ablated): as at its landing (`_succeed`), `u.early` / `early_key` naming that end so
+        a loss of `u` before it landed whole counts (superseded_early_lost), and every end the retire voids
+        remembered (`_early_gone`: a later bind that misses it counts superseded_early_fork)."""
+        u.early, u.early_key = u.source.end, u.source.key
+        self._count("superseded_early")
+        if self.early_supersede == "handoff":
+            self._count("superseded_handoff")
+        self._by_early = True
+        try:
+            self._succeed(u)
+        finally:
+            self._by_early = False
 
     def _reorder(self, u: _Unit) -> None:
         """`u`'s order changed with its age unchanged (demoted, restored): its heap entries under the old order are
@@ -3993,6 +4017,8 @@ class Directory:
                         self._keep_superseded(src, by)  # (the pool's lowest-priority unit from now on)
                     else:  # (off; on, an end not landed whole or whose window a lender holds: no room of its own)
                         self._void(src, "superseded")
+                        if self._by_early:  # (retired before `by` landed whole: a bind missing it counts)
+                            self._remember(self._early_gone, src.key, src.end, self.gone_keep)
             if "I51" in self.ablate:
                 return
             src = up
@@ -5491,7 +5517,7 @@ class Directory:
         could resume them (the lost end's reason, else other: structural) -- then rows it had (their loss), up to the
         first block it never had. A row behind an unservable one has that one's reason."""
         out: List[List] = []
-        cause, pending, b = None, [], served
+        cause, pending, b, forked = None, [], served, False
         for s, k in self._walk(req.chain, req.n):
             hi = s.start + k
             b = hi
@@ -5509,8 +5535,14 @@ class Directory:
                     pending = []
                 else:
                     pending.append(row)
-                    lost = self._gone_end.get(req.chain[(hi - 1) * HB:hi * HB])
+                    key = req.chain[(hi - 1) * HB:hi * HB]
+                    lost = self._gone_end.get(key)
                     if lost is not None:  # an end that could have resumed these is gone
+                        if self._early_gone and key in self._early_gone:  # ... retired early (early_supersede): a
+                            if not forked:  # turn that would have resumed there (a fork, a retry) -- once a request
+                                forked = True
+                                self._count("superseded_early_fork")
+                            self._count("superseded_early_fork_blocks", sum(r[1] for r in pending))
                         for r in pending:
                             r[2] = lost
                         pending = []
@@ -6535,6 +6567,7 @@ class Directory:
         u = _Unit()
         u.uid, u.key, u.end, u.path, u.win = next(self._ids), key, req.n, path, req.win
         self._gone_end.pop(key, None)
+        self._early_gone.pop(key, None)
         u.kids, u.rid, u.live, u.parent, u.source, u.succ, u.forked = set(), req.rid, True, None, None, 0, False
         u.early = u.early_key = u.demoted = u.superseded = None
         u.anchor = 0
@@ -6581,6 +6614,8 @@ class Directory:
             u.anchor = 1
         if u.pending == 0:
             self._complete(u)
+        elif self.early_supersede == "handoff" and u.source is not None:
+            self._retire_early(u)  # (mainline's rule: the old end goes as the new one registers, readable or not)
         else:
             self._early(u)  # (its gen_end came first, every row signed: readable whole already)
 
@@ -8941,9 +8976,12 @@ class Directory:
                 **audit,
                 "early_demote": {"demoted": counts.get("early_demoted", 0), "restored": counts.get("early_restored", 0),
                                  "evicted": counts.get("evicted_demoted_pred", 0)},
-                **({"early_supersede": {"superseded": counts.get("superseded_early", 0),
+                **({"early_supersede": {"mode": "handoff" if self.early_supersede == "handoff" else "readable",
+                                        "superseded": counts.get("superseded_early", 0),
                                         "lost": counts.get("superseded_early_lost", 0),
-                                        "lost_blocks": counts.get("superseded_early_lost_blocks", 0)}}
+                                        "lost_blocks": counts.get("superseded_early_lost_blocks", 0),
+                                        "fork": counts.get("superseded_early_fork", 0),
+                                        "fork_blocks": counts.get("superseded_early_fork_blocks", 0)}}
                    if self.early_supersede else {}),
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
@@ -10372,8 +10410,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["stats_sliced"] = True  # the stats line in parts between inputs (off: at once, as before)
     if os.environ.get("TRTLLM_KV_POOL_EARLY_DEMOTE", "").strip() == "1" and "early_demote" not in options:
         options["early_demote"] = True  # an end readable whole demotes the one it continued (I53)
-    if os.environ.get("TRTLLM_KV_POOL_EARLY_SUPERSEDE", "").strip() == "1" and "early_supersede" not in options:
-        options["early_supersede"] = True  # an end readable whole supersedes the one it continued (its loss: counted)
+    early = os.environ.get("TRTLLM_KV_POOL_EARLY_SUPERSEDE", "").strip()
+    if early in ("1", "handoff") and "early_supersede" not in options:  # an end readable whole (1) or registered at
+        options["early_supersede"] = True if early == "1" else "handoff"  # its hand-off supersedes the one it
+        #                                                                    continued (its loss: counted)
     anchor = os.environ.get("TRTLLM_KV_POOL_KEEP_ANCHOR", "").strip()
     if anchor in ("0", "1") and "keep_anchor" not in options:
         options["keep_anchor"] = anchor == "1"  # first prompts' ends kept as LRU ends, apart from keep_superseded
