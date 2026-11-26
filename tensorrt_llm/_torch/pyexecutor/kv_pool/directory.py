@@ -433,6 +433,7 @@ import math
 import os
 import selectors
 import socket
+import statistics
 import sys
 import time
 import traceback
@@ -535,6 +536,8 @@ DUP_GEN_EXCLUSIVE_REASONS = ("ancestor", "shared", "moving_other", "landed_durin
 #: How a generation rank's segments get to the host: it pre-copies them (d2h, its D2H push), or the movers pull them
 #: from its HBM through its gen source (pull, M1b) -- planned here, charged to its GPU's egress, yielding to reads.
 GEN_WRITEBACKS = ("d2h", "pull", "pull_lazy")
+EVICT_INNER = ("", "age", "value")  # `evict_inner` (design 111)
+INNER_REF_S = 1.0  # evict_inner value: its A / d_ref recomputed at most this often per arena (an implementation bound)
 PULL_MODES = ("pull", "pull_lazy")
 #: pull_lazy: a generation rank's `room` (protocol.FIELDS room): its full-attention and window pool groups
 ROOM_FIELDS = ("total_pages", "free_pages", "need_pages", "held_finished_pages", "win_total_pages", "win_free_pages",
@@ -756,6 +759,15 @@ DEFAULTS = {
     "evict_stranded": True,  # a stranded end (one end below it, not the end a live one continues: stranded_sources)
     #                       is the LRU's at its own age, as a leaf -- its window goes, its rows stay with the end
     #                       below (TRTLLM_KV_POOL_EVICT_STRANDED=0: only leaves, as before)
+    "evict_inner": "",  # (TRTLLM_KV_POOL_EVICT_INNER=age|value; design 111) an inner end -- ends hang from it, no live
+    #                    end continues it (succ 0), not landing, no tenant: a stranded end or a branch point -- is
+    #                    the LRU's alone: its window goes, its rows stay with the ends below (`_inner`). Its age is
+    #                    its own use (`hit`: registered, a part landed, a bind resumed at it), never a lookup passing
+    #                    through to an end below it. age: in the one LRU at that age; value: that age less
+    #                    A x max(0, 1 - d / d_ref) -- d the tokens a resume at it saves (over the nearest live end
+    #                    above it whose window is there; 0 when an end below it holds its point in its own tail) a
+    #                    GiB of its window, A its arena's eviction age p50 and d_ref the d a GiB of its arena's
+    #                    evicted leaves (window and own rows), both measured (`_inner_shift`). "": off, as before
     "hold_valve": True,  # pull mode: a generation rank holding more than its hold budget -- pages of ended decodes
     #                      not landed -- gets its next hand-offs inclusive (nothing moves), and while the ranks
     #                      together hold past the sum of their budgets every bind is (the context rank writes the
@@ -1309,12 +1321,13 @@ class _Win:
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
                  "live", "order", "client", "succ", "forked", "early", "early_key", "demoted", "superseded",
-                 "anchor")  # order: its place in the pool's LRU (`_order`); client: its last use by a client -- a
+                 "anchor", "hit")  # order: its place in the pool's LRU (`_order`); client: its last use by a client -- a
 #          lookup, bind, load_done or decode end; superseded: the end that superseded it while it stays
 #          (`keep_superseded`), else None; anchor: a first-prompt end (its writer continued no end exactly: 1; 2 once
 #          keep_superseded kept it past a successor's landing), else 0;
 #          succ: live ends that continue it, not completed; forked: two ends below it once; early / early_key: the end
-#          (block, key) it demoted while readable whole, till it landed whole; demoted: the end that demoted it
+#          (block, key) it demoted while readable whole, till it landed whole; demoted: the end that demoted it;
+#          hit: its own last use -- registered, a part landed, a bind resumed at it (never a lookup passing through)
 
 
 class _Req:
@@ -1402,6 +1415,8 @@ class Directory:
         self.cfg = dict(DEFAULTS, **options)
         for k, v in self.cfg.items():
             setattr(self, k, v)
+        if self.evict_inner not in EVICT_INNER:
+            raise ValueError(f"evict_inner {self.evict_inner!r}: one of {EVICT_INNER}")
         if self.gen_writeback not in GEN_WRITEBACKS:
             raise ValueError(f"gen_writeback {self.gen_writeback!r}: one of {GEN_WRITEBACKS}")
         self.pull_task_bytes = min(int(self.pull_task_bytes), 64 << 20)
@@ -1506,6 +1521,8 @@ class Directory:
         self._by_early = False  # (set while `_succeed` runs for a retire early: `_supersede` remembers what it voids)
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
         self._evict_hist = [0] * (len(EVICT_AGE_EDGES) + 1)  # ... every one since the start, by EVICT_AGE_EDGES
+        self._inner_ref: Dict[Tuple[str, int], Tuple[float, float, float]] = {}  # evict_inner value: arena -> (t, A,
+        self._leaf_density: Dict[Tuple[str, int], deque] = {}  # d_ref); arena -> evicted leaves' d (the last 1024)
         self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
         self._evict_end_by: Dict[Tuple[str, int], deque] = {}  # ... their ages by the client's clock (`_touch` client)
         self._inflow: Dict[Tuple[str, int], int] = {}  # arena -> bytes allocated there so far (every object)
@@ -3441,6 +3458,8 @@ class Directory:
         if "I6" in self.ablate and not force:
             return
         u.last_use = now
+        if force or reused or not client:  # (its own use: not a lookup or a gen_end passing through it, `evict_inner`)
+            u.hit = now
         u.seq = next(self._hseq)
         self._push(u)
 
@@ -3487,7 +3506,7 @@ class Directory:
         into. With victim pages, a part a lender holds is no obstacle unless a grant reads it: evicting the unit gives
         those pages back."""
         if not u.live or (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and
-                          not self._demoted(u) and u.superseded is None) or u.pending:
+                          not self._demoted(u) and u.superseded is None and not self._inner(u)) or u.pending:
             return False
         if u.win.host is None:
             if self.victims is None or self.victims.held(u.win.key) is None or self.victims.reading(u.win.key):
@@ -3524,8 +3543,8 @@ class Directory:
             if u is None or u.seq != item[2] or u.superseded is not None:  # (a superseded end kept, touched by a
                 self._entries -= 1  # lookup since: `_sup` holds it, never the LRU)
                 continue
-            if (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and not self._demoted(u)) or \
-                    u.pending:
+            if (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and not self._demoted(u) and
+                    not self._inner(u)) or u.pending:
                 self._entries -= 1  # not a leaf, or still landing: its next touch, landing or last kid's going
                 continue  # pushes it again (else every scan would pop it and push it back)
             if (u.win.host is not None and u.win.host.arena is arena) or any(
@@ -3588,6 +3607,13 @@ class Directory:
             return
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
+        if self.evict_inner and u.kids:  # (`evict_inner`: an inner end's window alone; a branch point's too)
+            self._count("evicted_inner")
+            self._count("evicted_inner_grains", grains)
+            if len(u.kids) > 1:
+                self._count("evicted_inner_branch")
+        elif self.evict_inner == "value" and arena is not None:  # (a leaf: its d per GiB, d_ref's sample)
+            self._leaf_density.setdefault(arena.key, deque(maxlen=1024)).append(self._inner_density(u, True))
         demoted = u.order < u.last_use  # (either demotion: its real age below stays its age, never evicted_young)
         if self._demoted(u):
             self._count("evicted_demoted_pred")  # an early-demoted predecessor (its successor has not landed whole)
@@ -3672,8 +3698,8 @@ class Directory:
                 self._unsupersede(parent)  # superseded it is lost -- its line ends there again, a live end in the
                 self._reorder(parent)  # LRU at its own age)
                 self._count("superseded_restored")
-            if not parent.kids and not u.kids:
-                self._push(parent)  # a leaf again: evictable (`_heap_top` dropped it while it was not)
+            if not parent.kids and not u.kids:  # a leaf again: evictable (`_heap_top` dropped it while it was not)
+                (self._reorder if self.evict_inner else self._push)(parent)  # (evict_inner: its inner entries stale)
         for kid in list(u.kids):
             k = self.units.get(kid)
             if k is not None:
@@ -3926,6 +3952,8 @@ class Directory:
         """`u`'s place in the pool's LRU: its last use, less demote_small_s if a small end (mainline's evictor), less
         demote_predecessor_s if an early-demoted predecessor -- the one order both demotions feed (its real age
         stays its age everywhere else: eviction ages, evicted_young)."""
+        if self.evict_inner and u.kids and u.succ == 0 and u.superseded is None and not self._demoted(u):
+            return u.hit - (self._inner_shift(u) if self.evict_inner == "value" else 0.0)  # (`evict_inner`)
         return u.last_use - (self.demote_small_s if self._small(u) else 0.0) - (
             self.demote_predecessor_s if self._demoted(u) else 0.0)
 
@@ -4092,11 +4120,64 @@ class Directory:
     def _evict_stranded(self, u: _Unit) -> bool:
         return self.evict_stranded and self._stranded(u)
 
+    def _inner(self, u: _Unit) -> bool:
+        """`evict_inner`: `u` is an inner end the LRU takes alone -- ends hang from it, no live end continues it and
+        has not completed (succ 0: not I13's predecessor), not landing, not a superseded end kept, not early-demoted.
+        Its eviction is its window's: its rows are on the paths of the ends below it, they stay (`_void`)."""
+        return bool(self.evict_inner) and u.live and bool(u.kids) and u.succ == 0 and not u.pending and \
+            u.superseded is None and not self._demoted(u)
+
+    def _resume_below(self, u: _Unit) -> int:
+        """The block a resume at `u`'s end falls back to without `u`'s window (`_on_lookup`: the deepest end on the
+        chain whose window is there): `u`'s end if an end hanging from it holds that point in its own rewind tail
+        (`_tail_end`; its declared tail, none known: none), else the nearest live end above it whose window is not
+        leaving, else 0."""
+        for kid in u.kids:
+            k = self.units.get(kid)
+            if k is not None and k.live and k.win.state == OWNED and k.win.tail is not None and \
+                    self._tail_holds(k.end, u.end, int(k.win.tail)):
+                return u.end
+        p = u.parent
+        while p is not None:
+            if p.live and p.win.state != LEAVING:
+                return p.end
+            p = p.parent
+        return 0
+
+    def _inner_density(self, u: _Unit, own_rows: bool) -> float:
+        """Tokens a resume at `u` saves (over `_resume_below`) a GiB of what its eviction frees: its window, and with
+        `own_rows` the rows only it holds (a leaf's)."""
+        nbytes = u.win.pages * self.win_grains * GRAIN_BYTES
+        if own_rows:
+            nbytes += sum(s.n for s in self._own(u)) * self.fa_page_bytes
+        return (u.end - self._resume_below(u)) * max(1, self.tokens_per_block) / max(1.0, nbytes / float(1 << 30))
+
+    def _inner_shift(self, u: _Unit) -> float:
+        """`evict_inner` value: how much older than its own use an inner end is ordered -- A x max(0, 1 - d / d_ref),
+        A its window's arena's eviction age p50, d_ref the p50 of that arena's evicted leaves' d (`_inner_density`
+        with their own rows), both over the last evictions there (refreshed at most once a second); none measured
+        yet: 0 (its own use, as `age`)."""
+        h = u.win.host
+        if h is None:
+            return 0.0
+        key, now = h.arena.key, self.clock()
+        ref = self._inner_ref.get(key)
+        if ref is None or now - ref[0] >= INNER_REF_S:
+            ages, dens = self._evict_age_by.get(key), self._leaf_density.get(key)
+            ref = (now, statistics.median(ages) if ages else 0.0, statistics.median(dens) if dens else 0.0)
+            self._inner_ref[key] = ref
+        _t, a, d_ref = ref
+        if a <= 0.0 or d_ref <= 0.0:
+            return 0.0
+        return a * max(0.0, 1.0 - self._inner_density(u, False) / d_ref)
+
     def _strand_check(self, u: Optional[_Unit]) -> None:
         """`u` may have become stranded (its last continuing end completed or went, or a branch left it): the LRU's
         at its own age from now on (`evict_stranded`) -- back into its arenas' heaps (`_heap_top` dropped it while it
         was not a leaf)."""
-        if u is not None and self._evict_stranded(u) and not u.pending:
+        if u is not None and not u.pending and self._inner(u):  # (`evict_inner`: its order is its own use from now)
+            self._reorder(u)
+        elif u is not None and self._evict_stranded(u) and not u.pending:
             self._push(u)
 
     def stranded_by_reason(self) -> Dict[str, int]:
@@ -6578,6 +6659,8 @@ class Directory:
         if u.parent is not None:
             u.parent.kids.add(u.uid)
             u.parent.forked |= len(u.parent.kids) > 1
+            if self.evict_inner and len(u.parent.kids) == 1:
+                self._strand_check(u.parent)  # (a leaf until now: an inner end, ordered by its own use)
             if u.parent.superseded is not None:  # a fork at a superseded end it kept: an end again, a branch point
                 self._unsupersede(u.parent)  # (in the LRU at its own age once its last kid goes)
                 self._reorder(u.parent)
@@ -10417,6 +10500,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     anchor = os.environ.get("TRTLLM_KV_POOL_KEEP_ANCHOR", "").strip()
     if anchor in ("0", "1") and "keep_anchor" not in options:
         options["keep_anchor"] = anchor == "1"  # first prompts' ends kept as LRU ends, apart from keep_superseded
+    inner = os.environ.get("TRTLLM_KV_POOL_EVICT_INNER", "").strip()
+    if inner and "evict_inner" not in options:
+        options["evict_inner"] = inner  # an inner end's window evicted alone, by its own use (age) or value (design 111)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK", "").strip() == "1" and "pull_plan_on_tick" not in options:
