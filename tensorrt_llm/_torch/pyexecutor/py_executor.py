@@ -2261,6 +2261,16 @@ class PyExecutor:
     def is_warmup(self, value: bool):
         ended = getattr(self, "_is_warmup", False) and not value
         self._is_warmup = value
+        if ended and getattr(self, "_gc_aligned", None) is None:
+            # TLLM_EXECUTOR_GC_ALIGNED=1 (gc_aligned.py): freeze, disable, collect in the GPU-wait gap by iteration
+            from .gc_aligned import GcAligned
+            self._gc_aligned = GcAligned.from_env()
+            if self._gc_aligned is not None:
+                self._gc_aligned.start()
+                self._gc_frozen = True  # (the aligned GC froze already: GC_FREEZE's own freeze is not run)
+                gca = self._gc_aligned
+                logger.info("TLLM_EXECUTOR_GC_ALIGNED=1: warmup over -- frozen, automatic GC off; collections "
+                            f"in the GPU-wait gap by iteration ({gca.gen1_every} / {gca.gen2_every})")
         if ended and not getattr(self, "_gc_frozen", False):
             frozen = _freeze_gc_after_warmup()
             if frozen is not None:
@@ -7212,6 +7222,13 @@ class PyExecutor:
                 self._kv_pool_after_launch()
 
                 if self.previous_batch is not None and should_process_previous_batch:
+                    gca = getattr(self, "_gc_aligned", None)
+                    if gca is not None:  # TLLM_EXECUTOR_GC_ALIGNED: collect while the previous step's GPU runs
+                        sev = getattr(self.previous_batch.sample_state, "sampler_event", None)
+                        cev = getattr(sev, "cuda_event", sev)
+                        gca.in_gap(self.iter_counter, lambda: cev is not None and not cev.query())
+                        if self.iter_counter % 1000 == 0:
+                            logger.info(f"gc-aligned rank {self.dist.rank} iter {self.iter_counter}: {gca.stats()}")
                     if ht is not None:
                         # Wait here, on the event _update_requests waits on, to time the wait apart from the update.
                         ht.mark("update")
