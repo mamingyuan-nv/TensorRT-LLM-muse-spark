@@ -178,11 +178,11 @@ def test_formula_2_s_option_checks_and_the_lines():
 
 def test_the_admission_reserve_is_off_by_default_and_takes_the_largest_hand_off_and_the_low_water():
     """keep_budget_admit_reserve (off by default): B less the largest hand-off its rank took so far plus
-    keep_low_water_gib. Formula 2, low water 5 MiB (here), hand-offs of 6 then 4 pages: B = 40 - K 10 - (6 + 5) = 19
+    its low water. Formula 2, low water 5 MiB (1/8 of 40), hand-offs of 6 then 4 pages: B = 40 - K 10 - (6 + 5) = 19
     MiB (off: 30); formula 1 alike (clean bytes 0 here)."""
     for formula in (1, 2):
         off = pool(keep_budget_formula=formula)
-        on = pool(keep_budget_formula=formula, keep_budget_admit_reserve=True, keep_low_water_gib=5 * MIB / (1 << 30))
+        on = pool(keep_budget_formula=formula, keep_budget_admit_reserve=True, keep_low_water_share=5 / 40)
         for p in (off, on):
             handed(p, "r0", 6)
             handed(p, "r1", 4)
@@ -198,7 +198,7 @@ def test_the_admission_reserve_makes_a_hand_off_inclusive_before_the_fa_fills():
     it -- its largest hand-off, 10). r2's chain of 12 (its prefix of 8 on the host): 10 + 12 = 22 fits B 30 -- the prefix
     moves; with the reserve 22 > 20 -- inclusive, the host keeps the prefix."""
     for reserve, inclusive in ((False, 0), (True, 1)):
-        p = pool(keep_budget_formula=2, keep_budget_admit_reserve=reserve, keep_low_water_gib=0.0)
+        p = pool(keep_budget_formula=2, keep_budget_admit_reserve=reserve, keep_low_water_share=0.0)
         c1 = handed(p, "r1", 8, gen=0)
         p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
         for m in pulls(p):

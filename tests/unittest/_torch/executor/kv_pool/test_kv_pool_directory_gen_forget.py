@@ -29,12 +29,12 @@ from directory_fakes import FP, Pool
 
 pytestmark = pytest.mark.cpu_only
 
-MIB, GIB = 1 << 20, 1 << 30
+MIB = 1 << 20
 
 
 def lazy() -> Pool:
     return Pool(gen_writeback="pull_lazy", pullers=("m0", ), quiet_s=0.0, keep_on_gen=True,
-                keep_low_water_gib=4 * MIB / GIB, keep_early_band_gib=2 * MIB / GIB, demote_small_tokens=0,
+                keep_low_water_share=4 / 183744, keep_early_band_share=2 / 183744, demote_small_tokens=0,
                 hold_bind_per_rank=True)
 
 

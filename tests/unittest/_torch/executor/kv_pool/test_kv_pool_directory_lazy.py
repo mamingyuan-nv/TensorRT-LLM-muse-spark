@@ -325,8 +325,8 @@ def test_keep_on_gen_takes_a_short_rank_s_held_chains_oldest_first_by_the_pool_s
 
 
 def keep_marks(low_pages: float, band_pages: float) -> dict:
-    """keep_on_gen's watermark options at `low_pages` and a band of `band_pages` FA pages here."""
-    return {"keep_low_water_gib": low_pages * PAGE / (1 << 30), "keep_early_band_gib": band_pages * PAGE / (1 << 30)}
+    """keep_on_gen's watermark options at `low_pages` and a band of `band_pages` FA pages of `room`'s 100."""
+    return {"keep_low_water_share": low_pages / 100, "keep_early_band_share": band_pages / 100}
 
 
 def test_keep_on_gen_s_band_takes_one_chain_a_step_and_its_low_water_as_many_as_it_takes():

@@ -15,7 +15,7 @@
 """kv_pool/directory.py's keep_policy watermark (E''-gamma P1, design 99 section 6.15; the colleague's
 kv_pool/rank/keep.py `need` / `_marks` / `poll`, tekit-kvpool-2ce7a62) and home_last_taker (E''-gamma P2):
 - a generation rank keeps every chain whose decode ended until its free share in a pool group falls under
-  max(lazy_low, need / total); then its oldest chains are taken, as many as bring it back to that + lazy_band; the byte
+  max(lazy_low, need / total); then its oldest chains are taken, as many as bring it back to that + lazy_band; the keep
   low water, the early band, the age and share caps, keep_flow and keep_budget decide nothing;
 - home_last_taker: a hand-off is exclusive whatever its score or a budget -- but on a rank the watermark is taking
   chains from (short), and in copy mode / to an unreadable rank;
@@ -32,18 +32,15 @@ from tensorrt_llm._torch.pyexecutor.kv_pool import directory as kd
 
 pytestmark = pytest.mark.cpu_only
 
-PAGE = 1 << 20  # a FA page (block) here
-GIB = float(1 << 30)
-
 
 def pool(pullers=("m0", ), **options) -> Pool:
-    """pull_lazy with keep_on_gen, no quiet windows; the byte low water at 50 pages (half of a 100-page rank) so that
+    """pull_lazy with keep_on_gen, no quiet windows; the keep low water at 50 pages (half of a 100-page rank) so that
     the budget policy is short where the watermark is not."""
     options.setdefault("quiet_s", 0.0)
     options.setdefault("keep_on_gen", True)
     options.setdefault("demote_small_tokens", 0)
-    options.setdefault("keep_low_water_gib", 50 * PAGE / GIB)
-    options.setdefault("keep_early_band_gib", 0.0)
+    options.setdefault("keep_low_water_share", 0.5)
+    options.setdefault("keep_early_band_share", 0.0)
     return Pool(gen_writeback="pull_lazy", pullers=pullers, **options)
 
 
@@ -75,13 +72,13 @@ def ten(p: Pool):
 @pytest.mark.parametrize("policy", ["watermark", "budget"])
 def test_the_watermark_keeps_down_to_the_low_share_then_takes_the_oldest_up_to_the_high_share(policy):
     """80 of 100 pages kept. At 15 free (>= 10 %) the watermark keeps everything, where the budget policy's 50-page
-    byte low water is short already; at 5 free (< 10 %) the watermark takes the two oldest -- 5 + 2 x 8 = 21 >= 20 %
+    keep low water is short already; at 5 free (< 10 %) the watermark takes the two oldest -- 5 + 2 x 8 = 21 >= 20 %
     -- and at 12 free (in [10 %, 20 %)) with those on their way nothing more."""
     p = pool(keep_policy=policy, home_last_taker=policy == "watermark", segments=8)
     ten(p)
     room(p, held=10, held_pages=80, free=15)
     if policy == "budget":
-        assert taken(p), "the byte low water (50 pages) is short at 15 free"
+        assert taken(p), "the keep low water (50 pages) is short at 15 free"
         return
     assert taken(p) == [] and not p.d.counts.get("lazy_short_episodes")
     room(p, held=10, held_pages=80, free=5)

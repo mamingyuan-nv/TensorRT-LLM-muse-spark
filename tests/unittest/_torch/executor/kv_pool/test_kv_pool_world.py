@@ -373,8 +373,9 @@ LAZY_OPTS = dict(gen_writeback="pull_lazy", lazy_recheck_s=0.1, lazy_series_s=0.
 #: demotion), and only the first generation machine's mover landing pulls, into KEEP_SEGMENTS a NUMA node (its arenas
 #: fill, so old held chains are dropped, not only demoted; the context machines' keep their windows and loads)
 KEEP_LOW_PAGES, KEEP_BAND_PAGES = 3, 2
-KEEP_OPTS = dict(keep_on_gen=True, demote_small_tokens=0, keep_max_age_s=0.0, keep_max_share=0.0)  # (backstops off:
-#                                                  the watermark's own rules; the directory world runs them on too)
+KEEP_OPTS = dict(keep_on_gen=True, keep_low_water_share=KEEP_LOW_PAGES / GEN_SLOTS,
+                 keep_early_band_share=KEEP_BAND_PAGES / GEN_SLOTS, demote_small_tokens=0, keep_max_age_s=0.0,
+                 keep_max_share=0.0)  # (backstops off: the watermark's own rules; the directory world runs them on too)
 KEEP_SEGMENTS = 1
 #: ... and its orphans: every KEEP_ORPHAN_EVERY steps from KEEP_ORPHAN_FROM a client of its own takes one turn of
 #: KEEP_ORPHAN_BLOCKS on generation rank 0
@@ -1496,9 +1497,7 @@ class World:
                               **({"pull_source_rule": pull_source_rule} if pull_source_rule else {}),
                               **({"early_demote": True} if early_demote else {}),
                               **(KEEP_OPTS if keep else {}))
-        if keep:  # (its marks in the directory's FA pages)
-            self.d.keep_low_water_gib = KEEP_LOW_PAGES * self.d.fa_page_bytes / (1 << 30)
-            self.d.keep_early_band_gib = KEEP_BAND_PAGES * self.d.fa_page_bytes / (1 << 30)
+        if keep:
             self.d._keep_take = self._keep_order(self.d._keep_take)  # (lazy_order as it takes a chain)
         self.never_loopback = pull_source_rule == "never"  # (the `loopback` check)
         if self.pull:
@@ -2163,9 +2162,9 @@ class World:
         for g in ("", "win_"):
             total, free = (rep[f"{g}total_pages"], rep[f"{g}free_pages"]) if rep is not None else (0, 0)
             n, pages = (rep["held_finished"], rep[f"{g}held_finished_pages"]) if rep is not None else (0, 0)
-            if self.keep and not g and total > 0:  # keep_on_gen's FA marks: bytes -- the low water, the band's top
-                lo = max(self.d.keep_low_water_gib * (1 << 30) / self.d.fa_page_bytes, float(rep["need_pages"]))
-                top = lo + self.d.keep_early_band_gib * (1 << 30) / self.d.fa_page_bytes
+            if self.keep and not g and total > 0:  # keep_on_gen's FA marks: shares -- the low water, the band's top
+                lo = max(self.d.keep_low_water_share * total, float(rep["need_pages"]))
+                top = lo + self.d.keep_early_band_share * total
                 over = self._keep_over(rep, key)  # (item 11d: past the rank's keep cap)
                 if free >= top and over <= 0:
                     continue
