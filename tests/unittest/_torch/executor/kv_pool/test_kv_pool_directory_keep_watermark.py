@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """kv_pool/directory.py's keep_policy watermark (E''-gamma P1, design 99 section 6.15; the colleague's
-kv_pool/rank/keep.py `need` / `_marks` / `poll`, tekit-kvpool-2ce7a62):
+kv_pool/rank/keep.py `need` / `_marks` / `poll`, tekit-kvpool-2ce7a62) and home_last_taker (E''-gamma P2):
 - a generation rank keeps every chain whose decode ended until its free share in a pool group falls under
   max(lazy_low, need / total); then its oldest chains are taken, as many as bring it back to that + lazy_band; the byte
   low water, the early band, the age and share caps, keep_flow and keep_budget decide nothing;
-- off: as before (the budget policy's decisions unchanged)."""
+- home_last_taker: a hand-off is exclusive whatever its score or a budget -- but on a rank the watermark is taking
+  chains from (short), and in copy mode / to an unreadable rank;
+- both off: as before (the budget policy's decisions unchanged)."""
 
 __extra_import_path__ = ["."]
 
@@ -117,3 +119,33 @@ def test_the_other_layers_decide_nothing_under_the_watermark():
 def test_the_options_are_checked():
     with pytest.raises(ValueError):
         pool(keep_policy="lru")
+    with pytest.raises(ValueError):
+        pool(home_last_taker=True)  # (needs keep_policy watermark)
+
+
+@pytest.mark.parametrize("home", [True, False])
+def test_home_last_taker_makes_an_unscored_hand_off_exclusive(home):
+    """A hand-off without max_new is inclusive ("unscored") by the phase-1 rule; with home_last_taker it is the
+    rank's (exclusive)."""
+    opts = dict(keep_policy="watermark", home_last_taker=True) if home else {}
+    p = pool(**opts)
+    finished(p, "a", max_new=None)
+    if home:
+        assert p.d.counts.get("sel_release_chains") == 1 and not p.d.counts.get("sel_unscored_chains")
+    else:
+        assert p.d.counts.get("sel_unscored_chains") == 1 and not p.d.counts.get("sel_release_chains")
+
+
+def test_home_last_taker_keeps_the_host_copy_for_a_rank_the_watermark_is_taking_from():
+    """Rank 0 short (5 of 100 free with chains kept): a hand-off to it is inclusive ("short"); one to rank 1, not
+    short, is exclusive."""
+    p = pool(keep_policy="watermark", home_last_taker=True, segments=8)
+    ten(p)
+    room(p, 0, held=10, held_pages=80, free=5)
+    room(p, 1, held=0, held_pages=0, free=100)
+    assert "g/0" in p.d._lazy_short
+    before = p.d.counts.get("sel_release_chains", 0)
+    finished(p, "to0", gen=0, first_page=200)
+    assert p.d.counts.get("sel_short_chains") == 1
+    finished(p, "to1", gen=1, first_page=300)
+    assert p.d.counts.get("sel_release_chains", 0) == before + 1 and p.d.counts.get("sel_short_chains") == 1

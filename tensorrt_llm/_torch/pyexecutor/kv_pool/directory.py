@@ -788,6 +788,12 @@ DEFAULTS = {
     #                           of the other layers decides then -- the byte low water and early band, keep_flow's
     #                           pause, keep_budget (B / K / Q: no inclusive hand-off for a budget), the hold valve's
     #                           bind rule, keep_max_age_s, keep_max_share (`_wm_on`)
+    "home_last_taker": False,  # keep_policy watermark (TRTLLM_KV_POOL_HOME_LAST_TAKER=1; E''-gamma P2): a chain's
+    #                            home is the rank that took it last -- no bind is predicted inclusive (its context
+    #                            rank writes no FA to the host), every hand-off is exclusive (its private segments'
+    #                            host copies go, as an exclusive hand-off's always did), but copy mode, a rank no
+    #                            mover reads (unreadable) and a rank the watermark is taking chains from (short:
+    #                            what it took now would leave again at once)
     "pull_old_s": 10.0,  # the stats line counts pull tasks in flight longer than this, per source rank
     "pull_gibps_fixed": 0.0,  # > 0, pull modes: every instance's P fixed at this many GiB/s per gen GPU -- the tax
     #                           loop computes and logs its taxes, never changes P (TRTLLM_KV_POOL_PULL_GIBPS_FIXED)
@@ -1384,6 +1390,8 @@ class Directory:
             raise ValueError(f"keep_budget_k_cap_share {self.keep_budget_k_cap_share!r}: 0 < share <= 1")
         if self.keep_policy not in ("budget", "watermark"):
             raise ValueError(f"keep_policy {self.keep_policy!r}: budget or watermark")
+        if self.home_last_taker and self.keep_policy != "watermark":
+            raise ValueError("home_last_taker needs keep_policy watermark")
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
@@ -2829,15 +2837,16 @@ class Directory:
         # with hold_committed, what they will hold once the decodes in flight end; keep_budget: no guess here -- its
         # hand-off decides with the rank it went to (`_kb_over`), the host keeping the prefix till then
         kb = self._kb_on()
-        if kb:
+        home = self.home_last_taker and self._wm_on()  # (home_last_taker: never inclusive at the bind)
+        if kb or home:
             over = False
         elif self.hold_bind_per_rank:  # no rank has room for it within its own budget
             over = private > 0 and self._hold_no_rank_room(private)
         else:
             over = private > 0 and self._hold_global_over()
-        committed = private > 0 and not over and not kb and self._hold_committed_over(private)
+        committed = private > 0 and not over and not kb and not home and self._hold_committed_over(private)
         held = over or committed
-        side = "inclusive" if margin < 0 or held else "candidate"
+        side = "candidate" if home else "inclusive" if margin < 0 or held else "candidate"
         self._count(f"sel_predicted_{side}_chains")
         self._count(f"sel_predicted_{side}_bytes", private)
         if over and margin >= 0 and not kb and self._keep_pause_over():  # keep_flow: every rank's keep paused
@@ -2878,7 +2887,18 @@ class Directory:
         st = self._state(inst)
         private = sum(x.n for x in moving) * self.fa_page_bytes + delta
         score = private * expected
-        if req.predicted == "inclusive":
+        home = self.home_last_taker and self._wm_on()
+        if home:  # home_last_taker: the rank that took it is its home -- but copy mode, an unreadable rank, a short one
+            if copy_mode:
+                exclusive, reason = False, "copy"
+            elif private and self.gen_writeback in PULL_MODES and \
+                    not self.peers.get(self.gen_peers.get((inst, rank)), {}).get("gen_source"):
+                exclusive, reason = False, "unreadable"
+            elif private and f"{inst}/{rank}" in self._lazy_short:
+                exclusive, reason = False, "short"  # the watermark takes chains from it now: kept, it would leave
+            else:
+                exclusive, reason = True, "exclusive"
+        elif req.predicted == "inclusive":
             exclusive, reason = False, "predicted"
         elif copy_mode:
             exclusive, reason = False, "copy"
@@ -2901,7 +2921,7 @@ class Directory:
             if reason in ("score", "hold") and delta:
                 self._count("sel_late_delta_chains")
                 self._count("sel_late_delta_bytes", delta)
-            if reason in ("copy", "unscored", "hold", "unreadable"):
+            if reason in ("copy", "unscored", "hold", "unreadable", "short"):
                 self._count(f"sel_{reason}_chains")
         if not exclusive and (reason == "hold" and self._keep_paused((inst, rank)) or
                               reason == "predicted" and req.rid in self._pause_pred):
@@ -8108,7 +8128,8 @@ class Directory:
                     "drop_after_timeouts_bytes": c.get("keep_drop_after_timeouts_bytes", 0),
                     "timeout_drop_n": self.keep_timeout_drop_n} if self.keep_timeout_drop else {}),
                 "max_age_s": self.keep_max_age_s, "max_share": self.keep_max_share,
-                **({"policy": "watermark", "low": self.lazy_low, "band": self.lazy_band} if self._wm_on() else {}),
+                **({"policy": "watermark", "low": self.lazy_low, "band": self.lazy_band,
+                    "home_last_taker": bool(self.home_last_taker)} if self._wm_on() else {}),
                 "kept_pages": {k: self.keep_kept_pages(k) for k in sorted(self._room)},
                 **({"bridge_pages": {k: self.bridge_pages(k) for k in sorted(self._room)}}
                    if hasattr(self, "bridge_pages") else {}),
@@ -10191,7 +10212,7 @@ def effective_line(d: "Directory") -> str:
               "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s", "keep_max_share",
               "keep_timeout_drop", "keep_timeout_drop_n", "keep_budget", "keep_budget_tau_k_s",
               "keep_budget_hold_floor_s", "keep_budget_formula", "keep_budget_k_cap_share",
-              "keep_budget_admit_reserve", "keep_policy", "lazy_low", "lazy_band"):
+              "keep_budget_admit_reserve", "keep_policy", "home_last_taker", "lazy_low", "lazy_band"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -10301,6 +10322,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     policy = os.environ.get("TRTLLM_KV_POOL_KEEP_POLICY", "").strip()
     if policy and "keep_policy" not in options:
         options["keep_policy"] = policy  # watermark: the share marks alone decide what a gen rank keeps (E''-gamma P1)
+    if os.environ.get("TRTLLM_KV_POOL_HOME_LAST_TAKER", "").strip() == "1" and "home_last_taker" not in options:
+        options["home_last_taker"] = True  # no inclusive bind or hand-off for a budget or a score (E''-gamma P2)
     kcap = os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_K_CAP_SHARE", "").strip()
     if kcap and "keep_budget_k_cap_share" not in options:
         options["keep_budget_k_cap_share"] = float(kcap)  # formula 2's cap on K, a share of the FA pool (0.5)
