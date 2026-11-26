@@ -779,6 +779,15 @@ DEFAULTS = {
     #                                      rank goes over its budget (its hand-offs inclusive) before its FA fills
     #                                      (E''-alpha keepsim at the measured E: formula 2's admissions waited 16 %).
     #                                      Off by default (TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE=1 on)
+    "keep_policy": "budget",  # keep_on_gen (pull_lazy): "budget" -- the layers above as set; "watermark"
+    #                           (TRTLLM_KV_POOL_KEEP_POLICY=watermark; E''-gamma P1, design 99 section 6.15; the
+    #                           colleague's kv_pool/rank/keep.py `need` / `_marks` / `poll`, tekit-kvpool-2ce7a62):
+    #                           a rank keeps every chain whose decode ended and gives up its oldest (the pool's LRU,
+    #                           `_keep_take`: demoted or dropped as ever) only while its free share in a pool group is
+    #                           under max(lazy_low, need / total), until it would be back at that + lazy_band; none
+    #                           of the other layers decides then -- the byte low water and early band, keep_flow's
+    #                           pause, keep_budget (B / K / Q: no inclusive hand-off for a budget), the hold valve's
+    #                           bind rule, keep_max_age_s, keep_max_share (`_wm_on`)
     "pull_old_s": 10.0,  # the stats line counts pull tasks in flight longer than this, per source rank
     "pull_gibps_fixed": 0.0,  # > 0, pull modes: every instance's P fixed at this many GiB/s per gen GPU -- the tax
     #                           loop computes and logs its taxes, never changes P (TRTLLM_KV_POOL_PULL_GIBPS_FIXED)
@@ -1373,6 +1382,8 @@ class Directory:
             raise ValueError(f"keep_budget_formula {self.keep_budget_formula!r}: 1 or 2")
         if not 0 < float(self.keep_budget_k_cap_share) <= 1:
             raise ValueError(f"keep_budget_k_cap_share {self.keep_budget_k_cap_share!r}: 0 < share <= 1")
+        if self.keep_policy not in ("budget", "watermark"):
+            raise ValueError(f"keep_policy {self.keep_policy!r}: budget or watermark")
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
@@ -2490,7 +2501,7 @@ class Directory:
         band's top (`_keep_marks`: max(keep_low_water_gib, its need) + keep_early_band_gib) -- the pages it may still
         keep before the watermark takes its oldest chains; the pull-mode budget is not used there (no double count),
         a rank without a report yet has room. False without generation ranks, or in another mode."""
-        if not (self.hold_valve and self.gen_peers):
+        if not (self.hold_valve and self.gen_peers) or self._wm_on():  # (keep_policy watermark: no bind valve)
             return False
         if self.gen_writeback == "pull":
             for k in self.gen_peers:
@@ -2521,7 +2532,11 @@ class Directory:
     # ---- keep_budget: one dirty-byte budget per generation rank, pull's holds and pull_lazy's keeps alike ----
 
     def _kb_on(self) -> bool:
-        return self.keep_budget and self.gen_writeback in PULL_MODES
+        return self.keep_budget and self.gen_writeback in PULL_MODES and not self._wm_on()
+
+    def _wm_on(self) -> bool:
+        """keep_policy watermark in effect (keep_on_gen, pull_lazy): the share marks alone decide what a rank keeps."""
+        return self.keep_policy == "watermark" and self._keep_on()
 
     def _kb_get(self, key: Tuple[str, int]) -> _Budget:
         b = self._kb.get(key)
@@ -7507,7 +7522,7 @@ class Directory:
         held = self._lazy_held.setdefault(key, {})
         if req.rid not in held:
             held[req.rid] = req.ended_at if req.ended_at is not None else self.clock()
-            if self.keep_max_age_s > 0 and self._keep_on():
+            if self.keep_max_age_s > 0 and self._keep_on() and not self._wm_on():
                 heapq.heappush(self._keep_age_q.setdefault(key, []), (held[req.rid], req.rid))
         inst, rank = key.rsplit("/", 1)
         if self._keep_paused((inst, int(rank))):
@@ -7589,9 +7604,10 @@ class Directory:
             del freed[rid]  # the report came after its rank released it: its pages are in the report's free
         n = r["held_finished"]
         keep = self._keep_on()
-        if keep and self.keep_max_age_s > 0:
+        wm = keep and self._wm_on()  # (keep_policy watermark: the share marks below, no age cap, no byte marks)
+        if keep and self.keep_max_age_s > 0 and not wm:
             self._keep_aged(key, held, sel, freed, now)
-        marks = self._keep_marks(r) if keep else None
+        marks = self._keep_marks(r) if keep and not wm else None
         short, chains, band, cap_only = [], 0, False, False
         for g, name in (("", "fa"), ("win_", "win")):
             total = r[f"{g}total_pages"]
@@ -7700,7 +7716,7 @@ class Directory:
         return low, top
 
     def _keep_flow_on(self) -> bool:
-        return self.keep_flow and self._keep_on()
+        return self.keep_flow and self._keep_on() and self.keep_policy != "watermark"
 
     def _keep_flow_cap(self, key: str) -> float:
         """keep_flow: P x (1 - quiet_s / quiet_period_s) of rank `key`'s instance, bytes/s -- what its pulls may
@@ -8092,6 +8108,7 @@ class Directory:
                     "drop_after_timeouts_bytes": c.get("keep_drop_after_timeouts_bytes", 0),
                     "timeout_drop_n": self.keep_timeout_drop_n} if self.keep_timeout_drop else {}),
                 "max_age_s": self.keep_max_age_s, "max_share": self.keep_max_share,
+                **({"policy": "watermark", "low": self.lazy_low, "band": self.lazy_band} if self._wm_on() else {}),
                 "kept_pages": {k: self.keep_kept_pages(k) for k in sorted(self._room)},
                 **({"bridge_pages": {k: self.bridge_pages(k) for k in sorted(self._room)}}
                    if hasattr(self, "bridge_pages") else {}),
@@ -10167,13 +10184,14 @@ def effective_line(d: "Directory") -> str:
     keep_budget_tau_k_s, keep_budget_hold_floor_s, keep_budget_formula, keep_budget_k_cap_share)."""
     eff = {"component": "directory", "writeback": d.gen_writeback, "keep_on_gen": bool(d.keep_on_gen),
            "pull_gibps_fixed": float(d.pull_gibps_fixed) or None, "pool": os.environ.get("TRTLLM_KV_POOL", ""),
-           "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on()}
+           "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on(), "watermark_on": d._wm_on(),
+           "keep_budget_on": d._kb_on()}
     for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
               "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
               "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s", "keep_max_share",
               "keep_timeout_drop", "keep_timeout_drop_n", "keep_budget", "keep_budget_tau_k_s",
               "keep_budget_hold_floor_s", "keep_budget_formula", "keep_budget_k_cap_share",
-              "keep_budget_admit_reserve"):
+              "keep_budget_admit_reserve", "keep_policy", "lazy_low", "lazy_band"):
         eff[k] = getattr(d, k, None)
     return "[kv-pool directory] effective " + json.dumps(eff, sort_keys=True)
 
@@ -10280,6 +10298,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE", "").strip() == "1" and \
             "keep_budget_admit_reserve" not in options:
         options["keep_budget_admit_reserve"] = True  # B less the largest hand-off + the low water (default off)
+    policy = os.environ.get("TRTLLM_KV_POOL_KEEP_POLICY", "").strip()
+    if policy and "keep_policy" not in options:
+        options["keep_policy"] = policy  # watermark: the share marks alone decide what a gen rank keeps (E''-gamma P1)
     kcap = os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_K_CAP_SHARE", "").strip()
     if kcap and "keep_budget_k_cap_share" not in options:
         options["keep_budget_k_cap_share"] = float(kcap)  # formula 2's cap on K, a share of the FA pool (0.5)
