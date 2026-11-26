@@ -60,6 +60,7 @@ def server(tmp_path_factory):
     yield srv, path
     srv.stop()
     th.join(5)
+    assert not th.is_alive()
 
 
 class FakeDirectory:
@@ -190,6 +191,7 @@ def test_a_link_cut_inside_a_frame_is_said_by_the_directory(tmp_path):
     assert any("EOF on a partial frame, 112 of 1032 B" in line for line in lines), lines
     srv.stop()
     th.join(5)
+    assert not th.is_alive()
 
 
 def test_hello_through_the_address_file_and_a_refused_layout(server):
