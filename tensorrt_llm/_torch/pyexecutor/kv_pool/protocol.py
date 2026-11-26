@@ -132,6 +132,8 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
     "bind": ("ctx admission -> directory", "queued by the executor thread, answered to the loader thread: read "
              "counts on the slots to read, move-or-copy per segment (2.2 rule 3), 'wait until t' for landing ones"),
     "load_done": ("ctx loader (copy events complete) -> directory", "read count -1"),
+    "fa_more": ("ctx (FA write ahead, as it writes) -> directory", "plan the next full-attention write targets of a "
+                "chain predicted inclusive: fa_ahead segments past what the rank wrote"),
     "verified": ("ctx mover -> ctx engine, directory", "the read-back verdict; a mismatch fails the request and voids "
                  "its unit"),
     "pull_ended": ("ctx mover -> ctx engine", "a pad pull answered unsafe (with `ends`): its read has ended -- nothing "
@@ -336,8 +338,16 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "segs [[first, count, kind host|gen|ctx, machine, version, wait_s], ...] up to resume (kind gen "
                   "with wait_s 0: readable from that rank's HBM)",
     },
+    "fa_more": {
+        "->dir": "rid, frontier (the first block the context rank has not written)",
+        "answer": "status (ok|gone|refused), rid, fa_write [[task, version, first, count, machine, numa, runs], ...] "
+                  "(as a bind's, the segments newly planned: up to fa_ahead segments past frontier's), end (the "
+                  "planned rows' end), done (nothing more will be planned: the chain's end, or a segment found no "
+                  "room -- the rest is the generation rank's at the hand-off)",
+    },
     "bind": {
-        "->dir": "rid, hit (the end to resume from), unit (a point inside a deeper end's rewind tail: that end's "
+        "->dir": "rid, hit (the end to resume from), fa_ahead (K > 0, unique mode: a chain predicted inclusive gets "
+                 "its first K FA write segments now and the rest by `fa_more`), unit (a point inside a deeper end's rewind tail: that end's "
                  "id from the lookup -- the bind grants the chain's blocks up to hit and that end's window, and "
                  "nothing moves), from (a re-bind: first block not granted yet; default 0), "
                  "win_pages (pages of the new end's window snapshot, rewind tail included; 0: none), win_tail "
@@ -412,7 +422,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                      "the first page}, ok, nonfinite; payload: 8 B per page (never registered unless ok)"},
     "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "
                             "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
-    "handoff": {"->dir": "rid, used (as moved's: the exclusive moves and gen moves take only segments wholly "
+    "handoff": {"->dir": "rid, fa_end (FA write ahead: the end of the write targets the context rank had; one "
+                         "planned past it is given up), used (as moved's: the exclusive moves and gen moves take only segments wholly "
                          "inside it, I60), local (the FA blocks it served from its own GPU tree -- never loaded, "
                          "never computed -- as [[first_block, count], ...]: never counted as recomputed misses), "
                          "gen [instance, rank, unique_rid], blocks (the prompt's full blocks), "
