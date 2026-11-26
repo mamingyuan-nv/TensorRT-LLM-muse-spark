@@ -10458,21 +10458,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True
-    if os.environ.get("TRTLLM_KV_POOL_PULL_NEAR", "").strip() == "1" and "pull_near" not in options:
+
+    def _env_choice(name: str, allowed: Tuple[str, ...] = ("0", "1")) -> str:
+        """An on / off (or few-valued) switch's env value, stripped; "" when unset. A value it does not know stops
+        the directory at the start (11-26: EARLY_SUPERSEDE=handoff on a head that knew only 1 ran silently off)."""
+        v = os.environ.get(name, "").strip()
+        if v and v not in allowed:
+            parser.error(f"{name}={v!r}: one of {', '.join(allowed)} -- an unknown value is refused, not ignored")
+        return v
+    if _env_choice("TRTLLM_KV_POOL_PULL_NEAR") == "1" and "pull_near" not in options:
         options["pull_near"] = True  # read once at the start
     for key in ("demote_small_tokens", "demote_small_s"):  # small-end demotion (on by default, mainline's 16384 / 300)
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:
             options[key] = float(v) if key.endswith("_s") else int(v)
-    if os.environ.get("TRTLLM_KV_POOL_PULL_PARTS", "").strip() == "1" and "pull_parts" not in options:
+    if _env_choice("TRTLLM_KV_POOL_PULL_PARTS") == "1" and "pull_parts" not in options:
         options["pull_parts"] = True  # item 7: multi-part pulls to movers that say pull_parts (off by default)
     rule = os.environ.get("TRTLLM_KV_POOL_PULL_SOURCE_RULE", "").strip()
     if rule and "pull_source_rule" not in options:
         options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm) | never (no
         #                                     NIC loopback pull), read once
-    if os.environ.get("TRTLLM_KV_POOL_MOVE_USED_ONLY", "").strip() == "0" and "move_used_only" not in options:
+    if _env_choice("TRTLLM_KV_POOL_MOVE_USED_ONLY") == "0" and "move_used_only" not in options:
         options["move_used_only"] = False  # A/B only: moves take the whole grant again (I60's hole)
-    if os.environ.get("TRTLLM_KV_POOL_KEEP_ON_GEN", "").strip() == "1" and "keep_on_gen" not in options:
+    if _env_choice("TRTLLM_KV_POOL_KEEP_ON_GEN") == "1" and "keep_on_gen" not in options:
         options["keep_on_gen"] = True  # pull_lazy: held chains in the pool's one LRU (design 89 section 2.8)
     for env in ("TRTLLM_KV_POOL_GEN_LOW_WATER_GIB", "TRTLLM_KV_POOL_GEN_EARLY_BAND_GIB"):
         if os.environ.get(env, "").strip():  # (a recipe still setting a byte mark must not run silently without it)
@@ -10482,14 +10490,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:
             options[key] = float(v)  # keep_on_gen's watermark, shares of the rank's FA pool
-    if os.environ.get("TRTLLM_KV_POOL_KEEP_FLOW", "").strip() == "0" and "keep_flow" not in options:
+    if _env_choice("TRTLLM_KV_POOL_KEEP_FLOW") == "0" and "keep_flow" not in options:
         options["keep_flow"] = False  # the keep's flow balance off: the watermark alone, as before
-    if os.environ.get("TRTLLM_KV_POOL_KEEP_PAD_RELEASE", "").strip() == "0" and "keep_pad_release" not in options:
+    if _env_choice("TRTLLM_KV_POOL_KEEP_PAD_RELEASE") == "0" and "keep_pad_release" not in options:
         options["keep_pad_release"] = False  # the pad dummy's backstop off
     age = os.environ.get("TRTLLM_KV_POOL_KEEP_MAX_AGE_S", "").strip()
     if age and "keep_max_age_s" not in options:
         options["keep_max_age_s"] = float(age)  # the keep's age cap (item 11c: 300 s; 0: none)
-    if os.environ.get("TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP", "").strip() == "1" and "keep_timeout_drop" not in options:
+    if _env_choice("TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP") == "1" and "keep_timeout_drop" not in options:
         options["keep_timeout_drop"] = True  # a POLICY change (the module doc): off in E's recipe until the user decides
     tn = os.environ.get("TRTLLM_KV_POOL_KEEP_TIMEOUT_DROP_N", "").strip()
     if tn and "keep_timeout_drop_n" not in options:
@@ -10501,46 +10509,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:
             options[key] = float(v)  # the keep's flow balance (the coordinator 11-24: 0.8, 10 s, 45 s)
-    if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
+    if _env_choice("TRTLLM_KV_POOL_CTX_WRITE_VALVE") == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
-    if os.environ.get("TRTLLM_KV_POOL_ALLOC_EXTENTS", "").strip() == "1" and "alloc_extents" not in options:
+    if _env_choice("TRTLLM_KV_POOL_ALLOC_EXTENTS") == "1" and "alloc_extents" not in options:
         options["alloc_extents"] = True  # a multi-page object's pages carved from whole extents (off: page by page)
-    if os.environ.get("TRTLLM_KV_POOL_STATS_SLICED", "").strip() == "1" and "stats_sliced" not in options:
+    if _env_choice("TRTLLM_KV_POOL_STATS_SLICED") == "1" and "stats_sliced" not in options:
         options["stats_sliced"] = True  # the stats line in parts between inputs (off: at once, as before)
-    if os.environ.get("TRTLLM_KV_POOL_EARLY_DEMOTE", "").strip() == "1" and "early_demote" not in options:
+    if _env_choice("TRTLLM_KV_POOL_EARLY_DEMOTE") == "1" and "early_demote" not in options:
         options["early_demote"] = True  # an end readable whole demotes the one it continued (I53)
-    early = os.environ.get("TRTLLM_KV_POOL_EARLY_SUPERSEDE", "").strip()
+    early = _env_choice("TRTLLM_KV_POOL_EARLY_SUPERSEDE", ("0", "1", "handoff"))
     if early in ("1", "handoff") and "early_supersede" not in options:  # an end readable whole (1) or registered at
         options["early_supersede"] = True if early == "1" else "handoff"  # its hand-off supersedes the one it
         #                                                                    continued (its loss: counted)
-    anchor = os.environ.get("TRTLLM_KV_POOL_KEEP_ANCHOR", "").strip()
+    anchor = _env_choice("TRTLLM_KV_POOL_KEEP_ANCHOR")
     if anchor in ("0", "1") and "keep_anchor" not in options:
         options["keep_anchor"] = anchor == "1"  # first prompts' ends kept as LRU ends, apart from keep_superseded
     inner = os.environ.get("TRTLLM_KV_POOL_EVICT_INNER", "").strip()
     if inner and "evict_inner" not in options:
         options["evict_inner"] = inner  # an inner end's window evicted alone, by its own use (age) or value (design 111)
-    if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
+    if _env_choice("TRTLLM_KV_POOL_EVICT_STRANDED") == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
-    if os.environ.get("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK", "").strip() == "1" and "pull_plan_on_tick" not in options:
+    if _env_choice("TRTLLM_KV_POOL_PULL_PLAN_ON_TICK") == "1" and "pull_plan_on_tick" not in options:
         options["pull_plan_on_tick"] = True  # pulls planned at the tick alone: landings and the rest ask for one
-    if os.environ.get("TRTLLM_KV_POOL_KEEP_SUPERSEDED", "").strip() == "1" and "keep_superseded" not in options:
+    if _env_choice("TRTLLM_KV_POOL_KEEP_SUPERSEDED") == "1" and "keep_superseded" not in options:
         options["keep_superseded"] = True  # a superseded end stays as the first eviction (forks served)
-    if os.environ.get("TRTLLM_KV_POOL_NO_END_WHY", "").strip() == "1" and "no_end_why" not in options:
+    if _env_choice("TRTLLM_KV_POOL_NO_END_WHY") == "1" and "no_end_why" not in options:
         options["no_end_why"] = True  # a lookup says why rows past its resume point have no end there
-    if os.environ.get("TRTLLM_KV_POOL_MOVE_BRIDGE", "").strip() == "1" and "move_bridge" not in options:
+    if _env_choice("TRTLLM_KV_POOL_MOVE_BRIDGE") == "1" and "move_bridge" not in options:
         options["move_bridge"] = True  # a taken chain readable from its old rank until the new copy is
-    if os.environ.get("TRTLLM_KV_POOL_EGRESS_BOOK", "").strip() == "0" and "egress_book" not in options:
+    if _env_choice("TRTLLM_KV_POOL_EGRESS_BOOK") == "0" and "egress_book" not in options:
         options["egress_book"] = False  # 1' off: a gen read past its rank's egress is answered wait (D's)
     if os.environ.get("TRTLLM_KV_POOL_LANDING_CAP_SHARE", "").strip() and "landing_cap_share" not in options:
         options["landing_cap_share"] = float(os.environ["TRTLLM_KV_POOL_LANDING_CAP_SHARE"])  # e.g. 0.03
-    if os.environ.get("TRTLLM_KV_POOL_PULL_URGENT_FIRST", "").strip() == "1" and "pull_urgent_first" not in options:
+    if _env_choice("TRTLLM_KV_POOL_PULL_URGENT_FIRST") == "1" and "pull_urgent_first" not in options:
         options["pull_urgent_first"] = True  # a low water's pulls before the early band's, which use leftover egress
-    if os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET", "").strip() == "1" and "keep_budget" not in options:
+    if _env_choice("TRTLLM_KV_POOL_KEEP_BUDGET") == "1" and "keep_budget" not in options:
         options["keep_budget"] = True  # one dirty-byte budget per gen rank (design 94 section 11; off by default)
     formula = os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_FORMULA", "").strip()
     if formula and "keep_budget_formula" not in options:
         options["keep_budget_formula"] = int(formula)  # 2: Q dirty only, K capped, no clean bytes in B (default 1)
-    if os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE", "").strip() == "1" and \
+    if _env_choice("TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE") == "1" and \
             "keep_budget_admit_reserve" not in options:
         options["keep_budget_admit_reserve"] = True  # B less the largest hand-off + the low water (default off)
     for key in ("lazy_low", "lazy_band"):  # pull_lazy's share marks (E''-gamma's watermark sweep; 0.10 / 0.10)
@@ -10550,7 +10558,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     policy = os.environ.get("TRTLLM_KV_POOL_KEEP_POLICY", "").strip()
     if policy and "keep_policy" not in options:
         options["keep_policy"] = policy  # watermark: the share marks alone decide what a gen rank keeps (E''-gamma P1)
-    if os.environ.get("TRTLLM_KV_POOL_HOME_LAST_TAKER", "").strip() == "1" and "home_last_taker" not in options:
+    if _env_choice("TRTLLM_KV_POOL_HOME_LAST_TAKER") == "1" and "home_last_taker" not in options:
         options["home_last_taker"] = True  # no inclusive bind or hand-off for a budget or a score (E''-gamma P2)
     kcap = os.environ.get("TRTLLM_KV_POOL_KEEP_BUDGET_K_CAP_SHARE", "").strip()
     if kcap and "keep_budget_k_cap_share" not in options:
@@ -10559,13 +10567,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:
             options[key] = float(v)
-    if os.environ.get("TRTLLM_KV_POOL_HOLD_COMMITTED", "").strip() == "1" and "hold_committed" not in options:
+    if _env_choice("TRTLLM_KV_POOL_HOLD_COMMITTED") == "1" and "hold_committed" not in options:
         options["hold_committed"] = True  # a bind's valve by what is committed too
-    if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
+    if _env_choice("TRTLLM_KV_POOL_HOLD_VALVE") == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
-    if os.environ.get("TRTLLM_KV_POOL_HOLD_BIND_PER_RANK", "").strip() == "1" and "hold_bind_per_rank" not in options:
+    if _env_choice("TRTLLM_KV_POOL_HOLD_BIND_PER_RANK") == "1" and "hold_bind_per_rank" not in options:
         options["hold_bind_per_rank"] = True  # a bind's valve by each rank's own budget (no rank has room)
-    if os.environ.get("TRTLLM_KV_POOL_GEN_MOVE", "").strip() == "0" and "gen_move" not in options:
+    if _env_choice("TRTLLM_KV_POOL_GEN_MOVE") == "0" and "gen_move" not in options:
         options["gen_move"] = False  # gen moves off (pull mode: on by default)
     fixed = os.environ.get("TRTLLM_KV_POOL_PULL_GIBPS_FIXED", "").strip()
     if fixed and "pull_gibps_fixed" not in options:
@@ -10579,14 +10587,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cap = os.environ.get("TRTLLM_KV_POOL_ARENA_CAP_GIB", "").strip()
     if cap and "arena_cap_gib" not in options:
         options["arena_cap_gib"] = float(cap)  # a smoke's pressure: each host arena at most this many GiB
-    if os.environ.get("TRTLLM_KV_POOL_DEVICE_FA", "").strip() == "1" and "device_fa" not in options:
+    if _env_choice("TRTLLM_KV_POOL_DEVICE_FA") == "1" and "device_fa" not in options:
         options["device_fa"] = True  # lever D, read once at the start
     writeback = os.environ.get("TRTLLM_KV_POOL_GEN_WRITEBACK", "").strip()  # mover.GEN_WRITEBACK_ENV, the same
     if writeback and "gen_writeback" not in options:  # switch on every machine
         options["gen_writeback"] = writeback  # d2h | pull (M1b) | pull_lazy, read once at the start
     if "load_is_move" not in options:  # M4: kv_pool.LOAD_IS_MOVE_ENV, the same switch on the context ranks
-        options["load_is_move"] = os.environ.get("TRTLLM_KV_POOL_LOAD_IS_MOVE", "0").strip() == "1"
-    if os.environ.get("TRTLLM_KV_POOL_VICTIM", "").strip() == "1" and "victim" not in options:  # victim.VICTIM_ENV
+        options["load_is_move"] = _env_choice("TRTLLM_KV_POOL_LOAD_IS_MOVE") == "1"
+    if _env_choice("TRTLLM_KV_POOL_VICTIM") == "1" and "victim" not in options:  # victim.VICTIM_ENV
         options["victim"] = True
     arenas = None
     if args.arenas:
@@ -10602,10 +10610,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                      "code": code_digest()},
                        int(args.record_gib * (1 << 30))) if args.record else None
     server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record, freeze_s=2.0,
-                             priority_inputs=os.environ.get("TRTLLM_KV_POOL_DIR_PRIORITY", "").strip() == "1",
+                             priority_inputs=_env_choice("TRTLLM_KV_POOL_DIR_PRIORITY") == "1",
                              bulk_age_s=float(os.environ.get("TRTLLM_KV_POOL_DIR_BULK_AGE_S", "") or 0.05),
-                             judge_queued=os.environ.get("TRTLLM_KV_POOL_DIR_JUDGE_QUEUED", "").strip() == "1",
-                             batch_frames=os.environ.get("TRTLLM_KV_POOL_DIR_BATCH_FRAMES", "").strip() == "1")
+                             judge_queued=_env_choice("TRTLLM_KV_POOL_DIR_JUDGE_QUEUED") == "1",
+                             batch_frames=_env_choice("TRTLLM_KV_POOL_DIR_BATCH_FRAMES") == "1")
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass and what survives every 2 s after it
     # (the server's freeze_s), every pause timed (the stats line's gc).
