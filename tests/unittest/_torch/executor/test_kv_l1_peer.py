@@ -345,16 +345,16 @@ class FakeChannel:
 # ---- a simulated worker ----
 
 
-def make_rank(rank, memory, num_slots, monkeypatch=None):
+def make_rank(rank, memory, num_slots, monkeypatch=None, chunk=CHUNK):
     """One rank's pools (FA pool (0,0); SWA pools (1,0) holding two regions and (1,1)), layout and driver."""
     specs = [((0, 0), 256, num_slots), ((1, 0), 128, num_slots + 4), ((1, 1), 32, num_slots + 4)]
     pools, chunks = [], []
     for i, (key, slot_bytes, slots) in enumerate(specs):
-        mapped = _round_up(slot_bytes * slots, CHUNK)
+        mapped = _round_up(slot_bytes * slots, chunk)
         base = memory.alloc(mapped, seed=(rank, i))
         pools.append(PoolInfo(key=key, base=base, slot_bytes=slot_bytes, num_slots=slots))
-        for off in range(0, mapped, CHUNK):
-            chunks.append((base + off, CHUNK, 10_000 * (rank + 1) + len(chunks)))
+        for off in range(0, mapped, chunk):
+            chunks.append((base + off, chunk, 10_000 * (rank + 1) + len(chunks)))
     p00, p10, p11 = pools
     region = SimpleNamespace
     layout = SimpleNamespace(
@@ -817,6 +817,56 @@ def test_walk_chunks_merges_steps_of_one_handle_and_stops_at_the_end():
     assert [c[:2] for c in chunks] == [[0, CHUNK], [CHUNK, CHUNK]] and why == "limit"
     chunks, why = walk_chunks(0x1000, 8 * STEP, STEP, handle_at)
     assert len(chunks) == 3 and why.startswith("unmapped")
+
+
+def test_walk_chunks_follows_the_chunk_holding_the_limit_to_its_end():
+    # One chunk of 8 steps; the pool's bytes end 3 steps in (limit not a multiple of the chunk).
+    def handle_at(address):
+        if not 0 <= address - 0x1000 < 8 * STEP:
+            raise RuntimeError("unmapped")
+        return 7
+
+    chunks, why = walk_chunks(0x1000, 3 * STEP, STEP, handle_at)
+    assert [c[:2] for c in chunks] == [[0, 8 * STEP]] and why.startswith("unmapped")
+    # A chunk longer than the bound is cut there (and reported as such), never silently.
+    chunks, why = walk_chunks(0x1000, 3 * STEP, STEP, handle_at, max_chunk=2 * STEP)
+    assert [c[:2] for c in chunks] == [[0, 5 * STEP]] and why.startswith("limit + largest chunk")
+
+
+def test_walk_chunks_never_starts_a_chunk_past_the_limit_even_when_a_neighbour_follows():
+    # The pool is one 4-step chunk; another reservation's chunk is mapped right after it.
+    def handle_at(address):
+        off = address - 0x1000
+        if not 0 <= off < 12 * STEP:
+            raise RuntimeError("unmapped")
+        return 1 if off < 4 * STEP else 2
+
+    chunks, why = walk_chunks(0x1000, 3 * STEP, STEP, handle_at)
+    assert [c[:2] for c in chunks] == [[0, 4 * STEP]] and why == "limit"
+
+
+def test_export_import_with_chunks_larger_than_the_old_32_mib_cap(monkeypatch):
+    # Pools made of 4-step chunks while the walk step stays one step: the export must report whole chunks (the last
+    # one followed past the slots' end) and the peer must see the exporter's bytes through them.
+    monkeypatch.setattr(fabric_module, "WALK_STEP", STEP)
+    monkeypatch.setattr(fabric_module, "MAX_CHUNK", 8 * CHUNK)
+    memory = FakeMemory()
+    # 40 / 48 slots of 256 B: the FA pool spans two 8 KiB chunks and its bytes end inside the second one.
+    ranks = [make_rank(r, memory, num_slots=40 + 8 * r, chunk=4 * CHUNK) for r in range(2)]
+    payloads = []
+    for r in ranks:
+        r.fabric = PeerFabric(r.driver, r.rank, r.layout, r.pools, read_only=True)
+        payloads.append(r.fabric.export())
+    assert len(payloads[0]["pools"][0]["chunks"]) == 2
+    for pool in payloads[0]["pools"]:
+        assert {c[1] for c in pool["chunks"]} == {4 * CHUNK}
+        assert pool["mapped_bytes"] == _round_up(pool["slot_bytes"] * pool["num_slots"], 4 * CHUNK)
+    a, b = ranks
+    m = b.fabric.import_peer(0, payloads[0])
+    last = a.pools[0].num_slots - 1
+    assert np.array_equal(
+        memory.view(m.pool_va[(0, 0)] + 256 * last, 256), memory.view(a.pools[0].base + 256 * last, 256)
+    )
 
 
 def test_export_import_translate_offsets_across_different_pool_bases_and_slot_counts(small_chunks):

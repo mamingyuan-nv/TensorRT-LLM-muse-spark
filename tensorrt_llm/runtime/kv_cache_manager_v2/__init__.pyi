@@ -579,6 +579,11 @@ class _KVCache:
         valid_only: bool = False,
     ) -> Iterator[int]: ...
     def resize(self, capacity: int | None, history_length: int | None = None) -> bool: ...
+    def release_block_pages(self, layer_group_id: LayerGroupId, begin: int, end: int) -> int:
+        """Release this active cache's pages of blocks [begin, end) of one attention layer group: a full-attention
+        group's after their bytes were copied off the GPU, a window group's (after stop_committing(), no scratch slots
+        in use) once nothing reads the window again. Base page indices become BAD; then only close it (after a window
+        group's release, resize and resume raise)."""
     @property
     def capacity(self) -> int: ...
     @capacity.setter
@@ -756,6 +761,41 @@ class KVCacheManager:
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
     def clear_reusable_blocks(self) -> None: ...
+    def drop_committed_blocks(
+        self,
+        reuse_scope: ReuseScope | None,
+        input_tokens: Sequence[int],
+        block_ranges: Sequence[int],
+    ) -> dict[str, int]:
+        """Drop the committed pages of blocks [beg, end) (pairs in ``block_ranges``) along the full-block
+        token path of ``input_tokens`` from the reuse tree, unless a request holds them."""
+    def reprioritize_committed_blocks(
+        self,
+        reuse_scope: ReuseScope | None,
+        input_tokens: Sequence[int],
+        block_ranges: Sequence[int],
+        priority: int,
+    ) -> dict[str, int]:
+        """Give the committed pages of blocks [beg, end) along the path ``priority``: queued ones requeued under it,
+        held ones keep it for their release."""
+    def borrow_external_pages(
+        self, life_cycle: int, count: int, priority: int, floor: int, stream: int
+    ) -> list[int]:
+        """Lend ``count`` GPU slots of the pool group of ``life_cycle`` (HELD) as tags; empty unless all
+        fit in free slots plus pages queued below ``floor``."""
+    def hold_external_pages(self, tags: Sequence[int]) -> list[bool]: ...
+    def unhold_external_pages(self, tags: Sequence[int], priority: int, stream: int = 0) -> int: ...
+    def release_external_pages(self, tags: Sequence[int], stream: int = 0) -> int: ...
+    def take_revoked_external_pages(self) -> list[int]: ...
+    def external_page_slot_ids(self, tags: Sequence[int]) -> list[int]: ...
+    @property
+    def num_external_pages(self) -> int: ...
+    def num_evictable_pages_below(self, life_cycle: int, bound: int) -> int:
+        """Pages of the pool group queued for eviction below priority `bound`: with the free slots, what a borrow
+        at floor `bound` may take."""
+    def external_page_generations(self, life_cycle: int) -> tuple[int, int]:
+        """(host address, number of slots) of the pool group's generation words: one uint64 per slot,
+        +1 whenever a lent slot is revoked or given back, before the slot is reused."""
     def is_sparse(self, layer_id: LayerId, data_role: DataRole) -> bool:
         """Whether the named buffer uses sparse attention. Rejects unknown buffers."""
     def get_mem_pool_base_address(
