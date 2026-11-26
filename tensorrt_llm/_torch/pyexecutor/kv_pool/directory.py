@@ -9229,7 +9229,8 @@ def read_recording(path: str):
             started = True
             buf.extend(d.decompress(pending))
             pending = b""
-            for rec, payload in parse():
+            got = parse()  # (a list of this read's whole records: a snapshot, nothing live -- the stats race rule)
+            for rec, payload in got:
                 if multi is None:
                     multi = rec.get("k") == "header" and float(rec.get("member_s") or 0) > 0
                     member_s = float(rec.get("member_s") or 0) if multi else 0.0
