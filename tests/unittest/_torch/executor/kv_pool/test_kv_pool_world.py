@@ -250,23 +250,34 @@ LIVE_WORLDS: "weakref.WeakSet[World]" = weakref.WeakSet()
 WORLD_GONE_S = 30.0
 
 
-def _holders(obj, limit: int = 8) -> List[str]:
-    """What keeps `obj`, by type: each referrer, and for an instance's __dict__ the instance; for a frame, its
-    function. (The failure below names these, so a real leak says what holds the world.)"""
-    out = []
+#: The modules whose objects are the world's own parts (its ranks, movers, pools point back at it): a referrer of
+#: theirs is counted, not named -- they are kept only because the world is.
+WORLD_PART_MODULES = ("tensorrt_llm._torch.pyexecutor.kv_pool", __name__, "ctx_fakes", "gen_fakes", "dataplane_fakes",
+                      "stream_fakes", "directory_fakes")
+
+
+def _holders(obj, own=(), limit: int = 12) -> List[str]:
+    """What keeps `obj` from outside: each referrer by type (for an instance's __dict__ the instance, for a frame its
+    function and line), the world's own parts only counted. (The failure below names these, so a real leak says what
+    holds the world.)"""
+    out, parts = [], 0
     for r in gc.get_referrers(obj):
-        if r is LIVE_WORLDS or isinstance(r, weakref.ref) or (isinstance(r, list) and r and r[0] is obj):
+        if r is LIVE_WORLDS or isinstance(r, weakref.ref) or any(r is x for x in own):
             continue  # this check's own
-        if isinstance(r, types.FrameType):
+        owner = r
+        if isinstance(r, dict):
+            owner = next((o for o in gc.get_referrers(r) if getattr(o, "__dict__", None) is r), r)
+        if type(owner).__module__.startswith(WORLD_PART_MODULES):
+            parts += 1
+        elif isinstance(r, types.FrameType):
             out.append(f"frame {r.f_code.co_name} ({os.path.basename(r.f_code.co_filename)}:{r.f_lineno})")
-        elif isinstance(r, dict):
-            owners = [type(o).__name__ for o in gc.get_referrers(r) if getattr(o, "__dict__", None) is r]
-            out.append(f"dict of {owners[0]}" if owners else f"dict ({len(r)} keys)")
         else:
-            out.append(type(r).__name__)
-        if len(out) >= limit:
-            break
-    return out
+            out.append(type(owner).__name__ + (" __dict__" if owner is not r else ""))
+    named = OrderedDict()
+    for what in out:
+        named[what] = named.get(what, 0) + 1
+    return [what if n == 1 else f"{what} x{n}" for what, n in list(named.items())[:limit]] + \
+        [f"{parts} of the world's own parts"]
 
 
 @pytest.fixture(autouse=True)
@@ -294,7 +305,7 @@ def no_world_outlives_its_test():
     worlds = list(LIVE_WORLDS)
     if worlds:
         left = [(w.seed, w.topology, sorted(w.ablate)) for w in worlds]
-        held = _holders(worlds[0])
+        held = _holders(worlds[0], own=(worlds, ))
         LIVE_WORLDS.clear()  # each reported once: a later test's check sees only its own
         del worlds
         started = sorted(t.name for t in threading.enumerate() if t not in before)
