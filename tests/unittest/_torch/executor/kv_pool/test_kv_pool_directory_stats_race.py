@@ -121,7 +121,8 @@ def test_the_server_logs_a_failed_line_and_keeps_serving():
         server.close()
 
 
-#: What a loop holding a yield may iterate: a snapshot made there, or a local name (bound to one).
+#: What a loop holding a yield may iterate: a snapshot made there, a local name (bound to one), or a call of a function
+#: defined in the same generator whose every return is such a snapshot (read_recording's parse(): a fresh list).
 SNAPSHOT_CALLS = {"list", "tuple", "sorted", "range"}
 
 
@@ -134,17 +135,27 @@ def _own(fn):
                      if not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)))
 
 
-def _snapshot(it) -> bool:
+def _snapshot(it, local_fns=frozenset()) -> bool:
     if isinstance(it, ast.Name):
         return True
     if isinstance(it, (ast.List, ast.Tuple, ast.ListComp)):
         return True
     if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
-        if it.func.id in SNAPSHOT_CALLS:
+        if it.func.id in SNAPSHOT_CALLS or it.func.id in local_fns:
             return True
         if it.func.id in ("enumerate", "zip"):
-            return all(_snapshot(a) for a in it.args)
+            return all(_snapshot(a, local_fns) for a in it.args)
     return False
+
+
+def _returns_snapshots(fn) -> bool:
+    """A plain function (no yield) whose every return gives a snapshot: a fresh list / tuple / comprehension, a local
+    name, or a snapshot call -- iterating its result cannot see a container change under the caller's yield."""
+    nodes = list(_own(fn))
+    if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in nodes):
+        return False
+    rets = [n for n in nodes if isinstance(n, ast.Return)]
+    return bool(rets) and all(r.value is not None and _snapshot(r.value) for r in rets)
 
 
 def live_loops_with_a_yield(src: str, name: str = "<src>"):
@@ -158,8 +169,10 @@ def live_loops_with_a_yield(src: str, name: str = "<src>"):
         nodes = list(_own(fn))
         if not any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in nodes):
             continue
+        local_fns = frozenset(c.name for c in ast.walk(fn) if c is not fn and isinstance(c, ast.FunctionDef)
+                              and _returns_snapshots(c))
         for n in nodes:
-            if isinstance(n, (ast.For, ast.AsyncFor)) and not _snapshot(n.iter):
+            if isinstance(n, (ast.For, ast.AsyncFor)) and not _snapshot(n.iter, local_fns):
                 body = [x for b in n.body for x in _own(ast.Module(body=[b], type_ignores=[]))]
                 if any(isinstance(x, (ast.Yield, ast.YieldFrom)) for x in body):
                     out.append((n.lineno, fn.name, ast.unparse(n.iter)))
@@ -187,3 +200,23 @@ def test_the_rule_catches_2220914s_loop():
            "    for k, v in st.items():\n"
            "        x = 1\n")
     assert live_loops_with_a_yield(src) == [(2, "gen", "self.arenas.values()")]
+
+
+def test_a_local_helper_that_returns_a_fresh_list_is_a_snapshot_one_that_returns_a_view_is_not():
+    """read_recording's shape (E''-beta suite 2272411 flagged `for rec, payload in parse():`): a nested function whose
+    every return is a fresh list may be iterated around a yield; one that hands back a live view may not, nor may an
+    unknown call."""
+    src = ("def gen(self, buf):\n"
+           "    def parse():\n"
+           "        out = []\n"
+           "        out.append(buf.pop())\n"
+           "        return out\n"
+           "    def view():\n"
+           "        return self.arenas.values()\n"
+           "    for rec in parse():\n"
+           "        yield rec\n"
+           "    for a in view():\n"
+           "        yield a\n"
+           "    for a in helper():\n"
+           "        yield a\n")
+    assert sorted(live_loops_with_a_yield(src)) == [(10, "gen", "view()"), (12, "gen", "helper()")]
