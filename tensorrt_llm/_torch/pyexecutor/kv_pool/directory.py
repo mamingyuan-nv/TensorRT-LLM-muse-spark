@@ -536,7 +536,9 @@ DUP_GEN_EXCLUSIVE_REASONS = ("ancestor", "shared", "moving_other", "landed_durin
 #: How a generation rank's segments get to the host: it pre-copies them (d2h, its D2H push), or the movers pull them
 #: from its HBM through its gen source (pull, M1b) -- planned here, charged to its GPU's egress, yielding to reads.
 GEN_WRITEBACKS = ("d2h", "pull", "pull_lazy")
-EVICT_INNER = ("", "age", "value")  # `evict_inner` (design 111)
+EVICT_INNER = ("", "age", "value", "latest_only")  # `evict_inner` (design 111)
+DISCARDABLE_FIRST_S = 1e9  # evict_inner latest_only: a discardable end's LRU order is its own use less this -- before
+#                            every normal end (an order offset, not a time: any value above a run's span)
 INNER_REF_S = 1.0  # evict_inner value: its A / d_ref recomputed at most this often per arena (an implementation bound)
 PULL_MODES = ("pull", "pull_lazy")
 #: pull_lazy: a generation rank's `room` (protocol.FIELDS room): its full-attention and window pool groups
@@ -767,7 +769,11 @@ DEFAULTS = {
     #                    A x max(0, 1 - d / d_ref) -- d the tokens a resume at it saves (over the nearest live end
     #                    above it whose window is there; 0 when an end below it holds its point in its own tail) a
     #                    GiB of its window, A its arena's eviction age p50 and d_ref the d a GiB of its arena's
-    #                    evicted leaves (window and own rows), both measured (`_inner_shift`). "": off, as before
+    #                    evicted leaves (window and own rows), both measured (`_inner_shift`). latest_only (the
+    #                    user's rule, 11-26 12:1x): only a conversation's newest ends -- the leaves, each branch's own
+    #                    -- are normal; every end other ends hang from (I13's predecessor, an inner end, a branch
+    #                    point) is discardable: kept, but every eviction takes the discardable ones first, oldest own
+    #                    use first, and only then the normal LRU. "": off, as before
     "hold_valve": True,  # pull mode: a generation rank holding more than its hold budget -- pages of ended decodes
     #                      not landed -- gets its next hand-offs inclusive (nothing moves), and while the ranks
     #                      together hold past the sum of their budgets every bind is (the context rank writes the
@@ -3506,7 +3512,8 @@ class Directory:
         into. With victim pages, a part a lender holds is no obstacle unless a grant reads it: evicting the unit gives
         those pages back."""
         if not u.live or (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and
-                          not self._demoted(u) and u.superseded is None and not self._inner(u)) or u.pending:
+                          not self._demoted(u) and u.superseded is None and not self._inner(u)) or \
+                (u.pending and not self._inner(u)):
             return False
         if u.win.host is None:
             if self.victims is None or self.victims.held(u.win.key) is None or self.victims.reading(u.win.key):
@@ -3544,7 +3551,7 @@ class Directory:
                 self._entries -= 1  # lookup since: `_sup` holds it, never the LRU)
                 continue
             if (u.kids and "I17" not in self.ablate and not self._evict_stranded(u) and not self._demoted(u) and
-                    not self._inner(u)) or u.pending:
+                    not self._inner(u)) or (u.pending and not self._inner(u)):
                 self._entries -= 1  # not a leaf, or still landing: its next touch, landing or last kid's going
                 continue  # pushes it again (else every scan would pop it and push it back)
             if (u.win.host is not None and u.win.host.arena is arena) or any(
@@ -3612,6 +3619,8 @@ class Directory:
             self._count("evicted_inner_grains", grains)
             if len(u.kids) > 1:
                 self._count("evicted_inner_branch")
+            if u.succ:  # (latest_only: I13's predecessor, its successor not landed whole)
+                self._count("evicted_inner_pred")
         elif self.evict_inner == "value" and arena is not None:  # (a leaf: its d per GiB, d_ref's sample)
             self._leaf_density.setdefault(arena.key, deque(maxlen=1024)).append(self._inner_density(u, True))
         demoted = u.order < u.last_use  # (either demotion: its real age below stays its age, never evicted_young)
@@ -3952,6 +3961,8 @@ class Directory:
         """`u`'s place in the pool's LRU: its last use, less demote_small_s if a small end (mainline's evictor), less
         demote_predecessor_s if an early-demoted predecessor -- the one order both demotions feed (its real age
         stays its age everywhere else: eviction ages, evicted_young)."""
+        if self.evict_inner == "latest_only" and u.kids and u.superseded is None:
+            return u.hit - DISCARDABLE_FIRST_S  # (discardable: before every normal end, by its own use)
         if self.evict_inner and u.kids and u.succ == 0 and u.superseded is None and not self._demoted(u):
             return u.hit - (self._inner_shift(u) if self.evict_inner == "value" else 0.0)  # (`evict_inner`)
         return u.last_use - (self.demote_small_s if self._small(u) else 0.0) - (
@@ -4124,6 +4135,11 @@ class Directory:
         """`evict_inner`: `u` is an inner end the LRU takes alone -- ends hang from it, no live end continues it and
         has not completed (succ 0: not I13's predecessor), not landing, not a superseded end kept, not early-demoted.
         Its eviction is its window's: its rows are on the paths of the ends below it, they stay (`_void`)."""
+        if self.evict_inner == "latest_only":  # (every end other ends hang from: discardable, `_order` -- one whose
+            #   rows went with its successor's hand-off is landing, but its window is here and its rows are the ends
+            #   below's too: its window alone can go)
+            return u.live and bool(u.kids) and u.superseded is None and (
+                not u.pending or (u.win.state == OWNED and not self._own(u)))
         return bool(self.evict_inner) and u.live and bool(u.kids) and u.succ == 0 and not u.pending and \
             u.superseded is None and not self._demoted(u)
 
@@ -4175,7 +4191,7 @@ class Directory:
         """`u` may have become stranded (its last continuing end completed or went, or a branch left it): the LRU's
         at its own age from now on (`evict_stranded`) -- back into its arenas' heaps (`_heap_top` dropped it while it
         was not a leaf)."""
-        if u is not None and not u.pending and self._inner(u):  # (`evict_inner`: its order is its own use from now)
+        if u is not None and self._inner(u):  # (`evict_inner`: its order is its own use from now)
             self._reorder(u)
         elif u is not None and self._evict_stranded(u) and not u.pending:
             self._push(u)
@@ -6659,8 +6675,6 @@ class Directory:
         if u.parent is not None:
             u.parent.kids.add(u.uid)
             u.parent.forked |= len(u.parent.kids) > 1
-            if self.evict_inner and len(u.parent.kids) == 1:
-                self._strand_check(u.parent)  # (a leaf until now: an inner end, ordered by its own use)
             if u.parent.superseded is not None:  # a fork at a superseded end it kept: an end again, a branch point
                 self._unsupersede(u.parent)  # (in the LRU at its own age once its last kid goes)
                 self._reorder(u.parent)
@@ -6675,6 +6689,8 @@ class Directory:
                 u.forked |= len(u.kids) > 1
         for s in path:
             s.units.add(u.uid)
+        if self.evict_inner and u.parent is not None and len(u.parent.kids) == 1:
+            self._strand_check(u.parent)  # (a leaf until now -- its rows on this end's path too: an inner end, by its use)
         u.pending = sum(1 for s in path if s.state != OWNED) + (0 if u.win.state == OWNED else 1)
         if u.pending:
             self._landing[u.uid] = u

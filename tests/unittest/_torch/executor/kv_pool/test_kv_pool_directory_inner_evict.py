@@ -154,6 +154,50 @@ def test_value_orders_an_inner_end_older_by_its_worth_against_the_evicted_leaves
 
 
 def test_the_switch_is_off_by_default_and_checked():
-    assert kd.DEFAULTS["evict_inner"] == "" and kd.EVICT_INNER == ("", "age", "value")
+    assert kd.DEFAULTS["evict_inner"] == "" and kd.EVICT_INNER == ("", "age", "value", "latest_only")
     with pytest.raises(ValueError):
         Pool(evict_inner="lfu")
+
+
+@pytest.mark.parametrize("mode", ["", "latest_only"])
+def test_latest_only_takes_a_predecessor_first_even_before_an_older_newest_end(mode):
+    """The user's rule: only the newest ends are normal. L, an older leaf of another conversation, is normal; A, the
+    end r2 continues (I13's predecessor, its successor B still landing), is discardable: the eviction takes A first,
+    B still completes. Off: A is no victim while B lands, L (the oldest leaf) goes."""
+    p = Pool(evict_inner=mode)
+    cl = chain("l", 8)
+    p.turn("l1", cl)
+    leaf = p.unit(cl, 8)
+    p.t += 10.0
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    p.t += 10.0
+    c2 = chain("s", 16, c1)
+    p.prefill("r2", c2, hit=8)
+    p.handoff("r2", c2, 8)
+    a, b = p.unit(c1, 8), p.unit(c2, 16)
+    assert a.succ == 1 and a.kids == {b.uid} and b.pending
+    arena = a.win.host.arena
+    top = p.d._heap_top(arena)
+    if not mode:
+        assert top is leaf and not p.d._evictable(a)
+        return
+    assert p.d._inner(a) and top is a and p.d._evict_one(arena)
+    assert p.unit(c1, 8) is None and leaf.live and p.d.counts.get("evicted_inner_pred") == 1
+    p.land_all("r2")
+    assert p.unit(c2, 16) is not None and p.unit(c2, 16).pending == 0
+
+
+def test_latest_only_orders_the_discardable_ones_by_their_own_use():
+    p = Pool(evict_inner="latest_only")
+    c1, c2, a, k = window_landing(p)
+    p.t += 10.0
+    d1 = chain("d", 8)
+    p.turn("q1", d1)
+    d2 = chain("d", 16, d1)
+    p.turn("q2", d2, hit=0)
+    a2 = p.unit(d1, 8)
+    used_through(p, c2)
+    used_through(p, d2)
+    assert p.d._inner(a) and p.d._inner(a2) and a.hit < a2.hit
+    assert p.d._heap_top(a.win.host.arena) is a
