@@ -72,7 +72,8 @@ def test_on_an_end_readable_whole_supersedes_the_one_it_continued_at_once():
     assert p.unit(c1, 8) is None and b.pending and b.early == 8 and b.source is None
     assert p.d.counts["superseded"] == 1 and p.d.counts["superseded_early"] == 1
     assert not p.d.counts.get("early_demoted")  # (no demotion: the eviction order is the LRU's as before)
-    assert p.d.stats()["early_supersede"] == {"superseded": 1, "lost": 0, "lost_blocks": 0}
+    assert p.d.stats()["early_supersede"] == {"mode": "readable", "superseded": 1, "lost": 0, "lost_blocks": 0,
+                                              "fork": 0, "fork_blocks": 0}
     assert p.d.stats()["dup_old_end_win_bytes"] == {"bytes": 0, "ends": 0}  # (no old end's window held)
     p.land_all("r2")  # (its landing completes it: nothing more to supersede)
     assert b.pending == 0 and b.early is None and p.d.counts["superseded"] == 1
@@ -102,7 +103,8 @@ def test_on_the_successor_lost_before_it_landed_whole_leaves_neither_end_and_is_
     assert p.unit(c1, 8) is None and p.unit(c2, 16) is None
     c = p.d.counts
     assert c["superseded_early_lost"] == 1 and c["superseded_early_lost_blocks"] == 8
-    assert p.d.stats()["early_supersede"] == {"superseded": 1, "lost": 1, "lost_blocks": 8}
+    assert p.d.stats()["early_supersede"] == {"mode": "readable", "superseded": 1, "lost": 1, "lost_blocks": 8,
+                                              "fork": 0, "fork_blocks": 0}
     assert p.lookup("r3", chain("s", 16, c1))["resume"] == 0
     p.d.check_invariants()
 
