@@ -77,7 +77,7 @@ def test_the_watermark_keeps_down_to_the_low_share_then_takes_the_oldest_up_to_t
     """80 of 100 pages kept. At 15 free (>= 10 %) the watermark keeps everything, where the budget policy's 50-page
     byte low water is short already; at 5 free (< 10 %) the watermark takes the two oldest -- 5 + 2 x 8 = 21 >= 20 %
     -- and at 12 free (in [10 %, 20 %)) with those on their way nothing more."""
-    p = pool(keep_policy=policy, segments=8)
+    p = pool(keep_policy=policy, home_last_taker=policy == "watermark", segments=8)
     ten(p)
     room(p, held=10, held_pages=80, free=15)
     if policy == "budget":
@@ -94,7 +94,7 @@ def test_the_watermark_keeps_down_to_the_low_share_then_takes_the_oldest_up_to_t
 
 def test_a_refused_admission_s_need_raises_the_low_mark():
     """need 30 of 100 with 25 free (above 10 %, under the need): short; taken up to 30 % + 10 %: 2 chains."""
-    p = pool(keep_policy="watermark", segments=8)
+    p = pool(keep_policy="watermark", home_last_taker=True, segments=8)
     ten(p)
     room(p, held=10, held_pages=80, free=25, need=30)
     assert taken(p) == ["c0", "c1"]
@@ -103,8 +103,8 @@ def test_a_refused_admission_s_need_raises_the_low_mark():
 def test_the_other_layers_decide_nothing_under_the_watermark():
     """keep_budget, keep_flow, an age cap of 300 s and a share cap of 0.5 set: none decides -- 400 s on, 80 of 100
     kept with 50 free, nothing is taken; the effective line says so."""
-    p = pool(keep_policy="watermark", keep_budget=True, keep_flow=True, keep_max_age_s=300.0, keep_max_share=0.5,
-             segments=8)
+    p = pool(keep_policy="watermark", home_last_taker=True, keep_budget=True, keep_flow=True, keep_max_age_s=300.0,
+             keep_max_share=0.5, segments=8)
     assert not p.d._kb_on() and not p.d._keep_flow_on() and p.d._wm_on()
     ten(p)
     room(p, held=10, held_pages=80, free=50)
@@ -119,6 +119,8 @@ def test_the_other_layers_decide_nothing_under_the_watermark():
 def test_the_options_are_checked():
     with pytest.raises(ValueError):
         pool(keep_policy="lru")
+    with pytest.raises(ValueError, match="needs home_last_taker"):
+        pool(keep_policy="watermark")  # (the watermark alone: keepsim 2277024 had 60 % of the admissions wait)
     with pytest.raises(ValueError):
         pool(lazy_low=0.0)
     with pytest.raises(ValueError):
@@ -129,7 +131,7 @@ def test_the_options_are_checked():
 def test_the_marks_are_options(low, band, taken_rids):
     """lazy_low / lazy_band (TRTLLM_KV_POOL_LAZY_LOW / _BAND, the sweep's): at 12 free of 100, 15 / 25 is short and
     takes up to 25 (2 chains: 12 + 16 = 28), 10 / 20 is not."""
-    p = pool(keep_policy="watermark", lazy_low=low, lazy_band=band, segments=8)
+    p = pool(keep_policy="watermark", home_last_taker=True, lazy_low=low, lazy_band=band, segments=8)
     ten(p)
     room(p, held=10, held_pages=80, free=12)
     assert taken(p) == taken_rids

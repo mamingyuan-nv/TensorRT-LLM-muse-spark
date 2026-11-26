@@ -779,7 +779,8 @@ DEFAULTS = {
     #                                      rank goes over its budget (its hand-offs inclusive) before its FA fills
     #                                      (E''-alpha keepsim at the measured E: formula 2's admissions waited 16 %).
     #                                      Off by default (TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE=1 on)
-    "keep_policy": "budget",  # keep_on_gen (pull_lazy): "budget" -- the layers above as set; "watermark"
+    "keep_policy": "budget",  # keep_on_gen (pull_lazy): "budget" -- the layers above as set; "watermark" (with
+    #                           home_last_taker only: refused without it)
     #                           (TRTLLM_KV_POOL_KEEP_POLICY=watermark; E''-gamma P1, design 99 section 6.15; the
     #                           colleague's kv_pool/rank/keep.py `need` / `_marks` / `poll`, tekit-kvpool-2ce7a62):
     #                           a rank keeps every chain whose decode ended and gives up its oldest (the pool's LRU,
@@ -1394,6 +1395,10 @@ class Directory:
             raise ValueError(f"keep_policy {self.keep_policy!r}: budget or watermark")
         if self.home_last_taker and self.keep_policy != "watermark":
             raise ValueError("home_last_taker needs keep_policy watermark")
+        if self.keep_policy == "watermark" and not self.home_last_taker:
+            # (keepsim 2277024, s60's shape with prefixes: the watermark alone had 60 % of the admissions wait, p99 42 s
+            # -- a short rank's hand-offs must keep their prefix on the host, which home_last_taker's "short" does)
+            raise ValueError("keep_policy watermark needs home_last_taker (TRTLLM_KV_POOL_HOME_LAST_TAKER=1)")
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
