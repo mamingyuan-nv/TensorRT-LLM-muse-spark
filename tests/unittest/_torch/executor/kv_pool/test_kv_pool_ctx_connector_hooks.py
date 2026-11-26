@@ -793,12 +793,12 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch, 
                                             buffers=(KvCacheBufferRef(layer_id=gid, role="key"), ))
                               for n, dt in regions)))
         layout = KvCacheLayout(tokens_per_block=TPB, groups=tuple(groups), dtype=torch.float8_e4m3fn)
-        monkeypatch.delenv(kc.FA_AHEAD_ENV, raising=False)
+        monkeypatch.setenv(kc.FA_AHEAD_ENV, "auto")
         pool = kc.start_ctx_pool(kv_layout=layout, device_regions=w.device.regions, rank=3, device_index=None,
                                  load_streams=[SimpleNamespace(cuda_stream=11), SimpleNamespace(cuda_stream=12)],
                                  save_stream=SimpleNamespace(cuda_stream=13), max_num_tokens=8192)
         assert kc.active() is pool and pool.mode == "unique" and pool.machine == "m0" and pool.rank == 3
-        assert pool.tun.fa_ahead == 64  # (FA_AHEAD_ENV unset: one pass of 8192 tokens at TPB 4 = 2048 blocks)
+        assert pool.tun.fa_ahead == 64  # (FA_AHEAD_ENV auto: one pass of 8192 tokens at TPB 4 = 2048 blocks)
         assert attached == [("/run/kvpool/mover.sock", pool.layout.fingerprint(), 3, "ctx")]
         (address, role, machine, hello), = connected
         assert (address, role, machine) == ("/run/kvpool/directory.addr", "ctx", "m0")

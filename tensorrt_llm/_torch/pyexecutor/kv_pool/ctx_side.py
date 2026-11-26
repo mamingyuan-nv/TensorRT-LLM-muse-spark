@@ -235,9 +235,9 @@ REBASED_HANDOFF_ENV = "TRTLLM_KV_POOL_REBASED_HANDOFF"
 #: pass of such a request. A segment without room, an answer that never comes (timeout, a lost link) or one that comes
 #: after its blocks were computed: those blocks are not written to the host (nothing waits for them), and from the
 #: first row not written the chain's new blocks are its generation rank's at the hand-off, pulled after the decode.
-#: K must cover a pass, so unset it is one pass's segments, from the engine (`fa_ahead_segments`: max_num_tokens 8192
-#: at 32 tokens a block and SEGMENT_BLOCKS 32 a segment: 8) -- off (0) where the engine's max_num_tokens is not known;
-#: set, it is K (0: off).
+#: Unset: off (as before). `auto`: K covers one pass, from the engine (`fa_ahead_segments`: max_num_tokens 8192 at 32
+#: tokens a block and SEGMENT_BLOCKS 32 a segment: 8; off (0) where the engine's max_num_tokens is not known). A number:
+#: K (0: off).
 FA_AHEAD_ENV = "TRTLLM_KV_POOL_FA_AHEAD"
 #: 1 (default off; design 102 section 4.5): with FA_AHEAD_ENV, a `fa_more` is sent without waiting -- the directory
 #: thread goes on with its queue (hand-offs, load_done) and the answer is taken on the client's receiver thread (the
@@ -447,7 +447,7 @@ class CtxTunables:
     noneta_wait_s: float = 2.0  # NONETA_WAIT_S_ENV
     recompute_weight: float = 1.0  # RECOMPUTE_WEIGHT_ENV
     rebased_handoff: bool = False  # REBASED_HANDOFF_ENV
-    fa_ahead: int = 0  # FA_AHEAD_ENV (segments; from_env's default: `fa_ahead_segments` of the engine)
+    fa_ahead: int = 0  # FA_AHEAD_ENV (segments; unset: 0, off; `auto`: `fa_ahead_segments` of the engine)
     fa_more_async: bool = False  # FA_MORE_ASYNC_ENV
     win_reask: int = 0  # WIN_REASK_ENV
     verify_timeout_s: float = 30.0
@@ -468,8 +468,11 @@ class CtxTunables:
     tombstones: int = 65536
 
     @classmethod
-    def from_env(cls, fa_ahead: int = 0) -> "CtxTunables":
-        """The environment's tunables; `fa_ahead`: FA_AHEAD_ENV's value when it is unset (`fa_ahead_segments`)."""
+    def from_env(cls, fa_ahead_auto: int = 0) -> "CtxTunables":
+        """The environment's tunables; `fa_ahead_auto`: FA_AHEAD_ENV's value when it says `auto` (the engine's
+        `fa_ahead_segments`); unset it is 0 (off)."""
+        raw = os.environ.get(FA_AHEAD_ENV, "").strip()
+        fa_ahead = max(0, int(fa_ahead_auto)) if raw.lower() == "auto" else max(0, int(float(raw))) if raw else 0
         return cls(admit_wait_s=_env_float(ADMIT_WAIT_MS_ENV, 5.0) / 1e3,
                    answer_ttl_s=_env_float(ANSWER_TTL_S_ENV, 10.0),
                    request_timeout_s=_env_float(REQUEST_TIMEOUT_S_ENV, 1.0),
@@ -484,7 +487,7 @@ class CtxTunables:
                    noneta_wait_s=max(0.0, _env_float(NONETA_WAIT_S_ENV, 2.0)),
                    recompute_weight=max(0.0, _env_float(RECOMPUTE_WEIGHT_ENV, 1.0)),
                    rebased_handoff=os.environ.get(REBASED_HANDOFF_ENV, "0").strip() == "1",
-                   fa_ahead=max(0, int(_env_float(FA_AHEAD_ENV, float(fa_ahead)))),
+                   fa_ahead=fa_ahead,
                    fa_more_async=os.environ.get(FA_MORE_ASYNC_ENV, "0").strip() == "1",
                    win_reask=max(0, int(_env_float(WIN_REASK_ENV, 0.0))),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
@@ -5523,7 +5526,7 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     if pool_only:
         _log("warning", pool_only)
     layout = from_kv_layout(kv_layout)
-    tun = CtxTunables.from_env(fa_ahead=fa_ahead_segments(max_num_tokens, int(layout.tokens_per_block)))
+    tun = CtxTunables.from_env(fa_ahead_auto=fa_ahead_segments(max_num_tokens, int(layout.tokens_per_block)))
     socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()
     if not socket_path:
         raise ValueError(f"the context side needs this machine's mover socket ({MOVER_SOCKET_ENV})")
