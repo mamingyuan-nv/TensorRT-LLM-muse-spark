@@ -332,6 +332,11 @@ STEP_LOG_MAX_LINES = 2_000_000
 #: rank owns nothing). The NIC settings of its agent alone, and how long the hello waits for its registration.
 GEN_SOURCE_ENV = "TRTLLM_KV_POOL_GEN_SOURCE"
 GEN_SOURCE_DEVICES_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_UCX_NET_DEVICES"
+#: 0: the gen source's agent makes no NIXL progress thread (default 1: it does, as before). The source is the passive
+#: side of the movers' one-sided READs: nothing to progress. E''-alpha s60 2265901: every gen rank process had a third
+#: thread busy at ~1 core on the engine cores (the off arm two); gen_source_prog 2278980: with it off the source's
+#: process used 0.00 cores idle and 0.01 read, the reads byte-exact at 88.9 GB/s (85.8 with it on).
+GEN_SOURCE_PROG_THREAD_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_PROG_THREAD"
 GEN_SOURCE_GID_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_GID_INDEX"
 GEN_SOURCE_WAIT_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_WAIT_S"
 GEN_SOURCE_WAIT_S = 300.0
@@ -1392,8 +1397,15 @@ class NixlGenSource:
     def __init__(self, *, name: str, rank: int, world: int, spans: Sequence[Sequence[int]],
                  regions: Mapping[int, Sequence[Sequence[int]]], page_bytes: int, binding=None,
                  net_devices: str = VF_RAILS, gid_index: str = "3", threads: bool = True,
-                 on_thread: Optional[Callable[[], None]] = None, dram: Sequence[Sequence[int]] = ()):
+                 on_thread: Optional[Callable[[], None]] = None, dram: Sequence[Sequence[int]] = (),
+                 prog_thread: Optional[bool] = None):
         self.name, self.spans = str(name), [[int(x) for x in sp] for sp in spans]
+        if prog_thread is None:  # GEN_SOURCE_PROG_THREAD_ENV (default on, as before)
+            raw = os.environ.get(GEN_SOURCE_PROG_THREAD_ENV, "1").strip() or "1"
+            if raw not in ("0", "1"):
+                raise ValueError(f"{GEN_SOURCE_PROG_THREAD_ENV} must be 0 or 1, got {raw!r}")
+            prog_thread = raw == "1"
+        self.prog_thread = bool(prog_thread)
         self.dram = [(int(a), int(n)) for a, n in dram]
         self.regions = {str(g): [[int(x) for x in r] for r in rs] for g, rs in regions.items()}
         self.page_bytes = int(page_bytes)
@@ -1410,7 +1422,7 @@ class NixlGenSource:
             os.environ.update(self.env)
             try:
                 self._agent = self._b.NixlTransferAgent(self._b.BaseAgentConfig(
-                    self.name, True, multi_thread=False, use_listen_thread=False, enable_telemetry=False,
+                    self.name, self.prog_thread, multi_thread=False, use_listen_thread=False, enable_telemetry=False,
                     backend_params={"num_threads": "4", "ucx_error_handling_mode": "none"}, rank=int(rank),
                     world_size=int(world)))
             finally:

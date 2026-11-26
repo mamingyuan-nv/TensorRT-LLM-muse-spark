@@ -932,6 +932,25 @@ class FakeNixl:
         self.MemoryType = SimpleNamespace(VRAM="vram")
 
 
+def test_the_gen_source_s_progress_thread_is_a_switch(monkeypatch):
+    """GEN_SOURCE_PROG_THREAD_ENV: unset or 1 -- the agent's progress thread on, as before; 0 -- off (the passive side
+    of one-sided READs: gen_source_prog 2278980); anything else refused."""
+    spans = [[1 << 30, 4096, 0]]
+    for env, want in ((None, True), ("1", True), ("0", False)):
+        if env is None:
+            monkeypatch.delenv(gs.GEN_SOURCE_PROG_THREAD_ENV, raising=False)
+        else:
+            monkeypatch.setenv(gs.GEN_SOURCE_PROG_THREAD_ENV, env)
+        nixl = FakeNixl()
+        gs.NixlGenSource(name="g", rank=0, world=1, spans=spans, regions={}, page_bytes=4096, binding=nixl,
+                         threads=False)
+        assert nixl.config[1][0] is want
+    monkeypatch.setenv(gs.GEN_SOURCE_PROG_THREAD_ENV, "no")
+    with pytest.raises(ValueError):
+        gs.NixlGenSource(name="g", rank=0, world=1, spans=spans, regions={}, page_bytes=4096, binding=FakeNixl(),
+                         threads=False)
+
+
 def test_the_nic_gen_source_registers_the_pool_with_its_own_agent_and_describes_it(monkeypatch):
     """The gen source of the NIC: an agent of this process's own, made with UCX rc on the VF rails for its creation
     only (the server's values come back, an unset one unset), the KV pool's spans registered as VRAM, and the
