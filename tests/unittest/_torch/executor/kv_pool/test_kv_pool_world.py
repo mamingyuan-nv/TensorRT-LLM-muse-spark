@@ -243,8 +243,30 @@ _libc.mallopt(-8, MALLOC_ARENAS)  # M_ARENA_MAX
 
 #: Every world of this module, weakly: none may outlive its test (`no_world_outlives_its_test`).
 LIVE_WORLDS: "weakref.WeakSet[World]" = weakref.WeakSet()
-#: How long a test's end waits for its worlds to go (a mover thread that just let go of one may still be finishing).
-WORLD_GONE_S = 5.0
+#: How long a test's end waits for its worlds to go, joining the threads the test started meanwhile (a mover thread
+#: that just let go of one may still be finishing). It was 5 s: on a busy suite node a passed world now and then took
+#: longer (11-25: one teardown ERROR, the test PASSED, on 7 commits among 187 full suites). A world that is really
+#: kept (Mover._after_unsafe waits up to an hour) is still caught. Only a test whose world is still there waits.
+WORLD_GONE_S = 30.0
+
+
+def _holders(obj, limit: int = 8) -> List[str]:
+    """What keeps `obj`, by type: each referrer, and for an instance's __dict__ the instance; for a frame, its
+    function. (The failure below names these, so a real leak says what holds the world.)"""
+    out = []
+    for r in gc.get_referrers(obj):
+        if r is LIVE_WORLDS or isinstance(r, weakref.ref) or (isinstance(r, list) and r and r[0] is obj):
+            continue  # this check's own
+        if isinstance(r, types.FrameType):
+            out.append(f"frame {r.f_code.co_name} ({os.path.basename(r.f_code.co_filename)}:{r.f_lineno})")
+        elif isinstance(r, dict):
+            owners = [type(o).__name__ for o in gc.get_referrers(r) if getattr(o, "__dict__", None) is r]
+            out.append(f"dict of {owners[0]}" if owners else f"dict ({len(r)} keys)")
+        else:
+            out.append(type(r).__name__)
+        if len(out) >= limit:
+            break
+    return out
 
 
 @pytest.fixture(autouse=True)
@@ -253,7 +275,9 @@ def no_world_outlives_its_test():
     its movers, say -- keeps its devices, arenas and pools (100-300 MiB of address space) for the rest of the run,
     until a later world's mmap fails with ENOMEM under the suite's address-space cap (prlimit --as, 6 GiB) and hides
     what failed first (11-23: 22 rollback worlds, behind pull_lazy worlds failed before their unsafe reads ended). The
-    test that leaves one fails here instead, naming the threads still alive."""
+    test that leaves one fails here instead, naming the threads it started that are still alive and what holds the
+    world."""
+    before = set(threading.enumerate())
     yield
     for name in ("last_type", "last_value", "last_traceback", "last_exc"):
         if hasattr(sys, name):  # a failure's own frames keep its world (pytest drops them at the next test anyway)
@@ -261,14 +285,21 @@ def no_world_outlives_its_test():
     deadline = time.monotonic() + WORLD_GONE_S
     gc.collect()
     while len(LIVE_WORLDS) and time.monotonic() < deadline:
-        time.sleep(0.05)
+        started = [t for t in threading.enumerate() if t not in before and t is not threading.current_thread()]
+        if started:  # wait on what the test started (the likeliest holder), not a fixed nap
+            started[0].join(min(0.2, max(0.0, deadline - time.monotonic())))
+        else:
+            time.sleep(0.05)
         gc.collect()
-    left = [(w.seed, w.topology, sorted(w.ablate)) for w in list(LIVE_WORLDS)]
-    if left:
+    worlds = list(LIVE_WORLDS)
+    if worlds:
+        left = [(w.seed, w.topology, sorted(w.ablate)) for w in worlds]
+        held = _holders(worlds[0])
         LIVE_WORLDS.clear()  # each reported once: a later test's check sees only its own
-        threads = sorted(t.name for t in threading.enumerate() if t is not threading.main_thread())
-        pytest.fail(f"{len(left)} world(s) outlived the test, kept by something outside it: {left} (threads alive: "
-                    f"{threads})", pytrace=False)
+        del worlds
+        started = sorted(t.name for t in threading.enumerate() if t not in before)
+        pytest.fail(f"{len(left)} world(s) outlived the test by {WORLD_GONE_S:.0f} s, kept by something outside it: "
+                    f"{left} (held by: {held}; threads this test started still alive: {started})", pytrace=False)
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import REWIND_TAIL_ENV  # noqa: E402
