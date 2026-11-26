@@ -199,7 +199,9 @@ EGRESS_WAIT_MARGIN_S_ENV = "TRTLLM_KV_POOL_EGRESS_WAIT_MARGIN_S"  # on top of et
 #: reads' done_s): no re-bind before the granted reads can end. Counted as bind_rebind_at_eta.
 REBIND_AT_ETA_ENV = "TRTLLM_KV_POOL_EGRESS_REBIND_AT_ETA"
 #: The context's compute per prompt token, to price a recompute against a wait (11-24 A02 S1: a 680 k-token prompt in
-#: ~46 s on one DEP4 rank: 6.8e-5 s per token).
+#: ~46 s on one DEP4 rank: 6.8e-5 s per token). A measured constant of one shape, not derived: it is that rank's
+#: throughput -- it changes with the DEP degree, the model and the prompt's length (attention is quadratic) -- and
+#: the default (CtxTunables.recompute_s_per_token) is that one measurement (the E'' switch lists set it explicitly).
 RECOMPUTE_S_PER_TOKEN_ENV = "TRTLLM_KV_POOL_RECOMPUTE_S_PER_TOKEN"
 #: Set to 1 (default off) for the cost rule on what a bind waits for (the colleague's invariant 2, coordinator 11-24):
 #: a bind waits for a state with an ETA (the answer's eta_s, else -- the wait's fourth element no_eta false -- its
@@ -233,7 +235,9 @@ REBASED_HANDOFF_ENV = "TRTLLM_KV_POOL_REBASED_HANDOFF"
 #: pass of such a request. A segment without room, an answer that never comes (timeout, a lost link) or one that comes
 #: after its blocks were computed: those blocks are not written to the host (nothing waits for them), and from the
 #: first row not written the chain's new blocks are its generation rank's at the hand-off, pulled after the decode.
-#: K must cover a pass: a pass of max_num_tokens 8192 at 32 tokens a block writes 8 segments.
+#: Unset: off (as before). `auto`: K covers one pass, from the engine (`fa_ahead_segments`: max_num_tokens 8192 at 32
+#: tokens a block and SEGMENT_BLOCKS 32 a segment: 8; off (0) where the engine's max_num_tokens is not known). A number:
+#: K (0: off).
 FA_AHEAD_ENV = "TRTLLM_KV_POOL_FA_AHEAD"
 #: 1 (default off; design 102 section 4.5): with FA_AHEAD_ENV, a `fa_more` is sent without waiting -- the directory
 #: thread goes on with its queue (hand-offs, load_done) and the answer is taken on the client's receiver thread (the
@@ -357,6 +361,15 @@ LOG_FIRST = 20  # rate-limited warnings: the first ones, then every LOG_EVERY-th
 LOG_EVERY = 1000
 
 
+def fa_ahead_segments(max_num_tokens: Optional[int], tokens_per_block: int) -> int:
+    """FA_AHEAD_ENV's default: the segments one pass writes at most, ceil(ceil(max_num_tokens / tokens_per_block) /
+    SEGMENT_BLOCKS) -- 0 (off) without the engine's max_num_tokens."""
+    if not max_num_tokens or tokens_per_block <= 0:
+        return 0
+    blocks = -(-int(max_num_tokens) // int(tokens_per_block))
+    return -(-blocks // SEGMENT_BLOCKS)
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     try:
@@ -429,12 +442,12 @@ class CtxTunables:
     egress_wait_max_s: float = 60.0
     egress_wait_margin_s: float = 0.5
     rebind_at_eta: bool = False  # REBIND_AT_ETA_ENV
-    recompute_s_per_token: float = 6.8e-5
+    recompute_s_per_token: float = 6.8e-5  # RECOMPUTE_S_PER_TOKEN_ENV: one DEP4 rank's measurement (11-24 A02 S1)
     cut_by_cost: bool = False  # CUT_BY_COST_ENV
     noneta_wait_s: float = 2.0  # NONETA_WAIT_S_ENV
     recompute_weight: float = 1.0  # RECOMPUTE_WEIGHT_ENV
     rebased_handoff: bool = False  # REBASED_HANDOFF_ENV
-    fa_ahead: int = 0  # FA_AHEAD_ENV (segments)
+    fa_ahead: int = 0  # FA_AHEAD_ENV (segments; unset: 0, off; `auto`: `fa_ahead_segments` of the engine)
     fa_more_async: bool = False  # FA_MORE_ASYNC_ENV
     win_reask: int = 0  # WIN_REASK_ENV
     verify_timeout_s: float = 30.0
@@ -455,7 +468,11 @@ class CtxTunables:
     tombstones: int = 65536
 
     @classmethod
-    def from_env(cls) -> "CtxTunables":
+    def from_env(cls, fa_ahead_auto: int = 0) -> "CtxTunables":
+        """The environment's tunables; `fa_ahead_auto`: FA_AHEAD_ENV's value when it says `auto` (the engine's
+        `fa_ahead_segments`); unset it is 0 (off)."""
+        raw = os.environ.get(FA_AHEAD_ENV, "").strip()
+        fa_ahead = max(0, int(fa_ahead_auto)) if raw.lower() == "auto" else max(0, int(float(raw))) if raw else 0
         return cls(admit_wait_s=_env_float(ADMIT_WAIT_MS_ENV, 5.0) / 1e3,
                    answer_ttl_s=_env_float(ANSWER_TTL_S_ENV, 10.0),
                    request_timeout_s=_env_float(REQUEST_TIMEOUT_S_ENV, 1.0),
@@ -470,7 +487,7 @@ class CtxTunables:
                    noneta_wait_s=max(0.0, _env_float(NONETA_WAIT_S_ENV, 2.0)),
                    recompute_weight=max(0.0, _env_float(RECOMPUTE_WEIGHT_ENV, 1.0)),
                    rebased_handoff=os.environ.get(REBASED_HANDOFF_ENV, "0").strip() == "1",
-                   fa_ahead=max(0, int(_env_float(FA_AHEAD_ENV, 0.0))),
+                   fa_ahead=fa_ahead,
                    fa_more_async=os.environ.get(FA_MORE_ASYNC_ENV, "0").strip() == "1",
                    win_reask=max(0, int(_env_float(WIN_REASK_ENV, 0.0))),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
@@ -5489,12 +5506,13 @@ def load_yield_s(environ=os.environ) -> float:
 
 
 def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]], rank: int,
-                   device_index: Optional[int], load_streams: Sequence[Any], save_stream: Any) -> CtxPool:
+                   device_index: Optional[int], load_streams: Sequence[Any], save_stream: Any,
+                   max_num_tokens: Optional[int] = None) -> CtxPool:
     """Attach to this machine's mover, check this rank's GPU against its machine's export (remote.check_slot: the
     pool does not start on a mismatch), map the arenas, say hello to the directory (once, with the layout), take this
     rank's ring and check area from its machine's export, and start the pool's threads. `load_streams` /
     `save_stream`: CUDA streams (torch) the worker created on this rank's device, one per loader thread and the
-    copy-on-save one."""
+    copy-on-save one; `max_num_tokens`: the engine's tokens a pass at most (FA_AHEAD_ENV's default)."""
     import torch
 
     from .layout import from_kv_layout
@@ -5507,8 +5525,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     pool_only = check_pool_only("ctx", rank)  # pool-only: no Mooncake client made, no master address read; or raises
     if pool_only:
         _log("warning", pool_only)
-    tun = CtxTunables.from_env()
     layout = from_kv_layout(kv_layout)
+    tun = CtxTunables.from_env(fa_ahead_auto=fa_ahead_segments(max_num_tokens, int(layout.tokens_per_block)))
     socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()
     if not socket_path:
         raise ValueError(f"the context side needs this machine's mover socket ({MOVER_SOCKET_ENV})")
@@ -5586,7 +5604,7 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
          "keep_on_gen": keep_on(), "pull_gibps_fixed": _float_env(PULL_GIBPS_FIXED_ENV) or None,
          "pool": os.environ.get("TRTLLM_KV_POOL", ""), "load_is_move": bool(pool.load_is_move),
          "load_liveness": bool(pool.load_liveness), "card_bps": card_bps, "machine_bps": machine_bps,
-         "gen_read_bps": gen_read_bps, "reader_share": 1.0 / slots,
+         "gen_read_bps": gen_read_bps, "reader_share": 1.0 / slots, "fa_ahead": tun.fa_ahead,
          "no_reuse": os.environ.get(CTX_NO_REUSE_ENV, "").strip() == "1", "readback": float(s.readback),
          "directory_writeback": (getattr(directory, "hello", None) or {}).get("gen_writeback")}, sort_keys=True))
     return pool.register()

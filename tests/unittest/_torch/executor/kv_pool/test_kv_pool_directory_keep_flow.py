@@ -53,8 +53,8 @@ def pool(**options) -> Pool:
     options.setdefault("keep_on_gen", True)
     options.setdefault("keep_flow_h_s", 1.0)
     options.setdefault("demote_small_tokens", 0)
-    options.setdefault("keep_low_water_gib", 2 * PAGE / GIB)
-    options.setdefault("keep_early_band_gib", 2 * PAGE / GIB)
+    options.setdefault("keep_low_water_share", 2 / 100)  # (of `room`'s 100 pages)
+    options.setdefault("keep_early_band_share", 2 / 100)
     return Pool(gen_writeback="pull_lazy", pullers=("m0", ), segments=8, **options)
 
 

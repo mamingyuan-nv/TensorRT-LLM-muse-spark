@@ -167,8 +167,12 @@ the chains held on the ranks are the pool's like its ends. Each held chain is ma
 (`keep_mark`: held -- its rank keeps it, readable there --, demoting -- selected, its pulls on their way), and takes
 its place in the pool's one LRU by its end's (`_chain_order`; a chain whose end went: when its decode ended): a short
 rank's held chains are taken oldest first by that order, not by when their decodes ended. No output length is used.
-The watermark (design 89 step 3): a rank's FA marks are in bytes, not shares -- its low water `keep_low_water_gib`
-(at least what its refused admissions need) and an early band `keep_early_band_gib` above it. Under the low water,
+The watermark (design 89 step 3): a rank's FA marks are shares of its own FA pool (its room's total_pages), so they
+follow the pool's size whatever the parallel shape -- its low water `keep_low_water_share` (at least what its refused
+admissions need) and an early band `keep_early_band_share` above it, in pages as share x total_pages, not rounded (a
+free page count is compared with them as is). Their defaults are the byte marks the coordinator set 11-23 (19 GiB and
+7.8 GiB) as shares of the FA pool they were set on: a DEP16 generation rank's 183,744 pages of 1 MiB (179.4375 GiB; s60
+2265901, E1 2239076), where they give the same 19,456 and 7,987.2 pages the bytes gave. Under the low water,
 as many whole chains are taken as bring it back above (counted at the rank's pages per held chain, as pull_lazy
 does); in the band, one chain a step (the instance's step, since the band last took one) up to the band's top. The
 window group keeps pull_lazy's shares. A chain taken is demoted -- pulled, as pull_lazy does -- if it is younger than
@@ -281,9 +285,10 @@ hand-off's prefix stays on the host and adds nothing); K is capped at keep_budge
 pool; and B = FA - min(K, cap): the clean bytes in decode have their home on the host and take no budget. D stays
 every hand-off's bytes (a readout).
 keep_budget_admit_reserve (TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE=1; off by default; either formula): B is less an
-admission reserve, the largest hand-off its rank has taken so far plus keep_low_water_gib -- a rank goes over its
-budget (its hand-offs inclusive) while its FA still has room for the next admission (E''-alpha keepsim at the measured
-E 8.1 GiB/s: formula 2's admissions waited for urgent pulls in 16 % of the requests).
+admission reserve, the largest hand-off its rank has taken so far plus its low water (keep_low_water_share of its FA
+pool, its hello's fa_pool_pages) -- a rank goes over its budget (its hand-offs inclusive) while its FA still has room
+for the next admission (E''-alpha keepsim at the measured E 8.1 GiB/s: formula 2's admissions waited for urgent pulls
+in 16 % of the requests).
 
 Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
 continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
@@ -691,9 +696,13 @@ DEFAULTS = {
     "keep_on_gen": False,  # pull_lazy: held chains in the pool's one LRU, marked reclaimable / demotable, a short
     #                        rank's taken oldest first by their ends' order (design 89 section 2.8;
     #                        TRTLLM_KV_POOL_KEEP_ON_GEN=1)
-    "keep_low_water_gib": 19.0,  # keep_on_gen: a rank's FA low water (the coordinator 11-23; perf worker's
-    #                              gen_release.py on GL19-11b; TRTLLM_KV_POOL_GEN_LOW_WATER_GIB) ...
-    "keep_early_band_gib": 7.8,  # ... and the early band above it: one chain a step (TRTLLM_KV_POOL_GEN_EARLY_BAND_GIB)
+    # keep_on_gen: a rank's FA low water, a share of its FA pool (its room's total_pages; the coordinator 11-23 set it
+    # as 19 GiB -- perf worker's gen_release.py on GL19-11b -- on a DEP16 rank's 179.4375 GiB, 183,744 pages of 1 MiB:
+    # 19,456 pages there; TRTLLM_KV_POOL_KEEP_LOW_WATER_SHARE) ...
+    "keep_low_water_share": 19.0 / 179.4375,
+    # ... and the early band above it, one chain a step (7.8 GiB on that pool: 7,987.2 pages;
+    # TRTLLM_KV_POOL_KEEP_EARLY_BAND_SHARE)
+    "keep_early_band_share": 7.8 / 179.4375,
     "keep_flow": True,  # keep_on_gen: the keep's flow balance -- a rank keeps only while D <= rho x E, its band's top
     #                     at least low water + (D + G) x H (the module doc; TRTLLM_KV_POOL_KEEP_FLOW=0: off)
     "keep_flow_rho": 0.8,  # ... rho (TRTLLM_KV_POOL_KEEP_FLOW_RHO)
@@ -789,9 +798,10 @@ DEFAULTS = {
     "keep_budget_k_cap_share": 0.5,  # ... formula 2: K's cap, a share of the rank's FA pool
     #                                  (TRTLLM_KV_POOL_KEEP_BUDGET_K_CAP_SHARE, 0 < share <= 1)
     "keep_budget_admit_reserve": False,  # ... B less an admission reserve: the largest hand-off its rank has taken
-    #                                      so far plus keep_low_water_gib -- room kept for the next admission, so a
-    #                                      rank goes over its budget (its hand-offs inclusive) before its FA fills
-    #                                      (E''-alpha keepsim at the measured E: formula 2's admissions waited 16 %).
+    #                                      so far plus the low water (keep_low_water_share of its FA pool) -- room
+    #                                      kept for the next admission, so a rank goes over its budget (its
+    #                                      hand-offs inclusive) before its FA fills (E''-alpha keepsim at the
+    #                                      measured E: formula 2's admissions waited 16 %).
     #                                      Off by default (TRTLLM_KV_POOL_KEEP_BUDGET_ADMIT_RESERVE=1 on)
     "keep_policy": "budget",  # keep_on_gen (pull_lazy): "budget" -- the layers above as set; "watermark" (with
     #                           home_last_taker only: refused without it)
@@ -800,7 +810,7 @@ DEFAULTS = {
     #                           a rank keeps every chain whose decode ended and gives up its oldest (the pool's LRU,
     #                           `_keep_take`: demoted or dropped as ever) only while its free share in a pool group is
     #                           under max(lazy_low, need / total), until it would be back at that + lazy_band; none
-    #                           of the other layers decides then -- the byte low water and early band, keep_flow's
+    #                           of the other layers decides then -- keep_on_gen's low water and early band, keep_flow's
     #                           pause, keep_budget (B / K / Q: no inclusive hand-off for a budget), the hold valve's
     #                           bind rule, keep_max_age_s, keep_max_share (`_wm_on`)
     "home_last_taker": False,  # keep_policy watermark (TRTLLM_KV_POOL_HOME_LAST_TAKER=1; E''-gamma P2): a chain's
@@ -1403,6 +1413,9 @@ class Directory:
             raise ValueError(f"keep_budget_formula {self.keep_budget_formula!r}: 1 or 2")
         if not 0 < float(self.keep_budget_k_cap_share) <= 1:
             raise ValueError(f"keep_budget_k_cap_share {self.keep_budget_k_cap_share!r}: 0 < share <= 1")
+        if not (0 <= float(self.keep_low_water_share) < 1 and 0 <= float(self.keep_early_band_share) < 1):
+            raise ValueError(f"keep_low_water_share {self.keep_low_water_share!r} / keep_early_band_share "
+                             f"{self.keep_early_band_share!r}: 0 <= low < 1, 0 <= band < 1")
         if not (0 <= float(self.lazy_low) < 1 and 0 <= float(self.lazy_band) < 1):  # (low 0: short by a need alone)
             raise ValueError(f"lazy_low {self.lazy_low!r} / lazy_band {self.lazy_band!r}: 0 <= low < 1, 0 <= band < 1")
         if self.keep_policy not in ("budget", "watermark"):
@@ -2527,7 +2540,7 @@ class Directory:
         nothing, and none has room for it --, so wherever the router's held-KV key places the chain (the least held
         rank) it would push that rank past its budget. A rank's room: in pull mode its hold budget less what it holds
         (`_hold_budget` - `_held`); with keep_on_gen (pull_lazy) its last room report's free FA pages above its early
-        band's top (`_keep_marks`: max(keep_low_water_gib, its need) + keep_early_band_gib) -- the pages it may still
+        band's top (`_keep_marks`: max(its low water, its need) + its early band) -- the pages it may still
         keep before the watermark takes its oldest chains; the pull-mode budget is not used there (no double count),
         a rank without a report yet has room. False without generation ranks, or in another mode."""
         if not (self.hold_valve and self.gen_peers) or self._wm_on():  # (keep_policy watermark: no bind valve)
@@ -2620,12 +2633,13 @@ class Directory:
         """B = FA - K - clean bytes in decode: with dirty <= B its free and clean finished pages stay >= K, the
         backlog its own hand-offs build before E drains them -- no admission waits on a write-back. Infinite while
         its hello named no FA pool. keep_budget_formula 2: B = FA - min(K, keep_budget_k_cap_share x FA) -- the clean
-        bytes in decode have their home on the host and take no budget."""
+        bytes in decode have their home on the host and take no budget. keep_budget_admit_reserve: B is less the
+        largest hand-off so far and the low water (keep_low_water_share x FA)."""
         fa = int(self.peers.get(self.gen_peers.get(key), {}).get("fa_pool_pages") or 0) * self.fa_page_bytes
         if fa <= 0:
             return math.inf
         k = b.k if k is None else k
-        reserve = (b.big + self.keep_low_water_gib * (1 << 30)) if self.keep_budget_admit_reserve else 0.0
+        reserve = (b.big + self.keep_low_water_share * fa) if self.keep_budget_admit_reserve else 0.0
         if self.keep_budget_formula == 2:
             return fa - min(k, float(self.keep_budget_k_cap_share) * fa) - reserve
         return fa - k - self._kb_clean_live(key, b) - reserve
@@ -7656,7 +7670,7 @@ class Directory:
             del freed[rid]  # the report came after its rank released it: its pages are in the report's free
         n = r["held_finished"]
         keep = self._keep_on()
-        wm = keep and self._wm_on()  # (keep_policy watermark: the share marks below, no age cap, no byte marks)
+        wm = keep and self._wm_on()  # (keep_policy watermark: lazy_low / lazy_band below, no age cap, no keep marks)
         if keep and self.keep_max_age_s > 0 and not wm:
             self._keep_aged(key, held, sel, freed, now)
         marks = self._keep_marks(r) if keep and not wm else None
@@ -7754,14 +7768,15 @@ class Directory:
         return self.keep_on_gen and self.gen_writeback == "pull_lazy"
 
     def _keep_marks(self, r: dict) -> Optional[Tuple[float, float]]:
-        """`keep_on_gen`: a rank's FA low water -- keep_low_water_gib at the pool's FA page bytes, at least what its
-        refused admissions need -- and its early band's top (keep_early_band_gib above), in pages; None before the
-        FA page size is known. With keep_flow the top is at least the low water + (D + G) x keep_flow_h_s: H seconds
-        of the rank's admissions and decode growth (its room's admit_bps, grow_bps)."""
+        """`keep_on_gen`: a rank's FA low water -- keep_low_water_share of its room's total_pages, at least what its
+        refused admissions need -- and its early band's top (keep_early_band_share of them above), in pages, not
+        rounded; None before the FA page size is known. With keep_flow the top is at least the low water + (D + G) x
+        keep_flow_h_s: H seconds of the rank's admissions and decode growth (its room's admit_bps, grow_bps)."""
         if self.fa_page_bytes <= 0:
             return None
-        low = max(self.keep_low_water_gib * (1 << 30) / self.fa_page_bytes, float(r["need_pages"]))
-        top = low + self.keep_early_band_gib * (1 << 30) / self.fa_page_bytes
+        total = r["total_pages"]
+        low = max(self.keep_low_water_share * total, float(r["need_pages"]))
+        top = low + self.keep_early_band_share * total
         if self._keep_flow_on():
             flow = (r.get("admit_bps") or 0.0) + (r.get("grow_bps") or 0.0)
             top = max(top, low + flow * self.keep_flow_h_s / self.fa_page_bytes)
@@ -8147,7 +8162,7 @@ class Directory:
         return {"on": self._keep_on(), **marks, "older_than_host_tail": older,
                 "oldest_held_age_s": round(now - oldest, 3) if oldest is not None else None,
                 "host_tail_age_s": round(now - tail, 3) if tail is not None else None,
-                "low_water_gib": self.keep_low_water_gib, "early_band_gib": self.keep_early_band_gib,
+                "low_water_share": self.keep_low_water_share, "early_band_share": self.keep_early_band_share,
                 **{k: c.get(f"keep_{k}", 0) for k in ("demoted_chains", "dropped_chains", "dropped_blocks",
                                                       "kept_segments", "busy_segments", "band_chains", "low_chains",
                                                       "waiting_chains", "redropped_chains", "landed_kept_age",
@@ -10236,7 +10251,7 @@ def effective_line(d: "Directory") -> str:
     writeback (d2h | pull | pull_lazy), keep_on_gen (TRTLLM_KV_POOL_KEEP_ON_GEN=1), pull_gibps_fixed (P per generation
     GPU, GiB/s; null: not fixed), pool (TRTLLM_KV_POOL); then the directory's own: load_is_move, pull_source_rule,
     gen_move, the hold valve (hold_valve, hold_committed, hold_bind_per_rank, hold_share, hold_s), keep_on (keep_on_gen
-    in effect: pull_lazy), its marks (keep_low_water_gib, keep_early_band_gib), its flow balance (keep_flow_on: in
+    in effect: pull_lazy), its marks (keep_low_water_share, keep_early_band_share), its flow balance (keep_flow_on: in
     effect; keep_flow_rho, keep_flow_hyst, keep_flow_h_s, keep_flow_tau_s) and its backstops (keep_pad_release,
     keep_max_age_s, keep_max_share, keep_timeout_drop, keep_timeout_drop_n) and its dirty-byte budget (keep_budget,
     keep_budget_tau_k_s, keep_budget_hold_floor_s, keep_budget_formula, keep_budget_k_cap_share)."""
@@ -10245,9 +10260,9 @@ def effective_line(d: "Directory") -> str:
            "keep_on": d._keep_on(), "keep_flow_on": d._keep_flow_on(), "watermark_on": d._wm_on(),
            "keep_budget_on": d._kb_on()}
     for k in ("load_is_move", "pull_source_rule", "gen_move", "hold_valve", "hold_committed", "hold_bind_per_rank",
-              "hold_share", "hold_s", "keep_low_water_gib", "keep_early_band_gib", "keep_flow_rho", "keep_flow_hyst",
-              "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s", "keep_max_share",
-              "keep_timeout_drop", "keep_timeout_drop_n", "keep_budget", "keep_budget_tau_k_s",
+              "hold_share", "hold_s", "keep_low_water_share", "keep_early_band_share", "keep_flow_rho",
+              "keep_flow_hyst", "keep_flow_h_s", "keep_flow_tau_s", "keep_pad_release", "keep_max_age_s",
+              "keep_max_share", "keep_timeout_drop", "keep_timeout_drop_n", "keep_budget", "keep_budget_tau_k_s",
               "keep_budget_hold_floor_s", "keep_budget_formula", "keep_budget_k_cap_share",
               "keep_budget_admit_reserve", "keep_policy", "home_last_taker", "lazy_low", "lazy_band"):
         eff[k] = getattr(d, k, None)
@@ -10300,11 +10315,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["move_used_only"] = False  # A/B only: moves take the whole grant again (I60's hole)
     if os.environ.get("TRTLLM_KV_POOL_KEEP_ON_GEN", "").strip() == "1" and "keep_on_gen" not in options:
         options["keep_on_gen"] = True  # pull_lazy: held chains in the pool's one LRU (design 89 section 2.8)
-    for env, key in (("TRTLLM_KV_POOL_GEN_LOW_WATER_GIB", "keep_low_water_gib"),
-                     ("TRTLLM_KV_POOL_GEN_EARLY_BAND_GIB", "keep_early_band_gib")):
-        v = os.environ.get(env, "").strip()
+    for env in ("TRTLLM_KV_POOL_GEN_LOW_WATER_GIB", "TRTLLM_KV_POOL_GEN_EARLY_BAND_GIB"):
+        if os.environ.get(env, "").strip():  # (a recipe still setting a byte mark must not run silently without it)
+            parser.error(f"{env} is gone: keep_on_gen's marks are shares of a rank's FA pool now "
+                         "(TRTLLM_KV_POOL_KEEP_LOW_WATER_SHARE, TRTLLM_KV_POOL_KEEP_EARLY_BAND_SHARE)")
+    for key in ("keep_low_water_share", "keep_early_band_share"):
+        v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:
-            options[key] = float(v)  # keep_on_gen's watermark (the coordinator 11-23: 19.0 and 7.8; a variant 19.0)
+            options[key] = float(v)  # keep_on_gen's watermark, shares of the rank's FA pool
     if os.environ.get("TRTLLM_KV_POOL_KEEP_FLOW", "").strip() == "0" and "keep_flow" not in options:
         options["keep_flow"] = False  # the keep's flow balance off: the watermark alone, as before
     if os.environ.get("TRTLLM_KV_POOL_KEEP_PAD_RELEASE", "").strip() == "0" and "keep_pad_release" not in options:

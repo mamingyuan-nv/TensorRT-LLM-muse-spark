@@ -29,9 +29,6 @@ from directory_fakes import Pool, chain
 
 pytestmark = pytest.mark.cpu_only
 
-PAGE = 1 << 20  # a FA page (block) here: 2 grains
-GIB = float(1 << 30)
-
 
 def pool(pullers=("m0", ), **options) -> Pool:
     """pull_lazy with keep_on_gen, FA low water 2 pages and no band (a report with 50 of 100 free is never short),
@@ -39,8 +36,8 @@ def pool(pullers=("m0", ), **options) -> Pool:
     options.setdefault("quiet_s", 0.0)
     options.setdefault("keep_on_gen", True)
     options.setdefault("demote_small_tokens", 0)
-    options.setdefault("keep_low_water_gib", 2 * PAGE / GIB)
-    options.setdefault("keep_early_band_gib", 0.0)
+    options.setdefault("keep_low_water_share", 2 / 100)  # (of `room`'s 100 pages)
+    options.setdefault("keep_early_band_share", 0.0)
     return Pool(gen_writeback="pull_lazy", pullers=pullers, **options)
 
 
@@ -158,7 +155,7 @@ def test_bridge_copies_go_first_under_the_low_water_and_count_until_the_rank_rep
     """With a `_release_bridges` (line S's) the low water asks it first: 6 pages short, 4 released -- one chain of 8
     for the other 2, not one for 6 --; a tick before the rank's next report asks only for what is still missing, a
     report lazy_release_s later shows them in its free pages. Without bridges to give, chains as before."""
-    p = pool(keep_low_water_gib=20 * PAGE / GIB, segments=8)
+    p = pool(keep_low_water_share=20 / 100, segments=8)
     for i, rid in enumerate(("a", "b", "c")):
         finished(p, rid, first_page=10 * i)
         p.t += 1.0

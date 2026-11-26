@@ -115,6 +115,10 @@ MACHINE_BPS_ENV = "TRTLLM_KV_POOL_MACHINE_BPS"
 #: start, before it serves, and nothing after (`RemoteArenas.import_at_start`); and how long it waits for their
 #: exports at most (the movers make their arenas once their engines attached: the slowest machine's reclaim and
 #: creation). Past it the pool does not start: never a half-mapped pool, never a map while serving.
+#: The count is the job's machine count, and nothing here can derive it: an engine sees the arenas offered so far
+#: (the directory learns a machine when its mover says hello, and the movers start with their engines), never how
+#: many are still to come -- that is what the count waits for. So it has no default value: the launcher, which lays
+#: out the job's machines, sets it (the srt recipes: prefill nodes + decode nodes).
 IMPORT_AT_START_ENV = "TRTLLM_KV_POOL_IMPORT_AT_START"
 IMPORT_WAIT_S_ENV = "TRTLLM_KV_POOL_IMPORT_WAIT_S"
 IMPORT_WAIT_S = 1800.0

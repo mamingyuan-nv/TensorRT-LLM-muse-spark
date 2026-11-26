@@ -265,8 +265,8 @@ KEEP_LOW_PAGES, KEEP_BAND_PAGES = 32, 13
 #: ... its orphans' chains (`World(orphans=...)`: more than a host arena's free room) and their siblings' turns
 ORPHAN_BLOCKS, ORPHAN_TURNS = (40, 60), 40
 #: (its backstops off -- the age cap, the per-rank cap: the watermark's own rules, I65-I79; KEEP_CAPS turns them on)
-KEEP_OPTS = dict(keep_on_gen=True, keep_low_water_gib=KEEP_LOW_PAGES * PAGE_BYTES / GIB,
-                 keep_early_band_gib=KEEP_BAND_PAGES * PAGE_BYTES / GIB, demote_small_tokens=0, early_demote=False,
+KEEP_OPTS = dict(keep_on_gen=True, keep_low_water_share=KEEP_LOW_PAGES / LAZY_FA,
+                 keep_early_band_share=KEEP_BAND_PAGES / LAZY_FA, demote_small_tokens=0, early_demote=False,
                  keep_max_age_s=0.0, keep_max_share=0.0)
 KEEP_CAPS = dict(keep_max_age_s=300.0, keep_max_share=0.7)  # (the pool's defaults, items 11c / 11d)
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
@@ -1277,10 +1277,10 @@ class World:
         return not g and self.d._keep_on()
 
     def _keep_marks(self, rep: dict):
-        """keep_on_gen: a report's FA low water and band top in pages -- the options' GiB at the world's page, the
-        low water at least the report's need."""
-        low = max(self.d.keep_low_water_gib * GIB / PAGE_BYTES, float(rep["need_pages"]))
-        return low, low + self.d.keep_early_band_gib * GIB / PAGE_BYTES
+        """keep_on_gen: a report's FA low water and band top in pages -- the options' shares of its total, the low
+        water at least the report's need."""
+        low = max(self.d.keep_low_water_share * rep["total_pages"], float(rep["need_pages"]))
+        return low, low + self.d.keep_early_band_share * rep["total_pages"]
 
     def _keep_over(self, rep: dict, key: str) -> float:
         """keep_max_share (item 11d): the FA pages a rank's room says it keeps past keep_max_share of its pool (<=
@@ -3275,10 +3275,10 @@ KEEP_CAUGHT_BY = {"I65": "hold", "I68": "lruage", "I77": "release", "I79": "sibl
 def test_a_keep_world_demotes_young_held_chains_and_drops_old_ones(seed, band):
     """keep_on_gen, its band at the coordinator's ratio and as wide as its low water (the variant arm, 19 + 19 GiB):
     every check holds -- lruage (a drop only of a chain older than the host's oldest end, no free room for it),
-    sibling, lazy_order by the one LRU, lazy_count by the byte marks, the drain's hold --, and on every seed the
+    sibling, lazy_order by the one LRU, lazy_count by the keep marks, the drain's hold --, and on every seed the
     watermark demoted and dropped chains, under its low water and in its band, and some drop met segments younger
     ends use (pulled, or left on the rank: I79's case)."""
-    w = World(seed, **dict(KEEP, options=dict(KEEP_OPTS, keep_early_band_gib=band * PAGE_BYTES / GIB))).run()
+    w = World(seed, **dict(KEEP, options=dict(KEEP_OPTS, keep_early_band_share=band / LAZY_FA))).run()
     st = w.d.keep_stats()
     assert all(st[k] for k in ("demoted_chains", "dropped_chains", "band_chains", "low_chains", "episodes")), st
     assert st["kept_segments"] + st["left_segments"], st
@@ -3303,7 +3303,7 @@ def test_a_keep_world_with_its_caps_keeps_every_check(seed):
 #: and a cap one held finished chain is past (a 2^-20 share: one page) -- every selection before the drain, where
 #: every admission needs a whole pool, is the cap's.
 KEEP_CAP_ONLY = dict(KEEP, lazy_fa=1 << 20, lazy_win=1 << 20,
-                     options=dict(KEEP_OPTS, keep_low_water_gib=0.0, keep_early_band_gib=0.0, keep_max_age_s=0.0,
+                     options=dict(KEEP_OPTS, keep_low_water_share=0.0, keep_early_band_share=0.0, keep_max_age_s=0.0,
                                   keep_max_share=1.0 / (1 << 20)))
 
 

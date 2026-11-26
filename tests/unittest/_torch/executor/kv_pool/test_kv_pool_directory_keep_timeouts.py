@@ -28,7 +28,6 @@ from directory_fakes import Pool, chain
 pytestmark = pytest.mark.cpu_only
 
 PAGE = 1 << 20
-GIB = float(1 << 30)
 DUE = 30.0  # a pull's deadline (plan_due_s)
 
 
@@ -38,8 +37,8 @@ def pool(**options) -> Pool:
     options.setdefault("quiet_s", 0.0)
     options.setdefault("keep_on_gen", True)
     options.setdefault("demote_small_tokens", 0)
-    options.setdefault("keep_low_water_gib", 2 * PAGE / GIB)
-    options.setdefault("keep_early_band_gib", 0.0)
+    options.setdefault("keep_low_water_share", 2 / 100)  # (of the room's 100 pages)
+    options.setdefault("keep_early_band_share", 0.0)
     options.setdefault("keep_max_age_s", 0.0)
     options.setdefault("keep_max_share", 0.0)
     options.setdefault("max_attempts", 10)

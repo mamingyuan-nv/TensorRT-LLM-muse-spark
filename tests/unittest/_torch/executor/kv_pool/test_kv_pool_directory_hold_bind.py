@@ -130,11 +130,12 @@ def test_a_valve_chain_whose_context_write_finds_no_room_is_the_pools_loss():
 
 
 def lazy(**options) -> Pool:
-    """pull_lazy with keep_on_gen: each rank's low water 4 FA pages and its early band 2 more (top 6 pages)."""
+    """pull_lazy with keep_on_gen: each rank's low water 4 FA pages and its early band 2 more (top 6 pages) -- shares of
+    its 64 (`room`'s total)."""
     options.setdefault("gen_writeback", "pull_lazy")
     options.setdefault("keep_on_gen", True)
-    options.setdefault("keep_low_water_gib", 4 * MIB / GIB)
-    options.setdefault("keep_early_band_gib", 2 * MIB / GIB)
+    options.setdefault("keep_low_water_share", 4 / 64)
+    options.setdefault("keep_early_band_share", 2 / 64)
     options.setdefault("demote_small_tokens", 0)
     return pool(**options)
 

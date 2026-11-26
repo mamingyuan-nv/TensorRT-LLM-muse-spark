@@ -27,21 +27,20 @@ __extra_import_path__ = ["."]
 import pytest
 
 pytest.importorskip("xxhash")
-from gen_fakes import PAGE, GenWorld, gs  # noqa: E402
+from gen_fakes import GenWorld, gs  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
-GIB = float(1 << 30)
 STEPS = 40  # 2 s of the world's steps: bounded, far under any pull's deadline (30 s)
 KEPT = 4  # chains rank 0 keeps: 2 window pages each fill its 8
 
 
 def world(pad: bool, quiet_s: float = 29.0, hold: bool = False) -> GenWorld:
     """Two DEP ranks of one instance, pool-full on both sides (the directory's keep_on_gen set on it: GenWorld's
-    keep_on_gen is the pools'), FA low water 2 pages, no band; 8 window pages a rank, 2 a request; `quiet_s` of
-    every 30 s no pull goes (29: none in these 2 s); `hold`: every mover holds the pulls it gets."""
+    keep_on_gen is the pools'), FA low water 2 of a rank's 64 pages, no band; 8 window pages a rank, 2 a request;
+    `quiet_s` of every 30 s no pull goes (29: none in these 2 s); `hold`: every mover holds the pulls it gets."""
     w = GenWorld(ranks=2, writeback="pull_lazy", keep_on_gen=True, pad_release=pad, win_slots=8, win_pages=2,
-                 keep_low_water_gib=2 * PAGE / GIB, keep_early_band_gib=0.0, keep_pad_release=pad,
+                 keep_low_water_share=2 / 64, keep_early_band_share=0.0, keep_pad_release=pad,
                  demote_small_tokens=0, quiet_s=quiet_s)
     w.d.keep_on_gen = True
     for mover in w.movers.values():
