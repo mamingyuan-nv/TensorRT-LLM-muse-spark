@@ -3483,6 +3483,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         gate = _GenInitHeadroom(groups, mgr.tokens_per_block, self._gen_growth_reserve_tokens)
         if getattr(self, "_kv_pool_gate", False):
             gate.on_deficit = self._kv_pool_gen_deficit()
+        else:
+            hooks = _kv_hooks()
+            if hooks is not None and hasattr(hooks, "on_kv_deficit"):
+                # an external KV pool holding pages for no running request makes room for the refused admission
+                gate.on_deficit = lambda pg, pages, req, free=None: hooks.on_kv_deficit(pg, pages, req)
         if not getattr(self, "_gen_headroom_first_logged", False):
             self._gen_headroom_first_logged = True
             logger.info(

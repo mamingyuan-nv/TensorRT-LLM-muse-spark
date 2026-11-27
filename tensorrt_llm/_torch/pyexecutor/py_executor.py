@@ -8219,6 +8219,12 @@ class PyExecutor:
         if pool is not None and getattr(pool, "keep_budget", False):
             from .kv_pool.gen_side import fit_eta_s
             pages += pool.fit_reclaim_pages(fit_eta_s())
+        hooks = getattr(self, "_kv_hooks", None)
+        if hooks is not None and hasattr(hooks, "reclaimable_pages") and pages >= 0:
+            # admission counts in-flight KV only: full-attention pages an external pool holds for no running
+            # request come back on demand (on_kv_deficit)
+            pages += int(min((hooks.reclaimable_pages(pg) for pg in gate.free
+                              if any(w is None for w in gate.windows[pg])), default=0))
         return pages, slots
 
     def _kv_pool_fit_need(self, unplaced, all_rank_states,

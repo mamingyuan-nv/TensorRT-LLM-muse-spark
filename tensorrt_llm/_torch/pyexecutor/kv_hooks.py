@@ -35,6 +35,15 @@ The hooks object implements every method of ``KvPoolHooks`` (duck-typed; checked
                        cache (the manager detaches it and does not close it)
 ``shutdown``           executor shutdown
 =====================  ==============================================================================================
+
+Optional (a pool that keeps KV in GPU memory between requests implements them; absent = 0 / nothing):
+
+=====================  ==============================================================================================
+``reclaimable_pages``  pages of a GPU pool group the pool holds for no running request and gives back on demand:
+                       generation admission (fit-aware binding) counts them as room (in-flight KV only)
+``on_kv_deficit``      the generation-init headroom gate refused a request for lack of pages in a pool group: the
+                       pool makes room (demotes or drops what it holds) for the next pass
+=====================  ==============================================================================================
 """
 
 import importlib
@@ -84,6 +93,13 @@ class KvPoolHooks:
 
     def shutdown(self) -> None:
         """The executor shuts down."""
+
+    def reclaimable_pages(self, pool_group: int) -> int:
+        """Optional: pages of ``pool_group`` held for no running request that the pool gives back on demand."""
+        return 0
+
+    def on_kv_deficit(self, pool_group: int, pages: int, request) -> None:
+        """Optional: generation admission lacks ``pages`` in ``pool_group`` for ``request``; make room."""
 
 
 def _spec() -> str:
