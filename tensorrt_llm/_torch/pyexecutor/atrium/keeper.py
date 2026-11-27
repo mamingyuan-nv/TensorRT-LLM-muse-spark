@@ -112,6 +112,38 @@ class Seam:
         cache.close()
         self.mgr.clear_stats_excluded(kid)
 
+    def free_slots(self) -> Dict[int, int]:
+        """Free (not evictable) GPU slots per layer group, from the manager's storage statistics."""
+        stats = self.mgr.get_storage_statistics(0)
+        return {g.layer_group_id: int(stats[g.pool_group].free) for g in self.layout.groups}
+
+    def prefree(self, layer_group_id: int, count: int, slice_pages: int = 256) -> int:
+        """Evict up to ``count`` droppable pages of a layer group's pool, ``slice_pages`` per manager call, so that a
+        later allocation of that many slots finds them free instead of evicting them in one long call. The slots are
+        lent as external pages slice by slice (each borrow takes free slots first, then evicts lowest priority, least
+        recently used first) and all given back at the end, also slice by slice. Returns the slots freed. GPU-only
+        managers only (external pages)."""
+        self.bind_thread()
+        free = self.free_slots()[layer_group_id]
+        want = int(count) + free
+        tags: List[int] = []
+        while len(tags) < want:
+            got = list(
+                self.mgr.borrow_external_pages(
+                    layer_group_id,
+                    min(int(slice_pages), want - len(tags)),
+                    0,
+                    PRIORITY_MAX + 1,
+                    self.stream,
+                )
+            )
+            if not got:
+                break
+            tags += got
+        for a in range(0, len(tags), int(slice_pages)):
+            self.mgr.release_external_pages(tags[a : a + int(slice_pages)], self.stream)
+        return max(0, len(tags) - free)
+
     def held_slots(self, cache, num_blocks: int) -> Dict[int, np.ndarray]:
         """Slot of each of the first ``num_blocks`` blocks of a cache in any state, per layer group (BAD_SLOT where
         the cache has no page). Reads the pages under the manager's shared lock."""
@@ -359,14 +391,23 @@ class ReceiveSlots:
 
     @classmethod
     def alloc(
-        cls, seam: Seam, scope, tokens, end: int, rewind: int = 0, match_local: bool = True
+        cls,
+        seam: Seam,
+        scope,
+        tokens,
+        end: int,
+        rewind: int = 0,
+        match_local: bool = True,
+        prefree_slice: int = 0,
     ) -> Optional["ReceiveSlots"]:
         """Allocate FA slots for the blocks this rank lacks and window slots for the window at ``end`` (+ rewind).
 
         With ``match_local`` the cache first matches ``tokens[:end]`` against this rank's tree, and only the blocks
         past the match get fresh slots (a match needs the window at its end, so FA blocks the rank has past its
         deepest window are allocated again; ``publish`` then rebases onto them). Returns None if the GPU cannot give
-        the slots now. The slots are ready for writing once ``ready_event`` (recorded on the seam's stream) is.
+        the slots now. The slots are ready for writing once ``wait_ready`` orders the landing stream after them. With
+        ``prefree_slice`` the slots the allocation lacks are first freed by ``Seam.prefree`` in slices of that many
+        pages, so the allocation's own call does not evict thousands of pages at once.
         """
         t0 = time.perf_counter()
         seam.bind_thread()
@@ -386,6 +427,15 @@ class ReceiveSlots:
                 seam._t("receive_alloc_failed", t0)
                 return None
             hist = max(rs.local, rs.end - rs.rewind)
+            if prefree_slice:
+                nb, free = rs.end // tpb, seam.free_slots()
+                for g in seam.layout.groups:
+                    first = rs.local // tpb
+                    if g.window is not None:
+                        first = max(first, (hist + 1 - g.window) // tpb)
+                    short = (nb + 1 - first) - free[g.layer_group_id]
+                    if short > 0:
+                        seam.prefree(g.layer_group_id, short, prefree_slice)
             if not cache.resize(rs.end, hist):
                 rs.close()
                 seam._t("receive_alloc_failed", t0)
