@@ -965,6 +965,10 @@ class AtriumRank:
 
     def _job_gen_abandon(self, g: GenReq) -> None:
         self._gen_by_ref.pop(g.ref, None)
+        for s in g.fa.tolist():
+            ent = self._pending_slots.get(int(s))
+            if ent is not None and ent[0] is g:
+                del self._pending_slots[int(s)]
         self.ch.send({"t": P.GEN_DONE, "req": g.ref})
 
     # ------------------------------------------------------------------------------ holds
