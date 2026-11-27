@@ -333,6 +333,13 @@ def test_rewind_resume():
     assert m2 == k - 1
     d.ctx_free(r1, rid2, c2)
     d.check()
+    assert r1.counters["snap_incomplete"] == 0 and r1.counters["snap_sent"] == 1
+    # the same prompt again on the first rank: a full resume, the snapshot taken from the landed tail
+    rid3, _, c3, m3 = d.ctx_request(r0, base)
+    assert m3 == k
+    d.ctx_free(r0, rid3, c3)
+    d.check()
+    assert r0.counters["snap_incomplete"] == 0
 
 
 def test_multi_turn_ctx_gen_host():

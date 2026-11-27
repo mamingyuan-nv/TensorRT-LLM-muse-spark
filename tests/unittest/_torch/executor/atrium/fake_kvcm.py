@@ -388,6 +388,10 @@ class FakeBackend:
                     self.k.tree[(lg, key)] = s
                     self.k.pages[(lg, s)].key = key
         c.committed = q
+        # worst case of KVCM v2: the commit advances the history and unlocks the window pages before the live window
+        # (they stay in the tree, droppable): the receive cache no longer holds the rewind tail
+        c.history = max(c.history, q * TPB)
+        self.k._unlock_stale(c)
 
     def receive_slots(self, rs, lg, n):
         return self.cache_slots(rs.cache, lg, n)

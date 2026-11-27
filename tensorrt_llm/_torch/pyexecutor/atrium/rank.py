@@ -683,6 +683,7 @@ class AtriumRank:
             return False
         be.receive_wait_ready(rs)
         self._copy_into(be.gpu_store(), plan)
+        self._snap_from_landing(st, rs, q)
         st.land_ev = be.record()
         st.land_t = time.monotonic()
         st.land_bytes = dict(bytes_by_path)
@@ -694,6 +695,31 @@ class AtriumRank:
         self._landing.append(st)
         self.lat["landing_issue"].add((time.perf_counter() - t0) * 1e3)
         return True
+
+    def _snap_from_landing(self, st: CtxReq, rs, q: int) -> None:
+        """The landed window blocks that this request's own snapshot (at its prompt end) needs are copied into its
+        snapshot page set now, from the receive slots, while they are certainly held: after the publish the receive
+        cache may no longer hold the rewind tail (and a block the tree had is rebased onto the tree's page). The
+        executor's chunk hook copies the rest."""
+        if self.win_lg is None or st.k <= 0 or st.snap_failed:
+            return
+        f = rs.first_block.get(self.win_lg, q)
+        lo, hi = max(st.snap_lo, f), min(q, st.k)
+        if lo >= hi:
+            return
+        if st.snap_set is None:
+            with self._cv:
+                st.snap_set = self._snap_reserve.popleft() if self._snap_reserve else None
+            if st.snap_set is None:
+                self.counters["snap_no_reserve_landing"] += 1
+                return
+            st.snap_done = np.zeros(st.k - st.snap_lo, bool)
+        src = np.asarray(rs.slots[self.win_lg][lo - f: hi - f], np.int64)
+        dst = np.asarray(st.snap_set[1], np.int64)[lo - st.snap_lo: hi - st.snap_lo]
+        store = self.be.gpu_store()
+        self.be.copy(store, {self.win_lg: dst}, store, {self.win_lg: src})
+        st.snap_done[lo - st.snap_lo: hi - st.snap_lo] = True
+        self.counters["snap_copy_landed_blocks"] += hi - lo
 
     def _fail_landing(self, st: CtxReq) -> None:
         if st.rs is not None:
