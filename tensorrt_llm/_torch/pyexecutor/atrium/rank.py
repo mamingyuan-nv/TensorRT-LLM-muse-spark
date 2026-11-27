@@ -192,7 +192,7 @@ class AtriumRank:
         self._snap_reserve = collections.deque()
         self.snap_reserve_target = 2
         self._landing: List[CtxReq] = []
-        self._moves: List[tuple] = []  # (id, event, t0, bytes, kind)
+        self._moves: List[list] = []  # [id, event, t0, bytes, reason, NIC handles, NIC failures]
         self._held_blocks = 0
         self._stop = False
         self._thread: Optional[threading.Thread] = None
@@ -414,7 +414,8 @@ class AtriumRank:
         msg = {"t": P.HELLO, "name": self.cfg.name, "role": self.role, "host": self.cfg.host,
                "device": self.cfg.device, "rank": self.cfg.rank, "fingerprint": be.fingerprint(),
                "groups": be.groups_desc(), "caps": {str(k): v for k, v in be.capacity_bytes().items()},
-               "export": be.export_pools() if self.role == "ctx" else None, "arena": be.arena_desc()}
+               "export": be.export_pools() if self.role == "ctx" else None, "arena": be.arena_desc(),
+               "nic": be.nic_desc()}
         self.ch.send(msg)
 
     def busy(self) -> bool:
@@ -501,7 +502,16 @@ class AtriumRank:
         self.node = int(m["node"])
         self.locs = {int(x["id"]): x for x in m["locs"]}
         self.host_locs = {int(x["id"]): int(x["node"]) for x in m["hosts"]}
-        self.arenas = {int(a["idx"]): a for a in m["arenas"]}
+        arenas = {int(a["idx"]): a for a in m["arenas"]}
+        for idx, a in arenas.items():
+            old = self.arenas.get(idx)
+            if old is not None and (old.get("blob") != a.get("blob") or old.get("nic") != a.get("nic")):
+                # its owner came back: what was mapped or connected of the old arena is gone
+                self._stores.pop(("arena", idx), None)
+                self._store_failed.pop(("arena", idx), None)
+                self.be.forget_arena(idx)
+                self.counters["arena_replaced"] += 1
+        self.arenas = arenas
         self.own_arena = m.get("own_arena")
         if int(m["tpb"]) != self.tpb or int(m["fa_lg"]) != self.fa_lg:
             raise RuntimeError(f"atrium: service layout {m['tpb']}/{m['fa_lg']} differs from this rank's")
@@ -575,6 +585,31 @@ class AtriumRank:
             for lg, d in dst.items():
                 nbytes += int(d.size) * self.be.page_bytes(lg)
         return nbytes
+
+    def _nic_poll(self, handles: list) -> tuple:
+        """(handles still in flight, failures among the others)."""
+        pending, failed = [], 0
+        for h in handles:
+            st = self.be.nic_state(h)
+            if st == "ERR":
+                failed += 1
+            elif st != "DONE":
+                pending.append(h)
+        return pending, failed
+
+    def _nic_drain(self, handles: list, timeout_s: float = 60.0) -> int:
+        """Wait for NIC transfers to end (a failed landing's or move's pages are reused only after); failures."""
+        failed = 0
+        t0 = time.monotonic()
+        while handles and time.monotonic() - t0 < timeout_s:
+            handles, f = self._nic_poll(handles)
+            failed += f
+            if handles:
+                time.sleep(0.001)
+        if handles:
+            self.counters["nic_drain_timeout"] += 1
+            self._log("error", f"{len(handles)} NIC transfers still running after {timeout_s} s")
+        return failed + len(handles)
 
     @staticmethod
     def _add(plan: dict, key: tuple, lg: int, dst: np.ndarray, src: np.ndarray) -> None:
@@ -1150,47 +1185,95 @@ class AtriumRank:
         src = P.unpack(mv["src_slots"])
         dst = P.unpack(mv["dst_slots"])
         lg = self.fa_lg if mv["kind"] == "fa" else self.win_lg
+        nic: list = []
+        ev = None
         try:
             if src.size != dst.size:
                 raise ValueError(f"move {mv['id']}: {src.size} source and {dst.size} destination slots")
-            if mv["kind"] == "fa":
-                for s in src.tolist():
-                    if not self._slot_holds.get(int(s)):
-                        raise ValueError(f"move {mv['id']}: FA slot {s} is not held here")
+            if mv.get("op"):
+                nbytes = self._host_move(mv, lg, src, dst, nic)
             else:
-                for s in src.tolist():
-                    if int(s) not in self._win_tags:
-                        raise ValueError(f"move {mv['id']}: window slot {s} is not a snapshot here")
-            arena, slot = P.split_global_slot(dst)
-            nbytes = 0
-            for a in np.unique(arena):
-                msk = arena == a
-                store = self._store(int(mv["dst"]), int(a))
-                be.copy(store, {lg: slot[msk]}, be.gpu_store(), {lg: src[msk]})
-                nbytes += int(msk.sum()) * be.page_bytes(lg)
-                self.counters[f"move_bytes_{self._path(int(mv['dst']), int(a))}"] += int(msk.sum()) * be.page_bytes(lg)
-            ev = be.record()
+                nbytes = self._gpu_move(mv, lg, src, dst, nic)
+                ev = be.record()
         except Exception as exc:  # noqa: BLE001 - a move that cannot run is given up; the source stays the home
             self._log("error", f"move {mv['id']} not started: {exc!r}")
             self.counters["move_failed"] += 1
+            # nothing of it may still run when the service takes the destination slots back
+            self.counters["nic_move_failed"] += self._nic_drain(nic) if nic else 0
+            if not mv.get("op"):
+                be.sync(be.record())
             self.ch.send({"t": P.DONE, "id": mv["id"], "ok": False})
             return
-        self._moves.append((mv["id"], ev, time.monotonic(), nbytes, mv["reason"]))
+        self._moves.append([mv["id"], ev, time.monotonic(), nbytes, mv["reason"], nic, 0])
         self.counters[f"moves_{mv['reason']}"] += 1
+
+    def _host_move(self, mv: dict, lg: int, src: np.ndarray, dst: np.ndarray, nic: list) -> int:
+        """A move between two hosts' arenas over the NIC, this process's own arena on one side: "read" (own arena
+        is the destination; the source may span several arenas of its node) or "write" (own arena is the source)."""
+        op = mv["op"]
+        mine, theirs = (dst, src) if op == "read" else (src, dst)
+        own_loc = int(mv["dst"] if op == "read" else mv["src"])
+        ma, ms = P.split_global_slot(mine)
+        if self.own_arena is None or (ma != int(self.own_arena)).any():
+            raise ValueError(f"move {mv['id']}: {op} side not in this process's arena {self.own_arena}")
+        own_store = self._store(own_loc, int(self.own_arena))
+        ta, ts = P.split_global_slot(theirs)
+        nbytes = 0
+        for a in np.unique(ta):
+            m = ta == a
+            nic.append(self.be.nic_transfer(op, own_store, {lg: ms[m]}, self.arenas[int(a)], {lg: ts[m]}))
+            nb = int(m.sum()) * self.be.page_bytes(lg)
+            nbytes += nb
+            self.counters[f"move_bytes_nic_host_{op}"] += nb
+        return nbytes
+
+    def _gpu_move(self, mv: dict, lg: int, src: np.ndarray, dst: np.ndarray, nic: list) -> int:
+        """A move of this GPU's held blocks or snapshot to host arenas (copy engines)."""
+        be = self.be
+        if mv["kind"] == "fa":
+            for s in src.tolist():
+                if not self._slot_holds.get(int(s)):
+                    raise ValueError(f"move {mv['id']}: FA slot {s} is not held here")
+        else:
+            for s in src.tolist():
+                if int(s) not in self._win_tags:
+                    raise ValueError(f"move {mv['id']}: window slot {s} is not a snapshot here")
+        arena, slot = P.split_global_slot(dst)
+        nbytes = 0
+        for a in np.unique(arena):
+            msk = arena == a
+            nb = int(msk.sum()) * be.page_bytes(lg)
+            store = self._store(int(mv["dst"]), int(a))
+            be.copy(store, {lg: slot[msk]}, be.gpu_store(), {lg: src[msk]})
+            nbytes += nb
+            self.counters[f"move_bytes_{self._path(int(mv['dst']), int(a))}"] += nb
+        return nbytes
 
     def _check_moves(self) -> None:
         if not self._moves:
             return
         keep = []
-        for mid, ev, t0, nb, reason in self._moves:
-            if not self.be.done(ev):
-                keep.append((mid, ev, t0, nb, reason))
+        for ent in self._moves:
+            mid, ev, t0, nb, reason, nic, failed = ent
+            if nic:
+                ent[5], f = self._nic_poll(nic)
+                ent[6] += f
+                if ent[5]:
+                    keep.append(ent)
+                    continue
+            if ev is not None and not self.be.done(ev):
+                keep.append(ent)
                 continue
             self.be.destroy(ev)
+            ok = ent[6] == 0
             ms = (time.monotonic() - t0) * 1e3
-            self.lat[f"move_ms_{reason}"].add(ms)
-            self.counters[f"move_bytes_{reason}"] += nb
-            self.ch.send({"t": P.DONE, "id": mid, "ok": True})
+            if ok:
+                self.lat[f"move_ms_{reason}"].add(ms)
+                self.counters[f"move_bytes_{reason}"] += nb
+            else:
+                self.counters["nic_move_failed"] += ent[6]
+                self._log("error", f"move {mid}: {ent[6]} NIC transfers failed")
+            self.ch.send({"t": P.DONE, "id": mid, "ok": ok})
         self._moves = keep
 
     # ------------------------------------------------------------------------------ stats

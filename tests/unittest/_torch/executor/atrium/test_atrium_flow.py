@@ -71,7 +71,7 @@ REWIND = 8  # tokens: window blocks = ceil((8 - 1 + 8) / 4) = 4, as the core's c
 
 class Deployment:
     def __init__(self, ctx_nodes=1, gen_nodes=1, per_node=2, gpu_slots=None, arena_slots=None, checksum=1,
-                 delay=1, watermarks=None, free_report_s=1.0):
+                 delay=1, watermarks=None, free_report_s=1.0, nic=True, host_moves=True, gen_arena_slots=None):
         gpu_slots = gpu_slots or {FA: 400, WIN: 200}
         arena_slots = arena_slots or {FA: 400, WIN: 120}
         self.world = World()
@@ -80,13 +80,14 @@ class Deployment:
             role = "ctx" if n < ctx_nodes else "gen"
             for d in range(per_node):
                 ranks.append((role, f"node{n}", d))
-        self.svc = AtriumService(len(ranks), rewind_tokens=REWIND, watermarks=watermarks)
+        self.svc = AtriumService(len(ranks), rewind_tokens=REWIND, watermarks=watermarks, host_moves=host_moves)
         self.hub = LoopbackHub(self.svc)
         self.ranks = {}
         for role, host, d in ranks:
             name = f"{role}-{host}-{d}"
             kv = FakeKvcm(self.world, name, gpu_slots)
-            be = FakeBackend(kv, REWIND, arena_slots, delay=delay)
+            ar = gen_arena_slots if role == "gen" and gen_arena_slots is not None else arena_slots
+            be = FakeBackend(kv, REWIND, ar, delay=delay, nic=nic)
             r = AtriumRank(be, self.hub.channel(name), RankConfig(role, name, host, d, checksum=checksum,
                                                                     release_slice=3, log_s=1e9,
                                                                     free_report_s=free_report_s))
@@ -536,3 +537,58 @@ def test_unanswered_lookup_times_out_to_a_miss():
     assert not r0.exec_pending([5001])
     assert r0.counters["admit_timeout"] == 1
     r0.ch.send = saved
+
+
+def _host_world(**kw):
+    """2 ctx nodes + 1 gen node, one rank each; the gen node's host holds 12 FA blocks, the ctx hosts plenty."""
+    return Deployment(ctx_nodes=2, gen_nodes=1, per_node=1, gen_arena_slots={FA: 12, WIN: 8},
+                      arena_slots={FA: 300, WIN: 60}, **kw)
+
+
+def _fill_gen_host(d, n_convs=6):
+    """Conversations served ctx -> gen; each decode end spills its prompt to the (small) gen host."""
+    g = d.gen(0)
+    convs = [toks(500 + i, 23) for i in range(n_convs)]
+    for i, conv in enumerate(convs):
+        rc = d.ctx(i % 2)
+        rid, ref, c, m = d.ctx_request(rc, conv, expect_gen=True)
+        grid, gc = d.handoff(rc, c, g, ref, conv)
+        d.ctx_free(rc, rid, c)
+        d.gen_end(g, grid, gc)
+        d.hub.tick()
+        d.pump()
+        d.check()
+    return convs
+
+
+def test_full_host_moves_to_host_with_room():
+    """A full host (the gen node's) makes room by moving units to another node's host over the NIC, not by
+    dropping them; the moved chains still serve follow-up turns."""
+    d = _host_world()
+    convs = _fill_gen_host(d)
+    svc, core = d.svc.counters, d.svc.core.counters
+    assert d.svc.host_moves_on
+    assert svc["move_host_read_sent"] + svc["move_host_write_sent"] > 0, dict(svc)
+    assert svc["move_demote_done"] > 0
+    dropped = sum(v for k, v in core.items() if k.startswith("drop_capacity"))
+    assert dropped == 0, dict(core)
+    assert d.world.nic_bytes["read"] + d.world.nic_bytes["write"] > 0
+    # every conversation resumes at its end, from wherever its blocks are now
+    for i, conv in enumerate(convs):
+        rc = d.ctx((i + 1) % 2)
+        nxt = conv + toks(900 + i, 5)
+        rid, ref, c, m = d.ctx_request(rc, nxt)
+        assert m == (len(conv) - 1) // TPB, (i, m)
+        d.ctx_free(rc, rid, c)
+        d.check()
+
+
+def test_full_host_drops_without_host_moves():
+    """The same world without host -> host moves (no NIC): the full host drops (the earlier behaviour)."""
+    d = _host_world(nic=False)
+    _fill_gen_host(d)
+    assert not d.svc.host_moves_on
+    dropped = sum(v for k, v in d.svc.core.counters.items() if k.startswith("drop_capacity"))
+    assert dropped > 0
+    assert d.svc.counters["move_host_read_sent"] == 0
+

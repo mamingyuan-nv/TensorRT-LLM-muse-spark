@@ -26,7 +26,7 @@ from typing import Dict, Optional
 import numpy as np
 
 from .copier import Copier
-from .fabric import CuDriver, HostSegment, PeerHost, PeerPools, export_pools
+from .fabric import CuDriver, HostSegment, PeerHost, PeerPools, export_pools, walk_chunks
 from .keeper import PRIORITY_MAX, ReceiveSlots, Seam, destroy_event, record_event, wait_event
 from .layout import KvLayout, SlotStore
 
@@ -120,6 +120,8 @@ class KvcmBackend:
             self._arena_store, _ = SlotStore.host_like(lay, self.arena.base, self.arena_slots, owner="own")
         self.lg_page = {g.layer_group_id: g.page_bytes for g in lay.groups}
         self._events = 0
+        self.nic = None
+        self.nic_open_s = 0.0
 
     # ---------------------------------------------------------------- registration
     def bind_thread(self) -> None:
@@ -142,8 +144,78 @@ class KvcmBackend:
     def arena_desc(self) -> Optional[dict]:
         if self.arena is None:
             return None
-        return {"size": self.arena.size, "blob": self.arena.export(), "numa": self.numa,
+        return {"size": self.arena.size, "blob": self.arena.export(), "numa": self.numa, "base": self.arena.base,
                 "num_slots": {str(k): v for k, v in self.arena_slots.items()}}
+
+    # ---------------------------------------------------------------- NIC (RDMA, nic.py)
+    def nic_open(self, name: str, gpu_pools: bool) -> None:
+        """This process's NIC agent: the host arena registered (peers read and write it), and with ``gpu_pools`` the
+        GPU pools too (GPUDirect RDMA into and out of them), one registration per physical piece."""
+        from .nic import REG_MAX, NicAgent, rail_devices
+
+        t0 = time.perf_counter()
+        nic = NicAgent(f"atrium-nic-{name}-{os.getpid()}", rail_devices(self.device))
+        if self.arena is not None:
+            # the NIC registers the arena by its CPU mapping: give the CPU access to it (the GPU keeps its own)
+            self.cu.set_access(self.arena.base, self.arena.size, [self.device], host_numa=self.numa)
+            st = self._arena_store
+            for lg, pools in st.groups.items():
+                for base, sb in pools:
+                    nic.register_slots(base, sb, st.num_slots.get(lg, 0), "DRAM")
+        if gpu_pools:
+            seen = set()
+            for g in self.layout.groups:
+                for p in g.pools:
+                    key = (p.pool_group, p.pool)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    rows = []
+                    for off, size, _ in walk_chunks(self.cu, p.base, p.slot_bytes * p.num_slots):
+                        rows += [(p.base + off + o, min(REG_MAX, size - o)) for o in range(0, size, REG_MAX)]
+                    nic.register(rows, "VRAM", self.device)
+        self.nic = nic
+        self.nic_open_s = time.perf_counter() - t0
+
+    def nic_desc(self) -> Optional[dict]:
+        if self.nic is None:
+            return None
+        return {"meta": self.nic.metadata(), "devices": self.nic.env.get("UCX_NET_DEVICES"),
+                "registered": self.nic.registered_bytes()}
+
+    def nic_transfer(self, op: str, local_store, local_slots: Dict[int, np.ndarray], arena: dict,
+                     remote_slots: Dict[int, np.ndarray]):
+        """Start a one-sided ``op`` ("read": the peer arena's slots -> local slots; "write": local -> arena) over the
+        NIC. ``local_store``: this process's GPU pools or its own arena. Returns the handle (``nic_state``)."""
+        if self.nic is None:
+            raise RuntimeError("no NIC agent in this process")
+        if not arena.get("nic"):
+            raise RuntimeError(f"arena {arena.get('idx')} has no NIC registration")
+        rstore, _ = SlotStore.host_like(self.layout, int(arena["base"]),
+                                        {int(k): int(v) for k, v in arena["num_slots"].items()})
+        la, ln, ra = [], [], []
+        for lg, ls in local_slots.items():
+            ls = np.asarray(ls, np.int64)
+            rs = np.asarray(remote_slots[lg], np.int64)
+            for (lb, sb), (rb, rsb) in zip(local_store.groups[lg], rstore.groups[lg]):
+                if sb != rsb:
+                    raise ValueError(f"layer group {lg}: slot bytes {sb} here, {rsb} in arena {arena.get('idx')}")
+                la.append(lb + ls * sb)
+                ln.append(np.full(ls.size, sb, np.int64))
+                ra.append(rb + rs * sb)
+        peer = self.nic.connect(str(arena.get("owner", arena.get("idx"))), bytes(arena["nic"]))
+        kind = "VRAM" if local_store.kind == "gpu" else "DRAM"
+        return self.nic.post(op.upper(), (np.concatenate(la), np.concatenate(ln)), kind, self.device,
+                             np.concatenate(ra), "DRAM", peer)
+
+    def nic_state(self, h) -> str:
+        return self.nic.state(h)
+
+    def forget_arena(self, idx: int) -> None:
+        """A peer arena was replaced (its owner came back): its old mapping goes."""
+        ph = self._peer_hosts.pop(int(idx), None)
+        if ph is not None:
+            ph.close()
 
     def page_bytes(self, lg: int) -> int:
         return self.lg_page[lg]

@@ -26,6 +26,10 @@ What it adds to the core (``atrium.core.directory.Directory``):
   (``publish_*``, ``transfer_home``, ``complete``), so every Drop and Move the core emits names the engine pages.
 - **Requests.** Keys arrive once (``admit``); later messages name the request id. Orders are routed to the process
   that owns the source (moves) or the location (drops).
+- **Host-to-host moves.** A host that has to make room moves its lowest-value units to another node's host when that
+  one has room (core demote target "host"), over the NIC: the process owning the destination arena reads them (or,
+  towards a generation node, a context process owning the source arena writes them). No GPU is crossed. Only when
+  every arena owner has a NIC agent; otherwise a full host drops.
 - **Ordering.** A gen's claim that arrives before the ctx's prefill report is buffered; an admission whose load reads
   the destination of a move still in flight (a gen spilling to its host) is answered when that move completes.
 
@@ -137,10 +141,11 @@ class ExtentAllocator:
 
 
 class Arena:
-    __slots__ = ("idx", "owner", "node", "size", "blob", "num_slots", "alloc", "numa")
+    __slots__ = ("idx", "owner", "node", "size", "blob", "num_slots", "alloc", "numa", "base")
 
-    def __init__(self, idx, owner, node, size, blob, num_slots, numa):
+    def __init__(self, idx, owner, node, size, blob, num_slots, numa, base=0):
         self.idx, self.owner, self.node, self.size, self.blob = idx, owner, node, int(size), blob
+        self.base = int(base or 0)
         self.num_slots = {int(k): int(v) for k, v in num_slots.items()}
         self.alloc = {lg: ExtentAllocator(n) for lg, n in self.num_slots.items()}
         self.numa = numa
@@ -148,7 +153,7 @@ class Arena:
 
 class Participant:
     __slots__ = ("name", "role", "host", "node", "device", "groups", "caps", "export", "arena", "loc", "loc_id",
-                 "fingerprint", "rank")
+                 "fingerprint", "rank", "nic")
 
     def __init__(self, msg: dict):
         self.name = msg["name"]
@@ -160,6 +165,7 @@ class Participant:
         self.caps = {int(k): int(v) for k, v in msg["caps"].items()}  # lg -> bytes of the GPU pool
         self.export = msg.get("export")
         self.arena = msg.get("arena")
+        self.nic = msg.get("nic")  # {"meta": NIXL metadata, ...} or None
         self.fingerprint = msg["fingerprint"]
         self.node = -1
         self.loc = None
@@ -193,8 +199,11 @@ class AtriumService:
 
     def __init__(self, expect: int, policy: str = "value", claim_timeout_s: float = 60.0,
                  lease_timeout_s: Optional[float] = 300.0, rewind_tokens: int = 1024,
-                 watermarks: Optional[dict] = None):
+                 watermarks: Optional[dict] = None, host_moves: bool = True):
         self.expect = int(expect)
+        self.host_moves = bool(host_moves)
+        self.host_moves_on = False
+        self.gen_nodes: set = set()
         self.policy = policy
         self.claim_timeout_s = float(claim_timeout_s)
         self.lease_timeout_s = lease_timeout_s
@@ -214,6 +223,12 @@ class AtriumService:
         self.waiting_on_move: Dict[int, List[str]] = collections.defaultdict(list)
         self.digests: Dict[bytes, int] = {}
         self.snap_digests: Dict[tuple, int] = {}
+        #: moves to a host whose slots are still held by moves out of it (the core counts the room as soon as it
+        #: orders those): (Move, first try), retried when a move ends and on ticks, aborted after slot_wait_s
+        self.slot_waits: List[tuple] = []
+        self.slot_wait_s = 30.0
+        self._now = 0.0
+        self._aborted: List[int] = []  # moves given up while routing: admissions waiting on them are answered
         self.counters = collections.Counter()
         self.cpu = collections.Counter()  # message type -> CPU seconds
         self.wall = collections.Counter()
@@ -223,6 +238,7 @@ class AtriumService:
     def handle(self, name: str, msg: dict, now: float) -> List[tuple]:
         t = msg.get("t")
         c0, w0 = time.process_time(), time.perf_counter()
+        self._now = now
         out: List[tuple] = []
         try:
             fn = getattr(self, f"_on_{t}", None)
@@ -230,6 +246,8 @@ class AtriumService:
                 self.counters[f"unknown_msg_{t}"] += 1
             else:
                 fn(name, msg, now, out)
+                if self._aborted:
+                    self._resolve_aborted(out)
         finally:
             self.cpu[t] += time.process_time() - c0
             self.wall[t] += time.perf_counter() - w0
@@ -241,12 +259,15 @@ class AtriumService:
         if self.core is None:
             return out
         c0 = time.process_time()
+        self._now = now
+        self._retry_slot_waits(out)
         for r in list(self.reqs.values()):
             if r.claim_deadline is not None and now >= r.claim_deadline and not r.finished:
                 self.counters["claim_timeout"] += 1
                 r.claim_deadline = None
                 self._finish(r, now, out)
         self._route(self.core.tick(now), out)
+        self._resolve_aborted(out)
         self.cpu["tick"] += time.process_time() - c0
         self.nmsg["tick"] += 1
         return out
@@ -278,10 +299,13 @@ class AtriumService:
                     ar.owner = p
                     if p.arena:
                         ar.blob, ar.size = p.arena["blob"], int(p.arena["size"])
+                        ar.base = int(p.arena.get("base", 0) or 0)
                     self.counters["arena_replaced"] += 1
             self.counters["rehello"] += 1
             out.append((name, {"t": P.WELCOME, "name": name}))
-            out.append((name, self._ready_msg(p)))
+            # everyone learns the new arena / NIC registration (a stale mapping or connection is dropped there)
+            for q in self.parts.values():
+                out.append((q.name, self._ready_msg(q)))
             return
         self.parts[name] = p
         out.append((name, {"t": P.WELCOME, "name": name}))
@@ -308,8 +332,12 @@ class AtriumService:
             self.lc_of_lg[int(g["lg"])] = lc
             lcs.append(cc.LifeCycle(lc, None if g["window"] is None else int(g["window"]), int(g["page_bytes"])))
         tpb = int(parts[0].groups[0].get("tpb", 0)) or int(self._tpb_from(parts[0]))
+        self.gen_nodes = {node_of[p.host] for p in parts if p.role == "gen"}
+        # host -> host moves run over the NICs: only when every arena's owner has a NIC agent
+        self.host_moves_on = self.host_moves and all(p.nic for p in parts if p.arena)
         pol = cc.PolicyConfig(kind=self.policy, lease_timeout_s=self.lease_timeout_s,
-                              demote_targets={cc.CTX: ("host",), cc.GEN: ("host_same_node",), cc.NONE: ()})
+                              demote_targets={cc.CTX: ("host",), cc.GEN: ("host_same_node",),
+                                              cc.NONE: ("host",) if self.host_moves_on else ()})
         if self.watermarks:
             pol.watermarks = dict(pol.watermarks, **self.watermarks)
         self.cfg = cc.CoreConfig(tokens_per_block=tpb, lifecycles=tuple(lcs), rewind_tokens=self.rewind_tokens,
@@ -324,7 +352,7 @@ class AtriumService:
             a = p.arena
             if not a:
                 continue
-            ar = Arena(len(self.arenas), p, p.node, a["size"], a["blob"], a["num_slots"], a.get("numa"))
+            ar = Arena(len(self.arenas), p, p.node, a["size"], a["blob"], a["num_slots"], a.get("numa"), a.get("base"))
             self.arenas.append(ar)
             self.arenas_of_node.setdefault(p.node, []).append(ar)
         for node, ars in sorted(self.arenas_of_node.items()):
@@ -351,7 +379,8 @@ class AtriumService:
                 for q in self.by_loc.values()]
         hosts = [{"id": loc.id, "node": node} for node, loc in self.host_locs.items()]
         arenas = [{"idx": a.idx, "owner": a.owner.name, "owner_loc": a.owner.loc_id, "node": a.node, "size": a.size,
-                   "blob": a.blob, "num_slots": a.num_slots} for a in self.arenas]
+                   "blob": a.blob, "num_slots": a.num_slots, "base": a.base,
+                   "nic": (a.owner.nic or {}).get("meta")} for a in self.arenas]
         own = [a.idx for a in self.arenas if a.owner is p]
         return {"t": P.READY, "loc": p.loc_id, "node": p.node, "locs": locs, "hosts": hosts, "arenas": arenas,
                 "own_arena": own[0] if own else None, "tpb": self.cfg.tokens_per_block,
@@ -680,14 +709,20 @@ class AtriumService:
             self.counters[f"move_{mv.reason}_failed"] += 1
             self._route(core.abort(mv), out)
             self._free_host(self.fa_lg if mv.kind == "fa" else self.win_lg, dst_slots)
+        self._resolve_waiters(mid, ok, out)
+        self._retry_slot_waits(out)
+
+    def _resolve_waiters(self, mid, ok, out):
+        """Admissions whose load reads the destination of move ``mid`` (ended, or given up)."""
+        core = self.core
         for req in self.waiting_on_move.pop(mid, ()):
             r = self.reqs.get(req)
             if r is None or r.deferred is None:
                 continue
-            if any(m.after is not None and not m.after.done for m in r.deferred[1].loads):
+            if ok and any(m.after is not None and not m.after.done for m in r.deferred[1].loads):
                 continue
             if not ok:
-                # the spill it was to read from failed: the data stays on the gen, which is not read
+                # the move it was to read from failed or was given up: the data stays where it was, not read
                 plan, lease, dst_st2 = r.deferred
                 r.deferred = None
                 self._route(core.release(lease), out)
@@ -696,6 +731,10 @@ class AtriumService:
                 self.counters["plan_misses"] += 1
                 continue
             self._answer_admit(r, out)
+
+    def _resolve_aborted(self, out):
+        while self._aborted:
+            self._resolve_waiters(self._aborted.pop(), False, out)
 
     def _on_free(self, name, msg, now, out):
         if self.core is None:
@@ -739,6 +778,9 @@ class AtriumService:
             out.append((name, dict(m, t=P.ORDERS)))
 
     def _route_items(self, items, per):
+        # drops and moves out of hosts first: they free host slots the moves into hosts may need
+        items = sorted(items, key=lambda it: 0 if type(it).__name__ == "Drop" else
+                       1 if type(it).__name__ == "Move" and it.src.kind == "host" else 2)
         for it in items:
             kind = type(it).__name__
             if kind == "Move":
@@ -749,11 +791,15 @@ class AtriumService:
                 self.counters["prefetch_ignored"] += 1
 
     def _abort(self, mv, per):
+        self._aborted.append(mv.id)
         self._route_items(self.core.abort(mv), per)
 
     def _route_move(self, mv, per):
         core = self.core
         src, dst = mv.src, mv.dst
+        if src.kind == "host" and dst.kind == "host":
+            self._route_host_move(mv, per)
+            return
         if src.kind != "gpu" or dst.kind != "host":
             self.counters[f"move_unsupported_{src.kind}_{dst.kind}"] += 1
             self._abort(mv, per)
@@ -770,14 +816,87 @@ class AtriumService:
             return
         dst_slots = self._alloc_host(dst.node, lg, src_slots.size, prefer=sp)
         if dst_slots is None:
-            self.counters["move_no_host_slots"] += 1
-            self._abort(mv, per)
+            self._wait_slots(mv, per)
             return
         self.moves[mv.id] = (mv, dst_slots, sp)
         self.counters[f"move_{mv.reason}_sent"] += 1
         m = per.setdefault(sp.name, {"moves": [], "drops": []})
         m["moves"].append({"id": mv.id, "kind": mv.kind, "reason": mv.reason, "dst": dst.id,
                            "src_slots": P.pack(src_slots), "dst_slots": P.pack(dst_slots)})
+
+    def _wait_slots(self, mv, per, t0=None):
+        """A move into a host that has no free slots yet: it waits if a move out of that host is running (its slots
+        come back when it ends), else it is given up (two full hosts moving into each other would wait forever)."""
+        node = mv.dst.node
+        if any(m.src.kind == "host" and m.src.node == node for m, _, _ in self.moves.values()):
+            self.counters["move_waits_host_slots"] += 1
+            self.slot_waits.append((mv, self._now if t0 is None else t0))
+            return
+        self.counters["move_no_host_slots"] += 1
+        self._abort(mv, per)
+
+    def _retry_slot_waits(self, out):
+        if not self.slot_waits:
+            return
+        waits, self.slot_waits = self.slot_waits, []
+        per: Dict[str, dict] = {}
+        for mv, t0 in waits:
+            if self._now - t0 > self.slot_wait_s:
+                self.counters["move_no_host_slots"] += 1
+                self._abort(mv, per)
+                continue
+            n = len(self.slot_waits)
+            self._route_move(mv, per)
+            if len(self.slot_waits) > n:  # still waiting: keep its first try
+                self.slot_waits[-1] = (mv, t0)
+        for name, m in per.items():
+            out.append((name, dict(m, t=P.ORDERS)))
+
+    def _alloc_host_one(self, node, lg, n) -> Optional[np.ndarray]:
+        """n slots in one arena of the node (the one with the most room that has them)."""
+        for a in sorted(self.arenas_of_node.get(node, []), key=lambda a: -a.alloc[lg].free):
+            if a.alloc[lg].free >= n:
+                s = a.alloc[lg].alloc(n)
+                if s is not None:
+                    return P.global_slot(a.idx, s)
+        return None
+
+    def _route_host_move(self, mv, per):
+        """Host -> host over the NIC. The destination slots are in one arena; its owner reads (the source may span
+        arenas), except towards a generation node, where a context process owning the whole source writes."""
+        core = self.core
+        src, dst = mv.src, mv.dst
+        lg = self.fa_lg if mv.kind == "fa" else self.win_lg
+        if mv.kind == "fa":
+            src_slots = self._copy_slots(mv.run, mv.a, mv.b, core.ls[src])
+        else:
+            src_slots = None if mv.snap.slots is None else np.asarray(mv.snap.slots, np.int64)
+        if src_slots is None:
+            self.counters["move_without_slots"] += 1
+            self._abort(mv, per)
+            return
+        dst_slots = self._alloc_host_one(dst.node, lg, src_slots.size)
+        if dst_slots is None:
+            self._wait_slots(mv, per)
+            return
+        src_ar = np.unique(P.split_global_slot(src_slots)[0])
+        dst_owner = self.arenas[int(P.split_global_slot(dst_slots[:1])[0][0])].owner
+        src_owner = self.arenas[int(src_ar[0])].owner if src_ar.size == 1 else None
+        if dst.node in self.gen_nodes and src_owner is not None and src_owner.role == "ctx" and src_owner.nic:
+            ex, op = src_owner, "write"
+        else:
+            ex, op = dst_owner, "read"
+        if not ex.nic:
+            self.counters["move_host_no_nic"] += 1
+            self._free_host(lg, dst_slots)
+            self._abort(mv, per)
+            return
+        self.moves[mv.id] = (mv, dst_slots, ex)
+        self.counters[f"move_{mv.reason}_sent"] += 1
+        self.counters[f"move_host_{op}_sent"] += 1
+        m = per.setdefault(ex.name, {"moves": [], "drops": []})
+        m["moves"].append({"id": mv.id, "kind": mv.kind, "reason": mv.reason, "src": src.id, "dst": dst.id,
+                           "op": op, "src_slots": P.pack(src_slots), "dst_slots": P.pack(dst_slots)})
 
     def _route_drop(self, d, per):
         lg = self.fa_lg if d.kind == "fa" else self.win_lg
@@ -844,11 +963,13 @@ def main(argv=None):
     ap.add_argument("--rewind-tokens", type=int, default=1024)
     ap.add_argument("--log-s", type=float, default=30.0)
     ap.add_argument("--stats-file", default="")
+    ap.add_argument("--no-host-moves", action="store_true", help="a full host drops instead of moving to another host")
     a = ap.parse_args(argv)
     import zmq
 
     svc = AtriumService(a.expect, policy=a.policy, claim_timeout_s=a.claim_timeout_s,
-                        lease_timeout_s=a.lease_timeout_s, rewind_tokens=a.rewind_tokens)
+                        lease_timeout_s=a.lease_timeout_s, rewind_tokens=a.rewind_tokens,
+                        host_moves=not a.no_host_moves)
     ctx = zmq.Context()
     sock = ctx.socket(zmq.ROUTER)
     sock.setsockopt(zmq.ROUTER_MANDATORY, 0)

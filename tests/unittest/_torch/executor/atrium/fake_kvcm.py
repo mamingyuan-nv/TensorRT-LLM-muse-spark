@@ -55,6 +55,8 @@ class World:
         self.mem: Dict[tuple, Dict[int, List[np.ndarray]]] = {}
         self.copies = 0
         self.bytes = 0
+        self.nic_bytes = collections.Counter()  # "read" / "write" bytes over the (fake) NIC
+        self.fabric_gen_host = 0  # copy-engine copies touching another node's generation host
 
     def add(self, key, num_slots: Dict[int, int]):
         self.mem[key] = {lg: [np.zeros((n, WORDS), np.uint64) for _ in range(POOLS[lg])] for lg, n in num_slots.items()}
@@ -251,9 +253,11 @@ class FakeBackend:
     win_lg = WIN
     window = WINDOW
 
-    def __init__(self, kvcm: FakeKvcm, rewind: int, arena_slots: Dict[int, int], delay: int = 1):
+    def __init__(self, kvcm: FakeKvcm, rewind: int, arena_slots: Dict[int, int], delay: int = 1, nic: bool = True):
         self.k = kvcm
         self.world = kvcm.world
+        self.nic = "fake-nic" if nic else None
+        self.node = kvcm.name.split("-")[1]
         self.window_blocks = -(-(WINDOW - 1 + rewind) // TPB)
         self.arena_slots = dict(arena_slots)
         self.world.add(("host", kvcm.name), arena_slots)
@@ -282,7 +286,33 @@ class FakeBackend:
         return {"gpu": self.k.name}
 
     def arena_desc(self):
-        return {"size": 1, "blob": self.k.name.encode(), "num_slots": {str(k): v for k, v in self.arena_slots.items()}}
+        return {"size": 1, "blob": self.k.name.encode(), "base": 0,
+                "num_slots": {str(k): v for k, v in self.arena_slots.items()}}
+
+    # NIC: one-sided transfers between this rank's memory and a peer's arena, complete after `delay` polls
+    def nic_desc(self):
+        return {"meta": self.k.name.encode(), "devices": "fake"} if self.nic else None
+
+    def nic_transfer(self, op, local_store, local_slots, arena, remote_slots):
+        assert self.nic, "NIC transfer without a NIC agent"
+        assert arena.get("nic"), "NIC transfer to an arena without a NIC registration"
+        remote = ("host", arena["blob"].decode() if isinstance(arena["blob"], bytes) else arena["blob"])
+        for lg, ls in local_slots.items():
+            ls, rs = np.asarray(ls), np.asarray(remote_slots[lg])
+            assert ls.size == rs.size
+            for p in range(POOLS[lg]):
+                if op == "read":
+                    self.world.mem[local_store][lg][p][ls] = self.world.mem[remote][lg][p][rs]
+                else:
+                    self.world.mem[remote][lg][p][rs] = self.world.mem[local_store][lg][p][ls]
+            self.world.nic_bytes[op] += int(ls.size) * PAGE_BYTES[lg]
+        return self.record()
+
+    def nic_state(self, h):
+        return "DONE" if self.done(h) else "PROC"
+
+    def forget_arena(self, idx):
+        pass
 
     def page_bytes(self, lg):
         return PAGE_BYTES[lg]
@@ -302,6 +332,10 @@ class FakeBackend:
 
     # copies and events
     def copy(self, dst_store, dst, src_store, src):
+        for store in (dst_store, src_store):
+            # copy engines touching another node's host of a generation node (fabric through its GPUs)
+            if store[0] == "host" and store[1].startswith("gen-") and store[1].split("-")[1] != self.node:
+                self.world.fabric_gen_host += 1
         for lg in dst:
             d, s = np.asarray(dst[lg]), np.asarray(src[lg])
             assert d.size == s.size

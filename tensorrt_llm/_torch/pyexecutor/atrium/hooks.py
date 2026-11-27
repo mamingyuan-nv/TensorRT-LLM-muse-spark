@@ -103,6 +103,15 @@ def setup(executor) -> Optional[object]:
     gib = arena_gib(local)
     be = KvcmBackend(kvcm, device, rewind, int(gib * (1 << 30)),
                      win_frac=float(os.environ.get("TRTLLM_ATRIUM_HOST_WIN_FRAC", "0.25")))
+    if os.environ.get("TRTLLM_ATRIUM_NIC", "1") != "0":
+        # RDMA over the NICs: peers read / write this process's arena; a ctx reads gen nodes' hosts into its pools
+        try:
+            be.nic_open(name, gpu_pools=role == "ctx")
+            _log().info(f"[atrium] {name}: NIC agent on {be.nic.env['UCX_NET_DEVICES']} in {be.nic_open_s:.2f} s, "
+                        f"registered {be.nic.registered_bytes()}")
+        except Exception as exc:  # noqa: BLE001 - without it: no host -> host moves, gen hosts not read
+            _log().warning(f"[atrium] {name}: no NIC agent ({exc!r}): gen nodes' hosts are not read, full hosts drop")
+            be.nic = None
     addr = resolve_address(os.environ.get("TRTLLM_ATRIUM_SERVICE", ""))
     ch = ZmqChannel(addr, name)
     cfg = RankConfig(role, name, host, device, rank_id,
