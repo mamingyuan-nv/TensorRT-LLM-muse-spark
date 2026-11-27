@@ -65,6 +65,8 @@ class RankConfig:
     free_report_s: float = 1.0
     log_s: float = 30.0
     abandon_s: float = 600.0
+    #: one line per landing / prefill report (rung tests)
+    trace: bool = False
     log: Optional[object] = None
 
 
@@ -459,6 +461,8 @@ class AtriumRank:
         self.own_arena = m.get("own_arena")
         if int(m["tpb"]) != self.tpb or int(m["fa_lg"]) != self.fa_lg:
             raise RuntimeError(f"atrium: service layout {m['tpb']}/{m['fa_lg']} differs from this rank's")
+        if int(m.get("win_blocks", self.win_blocks)) != self.win_blocks:
+            self._log("warning", f"snapshot blocks: service {m.get('win_blocks')}, this rank {self.win_blocks}")
         self.ready = True
         self._log("info", f"ready: location {self.loc} on node {self.node}, {len(self.locs)} GPUs, "
                           f"{len(self.arenas)} host arenas")
@@ -660,7 +664,9 @@ class AtriumRank:
         st.land_bytes = dict(bytes_by_path)
         st.landed = q
         st.land_check = (check_pos, check_dst, digests, snap_digest, snap_dst)
-        st.state = "landing"
+        with self._cv:
+            st.state = "landing"
+            self._cv.notify_all()
         self._landing.append(st)
         self.lat["landing_issue"].add((time.perf_counter() - t0) * 1e3)
         return True
@@ -705,6 +711,11 @@ class AtriumRank:
             self.be.destroy(st.land_ev)
             st.land_ev = None
             self.ch.send({"t": P.LANDED, "req": st.ref, "ok": True})
+            if self.cfg.trace:
+                self._log("info", f"landed {st.ref}: prompt {st.prompt_len} tokens, resume {st.q * self.tpb}, local "
+                                  f"{st.rs.local if st.rs is not None else 0}, {ms:.2f} ms, bytes by path "
+                                  f"{ {k: v for k, v in st.land_bytes.items()} }, admit->ready "
+                                  f"{(time.monotonic() - st.t0) * 1e3:.1f} ms")
             self.counters["landed_blocks"] += st.q
             self.counters["landed_tokens"] += st.q * self.tpb
             self._set_ready(st, "hit")
@@ -779,6 +790,9 @@ class AtriumRank:
         if ev is not None:
             be.destroy(ev)
         self.ch.send(msg)
+        if self.cfg.trace:
+            self._log("info", f"prefill {st.ref}: k {st.k} blocks, landed {st.landed}, snapshot "
+                              f"{'yes' if 'snap' in msg else 'no'}, checksummed {len(msg.get('digests', {}))}")
         self.counters["prefills"] += 1
         self.counters["prefill_new_blocks"] += st.k - st.landed
         self.counters["snap_sent" if "snap" in msg else "snap_missing"] += 1

@@ -98,7 +98,8 @@ def setup(executor) -> Optional[object]:
     ch = ZmqChannel(addr, name)
     cfg = RankConfig(role, name, host, device, rank_id,
                      checksum=int(os.environ.get("TRTLLM_ATRIUM_CHECKSUM", "0")),
-                     log_s=float(os.environ.get("TRTLLM_ATRIUM_LOG_S", "30")), log=_log())
+                     log_s=float(os.environ.get("TRTLLM_ATRIUM_LOG_S", "30")), log=_log(),
+                     trace=os.environ.get("TRTLLM_ATRIUM_TRACE", "0") == "1")
     rank = AtriumRank(be, ch, cfg)
     rank.admit_wait_s = float(os.environ.get("TRTLLM_ATRIUM_ADMIT_WAIT_MS", "5")) / 1e3
     _log().info(f"[atrium] {name}: role {role}, service {addr}, host arena {gib:.1f} GiB on NUMA {be.numa} "
