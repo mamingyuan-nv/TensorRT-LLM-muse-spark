@@ -1790,6 +1790,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
         if getattr(self, "_kv_pool_gate", False):
             self._kv_pool_note_admission(reasons, scheduled_ctx)
+        hooks = _kv_hooks()
+        on_ctx_pass = getattr(hooks, "on_ctx_pass", None) if hooks is not None else None
+        if on_ctx_pass is not None:
+            # an external KV pool's metrics: why each first chunk this pass left out was held (token budget, page
+            # budget, started bound, ...), keyed by request id; read-only
+            on_ctx_pass(reasons, scheduled_ctx)
 
         self._detect_deadlock(
             active_requests,

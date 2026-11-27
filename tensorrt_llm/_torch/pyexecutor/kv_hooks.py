@@ -45,6 +45,9 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
                        pool makes room (demotes or drops what it holds) for the next pass
 ``held_prompt_tokens`` context: prompt tokens of a request whose pages the pool already holds for it (a landed
                        prefix): the page-budgeted admission does not claim them again (KVCacheV2Scheduler)
+``on_ctx_pass``        after each scheduler pass (KVCacheV2Scheduler): {request id: why it was held} for the
+                       context requests the pass left out (token_budget, page_refused, started_bound, ...) and the
+                       context requests it scheduled; read-only (metrics)
 =====================  ==============================================================================================
 """
 
@@ -61,7 +64,7 @@ METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulabl
            "on_kv_received", "take_over", "shutdown")
 
 #: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
-OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens")
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass")
 
 _active = None
 
