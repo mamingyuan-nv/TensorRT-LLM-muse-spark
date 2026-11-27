@@ -79,7 +79,7 @@ def setup(executor) -> Optional[object]:
         shutdown()
     import torch
 
-    from .backend import KvcmBackend, arena_gib
+    from .backend import KvcmBackend
     from .client import ZmqChannel, resolve_address
     from .rank import AtriumRank, RankConfig
 
@@ -99,10 +99,12 @@ def setup(executor) -> Optional[object]:
     rank_id = int(getattr(getattr(executor, "dist", None), "rank", 0) or 0)
     name = f"{role}-{host}-gpu{device}-r{rank_id}"
     rewind = int(os.environ.get("TRTLLM_ATRIUM_REWIND_TOKENS", "1024"))
-    local = max(1, torch.cuda.device_count())
-    gib = arena_gib(local)
-    be = KvcmBackend(kvcm, device, rewind, int(gib * (1 << 30)),
+    gib, sizing = _arena_size(executor, host, device)
+    be = KvcmBackend(kvcm, device, rewind, int(gib * (1 << 30)), numa=sizing["numa"],
                      win_frac=float(os.environ.get("TRTLLM_ATRIUM_HOST_WIN_FRAC", "0.25")))
+    sizing["created_gib"] = round(be.arena.size / (1 << 30), 1) if be.arena is not None else 0.0
+    sizing["shrunk"] = be.arena_shrunk
+    _log().info(f"[atrium] {name}: host arena sizing {sizing}")
     if os.environ.get("TRTLLM_ATRIUM_NIC", "1") != "0":
         # RDMA over the NICs: peers read / write this process's arena; a ctx reads gen nodes' hosts into its pools
         try:
@@ -139,6 +141,32 @@ def setup(executor) -> Optional[object]:
         prev = getattr(sched, "_page_holder", None)
         sched.set_page_holder((lambda: rank.holds_pages() or prev()) if prev else rank.holds_pages)
     return rank
+
+
+def _arena_size(executor, host: str, device: int):
+    """This process's host arena (GiB) and how it was sized. Every process of the server reports its NUMA node's free
+    memory at once (a TP allgather, symmetric: every rank runs setup), so the processes of one NUMA node split the
+    same amount. With TRTLLM_ATRIUM_DROP_CACHE_PATHS (e.g. /model) the page cache of those files is evicted first:
+    the model's weights stay cached on one NUMA node after loading."""
+    from .backend import arena_gib, drop_page_cache, numa_free_bytes
+    from .fabric import CuDriver
+
+    numa = CuDriver().host_numa_of(device)
+    out = {"numa": numa}
+    paths = [p for p in os.environ.get("TRTLLM_ATRIUM_DROP_CACHE_PATHS", "").split(":") if p]
+    if paths:
+        out["dropped_gib"] = round(drop_page_cache(paths) / (1 << 30), 1)
+    free = numa_free_bytes(numa)
+    mine = (host, numa, free)
+    dist = getattr(executor, "dist", None)
+    infos = [mine]
+    if dist is not None and getattr(dist, "tp_size", 1) > 1:
+        infos = [tuple(x) for x in dist.tp_allgather(mine)]
+    same = [x for x in infos if x[0] == host and x[1] == numa]
+    out.update(numa_free_gib=round(min(x[2] for x in same) / (1 << 30), 1), on_numa=len(same))
+    gib = arena_gib(min(x[2] for x in same), len(same))
+    out["planned_gib"] = round(gib, 1)
+    return gib, out
 
 
 def shutdown() -> None:

@@ -43,19 +43,53 @@ def _cudart():
     return cudart
 
 
-def arena_gib(local_ranks: int) -> float:
-    """This process's host arena: TRTLLM_ATRIUM_HOST_GIB, else (MemAvailable - reserve) / local ranks, capped."""
+def numa_free_bytes(numa: int) -> int:
+    """Free memory of one NUMA node (``MemFree``; page cache is not counted: a pinned NUMA-local arena needs pages
+    that are free on that node, and the driver does not reclaim cache for it)."""
+    with open(f"/sys/devices/system/node/node{int(numa)}/meminfo") as f:
+        for line in f:
+            if "MemFree:" in line:
+                return int(line.split()[-2]) * 1024
+    return 0
+
+
+def drop_page_cache(paths, cap_s: float = 30.0) -> int:
+    """Evict the page cache of every file under ``paths`` (posix_fadvise DONTNEED: clean pages, any user). The model's
+    weights stay cached on one NUMA node after loading and take that node's free memory. Returns bytes of the files."""
+    t0 = time.monotonic()
+    total = 0
+    for root in paths:
+        for d, _, files in os.walk(root):
+            for name in files:
+                if time.monotonic() - t0 > cap_s:
+                    return total
+                try:
+                    fd = os.open(os.path.join(d, name), os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    total += os.fstat(fd).st_size
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+    return total
+
+
+def arena_gib(numa_free: Optional[int] = None, ranks_on_numa: int = 1) -> float:
+    """This process's host arena: TRTLLM_ATRIUM_HOST_GIB, else its share of its NUMA node's free memory:
+    (MemFree of the node - TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB) / processes on that node, at most
+    TRTLLM_ATRIUM_HOST_MAX_GIB. ``numa_free``: the node's free bytes as every process on it saw them at once (the
+    caller gathers them, so the processes of one NUMA node split the same amount)."""
     explicit = os.environ.get("TRTLLM_ATRIUM_HOST_GIB", "").strip()
     if explicit:
         return float(explicit)
-    reserve = float(os.environ.get("TRTLLM_ATRIUM_HOST_RESERVE_GIB", "160"))
+    reserve = float(os.environ.get("TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB", "64"))
     cap = float(os.environ.get("TRTLLM_ATRIUM_HOST_MAX_GIB", "230"))
-    avail = 0.0
-    with open("/proc/meminfo") as f:
-        for line in f:
-            if line.startswith("MemAvailable:"):
-                avail = int(line.split()[1]) * 1024 / GiB
-    return max(0.0, min(cap, (avail - reserve) / max(1, local_ranks)))
+    if numa_free is None:
+        return 0.0
+    return max(0.0, min(cap, (numa_free / GiB - reserve) / max(1, ranks_on_numa)))
 
 
 class _HoldHandle:
@@ -105,7 +139,8 @@ class KvcmBackend:
         # host arena carved like the GPU pools; the window share by bytes
         self.arena = None
         self.arena_slots: Dict[int, int] = {}
-        if arena_bytes > 0:
+        self.arena_shrunk = 0
+        while arena_bytes >= GiB:
             fa_page = lay.group(self.fa_lg).page_bytes
             win_page = lay.group(self.win_lg).page_bytes if self.win_lg is not None else 0
             n_win = int(arena_bytes * win_frac) // win_page if win_page else 0
@@ -115,9 +150,21 @@ class KvcmBackend:
                 self.arena_slots[self.win_lg] = n_win
             t0 = time.perf_counter()
             need = n_fa * fa_page + n_win * win_page
-            self.arena = HostSegment(need, self.numa, self.device, self.cu)
+            try:
+                self.arena = HostSegment(need, self.numa, self.device, self.cu)
+            except RuntimeError as exc:
+                if "OUT_OF_MEMORY" not in str(exc):
+                    raise
+                # the NUMA node has less free than planned (another process took more, cache came back): 10 % less
+                arena_bytes = int(arena_bytes * 0.9)
+                self.arena_shrunk += 1
+                continue
             self.arena_create_s = time.perf_counter() - t0
+            break
+        if self.arena is not None:
             self._arena_store, _ = SlotStore.host_like(lay, self.arena.base, self.arena_slots, owner="own")
+        else:
+            self.arena_slots = {}
         self.lg_page = {g.layer_group_id: g.page_bytes for g in lay.groups}
         self._events = 0
         self.nic = None
