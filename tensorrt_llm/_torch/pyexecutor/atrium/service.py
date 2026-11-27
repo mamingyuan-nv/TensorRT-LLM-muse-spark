@@ -22,9 +22,8 @@ What it adds to the core (``atrium.core.directory.Directory``):
 - **Host slots.** Host arenas are passive memory: this service hands out their slots (one allocator per arena and
   lifecycle) when it orders a move to a host and takes them back when the core drops a host copy. No engine round trip
   is needed to drop host data; leases keep the core from dropping what a reader reads.
-- **Slots of every copy.** The core keeps an opaque per-block slot list on copies it creates from ``publish_*``; for
-  copies it creates itself (a hand-off's new home, a move's destination, a request's working copy) the slots are
-  filled in here from what the engine reported, so every Drop and Move the core emits names the engine pages.
+- **Slots of every copy.** The engine's per-block slots go to the core with every call that makes a copy
+  (``publish_*``, ``transfer_home``, ``complete``), so every Drop and Move the core emits names the engine pages.
 - **Requests.** Keys arrive once (``admit``); later messages name the request id. Orders are routed to the process
   that owns the source (moves) or the location (drops).
 - **Ordering.** A gen's claim that arrives before the ctx's prefill report is buffered; an admission whose load reads
@@ -386,47 +385,6 @@ class AtriumService:
         m = core._match(keys, n) if n else 0
         return [r for r, _, _ in core._path(core.index[keys[m - 1]], m)] if m else []
 
-    @staticmethod
-    def _save_slots(runs) -> dict:
-        """(run, location state) -> [(a, b, slots)] of every copy with slots. Copies the core creates itself have
-        none, and its merge of a copy without slots with one that has them loses both; known slots are put back after
-        each call that can create copies (``_restore_slots``)."""
-        saved: Dict[tuple, list] = {}
-        for run in runs:
-            for c in run.ext:
-                if c.slots is not None:
-                    saved.setdefault((id(run), id(c.loc)), []).append((c.a, c.b, c.slots))
-        return saved
-
-    def _restore_slots(self, runs, saved, new=None) -> None:
-        """Give every copy on `runs` a full per-block slot list: known slots from `saved` (before the call) and from
-        `new` ({location state id: (first position, slots)} the engine just reported), -1 where none is known yet (a
-        request's working copy before its prefill report). Lists never contain None, so later merges keep every
-        position."""
-        for run in runs:
-            for c in run.ext:
-                if c.slots is not None and (not len(c.slots) or np.asarray(c.slots).min() >= 0):
-                    continue
-                n = c.b - c.a
-                out = np.full(n, -1, np.int64) if c.slots is None else np.array(c.slots, np.int64)
-                for a, b, sl in saved.get((id(run), id(c.loc)), ()):
-                    x, y = max(a, c.a), min(b, c.b)
-                    if x < y:
-                        part = np.asarray(sl, np.int64)[x - a:y - a]
-                        cur = out[x - c.a:y - c.a]
-                        fill = (cur < 0) & (part >= 0)
-                        cur[fill] = part[fill]
-                nw = new.get(id(c.loc)) if new else None
-                if nw is not None:
-                    p0, arr = nw
-                    x, y = max(p0, c.a), min(p0 + len(arr), c.b)
-                    if x < y:
-                        cur = out[x - c.a:y - c.a]
-                        part = np.asarray(arr[x - p0:y - p0], np.int64)
-                        fill = cur < 0
-                        cur[fill] = part[fill]
-                c.slots = P.SlotList(out)
-
     def _tracked(self, keys, k, st, reported) -> np.ndarray:
         """Positions [0, k) whose directory copy at `st` has exactly the reported page: the engine keeps those and
         lets the others go (they duplicate a copy the directory already has there, or were not recorded)."""
@@ -467,32 +425,10 @@ class AtriumService:
         core = self.core
         dst = p.loc
         dst_st = core.ls[dst]
-        n = len(keys)
-        plan = lease = None
-        for attempt in range(4):
-            plan = core.lookup(keys if n == len(keys) else keys[:n], now, _observe=attempt == 0)
-            runs = self._path_runs(keys, plan.matched_blocks)
-            saved = self._save_slots(runs)
-            lease = core.acquire(plan, dst, req, now)
-            self._restore_slots(runs, saved)
-            # a load that reads a generation GPU directly (not after its spill lands) is cut: gen HBM is not read
-            cut = None
-            for mv in lease.loads:
-                if mv.after is None and mv.src.kind == "gpu" and mv.src.role == "gen":
-                    x = mv.a if mv.kind == "fa" else 0
-                    cut = x if cut is None else min(cut, x)
-            if cut is None:
-                break
-            self.counters["plan_cut_gen_read"] += 1
-            self._route(core.release(lease), out)
-            self._finish_core(req, now, out)
-            n = cut if attempt < 2 else 0
-            plan = lease = None
-        if lease is None:
-            plan = core.lookup(keys[:0], now, _observe=False)
-            lease = core.acquire(plan, dst, req, now)
-        # every later call (hand-off, finish) works on the whole chain, not on the looked-up prefix
-        core.reqs[req].keys = keys
+        # gen HBM is not read: the plan resumes before blocks homed on a gen GPU (unless their spill is in flight;
+        # the load then reads the spill's destination once it lands)
+        plan = core.lookup(keys, now, exclude_roles=("gen",))
+        lease = core.acquire(plan, dst, req, now, keys=keys)
         r.lease = lease
         r.deferred = (plan, lease, dst_st)
         if any(mv.after is not None and not mv.after.done for mv in lease.loads):
@@ -513,6 +449,10 @@ class AtriumService:
         if q > 0:
             # FA sources elsewhere: the lease's loads (a load following a spill reads the spill's target)
             for mv in lease.loads:
+                if mv.after is None and mv.src.kind == "gpu" and mv.src.role == "gen":
+                    ok = False
+                    self.counters["load_from_gen_refused"] += 1
+                    break
                 if mv.kind != "fa":
                     continue
                 sl = self._copy_slots(mv.run, mv.a, mv.b, core.ls[mv.src])
@@ -602,13 +542,9 @@ class AtriumService:
         core = self.core
         k = min(int(msg["k"]), len(r.keys))
         fa = P.unpack(msg["fa_slots"])[:k]
-        before = core.lookup(r.keys[:k], now, _observe=False).matched_blocks if k else 0
-        runs = self._path_runs(r.keys, before)
-        saved = self._save_slots(runs)
+        before = core._match(r.keys, k) if k else 0
         st = core.ls[p.loc]
         self._route(core.publish_fa(r.keys, 0, k, p.loc, slots=P.SlotList(fa), req=req, now=now), out)
-        runs = self._path_runs(r.keys, k)
-        self._restore_slots(runs, saved, {id(st): (0, fa)})
         tracked = self._tracked(r.keys, k, st, fa)
         r.prefilled, r.k = True, k
         self.counters["prefills"] += 1
@@ -671,11 +607,8 @@ class AtriumService:
     def _claim(self, r, g, slots, now, out):
         core = self.core
         k = min(r.k, len(slots))
-        runs = self._path_runs(r.keys, r.k)
-        saved = self._save_slots(runs)
         st = core.ls[g.loc]
-        drops = core.transfer_home(r.ref, g.loc, now)
-        self._restore_slots(runs, saved, {id(st): (0, slots[:k])})
+        drops = core.transfer_home(r.ref, g.loc, now, slots=P.SlotList(slots[:k]))
         tracked = self._tracked(r.keys, k, st, slots[:k])
         r.claimed = g
         r.claim_deadline = None
@@ -696,14 +629,8 @@ class AtriumService:
 
     def _finish_core(self, req, now, out):
         core = self.core
-        rq = core.reqs.get(req)
-        if rq is None:
-            return
-        runs = self._path_runs(rq.keys)
-        saved = self._save_slots(runs)
-        items = core.finish(req, now)
-        self._restore_slots(runs, saved)
-        self._route(items, out)
+        if req in core.reqs:
+            self._route(core.finish(req, now), out)
 
     def _finish(self, r, now, out):
         r.finished = True
@@ -731,10 +658,8 @@ class AtriumService:
             self.counters[f"move_{mv.reason}_done"] += 1
             self.counters[f"move_{mv.reason}_bytes"] += mv.nbytes
             if mv.kind == "fa":
-                runs = [mv.run]
-                saved = self._save_slots(runs)
-                drops = core.complete(mv, now)
-                self._restore_slots(runs, saved, {id(dst_st): (mv.a, dst_slots)})
+                drops = core.complete(mv, now, slots=P.SlotList(dst_slots))
+                # blocks whose home had changed meanwhile were not moved: their host slots go back
                 used = np.zeros(mv.b - mv.a, bool)
                 for c in mv.run.ext:
                     if c.loc is dst_st and c.slots is not None and c.a < mv.b and c.b > mv.a:
@@ -746,14 +671,9 @@ class AtriumService:
                     self._free_host(self.fa_lg, dst_slots[~used])
             else:
                 sn = mv.snap
-                src_slots = sn.slots
-                drops = core.complete(mv, now)
-                for d in drops:  # the core's drop of the moved snapshot's source names no slots
-                    if d.kind == "snap" and d.slots is None and d.loc is mv.src:
-                        d.slots = src_slots
-                if sn.loc is dst_st and sn.run.snaps.get(sn.q) is sn:
-                    sn.slots = P.SlotList(dst_slots)
-                else:
+                ss = P.SlotList(dst_slots)
+                drops = core.complete(mv, now, slots=ss)
+                if not (sn.loc is dst_st and sn.slots is ss):
                     self._free_host(self.win_lg, dst_slots)
             self._route(drops, out)
         else:
@@ -829,11 +749,7 @@ class AtriumService:
                 self.counters["prefetch_ignored"] += 1
 
     def _abort(self, mv, per):
-        runs = [mv.run] if mv.kind == "fa" else []
-        saved = self._save_slots(runs)
-        drops = self.core.abort(mv)
-        self._restore_slots(runs, saved)
-        self._route_items(drops, per)
+        self._route_items(self.core.abort(mv), per)
 
     def _route_move(self, mv, per):
         core = self.core

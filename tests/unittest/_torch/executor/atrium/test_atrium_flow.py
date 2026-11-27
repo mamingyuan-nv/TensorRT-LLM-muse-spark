@@ -115,6 +115,9 @@ class Deployment:
         for r in self.ranks.values():
             assert r.counters["pump_error"] == 0, r.counters
             assert r.counters["checksum_bad"] == 0, r.counters
+        bad = {k: v for k, v in self.svc.counters.items()
+               if v and (k.endswith("without_slots") or k in ("handler_error", "load_from_gen_refused"))}
+        assert not bad, bad
 
     # ------------------------------------------------------------------------------------------- one request
     def remember(self, tokens):
@@ -204,7 +207,10 @@ class Deployment:
         host_fa, host_win = set(), set()
         for run in set(core.index.values()):
             for c in run.ext:
-                assert c.slots is not None, f"copy {c} without slots"
+                if c.slots is None:
+                    # a running request's working copy before its prefill report: not readable by anyone
+                    assert c.pins > 0 and not c.leases and not c.moving, f"copy {c} without slots"
+                    continue
                 for i, s in enumerate(c.slots):
                     pos = c.a + i
                     if s < 0:
