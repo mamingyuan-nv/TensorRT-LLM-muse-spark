@@ -34,6 +34,7 @@ import numpy as np
 
 __all__ = [
     "KEY_BYTES",
+    "SlotList",
     "chain_keys",
     "decode",
     "encode",
@@ -189,7 +190,44 @@ def chain_keys(tokens: Sequence[int], tokens_per_block: int, num_blocks: int, sa
 
 
 def key_list(blob: bytes) -> list:
-    """The keys of a blob as a list of ``KEY_BYTES``-byte objects (the directory's dict keys)."""
-    n = len(blob) // KEY_BYTES
-    mv = memoryview(blob)
-    return [bytes(mv[i * KEY_BYTES : (i + 1) * KEY_BYTES]) for i in range(n)]
+    """The keys of a blob as a list of bytes objects (the directory's dict keys). numpy's fixed-width bytes drop
+    trailing NUL bytes, which keeps distinct keys distinct (all keys have the same width); every key of the
+    deployment goes through this function, so the form is the same everywhere."""
+    return np.frombuffer(blob, dtype=f"S{KEY_BYTES}").tolist()
+
+
+class SlotList:
+    """A per-block slot list backed by an int64 array: what the directory keeps on a copy. The core only slices and
+    concatenates slot lists (``slots[i:j]``, ``x + y``), so an array-backed list keeps every call O(1) in Python
+    operations instead of O(blocks); -1 marks a block whose page is not known yet."""
+
+    __slots__ = ("a",)
+
+    def __init__(self, a):
+        self.a = np.asarray(a, np.int64)
+
+    def __getitem__(self, k):
+        r = self.a[k]
+        return SlotList(r) if isinstance(k, slice) else int(r)
+
+    def __add__(self, other):
+        o = other.a if isinstance(other, SlotList) else np.asarray(other, np.int64)
+        return SlotList(np.concatenate([self.a, o]))
+
+    def __len__(self):
+        return int(self.a.size)
+
+    def __iter__(self):
+        return iter(self.a.tolist())
+
+    def __array__(self, dtype=None, copy=None):
+        return self.a if dtype is None else self.a.astype(dtype)
+
+    def __eq__(self, other):
+        return np.array_equal(self.a, np.asarray(other, np.int64))
+
+    def __hash__(self):
+        return id(self)
+
+    def __repr__(self):
+        return f"SlotList({self.a.tolist()[:8]}{'...' if self.a.size > 8 else ''})"

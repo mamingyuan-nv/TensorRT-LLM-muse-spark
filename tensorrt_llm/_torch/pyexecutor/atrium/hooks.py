@@ -166,7 +166,7 @@ def on_new_requests(rank, executor, requests) -> None:
         admit(rank, kvcm, req)
 
 
-def gate(rank, scheduler, active_requests, ctx_state_value):
+def gate(rank, scheduler, active_requests, ctx_state_value, wait=True):
     """The scheduler's view of `active_requests` without the first chunks whose prefix is still landing (and, for up
     to TRTLLM_ATRIUM_ADMIT_WAIT_MS, whose lookup has not been answered)."""
     kvcm = scheduler.kv_cache_manager
@@ -179,7 +179,7 @@ def gate(rank, scheduler, active_requests, ctx_state_value):
             cand.append(r.py_request_id)
     if not cand:
         return active_requests
-    pending = rank.exec_pending(cand, rank.admit_wait_s)
+    pending = rank.exec_pending(cand, rank.admit_wait_s if wait else 0.0)
     if not pending:
         return active_requests
     return [r for r in active_requests if r.py_request_id not in pending]

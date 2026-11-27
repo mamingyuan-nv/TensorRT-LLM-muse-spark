@@ -369,7 +369,7 @@ class AtriumService:
             if c.loc is not st or c.b <= a or c.a >= b or c.slots is None:
                 continue
             x, y = max(a, c.a), min(b, c.b)
-            out[x - a:y - a] = c.slots[x - c.a:y - c.a]
+            out[x - a:y - a] = np.asarray(c.slots)[x - c.a:y - c.a]
         return None if (out < 0).any() else out
 
     def _path_runs(self, keys, n=None) -> list:
@@ -397,14 +397,14 @@ class AtriumService:
         position."""
         for run in runs:
             for c in run.ext:
-                if c.slots is not None and min(c.slots, default=0) >= 0:
+                if c.slots is not None and (not len(c.slots) or np.asarray(c.slots).min() >= 0):
                     continue
                 n = c.b - c.a
-                out = np.full(n, -1, np.int64) if c.slots is None else np.asarray(c.slots, np.int64).copy()
+                out = np.full(n, -1, np.int64) if c.slots is None else np.array(c.slots, np.int64)
                 for a, b, sl in saved.get((id(run), id(c.loc)), ()):
                     x, y = max(a, c.a), min(b, c.b)
                     if x < y:
-                        part = np.asarray(sl[x - a:y - a], np.int64)
+                        part = np.asarray(sl, np.int64)[x - a:y - a]
                         cur = out[x - c.a:y - c.a]
                         fill = (cur < 0) & (part >= 0)
                         cur[fill] = part[fill]
@@ -417,7 +417,7 @@ class AtriumService:
                         part = np.asarray(arr[x - p0:y - p0], np.int64)
                         fill = cur < 0
                         cur[fill] = part[fill]
-                c.slots = out.tolist()
+                c.slots = P.SlotList(out)
 
     def _tracked(self, keys, k, st, reported) -> np.ndarray:
         """Positions [0, k) whose directory copy at `st` has exactly the reported page: the engine keeps those and
@@ -429,7 +429,7 @@ class AtriumService:
                     continue
                 x, y = max(c.a, 0), min(c.b, k)
                 if x < y:
-                    ok[x:y] = np.asarray(c.slots[x - c.a:y - c.a], np.int64) == reported[x:y]
+                    ok[x:y] = np.asarray(c.slots, np.int64)[x - c.a:y - c.a] == reported[x:y]
         return ok
 
     @staticmethod
@@ -598,7 +598,7 @@ class AtriumService:
         runs = self._path_runs(r.keys, before)
         saved = self._save_slots(runs)
         st = core.ls[p.loc]
-        self._route(core.publish_fa(r.keys, 0, k, p.loc, slots=[int(x) for x in fa], req=req, now=now), out)
+        self._route(core.publish_fa(r.keys, 0, k, p.loc, slots=P.SlotList(fa), req=req, now=now), out)
         runs = self._path_runs(r.keys, k)
         self._restore_slots(runs, saved, {id(st): (0, fa)})
         tracked = self._tracked(r.keys, k, st, fa)
@@ -615,7 +615,7 @@ class AtriumService:
         snap_ok = False
         sm = msg.get("snap")
         if sm and k > 0 and int(sm["q"]) == k:
-            ss = [int(x) for x in P.unpack(sm["slots"])]
+            ss = P.SlotList(P.unpack(sm["slots"]))
             self._route(core.publish_snapshot(r.keys, k, p.loc, slots=ss, req=req, now=now), out)
             run = core.index.get(r.keys[k - 1])
             sn = run.snaps.get(k) if run is not None else None
@@ -731,20 +731,20 @@ class AtriumService:
                 for c in mv.run.ext:
                     if c.loc is dst_st and c.slots is not None and c.a < mv.b and c.b > mv.a:
                         x, y = max(c.a, mv.a), min(c.b, mv.b)
-                        used[x - mv.a:y - mv.a] = (np.asarray(c.slots[x - c.a:y - c.a], np.int64)
+                        used[x - mv.a:y - mv.a] = (np.asarray(c.slots, np.int64)[x - c.a:y - c.a]
                                                    == dst_slots[x - mv.a:y - mv.a])
                 if (~used).any():
                     self.counters["move_unused_blocks"] += int((~used).sum())
                     self._free_host(self.fa_lg, dst_slots[~used])
             else:
                 sn = mv.snap
-                src_slots = None if sn.slots is None else list(sn.slots)
+                src_slots = sn.slots
                 drops = core.complete(mv, now)
                 for d in drops:  # the core's drop of the moved snapshot's source names no slots
                     if d.kind == "snap" and d.slots is None and d.loc is mv.src:
                         d.slots = src_slots
                 if sn.loc is dst_st and sn.run.snaps.get(sn.q) is sn:
-                    sn.slots = [int(x) for x in dst_slots]
+                    sn.slots = P.SlotList(dst_slots)
                 else:
                     self._free_host(self.win_lg, dst_slots)
             self._route(drops, out)

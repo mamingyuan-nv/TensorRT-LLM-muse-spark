@@ -880,10 +880,10 @@ def _atrium_active():
     return hooks.active()
 
 
-def _atrium_gate(rank, scheduler, active_requests, ctx_state_value):
+def _atrium_gate(rank, scheduler, active_requests, ctx_state_value, wait=True):
     from ..atrium import hooks
 
-    return hooks.gate(rank, scheduler, active_requests, ctx_state_value)
+    return hooks.gate(rank, scheduler, active_requests, ctx_state_value, wait=wait)
 
 
 class KVCacheV2Scheduler(RequestScheduler):
@@ -3102,6 +3102,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         if getattr(self, "_kv_pool_gate", False):
             self._kv_pool_forget_landed(active_requests)
+        atrium = _atrium_active()
+        if atrium is not None and atrium.role == "ctx":
+            # first chunks whose prefix is still landing are not this pass's work (no wait here)
+            active_requests = _atrium_gate(atrium, self, active_requests, self._context_init_state_value, wait=False)
         budget_cost = self._ctx_cost_budget
         tokens_left = self.max_num_tokens
         started, fresh = [], []

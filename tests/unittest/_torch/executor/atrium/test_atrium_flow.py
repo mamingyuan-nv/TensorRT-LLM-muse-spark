@@ -461,3 +461,50 @@ def test_concurrent_requests_tight_memory(seed):
     assert moved > 0
     dropped = sum(v for k, v in d.svc.core.counters.items() if k.startswith("drop_capacity"))
     assert dropped > 0 or svc["move_demote_done"] > 0
+
+
+def test_scheduler_gate_hides_landing_requests(monkeypatch):
+    """hooks.gate: an unseen first chunk is admitted and hidden until its lookup is answered (a miss is schedulable
+    in the same pass after the bounded wait), a hit stays hidden until its prefix landed; other requests pass."""
+    from atrium_pkg import hooks
+
+    monkeypatch.setattr(hooks, "_scope", lambda kvcm, req: None)
+    d = Deployment(ctx_nodes=1, gen_nodes=0, per_node=2)
+    r0, r1 = d.ctx(0), d.ctx(1)
+    base = toks(77, 61)
+    rid, _, c, _ = d.ctx_request(r0, base)
+    d.ctx_free(r0, rid, c)
+
+    class Req:
+        def __init__(self, rid, tokens, state=0, first=True):
+            self.py_request_id, self.state_value, self.is_first_context_chunk = rid, state, first
+            self.tokens = np.asarray(tokens, np.int32)
+            self.prompt_len = len(tokens)
+            self.lora_task_id = None
+            self.cache_salt = None
+            self.py_disaggregated_params = None
+            self.is_context_only_request = False
+
+        def get_tokens_view(self, beam):
+            return self.tokens
+
+    class Sched:
+        class kv_cache_manager:
+            kv_cache_map = {}
+
+    hit = Req(9001, base + toks(78, 9))
+    miss = Req(9002, toks(79, 30))
+    running = Req(9003, toks(80, 30), state=5)
+    reqs = [hit, miss, running]
+    r1.admit_wait_s = 0.0
+    out = hooks.gate(r1, Sched, reqs, 0)
+    assert out == [running]  # both lookups unanswered, no wait
+    d.pump()
+    out = hooks.gate(r1, Sched, reqs, 0)
+    assert miss in out and running in out
+    for _ in range(20):
+        if hit in hooks.gate(r1, Sched, reqs, 0):
+            break
+        d.pump(1)
+    assert hit in hooks.gate(r1, Sched, reqs, 0)
+    assert r1.counters["ready_hit"] == 1 and r1.counters["ready_miss"] == 1
