@@ -399,13 +399,15 @@ class ReceiveSlots:
         rewind: int = 0,
         match_local: bool = True,
         prefree_slice: int = 0,
+        match_end: Optional[int] = None,
     ) -> Optional["ReceiveSlots"]:
         """Allocate FA slots for the blocks this rank lacks and window slots for the window at ``end`` (+ rewind).
 
         With ``match_local`` the cache first matches ``tokens[:end]`` against this rank's tree, and only the blocks
         past the match get fresh slots (a match needs the window at its end, so FA blocks the rank has past its
         deepest window are allocated again; ``publish`` then rebases onto them). Returns None if the GPU cannot give
-        the slots now. The slots are ready for writing once ``wait_ready`` orders the landing stream after them. With
+        the slots now. ``match_end`` caps the local match (tokens), e.g. so that a window tail the tree has only partly
+        is landed whole. The slots are ready for writing once ``wait_ready`` orders the landing stream after them. With
         ``prefree_slice`` the slots the allocation lacks are first freed by ``Seam.prefree`` in slices of that many
         pages, so the allocation's own call does not evict thousands of pages at once.
         """
@@ -417,7 +419,8 @@ class ReceiveSlots:
         tpb = seam.tpb
         if rs.end % tpb or rs.end <= 0:
             raise ValueError(f"end must be a positive multiple of {tpb}: {rs.end}")
-        rs.cache, rs.kid = seam.new_cache(scope, rs.tokens[: rs.end] if match_local else None)
+        limit = rs.end if match_end is None else max(0, min(rs.end, int(match_end)))
+        rs.cache, rs.kid = seam.new_cache(scope, rs.tokens[:limit] if match_local else None)
         cache = rs.cache
         try:
             rs.local = int(cache.num_committed_tokens) // tpb * tpb

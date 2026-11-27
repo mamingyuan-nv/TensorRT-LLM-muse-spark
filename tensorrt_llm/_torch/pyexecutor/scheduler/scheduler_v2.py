@@ -873,6 +873,19 @@ class ShortestPrefillFirstOrder:
         return count
 
 
+def _atrium_active():
+    """The atrium rank of this process (TRTLLM_ATRIUM=1), or None."""
+    from ..atrium import hooks
+
+    return hooks.active()
+
+
+def _atrium_gate(rank, scheduler, active_requests, ctx_state_value):
+    from ..atrium import hooks
+
+    return hooks.gate(rank, scheduler, active_requests, ctx_state_value)
+
+
 class KVCacheV2Scheduler(RequestScheduler):
     """Interleaved scheduler for KV Cache Manager V2.
 
@@ -1270,6 +1283,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         away &= live
 
     def _schedule_loop(self, active_requests, inflight_request_ids):
+        atrium = _atrium_active()
+        if atrium is not None and atrium.role == "ctx":
+            # atrium: a first chunk whose prefix is still landing is not a candidate this pass (no pass waits for a
+            # landing; see atrium/hooks.gate)
+            active_requests = _atrium_gate(atrium, self, active_requests, self._context_init_state_value)
         if getattr(self, "_kv_pool_gate", False):
             active_requests = self._without_pending_pool_answers(active_requests)
             self._kv_pool_forget_landed(active_requests)  # (the gate leaves out only unbound first chunks)
