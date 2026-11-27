@@ -68,6 +68,15 @@ def setup(executor) -> Optional[object]:
     global _active
     if not enabled():
         return None
+    timer = getattr(getattr(executor, "model_engine", None), "_warmup_timer", None)
+    if getattr(timer, "purpose", "") == "memory_profiling":
+        # the KV-cache estimation pass builds a throw-away executor first (py_executor_creator): atrium joins with the
+        # final one only, or the directory would be built with this pass's pools and arena
+        _log().info("[atrium] not started for the KV-cache estimation executor")
+        return None
+    if _active is not None:
+        _log().warning("[atrium] a second executor in this process: the previous atrium rank is shut down first")
+        shutdown()
     import torch
 
     from .backend import KvcmBackend, arena_gib

@@ -168,6 +168,7 @@ class AtriumRank:
         self.own_arena: Optional[int] = None
         self.ready = False
         self._stores: Dict[tuple, object] = {}
+        self._store_failed: Dict[tuple, tuple] = {}
         self._backlog: List[dict] = []
         # executor <-> pool thread
         self._cv = threading.Condition()
@@ -511,8 +512,16 @@ class AtriumRank:
             key = ("arena", int(arena))
             s = self._stores.get(key)
             if s is None:
+                failed = self._store_failed.get(key)
+                if failed is not None and time.monotonic() - failed[0] < 60.0:
+                    raise RuntimeError(f"arena {arena} not mappable here ({failed[1]})")
                 a = self.arenas[int(arena)]
-                s = self.be.arena_store(a, own=int(arena) == self.own_arena)
+                try:
+                    s = self.be.arena_store(a, own=int(arena) == self.own_arena)
+                except Exception as exc:  # noqa: BLE001 - remembered: no retry on every move for a minute
+                    self._store_failed[key] = (time.monotonic(), repr(exc))
+                    self.counters["arena_map_failed"] += 1
+                    raise
                 self._stores[key] = s
             return s
         if loc == self.loc:

@@ -269,10 +269,18 @@ class AtriumService:
                 self.counters["late_hello"] += 1
                 out.append((name, {"t": P.WELCOME, "name": name, "late": True}))
                 return
-            # a restarted worker of a known name: give it its old location back
+            # a restarted worker of a known name: give it its old location back, and its arena slot (whatever the
+            # directory had in its old arena is gone with the old process)
             p.node, p.loc, p.loc_id = old.node, old.loc, old.loc_id
             self.parts[name] = p
             self.by_loc[p.loc_id] = p
+            for ar in self.arenas:
+                if ar.owner is old:
+                    ar.owner = p
+                    if p.arena:
+                        ar.blob, ar.size = p.arena["blob"], int(p.arena["size"])
+                    self.counters["arena_replaced"] += 1
+            self.counters["rehello"] += 1
             out.append((name, {"t": P.WELCOME, "name": name}))
             out.append((name, self._ready_msg(p)))
             return
@@ -928,6 +936,7 @@ def main(argv=None):
     ctx = zmq.Context()
     sock = ctx.socket(zmq.ROUTER)
     sock.setsockopt(zmq.ROUTER_MANDATORY, 0)
+    sock.setsockopt(zmq.ROUTER_HANDOVER, 1)  # a worker that reconnects under its name takes the name over
     sock.setsockopt(zmq.SNDHWM, 0)
     sock.setsockopt(zmq.RCVHWM, 0)
     sock.bind(a.bind)
