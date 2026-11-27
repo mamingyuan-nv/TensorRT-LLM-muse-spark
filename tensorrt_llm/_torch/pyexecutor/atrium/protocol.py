@@ -62,6 +62,7 @@ FREE = "free"  # free bytes per lifecycle of a GPU location
 PEER = "peer"  # ask for a peer's GPU pool export
 STATS = "stats"  # ask for the service's counters
 BYE = "bye"
+CONFIG = "config"  # an operator's runtime switch (any sender): applied by the service, passed on to every rank
 
 # service -> ranks
 WELCOME = "welcome"

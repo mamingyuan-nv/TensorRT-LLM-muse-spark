@@ -743,6 +743,15 @@ class AtriumService:
         free = {self.lc_of_lg[int(lg)]: float(v) for lg, v in msg["free"].items()}
         self._route(self.core.report_free(p.loc, free, float(msg.get("shortfall", 0.0)), now), out)
 
+    def _on_config(self, name, msg, now, out):
+        """Runtime switches from an operator (A/B arms without a restart): every rank gets them; known keys
+        (rank): gen_host_path ("nic" | "fabric"), ingress (bool)."""
+        cfg = {k: v for k, v in msg.items() if k != "t"}
+        self.counters["config"] += 1
+        for q in self.parts.values():
+            out.append((q.name, {"t": P.CONFIG, **cfg}))
+        out.append((name, {"t": P.CONFIG, "applied": cfg, "ranks": len(self.parts)}))
+
     def _on_stats(self, name, msg, now, out):
         out.append((name, {"t": P.STATS_REPLY, "stats": self.stats()}))
 

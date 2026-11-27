@@ -71,7 +71,8 @@ REWIND = 8  # tokens: window blocks = ceil((8 - 1 + 8) / 4) = 4, as the core's c
 
 class Deployment:
     def __init__(self, ctx_nodes=1, gen_nodes=1, per_node=2, gpu_slots=None, arena_slots=None, checksum=1,
-                 delay=1, watermarks=None, free_report_s=1.0, nic=True, host_moves=True, gen_arena_slots=None):
+                 delay=1, watermarks=None, free_report_s=1.0, nic=True, host_moves=True, gen_arena_slots=None,
+                 gen_host_path="nic"):
         gpu_slots = gpu_slots or {FA: 400, WIN: 200}
         arena_slots = arena_slots or {FA: 400, WIN: 120}
         self.world = World()
@@ -90,7 +91,8 @@ class Deployment:
             be = FakeBackend(kv, REWIND, ar, delay=delay, nic=nic)
             r = AtriumRank(be, self.hub.channel(name), RankConfig(role, name, host, d, checksum=checksum,
                                                                     release_slice=3, log_s=1e9,
-                                                                    free_report_s=free_report_s))
+                                                                    free_report_s=free_report_s,
+                                                                    gen_host_path=gen_host_path))
             r.snap_reserve_target = 2
             self.ranks[name] = r
         for r in self.ranks.values():
@@ -366,9 +368,9 @@ def test_multi_turn_ctx_gen_host():
         d.check()
         prev_k = (len(conv) - 1) // TPB
         conv = conv + toks(100 + turn, 7) + toks(200 + turn, 11)  # assistant text + next user message
-    host_path = sum(v for k, v in d.ctx(0).counters.items() if k.startswith("load_bytes_host"))
-    host_path += sum(v for k, v in d.ctx(1).counters.items() if k.startswith("load_bytes_host"))
-    assert host_path > 0
+    host_path = sum(v for r in (d.ctx(0), d.ctx(1)) for k, v in r.counters.items() if k == "load_bytes_nic_host_gen")
+    assert host_path > 0, "the gen node's host is read over the NIC"
+    assert d.world.fabric_gen_host == 0, "no copy engine touched the gen node's host from another node"
     assert g.counters["moves_spill"] >= 4
     assert not g._holds, "the gen keeps nothing after its spills landed"
 
@@ -573,6 +575,7 @@ def test_full_host_moves_to_host_with_room():
     dropped = sum(v for k, v in core.items() if k.startswith("drop_capacity"))
     assert dropped == 0, dict(core)
     assert d.world.nic_bytes["read"] + d.world.nic_bytes["write"] > 0
+    assert d.world.fabric_gen_host == 0
     # every conversation resumes at its end, from wherever its blocks are now
     for i, conv in enumerate(convs):
         rc = d.ctx((i + 1) % 2)
@@ -592,3 +595,32 @@ def test_full_host_drops_without_host_moves():
     assert dropped > 0
     assert d.svc.counters["move_host_read_sent"] == 0
 
+
+@pytest.mark.parametrize("how", ["start", "config"])
+def test_gen_host_over_fabric_when_asked(how):
+    """gen_host_path="fabric" (A/B arm; at start or by an operator's config message to the service): the ctx reads
+    the gen node's host with its copy engines; switched back to "nic", over the NIC again."""
+    d = Deployment(ctx_nodes=1, gen_nodes=1, per_node=1, gen_host_path="fabric" if how == "start" else "nic")
+    if how == "config":
+        d.hub.deliver(d.svc.handle("operator", {"t": "config", "gen_host_path": "fabric"}, 0.0))
+        d.pump()
+        assert d.ctx(0).cfg.gen_host_path == "fabric"
+    conv = toks(77, 30)
+    for turn in range(2):
+        rid, ref, c, m = d.ctx_request(d.ctx(0), conv, expect_gen=True)
+        grid, gc = d.handoff(d.ctx(0), c, d.gen(0), ref, conv)
+        d.ctx_free(d.ctx(0), rid, c)
+        d.gen_end(d.gen(0), grid, gc)
+        d.check()
+        if turn == 0:
+            assert m == 0
+            conv = conv + toks(78, 4)
+        else:
+            assert m == 7
+    assert d.world.fabric_gen_host > 0 and d.world.nic_bytes["read"] == 0
+    d.hub.deliver(d.svc.handle("operator", {"t": "config", "gen_host_path": "nic"}, 0.0))
+    d.pump()
+    rid, ref, c, m = d.ctx_request(d.ctx(0), conv + toks(79, 4))
+    assert m == (len(conv) - 1) // TPB and d.world.nic_bytes["read"] > 0
+    d.ctx_free(d.ctx(0), rid, c)
+    d.check()

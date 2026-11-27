@@ -117,7 +117,8 @@ def setup(executor) -> Optional[object]:
     cfg = RankConfig(role, name, host, device, rank_id,
                      checksum=int(os.environ.get("TRTLLM_ATRIUM_CHECKSUM", "0")),
                      log_s=float(os.environ.get("TRTLLM_ATRIUM_LOG_S", "30")), log=_log(),
-                     trace=os.environ.get("TRTLLM_ATRIUM_TRACE", "0") == "1")
+                     trace=os.environ.get("TRTLLM_ATRIUM_TRACE", "0") == "1",
+                     gen_host_path=os.environ.get("TRTLLM_ATRIUM_GEN_HOST_PATH", "nic"))
     rank = AtriumRank(be, ch, cfg)
     rank.admit_wait_s = float(os.environ.get("TRTLLM_ATRIUM_ADMIT_WAIT_MS", "5")) / 1e3
     rank.admit_timeout_s = float(os.environ.get("TRTLLM_ATRIUM_ADMIT_TIMEOUT_S", "2"))

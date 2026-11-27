@@ -68,6 +68,10 @@ class RankConfig:
     #: one line per landing / prefill report (rung tests)
     trace: bool = False
     log: Optional[object] = None
+    #: how this rank reads or writes the host memory of a generation node other than its own: "nic" (RDMA over the
+    #: NICs; the gen node's GPUs are not crossed) or "fabric" (copy engines over NVLink: crosses the gen node's
+    #: GPU NVLink ports; for A/B measurements only)
+    gen_host_path: str = "nic"
 
 
 class _Lat:
@@ -123,6 +127,8 @@ class CtxReq:
     snap_done: Optional[np.ndarray] = None
     snap_failed: bool = False
     rs_win: Optional[tuple] = None  # (first block, slots) of the window pages the receive cache holds
+    nic: Optional[list] = None  # NIC reads of the landing still in flight
+    nic_failed: bool = False
     early_drops: Optional[set] = None
     hold: object = None
     freed: bool = False
@@ -166,6 +172,7 @@ class AtriumRank:
         self.host_locs: Dict[int, int] = {}
         self.arenas: Dict[int, dict] = {}
         self.own_arena: Optional[int] = None
+        self.gen_nodes: set = set()
         self.ready = False
         self._stores: Dict[tuple, object] = {}
         self._store_failed: Dict[tuple, tuple] = {}
@@ -489,6 +496,8 @@ class AtriumRank:
             self._on_ack(m)
         elif t == P.ORDERS:
             self._on_orders(m)
+        elif t == P.CONFIG:
+            self._on_config(m)
         elif t in (P.WELCOME, P.STATS_REPLY):
             pass
         elif t == P.PEER_EXPORT:
@@ -497,11 +506,19 @@ class AtriumRank:
         else:
             self.counters[f"msg_unknown_{t}"] += 1
 
+    def _on_config(self, m: dict) -> None:
+        path = m.get("gen_host_path")
+        if path in ("nic", "fabric"):
+            self.cfg.gen_host_path = path
+        self.counters["config"] += 1
+        self._log("info", f"config: {m}")
+
     def _on_ready(self, m: dict) -> None:
         self.loc = int(m["loc"])
         self.node = int(m["node"])
         self.locs = {int(x["id"]): x for x in m["locs"]}
         self.host_locs = {int(x["id"]): int(x["node"]) for x in m["hosts"]}
+        self.gen_nodes = {int(x["node"]) for x in m["locs"] if x.get("role") == "gen"}
         arenas = {int(a["idx"]): a for a in m["arenas"]}
         for idx, a in arenas.items():
             old = self.arenas.get(idx)
@@ -564,24 +581,39 @@ class AtriumRank:
                 self._backlog.append(m)
         return None
 
+    def _via_nic(self, arena: Optional[int]) -> bool:
+        """Whether this rank reaches host arena ``arena`` over the NIC: an arena of a generation node other than its
+        own (its fabric path crosses that node's GPUs)."""
+        if arena is None:
+            return False
+        node = int(self.arenas[int(arena)]["node"])
+        return node != self.node and node in self.gen_nodes and self.cfg.gen_host_path == "nic"
+
     def _path(self, src_loc: int, arena: Optional[int] = None) -> str:
         if src_loc == self.loc:
             return "self"
         if src_loc in self.host_locs:
             if arena is not None and arena == self.own_arena:
                 return "host_own"
-            return "host_node" if self.host_locs[src_loc] == self.node else "host_remote"
+            if self.host_locs[src_loc] == self.node:
+                return "host_node"
+            if arena is not None and self._via_nic(arena):
+                return "nic_host_gen"
+            return "host_gen_fabric" if self.host_locs[src_loc] in self.gen_nodes else "host_remote"
         x = self.locs.get(src_loc, {})
         return f"gpu_{x.get('role', '?')}_{'node' if x.get('node') == self.node else 'remote'}"
 
-    def _copy_into(self, dst_store, plan: dict) -> int:
-        """plan: {(src loc, arena or None): {lg: ([dst slots], [src slots])}} -> copies queued; returns bytes."""
+    def _copy_into(self, dst_store, plan: dict, nic: Optional[list] = None) -> int:
+        """plan: {(src loc, arena or None): {lg: ([dst slots], [src slots])}} -> copies queued (copy engines), NIC
+        reads started (handles appended to ``nic``); returns bytes."""
         nbytes = 0
         for (src_loc, arena), groups in plan.items():
-            src_store = self._store(src_loc, arena)
             dst = {lg: np.concatenate(d) for lg, (d, s) in groups.items()}
             src = {lg: np.concatenate(s) for lg, (d, s) in groups.items()}
-            self.be.copy(dst_store, dst, src_store, src)
+            if self._via_nic(arena):
+                nic.append(self.be.nic_transfer("read", dst_store, dst, self.arenas[int(arena)], src))
+            else:
+                self.be.copy(dst_store, dst, self._store(src_loc, arena), src)
             for lg, d in dst.items():
                 nbytes += int(d.size) * self.be.page_bytes(lg)
         return nbytes
@@ -745,8 +777,22 @@ class AtriumRank:
             st.rs = None
             return False
         be.receive_wait_ready(rs)
-        self._copy_into(be.gpu_store(), plan)
-        self._snap_from_landing(st, rs, q)
+        nic: list = []
+        if any(self._via_nic(ar) for _, ar in plan):
+            # a NIC write into the receive slots starts on the CPU: the slots must be free of earlier work first
+            ev = be.record()
+            be.sync(ev)
+            be.destroy(ev)
+        try:
+            self._copy_into(be.gpu_store(), plan, nic)
+        except Exception:
+            self._nic_drain(nic)
+            be.sync(be.record())
+            raise
+        if nic:
+            st.nic = nic  # the snapshot's share is copied once the NIC reads are in (_check_landings)
+        else:
+            self._snap_from_landing(st, rs, q)
         st.land_ev = be.record()
         st.land_t = time.monotonic()
         st.land_bytes = dict(bytes_by_path)
@@ -784,7 +830,16 @@ class AtriumRank:
         st.snap_done[lo - st.snap_lo: hi - st.snap_lo] = True
         self.counters["snap_copy_landed_blocks"] += hi - lo
 
+    def _nic_failed_landing(self, st: CtxReq) -> None:
+        self._log("error", f"NIC read of the landing of {st.ref} failed; the request recomputes")
+        self.be.destroy(st.land_ev)
+        st.land_ev = self.be.record()
+        self._fail_landing(st)
+
     def _fail_landing(self, st: CtxReq) -> None:
+        if st.nic:
+            self._nic_drain(st.nic)
+            st.nic = None
         if st.rs is not None:
             if st.land_ev is not None:
                 self.be.sync(st.land_ev)
@@ -799,6 +854,22 @@ class AtriumRank:
             return
         keep = []
         for st in self._landing:
+            if st.nic:
+                st.nic, failed = self._nic_poll(st.nic)
+                if failed:
+                    self.counters["nic_read_failed"] += failed
+                    st.nic_failed = True
+                if st.nic:
+                    keep.append(st)
+                    continue
+                st.nic = None
+                if st.nic_failed:
+                    self._nic_failed_landing(st)
+                    continue
+                # the NIC bytes are in: the snapshot's share of the landing is copied now, behind the copy engines'
+                self._snap_from_landing(st, st.rs, st.q)
+                self.be.destroy(st.land_ev)
+                st.land_ev = self.be.record()
             if not self.be.done(st.land_ev):
                 keep.append(st)
                 continue
@@ -960,6 +1031,9 @@ class AtriumRank:
             self._ctx_by_ref.pop(st.ref, None)
 
     def _job_abandon(self, st: CtxReq) -> None:
+        if st.nic:
+            self._nic_drain(st.nic)
+            st.nic = None
         if st.rs is not None:
             if st.land_ev is not None:
                 self.be.sync(st.land_ev)
@@ -1228,7 +1302,8 @@ class AtriumRank:
         return nbytes
 
     def _gpu_move(self, mv: dict, lg: int, src: np.ndarray, dst: np.ndarray, nic: list) -> int:
-        """A move of this GPU's held blocks or snapshot to host arenas (copy engines)."""
+        """A move of this GPU's held blocks or snapshot to host arenas: copy engines, or the NIC for a generation
+        node's host other than this one's."""
         be = self.be
         if mv["kind"] == "fa":
             for s in src.tolist():
@@ -1243,8 +1318,12 @@ class AtriumRank:
         for a in np.unique(arena):
             msk = arena == a
             nb = int(msk.sum()) * be.page_bytes(lg)
-            store = self._store(int(mv["dst"]), int(a))
-            be.copy(store, {lg: slot[msk]}, be.gpu_store(), {lg: src[msk]})
+            if self._via_nic(int(a)):
+                nic.append(be.nic_transfer("write", be.gpu_store(), {lg: src[msk]}, self.arenas[int(a)],
+                                           {lg: slot[msk]}))
+            else:
+                store = self._store(int(mv["dst"]), int(a))
+                be.copy(store, {lg: slot[msk]}, be.gpu_store(), {lg: src[msk]})
             nbytes += nb
             self.counters[f"move_bytes_{self._path(int(mv['dst']), int(a))}"] += nb
         return nbytes
