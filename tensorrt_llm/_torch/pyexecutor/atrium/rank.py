@@ -443,6 +443,12 @@ class AtriumRank:
         self.counters["pumps"] += 1
         msgs = self._backlog + self.ch.poll(0 if self._jobs else timeout_s)
         self._backlog = []
+        if msgs:
+            self.counters["pump_msgs"] += 1
+            for m in msgs:
+                self.counters[f"msg_{m.get('t')}"] += 1
+        elif self._jobs:
+            self.counters["pump_jobs"] += 1
         for m in msgs:
             self._on_msg(m)
         while True:
