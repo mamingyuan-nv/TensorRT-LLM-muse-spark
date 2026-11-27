@@ -1630,12 +1630,9 @@ class PyExecutor:
             if self._kv_pool_gen is not None and hasattr(self.scheduler, "set_page_holder"):
                 # Held pages come back by themselves once their pre-copies land: not a scheduling deadlock.
                 self.scheduler.set_page_holder(self._kv_pool_gen.holds_pages)
-        # atrium (TRTLLM_ATRIUM=1, atrium/hooks.py): the KV pool of one copy per KV unit over every GPU and host of the
-        # deployment; None when off.
-        self._atrium = None
-        if os.environ.get("TRTLLM_ATRIUM", "0") == "1":
-            from .atrium import hooks as atrium_hooks
-            self._atrium = atrium_hooks.setup(self)
+        # External KV pool hooks (TRTLLM_KV_HOOKS, kv_hooks.py; e.g. atrium); None when off.
+        from . import kv_hooks
+        self._kv_hooks = kv_hooks.load(self)
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
         # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
         # (_dispatch_parked_prefix_loads). Off by default.
@@ -2506,10 +2503,8 @@ class PyExecutor:
         """
         Enqueue new requests
         """
-        if getattr(self, "_atrium", None) is not None:
-            # atrium ctx ingress: place each request now and start its prefix lookup on that rank
-            from .atrium import hooks as atrium_hooks
-            atrium_hooks.on_enqueue(self._atrium, self, requests)
+        if getattr(self, "_kv_hooks", None) is not None:
+            self._kv_hooks.on_enqueue(requests)
         req_ids = self.executor_request_queue.enqueue_requests(requests)
         if result_wait_queue is not None:
             with self.response_cv:
@@ -2639,9 +2634,10 @@ class PyExecutor:
             self._gen_relay.close()
         if getattr(self, "_kv_pool_gen", None) is not None:
             self._kv_pool_gen.close()
-        if getattr(self, "_atrium", None) is not None:
-            from .atrium import hooks as atrium_hooks
-            atrium_hooks.shutdown()
+        if getattr(self, "_kv_hooks", None) is not None:
+            from . import kv_hooks
+            kv_hooks.shutdown()
+            self._kv_hooks = None
         if self.kv_connector_manager is not None:
             self.kv_connector_manager.shutdown()
         if self.dist.pp_size > 1:
@@ -2803,10 +2799,8 @@ class PyExecutor:
         """
         Enqueue a new request.
         """
-        if getattr(self, "_atrium", None) is not None:
-            # atrium ctx ingress: place the request now and start its prefix lookup on that rank
-            from .atrium import hooks as atrium_hooks
-            atrium_hooks.on_enqueue(self._atrium, self, [request])
+        if getattr(self, "_kv_hooks", None) is not None:
+            self._kv_hooks.on_enqueue([request])
         req_id = self.executor_request_queue.enqueue_request(request)
         if result_wait_queue is not None:
             with self.response_cv:
@@ -8392,8 +8386,8 @@ class PyExecutor:
                                   if self.enable_iter_perf_stats else None)
             all_rank_states = self.adp_router.gather_all_rank_states(
                 active_requests, iter_stats_payload=iter_stats_payload)
-            if getattr(self, "_atrium", None) is not None:
-                self._atrium_states = all_rank_states  # atrium ingress: where new requests go
+            if getattr(self, "_kv_hooks", None) is not None:
+                self._kv_hooks.on_rank_states(all_rank_states)
             if self.enable_iter_perf_stats:
                 for record in self._adp_iter_stats.finalize(
                         all_rank_states, is_rank0=self.dist.rank == 0):
@@ -8644,11 +8638,8 @@ class PyExecutor:
             request for request in new_requests_cur_rank
             if not _respond_if_invalid(request)
         ]
-        if getattr(self, "_atrium", None) is not None and validated_requests:
-            # atrium ctx: start the prefix lookups now; the scheduler admits a request once its prefix landed
-            from .atrium import hooks as atrium_hooks
-            atrium_hooks.on_new_requests(self._atrium, self,
-                                         validated_requests)
+        if getattr(self, "_kv_hooks", None) is not None and validated_requests:
+            self._kv_hooks.on_new_requests(validated_requests)
 
         self.active_requests.extend(validated_requests)
         return validated_requests
@@ -10122,11 +10113,8 @@ class PyExecutor:
             if pool_gen is not None:
                 # TRTLLM_KV_POOL: the prompt KV arrived; its full blocks' pages are registered for the pre-copy.
                 pool_gen.on_received(req, self.kv_cache_manager)
-            if getattr(self, "_atrium", None) is not None:
-                # atrium gen: the prompt KV arrived: this rank becomes its full-attention home
-                from .atrium import hooks as atrium_hooks
-                atrium_hooks.on_received(self._atrium, self.kv_cache_manager,
-                                         req)
+            if getattr(self, "_kv_hooks", None) is not None:
+                self._kv_hooks.on_kv_received(req)
             req.decoding_iter = 1
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens

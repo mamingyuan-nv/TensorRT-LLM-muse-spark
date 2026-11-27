@@ -1765,17 +1765,11 @@ def _spec_recompute_claim_limit(
 
 
 
-def _atrium_active():
-    """The atrium rank of this process (TRTLLM_ATRIUM=1, pyexecutor/atrium), or None."""
-    from ..atrium import hooks
+def _kv_hooks():
+    """The external KV pool hooks of this process (TRTLLM_KV_HOOKS, pyexecutor/kv_hooks.py), or None."""
+    from .. import kv_hooks
 
-    return hooks.active()
-
-
-def atrium_hooks_adopt(rank, kvcm, request, kv_cache) -> bool:
-    from ..atrium import hooks
-
-    return hooks.adopt(rank, kvcm, request, kv_cache)
+    return kv_hooks.active()
 
 class KVCacheManagerV2(BaseResourceManager):
     # Sparse managers attach a metadata batch during initialization.
@@ -6919,15 +6913,15 @@ class KVCacheManagerV2(BaseResourceManager):
         self._fresh_pages_filled.pop(request.py_request_id, None)
         self._disagg_receive_ready.pop(request.py_request_id, None)
         kv_cache = self.kv_cache_map.pop(request.py_request_id, None)
-        atrium = None if self.is_draft else _atrium_active()
+        hooks = None if self.is_draft else _kv_hooks()
         if kv_cache is None:
-            if atrium is not None:
-                atrium_hooks_adopt(atrium, self, request, None)  # forget a request atrium admitted that never ran
+            if hooks is not None:
+                hooks.take_over(request, None, kv_cache_manager=self)  # a request the pool admitted that never ran
             self.impl.clear_stats_excluded(request.py_request_id)
             return
         kv_cache.discard_pending_stats()
-        if atrium is not None and atrium_hooks_adopt(atrium, self, request, kv_cache):
-            # atrium keeps the cache as the holder of the request's full-attention pages: detached, not closed
+        if hooks is not None and hooks.take_over(request, kv_cache, kv_cache_manager=self):
+            # the external KV pool keeps the cache (holder of the request's pages): detached, not closed
             if request.py_request_id in self._early_freed_index_requests:
                 self._early_freed_index_requests.discard(request.py_request_id)
             else:
@@ -7701,7 +7695,7 @@ class KVCacheManagerV2(BaseResourceManager):
         layer. In non-overlap scheduler, you should call it together with
         update_resources().
         """
-        atrium = None if self.is_draft else _atrium_active()
+        hooks = None if self.is_draft else _kv_hooks()
         for req in scheduled_batch.context_requests:
             if req.py_request_id not in self.kv_cache_map:
                 continue
@@ -7712,11 +7706,11 @@ class KVCacheManagerV2(BaseResourceManager):
             # the scheduler next iteration.
             if not kv_cache.is_active:
                 continue
-            if atrium is not None and not req.is_dummy_request:
-                # Before the history advances and the commit unlocks stale window pages: the window snapshot's
-                # blocks this chunk wrote are copied now, behind the forward on this stream.
-                atrium.exec_chunk(req.py_request_id, kv_cache, req.context_current_position,
-                                  req.context_remaining_length == 0)
+            if hooks is not None and not req.is_dummy_request:
+                # Before the history advances and the commit unlocks stale window pages (an external KV pool copies
+                # the window pages it keeps now, behind the forward on this stream).
+                hooks.before_commit(req, kv_cache, position=req.context_current_position,
+                                    last_chunk=req.context_remaining_length == 0)
             should_block_reuse = (
                 self.enable_block_reuse
                 and self._can_publish_block_reuse
@@ -7733,8 +7727,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # Held (commit_held): its blocks are not offered for reuse until every holder let go and called
             # commit_held_context; a failed load or a bad read-back verdict never does.
             if req.context_remaining_length == 0:
-                if atrium is not None and not req.is_dummy_request:
-                    atrium.exec_prefill_end(req.py_request_id, kv_cache)
+                if hooks is not None and not req.is_dummy_request:
+                    hooks.after_prefill(req, kv_cache)
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(req, kv_cache)
                 # Scratch blocks are only for prefill chunks. Disable them at

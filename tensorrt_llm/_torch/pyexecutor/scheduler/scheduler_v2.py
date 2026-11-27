@@ -873,17 +873,11 @@ class ShortestPrefillFirstOrder:
         return count
 
 
-def _atrium_active():
-    """The atrium rank of this process (TRTLLM_ATRIUM=1), or None."""
-    from ..atrium import hooks
+def _kv_hooks():
+    """The external KV pool hooks of this process (TRTLLM_KV_HOOKS, kv_hooks.py), or None."""
+    from .. import kv_hooks
 
-    return hooks.active()
-
-
-def _atrium_gate(rank, scheduler, active_requests, ctx_state_value, wait=True):
-    from ..atrium import hooks
-
-    return hooks.gate(rank, scheduler, active_requests, ctx_state_value, wait=wait)
+    return kv_hooks.active()
 
 
 class KVCacheV2Scheduler(RequestScheduler):
@@ -1283,11 +1277,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         away &= live
 
     def _schedule_loop(self, active_requests, inflight_request_ids):
-        atrium = _atrium_active()
-        if atrium is not None and atrium.role == "ctx":
-            # atrium: a first chunk whose prefix is still landing is not a candidate this pass (no pass waits for a
-            # landing; see atrium/hooks.gate)
-            active_requests = _atrium_gate(atrium, self, active_requests, self._context_init_state_value)
+        hooks = _kv_hooks()
+        if hooks is not None:
+            # an external KV pool may hold back first chunks whose prefix is still landing (no pass waits for it)
+            active_requests = hooks.filter_schedulable(active_requests, kv_cache_manager=self.kv_cache_manager,
+                                                       context_init_state=self._context_init_state_value, wait=True)
         if getattr(self, "_kv_pool_gate", False):
             active_requests = self._without_pending_pool_answers(active_requests)
             self._kv_pool_forget_landed(active_requests)  # (the gate leaves out only unbound first chunks)
@@ -3102,10 +3096,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         if getattr(self, "_kv_pool_gate", False):
             self._kv_pool_forget_landed(active_requests)
-        atrium = _atrium_active()
-        if atrium is not None and atrium.role == "ctx":
-            # first chunks whose prefix is still landing are not this pass's work (no wait here)
-            active_requests = _atrium_gate(atrium, self, active_requests, self._context_init_state_value, wait=False)
+        hooks = _kv_hooks()
+        if hooks is not None:
+            # first chunks an external KV pool still holds back are not this pass's work (no wait here)
+            active_requests = hooks.filter_schedulable(active_requests, kv_cache_manager=self.kv_cache_manager,
+                                                       context_init_state=self._context_init_state_value, wait=False)
         budget_cost = self._ctx_cost_budget
         tokens_left = self.max_num_tokens
         started, fresh = [], []
