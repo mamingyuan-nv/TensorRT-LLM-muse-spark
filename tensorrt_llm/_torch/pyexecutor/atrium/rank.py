@@ -202,6 +202,8 @@ class AtriumRank:
         #: ctx: how long the scheduler waits for unanswered lookups (s)
         self.admit_wait_s = 0.0
         self._t_free = 0.0
+        self._t_refill = 0.0
+        self._t0 = time.monotonic()
         self._t_log = time.monotonic()
         self._t_sweep = time.monotonic()
 
@@ -404,9 +406,27 @@ class AtriumRank:
     def busy(self) -> bool:
         return bool(self._landing or self._moves or self._to_release or self._snap_release or self._jobs)
 
+    def _wait_s(self) -> float:
+        """How long the pool thread may block for messages: it wakes for GPU work in flight and releases at a few ms,
+        otherwise only for a message, an executor job (wake pipe) or the next free-bytes report. Every wake-up takes
+        the GIL from the executor thread, so the thread must not spin."""
+        if self._jobs:
+            return 0.0
+        if self._landing or self._moves:
+            self.counters["pump_wait_gpu"] += 1
+            return 0.002
+        if self._to_release:
+            self.counters["pump_wait_release"] += 1
+            return 0.002
+        if self._snap_release:
+            return 0.02
+        due = self._t_free + self.cfg.free_report_s - time.monotonic()
+        return min(0.25, max(0.005, due))
+
     def pump(self, timeout_s: Optional[float] = None) -> None:
         if timeout_s is None:
-            timeout_s = 0.001 if self.busy() else 0.05
+            timeout_s = self._wait_s()
+        self.counters["pumps"] += 1
         msgs = self._backlog + self.ch.poll(0 if self._jobs else timeout_s)
         self._backlog = []
         for m in msgs:
@@ -420,9 +440,13 @@ class AtriumRank:
         self._check_landings()
         self._check_moves()
         self._release_some()
-        if self.role == "ctx" and self.win_lg is not None and len(self._snap_reserve) < self.snap_reserve_target:
-            self._refill_reserve()
         now = time.monotonic()
+        if (self.role == "ctx" and self.win_lg is not None and len(self._snap_reserve) < self.snap_reserve_target
+                and now >= self._t_refill):
+            while len(self._snap_reserve) < self.snap_reserve_target:
+                if not self._refill_reserve():
+                    self._t_refill = now + 0.1  # refused: the window pool is short; try again later, not every pump
+                    break
         if self.ready and now - self._t_free >= self.cfg.free_report_s:
             self._t_free = now
             self.ch.send({"t": P.FREE, "free": {str(k): v for k, v in self.be.free_bytes().items()}})
@@ -990,9 +1014,10 @@ class AtriumRank:
         self.lat["snap_borrow"].add((time.perf_counter() - t0) * 1e3)
         if got is None:
             self.counters["snap_borrow_refused"] += 1
-            return
+            return False
         with self._cv:
             self._snap_reserve.append((got[0], np.asarray(got[1], np.int64)))
+        return True
 
     def _close_hold(self, h: Hold) -> None:
         t0 = time.perf_counter()
@@ -1136,7 +1161,11 @@ class AtriumRank:
                 f"{len(self._win_tags) // max(1, self.win_blocks)} moves {c['moves_spill']}/{c['moves_demote']} "
                 f"rel_call {s(lat, 'release_call')} drops {c['drop_fa_blocks']} unknown "
                 f"{c['drop_fa_unknown_slots']} checksum {c['checksum_fa_blocks']}/{c['checksum_bad']} "
-                f"errors {c['pump_error']}")
+                f"errors {c['pump_error']} pumps/s {c['pumps'] / max(1e-9, time.monotonic() - self._t0):.1f} | "
+                f"rtt {s(lat, 'admit_rtt')} alloc {s(lat, 'receive_alloc')} issue {s(lat, 'landing_issue')} "
+                f"publish {s(lat, 'receive_publish')} ready_hit {s(lat, 'admit_to_ready_hit')} ready_miss "
+                f"{s(lat, 'admit_to_ready_miss')} chunk {s(ex, 'chunk')} borrow {s(lat, 'snap_borrow')} | "
+                f"counters {dict(sorted((k, v) for k, v in c.items() if v))}")
 
     def _log(self, level: str, msg: str) -> None:
         log = self.cfg.log
