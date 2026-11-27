@@ -515,3 +515,18 @@ def test_scheduler_gate_hides_landing_requests(monkeypatch):
         d.pump(1)
     assert hit in hooks.gate(r1, Sched, reqs, 0)
     assert r1.counters["ready_hit"] == 1 and r1.counters["ready_miss"] == 1
+
+
+def test_unanswered_lookup_times_out_to_a_miss():
+    """A lookup the service never answers (service gone) stops holding the request after admit_timeout_s; a late
+    answer is refused (its lease released)."""
+    d = Deployment(ctx_nodes=1, gen_nodes=0, per_node=2)
+    r0 = d.ctx(0)
+    r0.admit_timeout_s = 0.0
+    saved = r0.ch.send
+    r0.ch.send = lambda m: None  # the service never hears it
+    r0.exec_admit(5001, "lost", np.asarray(toks(91, 50), np.int32), 50, None, None, False)
+    r0.pump(0)
+    assert not r0.exec_pending([5001])
+    assert r0.counters["admit_timeout"] == 1
+    r0.ch.send = saved

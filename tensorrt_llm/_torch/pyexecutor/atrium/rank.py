@@ -199,8 +199,10 @@ class AtriumRank:
         self.counters = collections.Counter()
         self.lat: Dict[str, _Lat] = collections.defaultdict(_Lat)
         self.exec_ms: Dict[str, _Lat] = collections.defaultdict(_Lat)
-        #: ctx: how long the scheduler waits for unanswered lookups (s)
+        #: ctx: how long the scheduler waits for unanswered lookups (s), and after how long an unanswered lookup is a
+        #: miss
         self.admit_wait_s = 0.0
+        self.admit_timeout_s = 2.0
         self._t_free = 0.0
         self._t_refill = 0.0
         self._t0 = time.monotonic()
@@ -246,7 +248,18 @@ class AtriumRank:
                     if not asking or left <= 0:
                         break
                     self._cv.wait(left)
-            out = {r for r in rids if (s := self._ctx.get(r)) is not None and s.state != "ready"}
+            out = set()
+            now = time.monotonic()
+            for r in rids:
+                s = self._ctx.get(r)
+                if s is None or s.state == "ready":
+                    continue
+                if s.state in ("new", "asked") and now - s.t0 > self.admit_timeout_s:
+                    # no answer (service gone, message lost): the request computes; a late answer is refused
+                    s.state = "ready"
+                    self.counters["admit_timeout"] += 1
+                    continue
+                out.add(r)
         ms = (time.perf_counter() - t0) * 1e3
         self.exec_ms["gate"].add(ms)
         return out

@@ -102,6 +102,7 @@ def setup(executor) -> Optional[object]:
                      trace=os.environ.get("TRTLLM_ATRIUM_TRACE", "0") == "1")
     rank = AtriumRank(be, ch, cfg)
     rank.admit_wait_s = float(os.environ.get("TRTLLM_ATRIUM_ADMIT_WAIT_MS", "5")) / 1e3
+    rank.admit_timeout_s = float(os.environ.get("TRTLLM_ATRIUM_ADMIT_TIMEOUT_S", "2"))
     _log().info(f"[atrium] {name}: role {role}, service {addr}, host arena {gib:.1f} GiB on NUMA {be.numa} "
                 f"({be.arena_slots}), window blocks {be.window_blocks}, layout {be.describe()}")
     rank.start()
