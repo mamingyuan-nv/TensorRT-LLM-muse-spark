@@ -2262,14 +2262,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         """F1c: whether context request *req* already holds a cache allocation in the target pool."""
         return req.py_request_id in self.kv_cache_manager.kv_cache_map
 
-    @staticmethod
-    def _ctx_page_need(req: LlmRequest) -> int:
+    def _ctx_page_need(self, req: LlmRequest) -> int:
         """Tokens a first chunk claims from the available pool by the time its prompt is done.
 
         The whole prompt: the reused prefix is pinned when claimed (it stops
-        being evictable) and the rest is allocated chunk by chunk.
+        being evictable) and the rest is allocated chunk by chunk. Less what an
+        external KV pool already holds of it for this request (kv_hooks
+        ``held_prompt_tokens``, e.g. a landed prefix): those pages are out of
+        the available pool already and are not claimed again.
         """
-        return int(req.prompt_len)
+        need = int(req.prompt_len)
+        hooks = _kv_hooks()
+        held = getattr(hooks, "held_prompt_tokens", None) if hooks is not None else None
+        if held is not None:
+            need -= min(need, max(0, int(held(req))))
+        return need
 
     def _ctx_page_budget_start(
         self, requests: RequestList, inflight_request_ids: set[int], ctx_candidates: RequestList

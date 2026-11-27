@@ -43,6 +43,8 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
                        generation admission (fit-aware binding) counts them as room (in-flight KV only)
 ``on_kv_deficit``      the generation-init headroom gate refused a request for lack of pages in a pool group: the
                        pool makes room (demotes or drops what it holds) for the next pass
+``held_prompt_tokens`` context: prompt tokens of a request whose pages the pool already holds for it (a landed
+                       prefix): the page-budgeted admission does not claim them again (KVCacheV2Scheduler)
 =====================  ==============================================================================================
 """
 
@@ -57,6 +59,9 @@ PRESETS = {"atrium": "atrium.adapters.trtllm:make_hooks"}
 
 METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulable", "before_commit", "after_prefill",
            "on_kv_received", "take_over", "shutdown")
+
+#: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens")
 
 _active = None
 
