@@ -63,6 +63,7 @@ PEER = "peer"  # ask for a peer's GPU pool export
 STATS = "stats"  # ask for the service's counters
 BYE = "bye"
 CONFIG = "config"  # an operator's runtime switch (any sender): applied by the service, passed on to every rank
+PREFETCH = "prefetch"  # ctx ingress rank -> service -> the ctx rank a new request is placed on: look it up now
 
 # service -> ranks
 WELCOME = "welcome"

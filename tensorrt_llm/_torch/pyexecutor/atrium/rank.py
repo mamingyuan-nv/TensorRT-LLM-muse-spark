@@ -99,7 +99,7 @@ class _Lat:
 
 @dataclass
 class CtxReq:
-    rid: int
+    rid: Optional[int]  # None: an early lookup the executor has not bound yet
     ref: str
     tokens: np.ndarray
     prompt_len: int
@@ -129,6 +129,7 @@ class CtxReq:
     rs_win: Optional[tuple] = None  # (first block, slots) of the window pages the receive cache holds
     nic: Optional[list] = None  # NIC reads of the landing still in flight
     nic_failed: bool = False
+    prefetch: bool = False  # admitted early, on the ingress's word, before the executor had the request
     early_drops: Optional[set] = None
     hold: object = None
     freed: bool = False
@@ -211,6 +212,17 @@ class AtriumRank:
         #: miss
         self.admit_wait_s = 0.0
         self.admit_timeout_s = 2.0
+        #: ctx early lookups: the ingress (the server's rank 0) sends the request's tokens to the rank it is placed on
+        #: (ADP rank r = adp_names[r]) through the service, which admits it before its executor has it
+        self.ingress_on = True
+        self.adp_names: List[str] = []
+        self.default_scope = None  # the reuse scope of a request without LoRA and cache salt
+        self.prefetch_timeout_s = 30.0
+        self._prefetch: Dict[str, CtxReq] = {}  # early lookups not bound by the executor yet
+        self._skip: set = set()  # requests whose early lookup did not match them: computed, not tracked
+        self._ingress_load: Dict[int, int] = {}  # tokens sent to each ADP rank since the last rank states
+        self._ingress_states = None
+        self._t_pf = 0.0
         self._t_free = 0.0
         self._t_refill = 0.0
         self._t0 = time.monotonic()
@@ -228,7 +240,25 @@ class AtriumRank:
         st.snap_lo = max(0, st.k - self.win_blocks)
         with self._cv:
             old = self._ctx.get(rid)
-            if old is not None:
+            if old is not None or rid in self._skip:
+                return
+            pf = self._prefetch.pop(st.ref, None)
+            if pf is not None:
+                if pf.prompt_len == st.prompt_len and salt is None and np.array_equal(pf.tokens, st.tokens):
+                    # its early lookup: the request takes it over (landed, landing or still asked)
+                    pf.rid = rid
+                    pf.expect_gen = bool(expect_gen)
+                    self._ctx[rid] = pf
+                    self.counters["prefetch_bound"] += 1
+                    self.counters[f"prefetch_bound_{pf.state}"] += 1
+                    self.lat["prefetch_head_start"].add((time.monotonic() - pf.t0) * 1e3)
+                    self.exec_ms["admit"].add((time.perf_counter() - t0) * 1e3)
+                    return
+                # not the request it was asked for (never expected): dropped; this one computes, untracked
+                self.counters["prefetch_mismatch"] += 1
+                self._jobs.append(("prefetch_drop", pf))
+                self._skip.add(rid)
+                self.ch.wake()
                 return
             self._ctx[rid] = st
             self._ctx_by_ref[st.ref] = st
@@ -241,7 +271,33 @@ class AtriumRank:
         self.exec_ms["admit"].add((time.perf_counter() - t0) * 1e3)
 
     def exec_known(self, rid: int) -> bool:
-        return rid in self._ctx
+        return rid in self._ctx or rid in self._skip
+
+    def exec_ingress(self, ref: str, tokens: np.ndarray, prompt_len: int, target: str) -> None:
+        """ctx server ingress (rank 0, the thread that takes requests in): request ``ref`` is placed on the ADP rank
+        named ``target``; its lookup starts there now, before the executor fetches it."""
+        with self._cv:
+            self._jobs.append(("ingress", str(ref), tokens, int(prompt_len), target))
+        self.ch.wake()
+        self.counters["ingress"] += 1
+
+    def pick_rank(self, states, prompt_len: int, room=None) -> int:
+        """The ADP rank for a new request at ingress: among ranks with late-bind room left (all when none has),
+        the one of least active tokens (the router's balance key) counting what the ingress sent since those states
+        were gathered."""
+        n = len(self.adp_names)
+        if states is not self._ingress_states:
+            self._ingress_states = states
+            self._ingress_load = {}
+        load = [float(getattr(states[r], "num_active_tokens", 0)) if states and r < len(states) else 0.0
+                for r in range(n)]
+        sent = self._ingress_load
+        left = [1] * n if room is None else [int(room[r]) - sent.get(("n", r), 0) for r in range(n)]
+        ranks = [r for r in range(n) if left[r] > 0] or list(range(n))
+        best = min(ranks, key=lambda r: (load[r] + sent.get(r, 0), r))
+        sent[best] = sent.get(best, 0) + int(prompt_len)
+        sent[("n", best)] = sent.get(("n", best), 0) + 1
+        return best
 
     def exec_pending(self, rids, wait_s: float = 0.0) -> set:
         """ctx: of `rids` (first-chunk candidates), those that may not be scheduled yet. Waits up to `wait_s` for
@@ -345,6 +401,9 @@ class AtriumRank:
         t0 = time.perf_counter()
         took = False
         if self.role == "ctx":
+            if rid in self._skip:
+                with self._cv:
+                    self._skip.discard(rid)
             st = self._ctx.get(rid)
             if st is not None:
                 with self._cv:
@@ -481,6 +540,9 @@ class AtriumRank:
         if now - self._t_log >= self.cfg.log_s:
             self._t_log = now
             self._log("info", self.stats_line())
+        if self._prefetch and now - self._t_pf >= 1.0:
+            self._t_pf = now
+            self._expire_prefetch(now)
         if now - self._t_sweep >= 60.0:
             self._t_sweep = now
             self._sweep(now)
@@ -498,6 +560,8 @@ class AtriumRank:
             self._on_orders(m)
         elif t == P.CONFIG:
             self._on_config(m)
+        elif t == P.PREFETCH:
+            self._on_prefetch(m)
         elif t in (P.WELCOME, P.STATS_REPLY):
             pass
         elif t == P.PEER_EXPORT:
@@ -510,6 +574,8 @@ class AtriumRank:
         path = m.get("gen_host_path")
         if path in ("nic", "fabric"):
             self.cfg.gen_host_path = path
+        if "ingress" in m:
+            self.ingress_on = bool(m["ingress"])
         self.counters["config"] += 1
         self._log("info", f"config: {m}")
 
@@ -663,8 +729,54 @@ class AtriumRank:
     def _job_admit(self, st: CtxReq) -> None:
         st.keys = P.chain_keys(st.tokens, self.tpb, st.k, st.salt)
         st.state = "asked"
-        self.ch.send({"t": P.ADMIT, "req": st.ref, "keys": st.keys})
+        msg = {"t": P.ADMIT, "req": st.ref, "keys": st.keys}
+        if st.prefetch:
+            msg["prefetch"] = True
+        self.ch.send(msg)
         self.counters["admits"] += 1
+
+    def _job_ingress(self, ref: str, tokens: np.ndarray, prompt_len: int, target: str) -> None:
+        m = {"t": P.PREFETCH, "req": ref, "to": target, "prompt_len": int(prompt_len),
+             "tokens": np.ascontiguousarray(tokens[:prompt_len], np.int32).tobytes()}
+        if target == self.cfg.name:
+            self._on_prefetch(m)
+        else:
+            self.ch.send(m)
+
+    def _on_prefetch(self, m: dict) -> None:
+        """An early lookup for a request placed on this rank: admitted now; the executor binds it when it has the
+        request (exec_admit), else it is given up after prefetch_timeout_s."""
+        ref = str(m["req"])
+        n = int(m["prompt_len"])
+        k = (n - 1) // self.tpb
+        if self.role != "ctx" or not self.ingress_on or self.default_scope is None or k <= 0:
+            self.counters["prefetch_ignored"] += 1
+            return
+        tokens = np.frombuffer(m["tokens"], np.int32).copy()
+        with self._cv:
+            if ref in self._ctx_by_ref:
+                self.counters["prefetch_late"] += 1  # the executor had it first
+                return
+            st = CtxReq(None, ref, tokens, n, k, self.default_scope, None, True, t0=time.monotonic(), prefetch=True)
+            st.snap_lo = max(0, st.k - self.win_blocks)
+            self._ctx_by_ref[ref] = st
+            self._prefetch[ref] = st
+        self.counters["prefetch_in"] += 1
+        self._job_admit(st)
+
+    def _job_prefetch_drop(self, st: CtxReq) -> None:
+        """An early lookup no request took: its landing ends, its receive cache closes, the directory forgets it."""
+        self.counters["prefetch_dropped"] += 1
+        self.counters[f"prefetch_dropped_{st.state}"] += 1
+        self._job_abandon(st)
+
+    def _expire_prefetch(self, now: float) -> None:
+        with self._cv:
+            old = [st for st in self._prefetch.values() if now - st.t0 > self.prefetch_timeout_s]
+            for st in old:
+                del self._prefetch[st.ref]
+        for st in old:
+            self._job_prefetch_drop(st)
 
     def _set_ready(self, st: CtxReq, how: str) -> None:
         with self._cv:
@@ -682,6 +794,17 @@ class AtriumRank:
             self.counters["plan_orphan"] += 1
             return
         self.lat["admit_rtt"].add((time.monotonic() - st.t0) * 1e3)
+        if m.get("cancel"):
+            # an early lookup the service refused (the request reached a rank first)
+            with self._cv:
+                if self._prefetch.get(st.ref) is st:
+                    del self._prefetch[st.ref]
+                    if self._ctx_by_ref.get(st.ref) is st:
+                        del self._ctx_by_ref[st.ref]
+                    self.counters["prefetch_cancelled"] += 1
+                    return
+            self._set_ready(st, "miss")
+            return
         if q <= 0 or st.freed:
             if q > 0:
                 self.ch.send({"t": P.LANDED, "req": st.ref, "ok": False})
@@ -1041,7 +1164,8 @@ class AtriumRank:
             self.be.receive_close(st.rs)
             st.rs = None
         self.ch.send({"t": P.CTX_FREE, "req": st.ref, "expect_gen": False})
-        self._ctx_by_ref.pop(st.ref, None)
+        if self._ctx_by_ref.get(st.ref) is st:
+            del self._ctx_by_ref[st.ref]
         self.counters["abandoned"] += 1
 
     def _sweep(self, now: float) -> None:

@@ -32,6 +32,10 @@ What it adds to the core (``atrium.core.directory.Directory``):
   every arena owner has a NIC agent; otherwise a full host drops.
 - **Ordering.** A gen's claim that arrives before the ctx's prefill report is buffered; an admission whose load reads
   the destination of a move still in flight (a gen spilling to its host) is answered when that move completes.
+- **Early lookups.** The ctx server's ingress (its rank 0, as a request arrives) names the rank the request is placed
+  on and sends the tokens here; they are passed on to that rank, which admits the request at once (``prefetch``). If
+  the request is placed elsewhere after all, the early one is kept under another core id (an orphan, found by
+  (request, rank)) until its rank gives it up; the real one is admitted as usual.
 
 Standalone: imports numpy, pyzmq, msgpack and the core, not ``tensorrt_llm``. Run as
 ``python3 -m tensorrt_llm._torch.pyexecutor.atrium.service`` or as a script.
@@ -176,10 +180,12 @@ class SReq:
     """A request as the service tracks it."""
 
     __slots__ = ("ref", "keys", "ctx", "lease", "prefilled", "k", "claimed", "pending_claim", "ctx_freed",
-                 "expect_gen", "finished", "claim_deadline", "t_admit", "deferred")
+                 "expect_gen", "finished", "claim_deadline", "t_admit", "deferred", "core_ref", "prefetch")
 
-    def __init__(self, ref, keys, ctx, now):
+    def __init__(self, ref, keys, ctx, now, prefetch=False):
         self.ref, self.keys, self.ctx = ref, keys, ctx
+        self.core_ref = ref  # the request's id in the core (an orphaned early lookup's differs)
+        self.prefetch = bool(prefetch)
         self.lease = None
         self.prefilled = False
         self.k = 0
@@ -219,8 +225,9 @@ class AtriumService:
         self.fa_lg = self.win_lg = None
         self.lc_of_lg: Dict[int, str] = {}
         self.reqs: Dict[str, SReq] = {}
+        self.orphans: Dict[tuple, SReq] = {}  # (request, ctx rank name) -> early lookup placed elsewhere
         self.moves: Dict[int, tuple] = {}  # move id -> (Move, dst global slots, src participant)
-        self.waiting_on_move: Dict[int, List[str]] = collections.defaultdict(list)
+        self.waiting_on_move: Dict[int, List[SReq]] = collections.defaultdict(list)
         self.digests: Dict[bytes, int] = {}
         self.snap_digests: Dict[tuple, int] = {}
         #: moves to a host whose slots are still held by moves out of it (the core counts the room as soon as it
@@ -442,13 +449,27 @@ class AtriumService:
             self.counters["admit_not_ready"] += 1
             out.append((name, {"t": P.PLAN, "req": req, "q": 0, "loads": [], "tracked": False}))
             return
-        old = self.reqs.pop(req, None)
-        if old is not None and not old.finished:
-            self.counters["admit_replaced"] += 1
-            self._finish_core(req, now, out)
+        prefetch = bool(msg.get("prefetch"))
+        old = self.reqs.get(req)
+        if old is not None:
+            if prefetch:
+                # the request reached a rank first (its own admission is under way): no early lookup
+                self.counters["prefetch_refused"] += 1
+                out.append((name, {"t": P.PLAN, "req": req, "q": 0, "loads": [], "tracked": False, "cancel": True}))
+                return
+            if old.ctx is not p:
+                # an early lookup on another rank (or an earlier run of this request there): kept until given up
+                self._orphan(old)
+            else:
+                del self.reqs[req]
+                if not old.finished:
+                    self.counters["admit_replaced"] += 1
+                    self._finish_core(old.core_ref, now, out)
         keys = P.key_list(msg["keys"])
-        r = SReq(req, keys, p, now)
+        r = SReq(req, keys, p, now, prefetch=prefetch)
         self.reqs[req] = r
+        if prefetch:
+            self.counters["prefetch_admits"] += 1
         self.counters["admits"] += 1
         self.counters["admit_blocks"] += len(keys)
         core = self.core
@@ -457,16 +478,39 @@ class AtriumService:
         # gen HBM is not read: the plan resumes before blocks homed on a gen GPU (unless their spill is in flight;
         # the load then reads the spill's destination once it lands)
         plan = core.lookup(keys, now, exclude_roles=("gen",))
-        lease = core.acquire(plan, dst, req, now, keys=keys)
+        lease = core.acquire(plan, dst, r.core_ref, now, keys=keys)
         r.lease = lease
         r.deferred = (plan, lease, dst_st)
         if any(mv.after is not None and not mv.after.done for mv in lease.loads):
             for mv in lease.loads:
                 if mv.after is not None and not mv.after.done:
-                    self.waiting_on_move[mv.after.id].append(req)
+                    self.waiting_on_move[mv.after.id].append(r)
             self.counters["admit_deferred"] += 1
             return
         self._answer_admit(r, out)
+
+    def _orphan(self, r: SReq) -> None:
+        key = (r.ref, r.ctx.name)
+        prev = self.orphans.pop(key, None)
+        if prev is not None and self.core is not None and prev.core_ref in self.core.reqs:
+            self.counters["orphan_replaced"] += 1
+            self._route(self.core.finish(prev.core_ref, self._now), [])
+        del self.reqs[r.ref]
+        if self.core is not None and r.core_ref in self.core.reqs:
+            new = f"{r.ref}@{r.ctx.name}"
+            self.core.rename_request(r.core_ref, new)
+            r.core_ref = new
+        else:
+            r.core_ref = f"{r.ref}@{r.ctx.name}"
+        self.orphans[key] = r
+        self.counters["orphaned"] += 1
+
+    def _ctx_req(self, name: str, ref: str) -> Optional[SReq]:
+        """The request a ctx rank's message is about: the registered one if that rank admitted it, else its orphan."""
+        r = self.reqs.get(ref)
+        if r is not None and r.ctx.name == name:
+            return r
+        return self.orphans.get((ref, name))
 
     def _answer_admit(self, r: SReq, out):
         plan, lease, dst_st = r.deferred
@@ -550,7 +594,7 @@ class AtriumService:
         return None if (out < 0).any() else out
 
     def _on_landed(self, name, msg, now, out):
-        r = self.reqs.get(msg["req"])
+        r = self._ctx_req(name, msg["req"])
         if r is None or r.lease is None:
             return
         if not msg.get("ok", True):
@@ -562,7 +606,7 @@ class AtriumService:
     # ------------------------------------------------------------------------------------------ ctx prefill / free
     def _on_prefill(self, name, msg, now, out):
         req = msg["req"]
-        r = self.reqs.get(req)
+        r = self._ctx_req(name, req)
         p = self.parts[name]
         if r is None or r.finished or self.core is None or r.ctx is not p:
             self.counters["prefill_unknown"] += 1
@@ -573,7 +617,7 @@ class AtriumService:
         fa = P.unpack(msg["fa_slots"])[:k]
         before = core._match(r.keys, k) if k else 0
         st = core.ls[p.loc]
-        self._route(core.publish_fa(r.keys, 0, k, p.loc, slots=P.SlotList(fa), req=req, now=now), out)
+        self._route(core.publish_fa(r.keys, 0, k, p.loc, slots=P.SlotList(fa), req=r.core_ref, now=now), out)
         tracked = self._tracked(r.keys, k, st, fa)
         r.prefilled, r.k = True, k
         self.counters["prefills"] += 1
@@ -589,7 +633,7 @@ class AtriumService:
         sm = msg.get("snap")
         if sm and k > 0 and int(sm["q"]) == k:
             ss = P.SlotList(P.unpack(sm["slots"]))
-            self._route(core.publish_snapshot(r.keys, k, p.loc, slots=ss, req=req, now=now), out)
+            self._route(core.publish_snapshot(r.keys, k, p.loc, slots=ss, req=r.core_ref, now=now), out)
             run = core.index.get(r.keys[k - 1])
             sn = run.snaps.get(k) if run is not None else None
             snap_ok = sn is not None and sn.loc is st and sn.slots == ss
@@ -603,7 +647,7 @@ class AtriumService:
             self._claim(r, g, gslots, now, out)
 
     def _on_ctx_free(self, name, msg, now, out):
-        r = self.reqs.get(msg["req"])
+        r = self._ctx_req(name, msg["req"])
         if r is None:
             return
         r.ctx_freed = True
@@ -637,7 +681,7 @@ class AtriumService:
         core = self.core
         k = min(r.k, len(slots))
         st = core.ls[g.loc]
-        drops = core.transfer_home(r.ref, g.loc, now, slots=P.SlotList(slots[:k]))
+        drops = core.transfer_home(r.core_ref, g.loc, now, slots=P.SlotList(slots[:k]))
         tracked = self._tracked(r.keys, k, st, slots[:k])
         r.claimed = g
         r.claim_deadline = None
@@ -664,13 +708,17 @@ class AtriumService:
     def _finish(self, r, now, out):
         r.finished = True
         r.claim_deadline = None
-        self._finish_core(r.ref, now, out)
+        self._finish_core(r.core_ref, now, out)
         if r.ctx_freed or r.claimed is not None:
             self._forget(r)
 
     def _forget(self, r):
-        if self.reqs.get(r.ref) is r and r.finished:
+        if not r.finished:
+            return
+        if self.reqs.get(r.ref) is r:
             del self.reqs[r.ref]
+        elif self.orphans.get((r.ref, r.ctx.name)) is r:
+            del self.orphans[(r.ref, r.ctx.name)]
 
     # ------------------------------------------------------------------------------------------ moves / capacity
     def _on_done(self, name, msg, now, out):
@@ -715,9 +763,8 @@ class AtriumService:
     def _resolve_waiters(self, mid, ok, out):
         """Admissions whose load reads the destination of move ``mid`` (ended, or given up)."""
         core = self.core
-        for req in self.waiting_on_move.pop(mid, ()):
-            r = self.reqs.get(req)
-            if r is None or r.deferred is None:
+        for r in self.waiting_on_move.pop(mid, ()):
+            if r.deferred is None or r.finished:
                 continue
             if ok and any(m.after is not None and not m.after.done for m in r.deferred[1].loads):
                 continue
@@ -742,6 +789,15 @@ class AtriumService:
         p = self.parts[name]
         free = {self.lc_of_lg[int(lg)]: float(v) for lg, v in msg["free"].items()}
         self._route(self.core.report_free(p.loc, free, float(msg.get("shortfall", 0.0)), now), out)
+
+    def _on_prefetch(self, name, msg, now, out):
+        """An early lookup from a ctx server's ingress: passed on to the rank the request is placed on."""
+        to = msg.get("to")
+        if to not in self.parts or self.parts[to].role != "ctx":
+            self.counters["prefetch_unknown_rank"] += 1
+            return
+        self.counters["prefetch_relayed"] += 1
+        out.append((to, msg))
 
     def _on_config(self, name, msg, now, out):
         """Runtime switches from an operator (A/B arms without a restart): every rank gets them; known keys
@@ -920,7 +976,9 @@ class AtriumService:
         if p is None:
             return
         if d.slots is None:
-            self.counters["gpu_drop_without_slots"] += 1
+            # a copy the engine never reported (a request's working copy that ended before its prefill report): its
+            # pages went with the request
+            self.counters[f"gpu_drop_unreported_{d.reason}"] += 1
             return
         sl = np.asarray(d.slots, np.int64)
         if (sl < 0).any():
@@ -937,7 +995,7 @@ class AtriumService:
     def stats(self) -> dict:
         s = {"counters": dict(self.counters), "cpu_ms": {k: v * 1e3 for k, v in self.cpu.items()},
              "wall_ms": {k: v * 1e3 for k, v in self.wall.items()}, "msgs": dict(self.nmsg),
-             "reqs_open": len(self.reqs), "moves_open": len(self.moves)}
+             "reqs_open": len(self.reqs), "orphans": len(self.orphans), "moves_open": len(self.moves)}
         if self.core is not None:
             s["core"] = dict(self.core.counters)
             s["core_calls"] = dict(self.core.calls)

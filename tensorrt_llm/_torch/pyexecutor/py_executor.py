@@ -2506,6 +2506,10 @@ class PyExecutor:
         """
         Enqueue new requests
         """
+        if getattr(self, "_atrium", None) is not None:
+            # atrium ctx ingress: place each request now and start its prefix lookup on that rank
+            from .atrium import hooks as atrium_hooks
+            atrium_hooks.on_enqueue(self._atrium, self, requests)
         req_ids = self.executor_request_queue.enqueue_requests(requests)
         if result_wait_queue is not None:
             with self.response_cv:
@@ -2799,6 +2803,10 @@ class PyExecutor:
         """
         Enqueue a new request.
         """
+        if getattr(self, "_atrium", None) is not None:
+            # atrium ctx ingress: place the request now and start its prefix lookup on that rank
+            from .atrium import hooks as atrium_hooks
+            atrium_hooks.on_enqueue(self._atrium, self, [request])
         req_id = self.executor_request_queue.enqueue_request(request)
         if result_wait_queue is not None:
             with self.response_cv:
@@ -8384,6 +8392,8 @@ class PyExecutor:
                                   if self.enable_iter_perf_stats else None)
             all_rank_states = self.adp_router.gather_all_rank_states(
                 active_requests, iter_stats_payload=iter_stats_payload)
+            if getattr(self, "_atrium", None) is not None:
+                self._atrium_states = all_rank_states  # atrium ingress: where new requests go
             if self.enable_iter_perf_stats:
                 for record in self._adp_iter_stats.finalize(
                         all_rank_states, is_rank0=self.dist.rank == 0):

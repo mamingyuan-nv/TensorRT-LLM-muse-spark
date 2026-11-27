@@ -122,6 +122,14 @@ def setup(executor) -> Optional[object]:
     rank = AtriumRank(be, ch, cfg)
     rank.admit_wait_s = float(os.environ.get("TRTLLM_ATRIUM_ADMIT_WAIT_MS", "5")) / 1e3
     rank.admit_timeout_s = float(os.environ.get("TRTLLM_ATRIUM_ADMIT_TIMEOUT_S", "2"))
+    if role == "ctx":
+        rank.default_scope = _scope_default(kvcm)
+        rank.prefetch_timeout_s = float(os.environ.get("TRTLLM_ATRIUM_PREFETCH_TIMEOUT_S", "30"))
+        rank.ingress_on = os.environ.get("TRTLLM_ATRIUM_INGRESS", "1") != "0"
+        dist = getattr(executor, "dist", None)
+        if getattr(executor, "enable_attention_dp", False) and dist is not None and rank.ingress_on:
+            # every ADP rank's atrium name, by ADP rank: the ingress (rank 0) names where a request is placed
+            rank.adp_names = [str(x) for x in dist.tp_allgather(name)]
     _log().info(f"[atrium] {name}: role {role}, service {addr}, host arena {gib:.1f} GiB on NUMA {be.numa} "
                 f"({be.arena_slots}), window blocks {be.window_blocks}, layout {be.describe()}")
     rank.start()
@@ -176,6 +184,57 @@ def admit(rank, kvcm, req) -> None:
     prompt_len = int(getattr(req, "prompt_len", len(tokens)) or len(tokens))
     rank.exec_admit(req.py_request_id, request_ref(req), tokens[:prompt_len], prompt_len, _scope(kvcm, req),
                     _salt(req), bool(getattr(req, "is_context_only_request", False)))
+
+
+def _scope_default(kvcm):
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope
+
+    return ReuseScope(lora_id=None, salt=kvcm._derive_reuse_salt(None))
+
+
+def on_enqueue(rank, executor, requests) -> None:
+    """ctx server ingress (rank 0, as requests are taken in, before the executor fetches them): each context-only
+    request is given its ADP rank now (``scheduling_params.attention_dp_rank``, relaxed: the router honours it while
+    that rank has room) and its prefix lookup starts on that rank, so a hit has landed by the pass that fetches it.
+    Requests with LoRA, a cache salt or multimodal input are left to the normal path."""
+    if rank.role != "ctx" or not rank.ingress_on or not rank.ready or not rank.adp_names:
+        return
+    states = getattr(executor, "_atrium_states", None)
+    room = None
+    slots = getattr(executor, "_ctx_late_bind", 0)
+    if slots and states is not None:
+        from ..scheduler.adp_router import late_bind_room
+
+        room = late_bind_room(states, slots, getattr(executor, "_ctx_late_bind_park", 0))
+    for req in requests:
+        try:
+            params = getattr(req, "py_disaggregated_params", None)
+            ref = getattr(params, "disagg_request_id", None) if params is not None else None
+            if ref is None or getattr(params, "request_type", None) != "context_only":
+                continue
+            if (getattr(req, "lora_config", None) is not None or getattr(req, "cache_salt", None)
+                    or getattr(req, "multimodal_input", None) is not None):
+                continue
+            tokens = getattr(req, "input_token_ids", None)
+            if tokens is None or len(tokens) <= rank.tpb:
+                continue
+            tokens = np.asarray(tokens, dtype=np.int32)
+            sp = getattr(req, "py_scheduling_params", None)
+            target = getattr(sp, "attention_dp_rank", None) if sp is not None else None
+            if target is None:
+                target = rank.pick_rank(states, len(tokens), room)
+                if sp is None:
+                    from tensorrt_llm.scheduling_params import SchedulingParams
+
+                    req.py_scheduling_params = SchedulingParams(attention_dp_rank=target, attention_dp_relax=True)
+                else:
+                    sp.attention_dp_rank = target
+            if not 0 <= int(target) < len(rank.adp_names):
+                continue
+            rank.exec_ingress(str(ref), tokens, len(tokens), rank.adp_names[int(target)])
+        except Exception as exc:  # noqa: BLE001 - the request goes the normal way
+            rank.counters["ingress_error"] += 1
+            _log().warning(f"[atrium] ingress: {exc!r}")
 
 
 def on_new_requests(rank, executor, requests) -> None:

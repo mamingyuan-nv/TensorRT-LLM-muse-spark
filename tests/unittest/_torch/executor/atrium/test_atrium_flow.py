@@ -29,6 +29,7 @@ import collections
 import os
 import random
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -129,9 +130,9 @@ class Deployment:
         for i, key in enumerate(P.key_list(blob)):
             self.tokens_of_key[key] = (tokens, i)
 
-    def ctx_request(self, rank, tokens, chunk=12, expect_gen=False):
+    def ctx_request(self, rank, tokens, chunk=12, expect_gen=False, ref=None):
         self.rid += 1
-        rid, ref = self.rid, f"r{self.rid}"
+        rid, ref = self.rid, (ref or f"r{self.rid}")
         tokens = np.asarray(tokens, np.int64)
         self.remember(tokens)
         Pn = len(tokens)
@@ -623,4 +624,68 @@ def test_gen_host_over_fabric_when_asked(how):
     rid, ref, c, m = d.ctx_request(d.ctx(0), conv + toks(79, 4))
     assert m == (len(conv) - 1) // TPB and d.world.nic_bytes["read"] > 0
     d.ctx_free(d.ctx(0), rid, c)
+    d.check()
+
+
+def _ingress_world():
+    d = Deployment(ctx_nodes=1, gen_nodes=1, per_node=2)
+    names = [d.ctx(0).cfg.name, d.ctx(1).cfg.name]
+    for r in (d.ctx(0), d.ctx(1)):
+        r.adp_names = names
+        r.default_scope = "default"
+    conv = toks(4242, 41)
+    rid, ref, c, m = d.ctx_request(d.ctx(0), conv, expect_gen=True)
+    grid, gc = d.handoff(d.ctx(0), c, d.gen(0), ref, conv)
+    d.ctx_free(d.ctx(0), rid, c)
+    d.gen_end(d.gen(0), grid, gc)
+    d.check()
+    return d, conv + toks(4343, 9)
+
+
+def test_ingress_prefetch_lands_before_the_request_arrives():
+    """The ingress (rank 0) names rank 1 for a follow-up turn: rank 1 admits and lands it at once; when its executor
+    fetches the request, it is schedulable on that pass (no lookup, no landing left)."""
+    d, nxt = _ingress_world()
+    r0, r1 = d.ctx(0), d.ctx(1)
+    r0.exec_ingress("turn2", np.asarray(nxt, np.int32), len(nxt), r1.cfg.name)
+    d.pump()
+    assert r1.counters["prefetch_in"] == 1 and r1.counters["ready_hit"] == 1
+    rid, ref, c, m = d.ctx_request(r1, nxt, expect_gen=True, ref="turn2")
+    assert m == 10 and r1.counters["prefetch_bound_ready"] == 1, dict(r1.counters)
+    assert d.svc.counters["prefetch_admits"] == 1 and d.svc.counters["admits"] == 2
+    d.ctx_free(r1, rid, c)
+    d.check()
+
+
+def test_ingress_prefetch_placed_elsewhere_is_given_up():
+    """Placed on rank 0 after all: rank 0 admits it as usual (the early one on rank 1 becomes an orphan, still
+    holding its lease); rank 1 gives it up after its timeout; nothing leaks."""
+    d, nxt = _ingress_world()
+    r0, r1 = d.ctx(0), d.ctx(1)
+    r0.exec_ingress("turn2", np.asarray(nxt, np.int32), len(nxt), r1.cfg.name)
+    d.pump()
+    rid, ref, c, m = d.ctx_request(r0, nxt, expect_gen=True, ref="turn2")
+    assert m == 10 and d.svc.counters["orphaned"] == 1
+    assert len(d.svc.orphans) == 1
+    r1._expire_prefetch(time.monotonic() + 3600)
+    d.pump()
+    assert r1.counters["prefetch_dropped"] == 1 and not d.svc.orphans
+    assert all(not k.startswith("turn2@") for k in d.svc.core.reqs)
+    grid, gc = d.handoff(r0, c, d.gen(0), ref, nxt)
+    d.ctx_free(r0, rid, c)
+    d.gen_end(d.gen(0), grid, gc)
+    d.check()
+    assert not d.svc.core.reqs and not d.svc.reqs
+
+
+def test_ingress_prefetch_after_the_request_is_refused():
+    """The request reached a rank before its early lookup reached the service: the early one is refused."""
+    d, nxt = _ingress_world()
+    r0, r1 = d.ctx(0), d.ctx(1)
+    rid, ref, c, m = d.ctx_request(r0, nxt, expect_gen=True, ref="turn2")
+    r0.exec_ingress("turn2", np.asarray(nxt, np.int32), len(nxt), r1.cfg.name)
+    d.pump()
+    assert d.svc.counters["prefetch_refused"] == 1 and r1.counters["prefetch_cancelled"] == 1
+    assert not r1._prefetch and "turn2" not in r1._ctx_by_ref
+    d.ctx_free(r0, rid, c)
     d.check()
