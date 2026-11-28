@@ -61,7 +61,7 @@ from tensorrt_llm.llmapi.llm import LLM, RequestOutput
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
-from tensorrt_llm.logger import logger
+from tensorrt_llm.logger import logger, nonblocking_logs, route_uvicorn_logs
 from tensorrt_llm.media.encoding import image_to_bytes
 from tensorrt_llm.media.tensor_payload import is_tensor_format
 from tensorrt_llm.metrics.collector import MetricsCollector
@@ -3974,11 +3974,16 @@ class OpenAIServer(_VideoRoutesMixin):
         self.binding_addr = f"http://{host}:{port}"
         self.host = host
         self.port = port
+        # With non-blocking TRT-LLM logging, uvicorn's access line (one per request, on the event loop) goes through
+        # the TRT-LLM logger's handlers instead of a synchronous stdout write (route_uvicorn_logs).
+        log_kwargs = {"log_config": None} if nonblocking_logs() else {}
         config = uvicorn.Config(self.app,
                                 host=host,
                                 port=port,
                                 log_level="info",
-                                timeout_keep_alive=TIMEOUT_KEEP_ALIVE)
+                                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                                **log_kwargs)
+        route_uvicorn_logs()
         server = create_uvicorn_server(config)
 
         async def _register_after_serving():

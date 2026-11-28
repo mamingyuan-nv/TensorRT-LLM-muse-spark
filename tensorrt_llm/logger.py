@@ -287,6 +287,100 @@ class _AsyncStreamHandler(logging.Handler):
         super().close()
 
 
+#: ``TLLM_LOG_DIR=<dir>`` (default unset): every record of the TRT-LLM logger goes to this process's own file there,
+#: ``trtllm_<host>_t<task>_p<pid>.log`` (``<task>``: SLURM_PROCID / OMPI_COMM_WORLD_RANK, ``x`` if neither; a forked
+#: child opens its own file), written by a background thread as with TLLM_LOG_ASYNC, so neither a slow file system nor
+#: a full pipe ever waits a log call; stdout then gets only records at or above TLLM_LOG_STDOUT_LEVEL (default warning).
+#: Why: a worker's stdout is a pipe that Slurm forwards per node; when that forwarding falls behind (two gen nodes of
+#: f1h6s2, job 2393917, up to 321 s) the pipe fills and every process writing it synchronously stalls with it.
+LOG_DIR_ENV_VARIABLE = "TLLM_LOG_DIR"
+LOG_STDOUT_LEVEL_ENV_VARIABLE = "TLLM_LOG_STDOUT_LEVEL"
+DEFAULT_LOG_STDOUT_LEVEL = "warning"
+
+
+class _PerProcessFile:
+    """A text stream over ``<dir>/trtllm_<host>_t<task>_p<pid>.log``.
+
+    Opened on first use and reopened under the new pid in a forked child (whose writer thread ``_AsyncStreamHandler``
+    restarts).
+    """
+
+    def __init__(self, directory: str, environ=None):
+        environ = os.environ if environ is None else environ
+        self.directory = directory
+        self.task = (environ.get("SLURM_PROCID") or environ.get("OMPI_COMM_WORLD_RANK") or "x").strip()
+        self._pid: Optional[int] = None
+        self._file = None
+
+    @property
+    def path(self) -> str:
+        host = os.uname().nodename.split(".")[0]
+        return os.path.join(self.directory, f"trtllm_{host}_t{self.task}_p{os.getpid()}.log")
+
+    def _open(self) -> None:
+        os.makedirs(self.directory, exist_ok=True)
+        self._file = open(self.path, "a", buffering=1, encoding="utf-8", errors="replace")
+        self._pid = os.getpid()
+
+    def write(self, text: str) -> int:
+        if self._pid != os.getpid():
+            self._open()
+        return self._file.write(text)
+
+    def flush(self) -> None:
+        if self._file is not None and self._pid == os.getpid():
+            self._file.flush()
+
+
+def _make_handlers(environ=None, stream=None) -> list:
+    """The TRT-LLM logger's handlers.
+
+    The stdout one (``_make_stdout_handler``) alone, or with TLLM_LOG_DIR a per-process file handler (background
+    writer) for every record plus the stdout one for TLLM_LOG_STDOUT_LEVEL and above.
+    """
+    environ = os.environ if environ is None else environ
+    stdout_handler = _make_stdout_handler(environ=environ, stream=stream)
+    directory = (environ.get(LOG_DIR_ENV_VARIABLE, "") or "").strip()
+    if not directory:
+        return [stdout_handler]
+    level = (environ.get(LOG_STDOUT_LEVEL_ENV_VARIABLE, "") or DEFAULT_LOG_STDOUT_LEVEL).strip().lower()
+    if level not in severity_map:
+        raise ValueError(f"{LOG_STDOUT_LEVEL_ENV_VARIABLE} must be one of {sorted(severity_map)}, got {level!r}")
+    stdout_handler.setLevel(severity_map[level][0])
+    file_handler = _AsyncStreamHandler(_PerProcessFile(directory, environ))
+    file_handler.setFormatter(logging.Formatter(fmt=_LOG_FORMAT, datefmt=_LOG_DATEFMT))
+    return [file_handler, stdout_handler]
+
+
+def nonblocking_logs(environ=None) -> bool:
+    """Whether no TRT-LLM log call waits on a stream (TLLM_LOG_ASYNC=1 or TLLM_LOG_DIR)."""
+    environ = os.environ if environ is None else environ
+    return ((environ.get(ASYNC_ENV_VARIABLE, "") or "").strip() == "1"
+            or bool((environ.get(LOG_DIR_ENV_VARIABLE, "") or "").strip()))
+
+
+def route_uvicorn_logs(handlers=None, environ=None) -> bool:
+    """Give uvicorn's loggers the TRT-LLM logger's handlers when those do not block (``nonblocking_logs``).
+
+    Uvicorn's default config writes its access line -- one per request,
+    on the event loop thread -- with a synchronous ``StreamHandler`` on stdout: once that pipe is full the server's
+    event loop stops (no request is read, no response sent) until the pipe drains. Call after ``uvicorn.Config(...,
+    log_config=None)`` (which leaves uvicorn's handlers alone and only sets its levels). False (nothing changed) when
+    the TRT-LLM logger itself may block.
+    """
+    if not nonblocking_logs(environ):
+        return False
+    handlers = list(logging.getLogger(Logger.PREFIX).handlers if handlers is None else handlers)
+    for name in ("uvicorn", "uvicorn.access"):
+        lg = logging.getLogger(name)
+        lg.handlers[:] = handlers
+        lg.propagate = False
+    error_logger = logging.getLogger("uvicorn.error")  # propagates to "uvicorn"
+    error_logger.handlers[:] = []
+    error_logger.propagate = True
+    return True
+
+
 def _make_stdout_handler(environ=None, stream=None) -> logging.Handler:
     """The TRT-LLM logger's handler: a plain ``logging.StreamHandler`` on stdout, or with ``TLLM_LOG_ASYNC=1`` an
     ``_AsyncStreamHandler`` on it; both with the same formatter."""
@@ -342,8 +436,10 @@ class Logger(metaclass=Singleton):
         self._min_severity = min_severity
         self._logger = logging.getLogger(self.PREFIX)
         self._logger.propagate = False
-        # A plain stdout StreamHandler; TLLM_LOG_ASYNC=1 writes from a background thread (see _AsyncStreamHandler).
-        self._logger.addHandler(_make_stdout_handler())
+        # A plain stdout StreamHandler; TLLM_LOG_ASYNC=1 writes from a background thread (see _AsyncStreamHandler);
+        # TLLM_LOG_DIR adds this process's own file and keeps stdout for warnings and errors (see _make_handlers).
+        for handler in _make_handlers():
+            self._logger.addHandler(handler)
 
         # Parse per-module log level overrides.
         self._module_levels: Dict[str, int] = {}
