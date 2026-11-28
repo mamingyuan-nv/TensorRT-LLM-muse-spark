@@ -86,7 +86,9 @@ def _module():
 
     src = Path(__file__).with_name("rs_slot_chain.cu")
     spec = gen_jit_spec("tllm_rs_slot_chain", [src], extra_include_paths=[jit_env.FLASHINFER_CSRC_DIR])
-    return spec.build_and_load()
+    from .jit_op_cache import build_and_load  # TLLM_JIT_OP_CACHE: built once, loaded by later runs
+
+    return build_and_load(spec, [src])
 
 
 def prepare() -> None:
