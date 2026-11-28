@@ -177,8 +177,8 @@ def test_the_pad_count_line_reports_the_window_and_the_totals(monkeypatch):
         PyExecutor._note_adp_pad(stub, kind)
     pad_lines = [line for line in lines if line.startswith("attention-DP pads")]
     assert len(pad_lines) == 1
-    assert pad_lines[0].startswith("attention-DP pads in 61 s: reserve 3, fresh 0, none 0, reserve_busy 0; "
-                                   "in all: reserve 3, fresh 0")
+    assert pad_lines[0].startswith("attention-DP pads in 61 s: reserve 3, fresh 0, none 0, reserve_busy 0, "
+                                   "warn_suppressed 0; in all: reserve 3, fresh 0")
 
 
 # ---------------------------------------------------------------------------------------------------------- the loop
@@ -301,3 +301,38 @@ def test_overlap_loop_an_idle_rank_on_a_full_pool_pads_every_iteration_from_the_
     assert ex._adp_pad_reserve_in_use is False and ex.active_requests == []
     assert ex.seq_slots.free_resources.call_count == len(peer_rows)  # every use, committed or rolled back, ended
     ex.kv_cache_manager.free_resources.assert_not_called()  # the reserve's KV cache is never freed
+
+
+# ------------------------------------------------------------------------------------------------- warning rate limit
+def test_the_per_iteration_pad_warning_is_rate_limited_and_counted(reserve_on, monkeypatch):
+    """A rank that cannot pad hits "Cannot allocate ADP pad dummy" every iteration: at most TLLM_ADP_PAD_WARN_PER_MIN
+    (default 6) a minute are logged, the rest counted as warn_suppressed (the "attention-DP pads" line)."""
+    reserve_on.setenv(pe.ADP_PAD_RESERVE_ENV, "0")
+    stub = _idle_rank()
+    _full_pool(stub)
+    warned = []
+    monkeypatch.setattr(pe.logger, "warning", lambda msg, *a, **k: warned.append(msg))
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(pe, "time", types.SimpleNamespace(monotonic=lambda: clock["t"]))
+    for _ in range(20):
+        PyExecutor._pad_attention_dp_dummy_request(stub)
+        clock["t"] += 0.02
+    pad_warnings = [w for w in warned if w.startswith("Cannot allocate ADP pad dummy")]
+    assert len(pad_warnings) == 6 and "at most 6 such warnings a minute" in pad_warnings[-1]
+    assert stub._adp_pads["warn_suppressed"] == 14 and stub._adp_pads["none"] == 20
+    clock["t"] += 60.0  # a new minute
+    PyExecutor._pad_attention_dp_dummy_request(stub)
+    assert len([w for w in warned if w.startswith("Cannot allocate ADP pad dummy")]) == 7
+
+
+def test_the_pad_warning_limit_is_configurable(reserve_on, monkeypatch):
+    reserve_on.setenv(pe.ADP_PAD_RESERVE_ENV, "0")
+    reserve_on.setenv(pe.ADP_PAD_WARN_PER_MIN_ENV, "0")
+    stub = _idle_rank()
+    _full_pool(stub)
+    warned = []
+    monkeypatch.setattr(pe.logger, "warning", lambda msg, *a, **k: warned.append(msg))
+    for _ in range(5):
+        PyExecutor._pad_attention_dp_dummy_request(stub)
+    assert not [w for w in warned if w.startswith("Cannot allocate ADP pad dummy")]
+    assert stub._adp_pads["warn_suppressed"] == 5

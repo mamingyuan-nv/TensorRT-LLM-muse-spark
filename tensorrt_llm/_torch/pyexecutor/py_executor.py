@@ -710,6 +710,10 @@ class PendingEncoderStep:
 ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
 #: Seconds between a rank's ``attention-DP pads`` INFO lines (only when a pad happened since the last one).
 ADP_PAD_REPORT_S = 60.0
+#: ``TLLM_ADP_PAD_WARN_PER_MIN`` (default 6): at most this many "Cannot allocate ADP pad dummy" warnings per rank and
+#: minute; the others are counted ("warn_suppressed" on the ``attention-DP pads`` line). Without a limit a rank that
+#: cannot pad logs one per iteration (f1h6s2: 5,300 in one minute).
+ADP_PAD_WARN_PER_MIN_ENV = "TLLM_ADP_PAD_WARN_PER_MIN"
 #: ROUND2 section 1: ``TLLM_ADP_PAD_PENDING_LOAD=1`` pads an attention-DP rank whose whole scheduled batch waits on
 #: asynchronous KV prefix loads. The connector takes those requests out of the batch after the fleet agreed to forward,
 #: which used to leave the rank empty and veto every rank's forward. Default off.
@@ -9768,10 +9772,32 @@ class PyExecutor:
             return
         window = pads - self._adp_pads_reported
         self._adp_pad_report_t, self._adp_pads_reported = now, Counter(pads)
-        kinds = ("reserve", "fresh", "none", "reserve_busy")
+        kinds = ("reserve", "fresh", "none", "reserve_busy", "warn_suppressed")
         logger.info(f"attention-DP pads in {now - last:.0f} s: " + ", ".join(f"{k} {window[k]}" for k in kinds)
                     + "; in all: " + ", ".join(f"{k} {pads[k]}" for k in kinds)
                     + f"; free/total GPU pages per pool group: {PyExecutor._adp_free_pages(self)}")
+
+    def _pad_warning(self, message: str) -> None:
+        """A padding warning a rank may hit every iteration: at most ADP_PAD_WARN_PER_MIN_ENV of them per minute are
+        logged (the last one says so), the others counted as "warn_suppressed" (``_note_adp_pad``'s line)."""
+        limit = getattr(self, "_adp_pad_warn_limit", None)
+        if limit is None:
+            raw = (os.environ.get(ADP_PAD_WARN_PER_MIN_ENV, "") or "6").strip()
+            limit = self._adp_pad_warn_limit = max(0, int(raw))
+        now = time.monotonic()
+        window = getattr(self, "_adp_pad_warn_window", None)
+        if window is None or now - window[0] >= 60.0:
+            window = self._adp_pad_warn_window = [now, 0]
+        if window[1] < limit:
+            window[1] += 1
+            tail = (f" (at most {limit} such warnings a minute; the rest are counted as warn_suppressed on the "
+                    f"'attention-DP pads' line)" if window[1] == limit else "")
+            logger.warning(message + tail)
+            return
+        pads = getattr(self, "_adp_pads", None)
+        if pads is None:
+            pads = self._adp_pads = Counter()
+        pads["warn_suppressed"] += 1
 
     @nvtx_range("_pad_attention_dp_dummy_request")
     def _pad_attention_dp_dummy_request(self, defer_gen_pad_to_reserve: bool = False):
@@ -9923,8 +9949,8 @@ class PyExecutor:
         if not dummy_requests:
             if not self._adp_pad_due:
                 PyExecutor._note_adp_pad(self, "none")
-            logger.warning("Cannot allocate ADP pad dummy; rank schedules "
-                           "an empty batch and the fleet will retry.")
+            PyExecutor._pad_warning(
+                self, "Cannot allocate ADP pad dummy; rank schedules an empty batch and the fleet will retry.")
             return
 
         dummy_request = dummy_requests[0]
