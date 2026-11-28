@@ -1421,7 +1421,8 @@ class PyExecutor:
         #: state once the HangDetector has gone that many seconds without a checkpoint (it is disarmed while the
         #: loop waits for requests), before anything aborts. None when off.
         self._hang_dump = _hang_dump.from_env(
-            self.global_rank, self.hang_detector.seconds_since_checkpoint)
+            self.global_rank, self.hang_detector.seconds_since_checkpoint,
+            progress=lambda: self.iter_counter)
         if self._hang_dump is not None:
             self._hang_dump.add_provider("executor", self._hang_dump_status)
 
@@ -2157,6 +2158,11 @@ class PyExecutor:
         faulthandler.dump_traceback_later runs on a C-level thread, so it still
         prints when every Python thread is stuck: each re-arm cancels the last.
         """
+        dump = getattr(self, "_hang_dump", None)
+        if dump is not None and dump.native:
+            # TLLM_HANG_DUMP_S's GIL-free watchdog owns faulthandler's one timer (NATIVE_WATCHDOG_ENV is superseded).
+            dump.tick()
+            return
         seconds = getattr(self, "_native_watchdog_s", 0.0)
         if seconds <= 0:
             return
@@ -2172,11 +2178,17 @@ class PyExecutor:
 
     def _hang_dump_status(self) -> str:
         """TLLM_HANG_DUMP_S: the executor's side of a hang dump (its helper thread; the stream query may block)."""
+        queued = getattr(getattr(getattr(self, "executor_request_queue", None), "request_queue", None), "qsize", None)
+        queued = f", request queue {queued()}" if queued is not None and self.dist.rank == 0 else ""
         stream = self.execution_stream
-        return (f"iter {self.iter_counter}, active requests {len(self.active_requests)}, execution stream "
+        return (f"iter {self.iter_counter}, active requests {len(self.active_requests)}{queued}, execution stream "
                 f"{stream.cuda_stream:#x} idle {stream.query()}")
 
     def _disarm_native_watchdog(self) -> None:
+        dump = getattr(self, "_hang_dump", None)
+        if dump is not None and dump.native:
+            dump.stop_native()
+            return
         if getattr(self, "_native_watchdog_armed", False):
             import faulthandler
             faulthandler.cancel_dump_traceback_later()
@@ -7856,6 +7868,11 @@ class PyExecutor:
             # that just finished, so close them before waiting: the next
             # request then sees their pages and last blocks when scheduled.
             self.kv_cache_manager.flush_deferred_closes()
+        dump = getattr(self, "_hang_dump", None)
+        if idle and dump is not None:
+            # Every rank waits for requests below (rank 0 on its queue, the others in the request broadcast): a wait,
+            # not a stall, for TLLM_HANG_DUMP_S's GIL-free watchdog (re-armed once the broadcast returns).
+            dump.pause_native()
         if idle:
             # In Ray path (TLLM_DISABLE_MPI=1), use a periodic heartbeat timeout so rank 0
             # reaches the broadcast path regularly to prevent trtllm-serve timeout when idle.
@@ -7892,6 +7909,8 @@ class PyExecutor:
         # empty iterations.
         new_requests, py_request_objects = self.request_broadcaster.broadcast(
             new_requests)
+        if dump is not None:
+            dump.resume_native()
         if new_requests:
             # Served work is coming (pool loads, admission): stop the idle keepalive now, not at the forward.
             keepalive = getattr(self, "_gpu_keepalive", None)
