@@ -6984,8 +6984,9 @@ class PyExecutor:
                 self._ht_cur = ht  # (the sub-timers of the hooks this iteration calls: _host_sub)
                 if ht is not None:
                     ht.begin(self.iter_counter)
-                    with ht.sub("gil_probe"):
-                        time.sleep(0)  # how long the executor thread waits to get the GIL back
+                    if getattr(ht, "gil", False):  # TLLM_HOST_PHASE_GIL=1 (0.1-0.2 ms a step with other Python threads)
+                        with ht.sub("gil_probe"):
+                            time.sleep(0)  # how long the executor thread waits to get the GIL back
 
                 if self._resource_governor_enabled:
                     self._sync_and_process_resource_governor_queue()

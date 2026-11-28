@@ -44,7 +44,9 @@ Environment (read once at executor construction):
   time less the thread's own CPU, the other threads' CPU over it, and the smaller of the two (the time it most likely
   waited for the interpreter lock while another thread ran Python: a segment's off-CPU time with no other thread
   running is a blocking wait, a GPU event or a collective's sleep, not the lock) -- for every segment, not only those
-  over the stall threshold; summed per phase into one part of the summary line.
+  over the stall threshold; summed per phase into one part of the summary line. It also turns on the overlap loop's
+  ``gil_probe`` sub-timer: a ``time.sleep(0)`` at each iteration's start, timed (how long the executor thread waits to
+  get the GIL back; it costs that wait, 0.1-0.2 ms per step with other Python threads in the process).
 
 GC (also only with the timer on): a ``gc.callbacks`` hook times every collection of the process, whichever thread ran
 it (the executor waits on the GIL meanwhile), by generation; each pause is charged to the executor's current phase
