@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import enum
+import math
 import os
 import time
 from collections import Counter
@@ -3574,8 +3575,41 @@ class KVCacheV2Scheduler(RequestScheduler):
             logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
             if getattr(self, "_kv_pool_gate", False):
                 self._kv_pool_gen_short(req)
+            else:
+                self._kv_hooks_gen_short(req)
             return ScheduleAction.SKIP, 0
         return ScheduleAction.SCHEDULED, 0
+
+    def _kv_hooks_gen_short(self, req: LlmRequest) -> None:
+        """External KV pool hooks (kv_hooks.py ``on_kv_deficit``): a generation-init allocation failed although the
+        headroom gate admitted it (no live request holds KV on this rank) or with the gate off. Its missing pages
+        per GPU pool group go to the hooks as a gate refusal's deficit would, so a pool holding pages at rest makes
+        room now instead of the request retrying every pass unnoticed. Missing = the prompt's pages + the pages
+        KVCM v2's resume gate keeps free (utilization above ``max_util_for_resume`` refuses) - the free pages.
+        Without hooks, or hooks without ``on_kv_deficit``: nothing."""
+        hooks = _kv_hooks()
+        if hooks is None or not hasattr(hooks, "on_kv_deficit"):
+            return
+        mgr = self.kv_cache_manager
+        try:
+            gate = _GenInitHeadroom(self._gen_headroom_layout(mgr), mgr.tokens_per_block, 0)
+            totals = self._gen_headroom_totals
+        except Exception:  # noqa: BLE001 - a report is never a new failure mode
+            return
+        try:
+            keep = max(0.0, 1.0 - float(mgr.impl.init_config.max_util_for_resume))
+        except Exception:  # noqa: BLE001 - a manager without the gate: no floor
+            keep = 0.0
+        prompt_tokens = (
+            req.prompt_len
+            + get_draft_token_length(req)
+            + getattr(mgr, "_kv_alloc_extra_tokens", mgr.num_extra_kv_tokens)
+        )
+        for pg, free in gate.free.items():
+            floor = math.ceil(round(keep * totals[pg][2], 6))  # (round: 1 - 0.95 is 0.05000000000000004)
+            short = gate.prompt_pages(pg, prompt_tokens) + floor - free
+            if short > 0:
+                hooks.on_kv_deficit(pg, short, req)
 
     def _kv_pool_gen_short(self, req: LlmRequest) -> None:
         """TRTLLM_KV_POOL pull_lazy: a generation-init allocation failed -- the headroom gate admitted it (no live

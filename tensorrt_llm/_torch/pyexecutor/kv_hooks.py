@@ -41,8 +41,9 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
 =====================  ==============================================================================================
 ``reclaimable_pages``  pages of a GPU pool group the pool holds for no running request and gives back on demand:
                        generation admission (fit-aware binding) counts them as room (in-flight KV only)
-``on_kv_deficit``      the generation-init headroom gate refused a request for lack of pages in a pool group: the
-                       pool makes room (demotes or drops what it holds) for the next pass
+``on_kv_deficit``      the generation-init headroom gate refused a request for lack of pages in a pool group, or
+                       the request's allocation failed after the gate admitted it (the pages missing, with KVCM
+                       v2's resume floor): the pool makes room (demotes or drops what it holds) for the next pass
 ``held_prompt_tokens`` context: prompt tokens of a request whose pages the pool already holds for it (a landed
                        prefix): the page-budgeted admission does not claim them again (KVCacheV2Scheduler)
 ``on_ctx_pass``        after each scheduler pass (KVCacheV2Scheduler): {request id: why it was held} for the
