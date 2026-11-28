@@ -1219,10 +1219,18 @@ def _ctx_work(tokens: float, depth: float, cost_k: int) -> float:
 
 def _remaining_ctx_work(req, cost_k: int) -> int:
     """Context work a bound request still has: 0 unless it is in CONTEXT_INIT, else its prompt past the cached prefix
-    and the chunks already run (``_ctx_work`` with ``cost_k``)."""
+    and the chunks already run (``_ctx_work`` with ``cost_k``). With an external KV pool (kv_hooks ``ctx_parked``)
+    an unstarted request the pool still prepares counts 0, as a connector's load in DISAGG_GENERATION_TRANS_IN_PROGRESS
+    does, and a prefix the pool landed for it (``held_prompt_tokens``) counts as cached."""
     if req.state != LlmRequestState.CONTEXT_INIT:
         return 0
     done = max(req.context_current_position, req.cached_tokens)
+    hooks = _kv_pool_hooks() if done == 0 and req.is_first_context_chunk else None
+    if hooks is not None:
+        if hooks.ctx_parked(req):
+            return 0
+        held = getattr(hooks, "held_prompt_tokens", None)
+        done = int(held(req)) if held is not None else 0
     return int(_ctx_work(max(req.py_orig_prompt_len - done, 0), done, cost_k))
 
 
