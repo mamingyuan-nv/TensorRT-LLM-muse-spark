@@ -1675,6 +1675,18 @@ class PyExecutor:
         connector = getattr(self, "kv_connector_manager", None)
         return connector is not None and not connector.capacity_only
 
+    @property
+    def _head_split_regather(self) -> bool:
+        """Whether the context head-split rows are gathered again after prepare_resources without a KV connector.
+
+        The plan is built from the rows of the last _can_queue before the forward; only a connector that moves KV
+        calls it after prepare_resources, so without one no plan is built (rows taken before the resources may not
+        describe the forward). External KV pool hooks (kv_hooks.py, e.g. atrium) replace the connector: with them
+        the executor gathers the rows once more after prepare_resources and plans from those. Off without hooks.
+        """
+        return (getattr(self, "_head_split", None) is not None and getattr(self, "_kv_hooks", None) is not None
+                and not self._kv_connector_moves_kv)
+
     def _maybe_init_kv_connector_manager(self):
         if self.kv_connector_manager is not None:
             # A connector that moves no KV cannot contend with the transceiver
@@ -6142,6 +6154,9 @@ class PyExecutor:
                         self.kv_connector_manager.revert_unforwarded_saves()
                         if self._in_pass_gate is not None:
                             self.kv_connector_manager.revert_unforwarded_landing()
+                elif can_queue and self._head_split_regather:
+                    # KV pool hooks, no connector: the head-split rows of the batch as it will forward
+                    can_queue, _ = self._can_queue(scheduled_batch, idle_skip)
                 self._note_forward_verdict(scheduled_batch, first_can_queue, can_queue)
 
                 if not can_queue:
@@ -7091,6 +7106,10 @@ class PyExecutor:
                         self.kv_connector_manager.revert_unforwarded_saves()
                         if self._in_pass_gate is not None:
                             self.kv_connector_manager.revert_unforwarded_landing()
+                elif can_queue and self._head_split_regather:
+                    # KV pool hooks, no connector: the head-split rows of the batch as it will forward
+                    can_queue, can_queue_this_rank = self._can_queue(
+                        scheduled_batch)
                 self._note_forward_verdict(scheduled_batch, first_can_queue, can_queue)
 
                 if not can_queue:
@@ -10449,13 +10468,14 @@ class PyExecutor:
         None. Every attention-DP rank forwards on the same iterations, so the step counter and the plan agree on all
         ranks; a forward without gathered rows gets None and does not count (model warm-up never reaches _forward_step).
         Without a KV connector that moves KV the only _can_queue runs before prepare_resources, so its rows may not
-        describe the forward: no plan then."""
+        describe the forward: no plan then, unless KV pool hooks gather them again after prepare_resources
+        (_head_split_regather)."""
         rows, self._head_split_rows = self._head_split_rows, None
         if rows is None:
             return None
         self._head_split_step += 1
         plan = (build_head_split_plan(self._head_split_step, rows, self._head_split)
-                if self._kv_connector_moves_kv else None)
+                if self._kv_connector_moves_kv or self._head_split_regather else None)
         self._note_head_split(rows, plan)
         every = getattr(self, "_head_split_rows_every", 0)
         periodic = every > 0 and self._head_split_step % every == 0 and self.dist.rank == 0
