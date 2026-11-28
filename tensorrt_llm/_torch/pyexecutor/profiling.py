@@ -66,15 +66,15 @@ PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 
 def _unstarted_and_parked(active_requests) -> "tuple[int, int]":
     """(unstarted context requests as the late-binding router counts them -- adp_router.is_unstarted_context --,
-    requests parked on a prefix load or bind -- DISAGG_GENERATION_TRANS_IN_PROGRESS on a context server): the
-    iteration log line's num_unstarted_ctx / num_parked_ctx, a count over the active requests."""
-    from .llm_request import LlmRequestState
-    from .scheduler.adp_router import is_unstarted_context
+    requests parked as it counts them -- adp_router.is_parked_context: on a prefix load or bind, or prepared by an
+    external KV pool (kv_hooks ctx_parked) --): the iteration log line's num_unstarted_ctx / num_parked_ctx, a count
+    over the active requests."""
+    from .scheduler.adp_router import is_parked_context, is_unstarted_context
 
     unstarted = parked = 0
     for req in active_requests:
         try:
-            parked += req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            parked += is_parked_context(req)
             unstarted += is_unstarted_context(req)
         except Exception:  # noqa: BLE001 - a log field: a request without a state counts as neither
             continue
