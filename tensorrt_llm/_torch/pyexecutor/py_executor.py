@@ -703,8 +703,13 @@ class PendingEncoderStep:
 #: ``TRTLLM_ADP_PAD_RESERVE=1`` turns the reserve on (attention DP; default off: b690's pad). The Muse Spark DEP
 #: recipes set it. Unset, it is on where the KV pool's generation side holds pages (write-back pull or pull_lazy): held
 #: pages may fill a rank's pool, and a pad dummy short of its drafter block trips DFlash's device check (P1 2097654);
-#: ``0`` keeps it off there too.
+#: ``0`` keeps it off there too. Any other positive integer N is read as on: one reserve serves every pad, because a
+#: pad's use ends in the iteration that took it (``_update_request_states`` or the veto's roll-back run before the next
+#: ``_prepare_and_schedule_batch``, overlap loop included), so at most one use is ever open; a use found still open is
+#: counted ("reserve busy" on the pad-count line) and the pad falls back to a fresh dummy.
 ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
+#: Seconds between a rank's ``attention-DP pads`` INFO lines (only when a pad happened since the last one).
+ADP_PAD_REPORT_S = 60.0
 #: ROUND2 section 1: ``TLLM_ADP_PAD_PENDING_LOAD=1`` pads an attention-DP rank whose whole scheduled batch waits on
 #: asynchronous KV prefix loads. The connector takes those requests out of the batch after the fleet agreed to forward,
 #: which used to leave the rank empty and veto every rank's forward. Default off.
@@ -1202,6 +1207,11 @@ class PyExecutor:
         self._adp_pad_reserve: Optional[LlmRequest] = None
         self._adp_pad_reserve_in_use = False
         self._adp_pad_reserve_takeovers = 0
+        # T25a: set by the pre-schedule pad when it leaves this iteration's generation pad to the reserve
+        # (``_pad_attention_dp_dummy_request``); ``_pad_empty_attention_dp_batch`` then pads even a rank with no
+        # active request. Pad counts by kind (``_note_adp_pad``), reported every ADP_PAD_REPORT_S.
+        self._adp_pad_due = False
+        self._adp_pads: Counter = Counter()
         self.async_transfer_manager = AsyncTransferManager(
             self.resource_manager,
             should_store_blocks=self.enable_disagg_partial_reuse_store)
@@ -5024,7 +5034,7 @@ class PyExecutor:
         iter_stats = self._init_iter_stats_if_sampled(len(new_requests))
 
         self._acquire_adp_pad_reserve()
-        self._pad_attention_dp_dummy_request()
+        self._pad_attention_dp_dummy_request(defer_gen_pad_to_reserve=True)
 
         self._prefetch_for_context_requests()
 
@@ -9664,7 +9674,10 @@ class PyExecutor:
         allocation: its KV cache is the reserve's. Fresh, so it carries nothing a previous forward set on a request.
         None when no reserve is held or a use is still open.
         """
-        if getattr(self, "_adp_pad_reserve", None) is None or getattr(self, "_adp_pad_reserve_in_use", False):
+        if getattr(self, "_adp_pad_reserve", None) is None:
+            return None
+        if getattr(self, "_adp_pad_reserve_in_use", False):
+            PyExecutor._note_adp_pad(self, "reserve_busy")
             return None
         kv_cache_map = getattr(self.kv_cache_manager, "kv_cache_map", None)
         if isinstance(kv_cache_map, dict):
@@ -9690,10 +9703,10 @@ class PyExecutor:
         self._adp_pad_reserve_in_use = True
         self._adp_pad_reserve_takeovers = getattr(self, "_adp_pad_reserve_takeovers", 0) + 1
         taken = self._adp_pad_reserve_takeovers
-        if taken == 1 or taken % 1000 == 0:
-            logger.warning(
-                f"attention-DP pad reserve used as the padding dummy of a rank that cannot allocate one "
-                f"({taken} time(s)); free/total GPU pages per pool group: {PyExecutor._adp_free_pages(self)}")
+        if taken == 1:
+            logger.info(
+                f"attention-DP pad reserve used as the padding dummy (first use; the counts are on the "
+                f"'attention-DP pads' line); free/total GPU pages per pool group: {PyExecutor._adp_free_pages(self)}")
         return use
 
     def _release_adp_pad_reserve_use(self, request: LlmRequest) -> None:
@@ -9714,9 +9727,45 @@ class PyExecutor:
             prefetched.discard(request.py_request_id)
         self._adp_pad_reserve_in_use = False
 
+    def _note_adp_pad(self, kind: str) -> None:
+        """Count one padding outcome of this rank (``reserve``: a use of the reserve; ``fresh``: a newly allocated
+        dummy; ``none``: the rank needed a pad and has none, so the fleet's forward is vetoed; ``reserve_busy``: the
+        reserve's previous use was still open). Every ADP_PAD_REPORT_S, if anything was counted, one INFO line gives
+        the counts since the last line and in all; a "none" or "reserve_busy" also logs a warning on its first time."""
+        pads = getattr(self, "_adp_pads", None)
+        if pads is None:
+            pads = self._adp_pads = Counter()
+        pads[kind] += 1
+        if kind in ("none", "reserve_busy") and pads[kind] == 1:
+            logger.warning(f"attention-DP pad: first '{kind}' on this rank (reserve held "
+                           f"{getattr(self, '_adp_pad_reserve', None) is not None}); free/total GPU pages per pool "
+                           f"group: {PyExecutor._adp_free_pages(self)}")
+        now = time.monotonic()
+        last = getattr(self, "_adp_pad_report_t", None)
+        if last is None:
+            self._adp_pad_report_t, self._adp_pads_reported = now, Counter()
+            return
+        if now - last < ADP_PAD_REPORT_S:
+            return
+        window = pads - self._adp_pads_reported
+        self._adp_pad_report_t, self._adp_pads_reported = now, Counter(pads)
+        kinds = ("reserve", "fresh", "none", "reserve_busy")
+        logger.info(f"attention-DP pads in {now - last:.0f} s: " + ", ".join(f"{k} {window[k]}" for k in kinds)
+                    + "; in all: " + ", ".join(f"{k} {pads[k]}" for k in kinds)
+                    + f"; free/total GPU pages per pool group: {PyExecutor._adp_free_pages(self)}")
+
     @nvtx_range("_pad_attention_dp_dummy_request")
-    def _pad_attention_dp_dummy_request(self):
-        """Pad an idle attention-DP rank with a role-matched dummy request."""
+    def _pad_attention_dp_dummy_request(self, defer_gen_pad_to_reserve: bool = False):
+        """Pad an idle attention-DP rank with a role-matched dummy request.
+
+        ``defer_gen_pad_to_reserve`` is set by ``_prepare_and_schedule_batch``, whose ``_pad_empty_attention_dp_batch``
+        runs after the scheduler. There, when the padding reserve is on and the dummy would be a generation dummy, no
+        dummy is allocated here: ``_adp_pad_due`` makes the post-schedule pad pad this rank's empty batch with a use of
+        the reserve, even with no active request. A fresh dummy needs ``KvCache::resume``, which KVCM v2 refuses while
+        the pool is above ``max_util_for_resume``, so on a full pool it fails exactly when the rank must pad; the
+        reserve is already resumed. The pipeline-parallel loop has no post-schedule pad and pads here as before.
+        """
+        self._adp_pad_due = False
         if not self.enable_attention_dp:
             return
 
@@ -9773,6 +9822,15 @@ class PyExecutor:
         if not needs_dummy:
             return
 
+        reserve_pads = (defer_gen_pad_to_reserve and self._adp_dummy_is_gen
+                        and PyExecutor._adp_pad_reserve_enabled(self))
+        if reserve_pads and getattr(self, "_adp_pad_reserve", None) is not None:
+            self._adp_pad_due = True
+            return
+        # The reserve is on but not held (not yet allocated, or lost): should the dummy below fail too, the
+        # post-schedule pad tries again (a dummy that is added makes it a no-op: the dummy id is a singleton).
+        self._adp_pad_due = reserve_pads
+
         dummy_request_ids = [ATTENTION_DP_DUMMY_REQUEST_ID]
         token_nums = None
         if not self._adp_dummy_is_gen and self.kv_cache_transceiver is not None:
@@ -9784,6 +9842,8 @@ class PyExecutor:
             token_nums = [1]
 
         if not self._has_adp_dummy_kv_capacity(token_nums):
+            if not self._adp_pad_due:
+                PyExecutor._note_adp_pad(self, "none")
             logger.warning_once(
                 "Unable to fit the complete attention-DP dummy KV allocation; "
                 "skipping this forward iteration and retrying",
@@ -9807,12 +9867,15 @@ class PyExecutor:
                 # None, expecting the caller to retry on a later iteration. An
                 # empty batch is safe here because _can_queue() allgathers batch
                 # sizes, so every rank skips the forward pass together.
+                if not self._adp_pad_due:
+                    PyExecutor._note_adp_pad(self, "none")
                 logger.warning_once(
                     "Cannot allocate the attention DP pad dummy request; this "
                     "rank schedules an empty batch and the fleet will retry.",
                     key="adp_pad_dummy_alloc_failed")
                 return
             llm_request = dummy_requests[0]
+            PyExecutor._note_adp_pad(self, "fresh")
             llm_request.is_attention_dp_dummy = True
             spec_resource_manager = self.resource_manager.get_resource_manager(
                 ResourceManagerType.SPEC_RESOURCE_MANAGER)
@@ -9839,6 +9902,8 @@ class PyExecutor:
         except OutOfPagesError:
             dummy_requests = None
         if not dummy_requests:
+            if not self._adp_pad_due:
+                PyExecutor._note_adp_pad(self, "none")
             logger.warning("Cannot allocate ADP pad dummy; rank schedules "
                            "an empty batch and the fleet will retry.")
             return
@@ -9854,6 +9919,7 @@ class PyExecutor:
                 return
 
         assert dummy_request is not None
+        PyExecutor._note_adp_pad(self, "fresh")
         dummy_request.is_attention_dp_dummy = True
         self.active_requests.append(dummy_request)
         self._pending_adp_dummy_request = dummy_request
@@ -9877,6 +9943,13 @@ class PyExecutor:
         context dummy the pre-schedule path would pick, since this rank is empty
         precisely because it is short of KV cache. Not reached under pipeline
         parallelism, which does not call `_prepare_and_schedule_batch`.
+
+        The padding reserve, when held and free, is the pad (F2): it takes no
+        page and needs no ``resume``, so a full pool cannot refuse it. A fresh
+        dummy is allocated only without a free reserve. A rank with no active
+        request is padded here when the pre-schedule pad left its generation
+        pad to the reserve (``_adp_pad_due``), so an idle rank on a full pool
+        pads as well.
         """
         if not self.enable_attention_dp:
             return
@@ -9892,12 +9965,15 @@ class PyExecutor:
             parking = PyExecutor._scheduled_pending_load_count(self, scheduled_batch)
             if parking == 0 or parking < scheduled_batch.batch_size:
                 return
-        if not self.active_requests or self.expected_num_active_requests <= 0:
+        if self.expected_num_active_requests <= 0:
             return
-        # Unlike the pre-schedule path, this one pads a rank that already holds
-        # active requests, so it must respect the cap that
-        # `_pad_attention_dp_dummy_request` asserts against. A rank at the cap
-        # is not starved anyway.
+        # A rank without active requests is padded here only when the pre-schedule pad left its generation pad to
+        # the reserve or could not allocate it (``_adp_pad_due``); otherwise that pad already decided.
+        if not self.active_requests and not getattr(self, "_adp_pad_due", False):
+            return
+        # This path also pads a rank that already holds active requests, so it
+        # must respect the cap that `_pad_attention_dp_dummy_request` asserts
+        # against. A rank at the cap is not starved anyway.
         if len(self.active_requests) >= self.max_num_active_requests:
             return
         # The fill gate suppresses forwards on purpose; dummies added then are
@@ -9909,10 +9985,15 @@ class PyExecutor:
         if any(request.py_request_id == ATTENTION_DP_DUMMY_REQUEST_ID
                for request in self.active_requests):
             return
-        has_capacity = self._has_adp_dummy_kv_capacity(None)
         dummy_request_ids = [ATTENTION_DP_DUMMY_REQUEST_ID]
-        dummy_requests = None
-        if has_capacity:
+        # F2: the reserve first -- it holds this very dummy's KV cache for good, so the pad takes no page and needs no
+        # resume; a fresh dummy only when no reserve is held or its use is still open.
+        reserve_use = PyExecutor._take_adp_pad_reserve_as_dummy(self)
+        dummy_requests = [reserve_use] if reserve_use is not None else None
+        has_capacity = True
+        if not dummy_requests:
+            has_capacity = self._has_adp_dummy_kv_capacity(None)
+        if not dummy_requests and has_capacity:
             try:
                 # Degrade to an empty batch rather than propagate: the ranks have
                 # yet to agree on can_queue, so a rank-local raise would strand the
@@ -9927,11 +10008,7 @@ class PyExecutor:
             except (OutOfPagesError, NoFreeSlotsError):
                 dummy_requests = None
         if not dummy_requests:
-            # F2: the reserve holds this very dummy's KV cache for good.
-            reserve_use = PyExecutor._take_adp_pad_reserve_as_dummy(self)
-            if reserve_use is not None:
-                dummy_requests = [reserve_use]
-        if not dummy_requests:
+            PyExecutor._note_adp_pad(self, "none")
             if not has_capacity:
                 logger.warning_once(
                     "attention-DP rank scheduled an empty batch and cannot afford "
@@ -9954,11 +10031,11 @@ class PyExecutor:
                 spec_resource_manager.add_dummy_requests(dummy_request_ids)
             except NoFreeSlotsError:
                 self.kv_cache_manager.free_resources(dummy_request)
-                # F2: the reserve holds its own speculative slot.
-                dummy_request = PyExecutor._take_adp_pad_reserve_as_dummy(self)
-                if dummy_request is None:
-                    return
+                PyExecutor._note_adp_pad(self, "none")
+                return
 
+        PyExecutor._note_adp_pad(
+            self, "reserve" if getattr(dummy_request, "py_from_adp_pad_reserve", False) is True else "fresh")
         dummy_request.is_attention_dp_dummy = True
         # Never grown by the V2 scheduler, so `_revert_gen_alloc` must skip it.
         dummy_request.py_skip_gen_alloc_revert = True

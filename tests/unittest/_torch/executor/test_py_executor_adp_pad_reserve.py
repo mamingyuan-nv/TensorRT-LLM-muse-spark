@@ -9,14 +9,14 @@ the forward on every attention-DP rank. Each rank therefore allocates that very 
 ``ADP_PAD_RESERVE_REQUEST_ID``, and holds it for good; the empty-batch pad uses it whenever it cannot allocate its own.
 Covered here, with the stub executor of test_py_executor.py:
 
-* a full rank still pads (allocation failure, a full speculative pool, or a failed capacity pre-check); the batch
-  carries a fresh use of the reserve, and the reserve stays held;
+* the reserve is the pad whenever it is held and free: the batch carries a fresh use of it and no dummy is allocated,
+  so a full pool, a full speculative pool or a failed capacity pre-check cannot refuse the pad; the reserve stays held;
 * every use ends -- committed (``_terminate_request``) or rolled back (``_finalize_adp_dummy_allocation(False)``) --
   giving back only what the use took (its sequence slot), never the KV cache; a repeated termination is a no-op;
   consecutive pads keep using it;
 * the reserve is acquired only when it can be allocated, outside warmup, once, and never enters active_requests; it is
   off without attention DP, with the env off, with the V1 KV manager or with a manager that keeps KV under the id;
-* with room, the padding calls equal the reserve-off ones.
+* reserve off, the padding calls are b690's.
 No GPU required (the real-manager tests are in test_py_executor_adp_pad_reserve_real_manager.py).
 """
 
@@ -132,7 +132,7 @@ def test_a_full_rank_pads_its_empty_batch_with_a_use_of_the_reserve():
 
     scheduled = _pad(stub)
 
-    assert len(_calls(stub, DUMMY)) == 1  # its own allocation was tried first
+    assert _calls(stub, DUMMY) == []  # the reserve first: no allocation is tried
     assert scheduled.batch_size == 1
     use = scheduled.generation_requests[0]
     assert use.py_request_id == RESERVE and use is not reserve and use.py_from_adp_pad_reserve is True
@@ -153,9 +153,8 @@ def test_a_full_speculative_pool_is_padded_with_the_reserve_and_its_slot():
     scheduled = _pad(stub)
 
     assert [r.py_request_id for r in scheduled.generation_requests] == [RESERVE]
-    freed = [c.args[0] for c in stub.kv_cache_manager.free_resources.call_args_list]
-    assert [r.py_request_id for r in freed] == [DUMMY]  # the new dummy is given back, the reserve kept
-    assert spec.add_dummy_requests.call_count == 2  # the reserve's slot (acquire) and the failed dummy's; none per use
+    stub.kv_cache_manager.free_resources.assert_not_called()  # no dummy was allocated, the reserve is kept
+    assert spec.add_dummy_requests.call_count == 1  # the reserve's own slot (acquire); none per use
 
 
 def test_a_failed_capacity_pre_check_is_padded_with_the_reserve():
@@ -236,20 +235,17 @@ def test_without_a_reserve_a_full_rank_degrades_as_before():
     assert scheduled.batch_size == 0 and stub._pending_adp_dummy_request is None
 
 
-def test_with_room_the_padding_calls_equal_the_reserve_off_ones(clean_env):
-    def padding(env_off):
-        if env_off:
-            clean_env.setenv(pe.ADP_PAD_RESERVE_ENV, "0")
-        else:
-            clean_env.setenv(pe.ADP_PAD_RESERVE_ENV, "1")
+def test_with_room_the_reserve_still_pads_and_reserve_off_pads_as_b690(clean_env):
+    def padding(env):
+        clean_env.setenv(pe.ADP_PAD_RESERVE_ENV, env)
         stub = _rank()
         PyExecutor._acquire_adp_pad_reserve(stub)
         scheduled = _pad(stub)
         dummy = scheduled.generation_requests[0]
-        return _calls(stub, DUMMY), scheduled.batch_size, dummy.py_request_id, stub.kv_cache_manager.free_resources.call_count
+        return len(_calls(stub, DUMMY)), scheduled.batch_size, dummy.py_request_id
 
-    on, off = padding(False), padding(True)
-    assert on == off and on[1] == 1 and on[2] == DUMMY and on[3] == 0  # the reserve is never touched with room
+    assert padding("1") == (0, 1, RESERVE)  # no page taken for the pad even with room
+    assert padding("0") == (1, 1, DUMMY)  # b690: a fresh dummy
 
 
 def test_the_reserve_id_is_distinct_from_every_other_permanent_id():
