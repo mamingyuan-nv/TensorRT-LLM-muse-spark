@@ -48,6 +48,10 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
 ``on_ctx_pass``        after each scheduler pass (KVCacheV2Scheduler): {request id: why it was held} for the
                        context requests the pass left out (token_budget, page_refused, started_bound, ...) and the
                        context requests it scheduled; read-only (metrics)
+``ctx_parked``         context, attention-DP late binding: True for an unstarted context request still waiting on the
+                       pool (its lookup or its prefix landing); with TLLM_ADP_CTX_LATE_BIND_PARK=<P> it is counted as
+                       parked (``adp_router.is_parked_context``): it takes no late-bind room and a rank holds at most
+                       P of them (a bounded lookahead that never takes room from ready work)
 =====================  ==============================================================================================
 """
 
@@ -64,7 +68,7 @@ METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulabl
            "on_kv_received", "take_over", "shutdown")
 
 #: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
-OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass")
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked")
 
 _active = None
 

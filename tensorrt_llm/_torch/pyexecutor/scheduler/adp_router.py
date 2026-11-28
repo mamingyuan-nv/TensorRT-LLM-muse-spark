@@ -94,8 +94,21 @@ def ctx_late_bind_park() -> int:
 
 
 def is_parked_context(request) -> bool:
-    """A context request parked on an asynchronous prefix load or its bind (DISAGG_GENERATION_TRANS_IN_PROGRESS)."""
-    return request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    """A context request parked on an asynchronous prefix load or its bind (DISAGG_GENERATION_TRANS_IN_PROGRESS), or
+    an unstarted one an external KV pool still prepares (kv_hooks ``ctx_parked``: its lookup or prefix landing)."""
+    if request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS:
+        return True
+    hooks = _kv_pool_hooks()
+    return (hooks is not None and request.state == LlmRequestState.CONTEXT_INIT and request.is_first_context_chunk
+            and bool(hooks.ctx_parked(request)))
+
+
+def _kv_pool_hooks():
+    """The active KV pool hooks when they implement ``ctx_parked``, else None."""
+    from .. import kv_hooks
+
+    hooks = kv_hooks.active()
+    return hooks if hooks is not None and hasattr(hooks, "ctx_parked") else None
 
 
 def is_unstarted_context(request, parked_count: bool = True) -> bool:
