@@ -40,10 +40,14 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
 
 =====================  ==============================================================================================
 ``reclaimable_pages``  pages of a GPU pool group the pool holds for no running request and gives back on demand:
-                       generation admission (fit-aware binding) counts them as room (in-flight KV only)
+                       generation admission (fit-aware binding) counts them as room (in-flight KV only); so does
+                       the page-budgeted context admission (KVCacheV2Scheduler, with ``on_kv_deficit``)
 ``on_kv_deficit``      the generation-init headroom gate refused a request for lack of pages in a pool group, or
                        the request's allocation failed after the gate admitted it (the pages missing, with KVCM
-                       v2's resume floor): the pool makes room (demotes or drops what it holds) for the next pass
+                       v2's resume floor): the pool makes room (demotes or drops what it holds) for the next pass.
+                       Context: before a scheduler pass allocates context chunks, the pages they could lack (the
+                       pass's token budget, with KVCM v2's resume floor, less the free and evictable pages) while the
+                       pool holds reclaimable pages: the pool gives them back at once, on the executor thread
 ``held_prompt_tokens`` context: prompt tokens of a request whose pages the pool already holds for it (a landed
                        prefix): the page-budgeted admission does not claim them again (KVCacheV2Scheduler)
 ``on_ctx_pass``        after each scheduler pass (KVCacheV2Scheduler): {request id: why it was held} for the
@@ -60,7 +64,7 @@ import importlib
 import os
 from typing import Optional
 
-__all__ = ["KvPoolHooks", "PRESETS", "active", "load", "shutdown"]
+__all__ = ["CAPABILITIES", "KvPoolHooks", "PRESETS", "active", "load", "shutdown"]
 
 #: TRTLLM_KV_HOOKS presets
 PRESETS = {"atrium": "atrium.adapters.trtllm:make_hooks"}
@@ -70,6 +74,11 @@ METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulabl
 
 #: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
 OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked")
+
+#: uses of the optional methods a pool may need to know this TensorRT-LLM makes (beyond the table above):
+#: ``ctx_page_budget_reclaimable`` = the page-budgeted context admission counts ``reclaimable_pages`` as available
+#: and a context pass short of pages calls ``on_kv_deficit`` before it allocates
+CAPABILITIES = ("ctx_page_budget_reclaimable",)
 
 _active = None
 

@@ -1542,6 +1542,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         aged_over_req = None
         # Page budget (F1): tokens the first chunks of this pass may still claim, or None when not engaged.
         page_left, page_lone = self._ctx_page_budget_start(requests_list, inflight_request_ids, ctx_candidates)
+        self._ctx_reclaim_for_pass(ctx_candidates, budget)
         page_head_reserved = False
         # Lockstep stop reasons (always on, decision-neutral): request id -> why it was last not scheduled this pass,
         # popped when it is scheduled. Read by _record_lockstep_fill.
@@ -2361,15 +2362,73 @@ class KVCacheV2Scheduler(RequestScheduler):
             layout = self._ctx_page_layout = self._read_ctx_page_layout()
         if not layout:
             return None
-        return self._pool_tokens_of(layout)
+        return self._pool_tokens_of(layout, self._ctx_reclaimable_pages(layout))
 
-    def _pool_tokens_of(self, layout: dict[int, int]) -> tuple[int, int]:
+    def _pool_tokens_of(
+        self, layout: dict[int, int], reclaimable: Optional[dict[int, int]] = None
+    ) -> tuple[int, int]:
         kv = self.kv_cache_manager
         stats = kv._get_storage_statistics(self._ctx_gpu_level)
         tokens_per_block = int(kv.tokens_per_block)
-        free = min(int(stats[pg].available) // n * tokens_per_block for pg, n in layout.items())
+        extra = reclaimable or {}
+        free = min(
+            (int(stats[pg].available) + extra.get(pg, 0)) // n * tokens_per_block
+            for pg, n in layout.items()
+        )
         capacity = min(int(stats[pg].total) // n * tokens_per_block for pg, n in layout.items())
         return free, capacity
+
+    @staticmethod
+    def _ctx_reclaimable_pages(layout: dict[int, int]) -> dict[int, int]:
+        """{prompt-length pool group: pages an external KV pool holds there for no running request and gives back on
+        demand} (kv_hooks ``reclaimable_pages``), for a pool that also makes room when a pass lacks pages
+        (``on_kv_deficit``, see _ctx_reclaim_for_pass): the page budget counts them as available. Empty without
+        such a pool."""
+        hooks = _kv_hooks()
+        if hooks is None or not (
+            hasattr(hooks, "reclaimable_pages") and hasattr(hooks, "on_kv_deficit")
+        ):
+            return {}
+        return {pg: max(0, int(hooks.reclaimable_pages(pg))) for pg in layout}
+
+    def _ctx_reclaim_for_pass(self, ctx_candidates: RequestList, budget: BudgetTracker) -> None:
+        """With the page budget counting an external KV pool's reclaimable pages as available
+        (_ctx_reclaimable_pages), the pool gives back, before this pass allocates context chunks, the pages they could
+        lack: per prompt-length pool group, the pass's token budget in pages (one more per context candidate for a
+        partly filled last page) plus the pages KVCM v2's resume gate keeps free (utilization above
+        ``max_util_for_resume`` refuses), less the free and evictable pages; at most what the pool holds there.
+        ``on_kv_deficit`` runs on this thread and the pages are free when it returns. Nothing without such a pool,
+        with no context candidate, or with the pages there."""
+        if not self._ctx_page_budget_on or not ctx_candidates:
+            return
+        layout = self._ctx_page_layout
+        if layout is None:
+            layout = self._ctx_page_layout = self._read_ctx_page_layout()
+        if not layout:
+            return
+        reclaimable = self._ctx_reclaimable_pages(layout)
+        if not any(reclaimable.values()):
+            return
+        kv = self.kv_cache_manager
+        stats = kv._get_storage_statistics(self._ctx_gpu_level)
+        tokens_per_block = int(kv.tokens_per_block)
+        tokens = budget.remaining_tokens
+        if tokens is None:
+            tokens = self._ctx_page_chunk
+        try:
+            keep = max(0.0, 1.0 - float(kv.impl.init_config.max_util_for_resume))
+        except Exception:  # noqa: BLE001 - a manager without the gate: no floor
+            keep = 0.0
+        hooks = _kv_hooks()
+        for pg, n in layout.items():
+            if not reclaimable.get(pg):
+                continue
+            need = (-(-int(tokens) // tokens_per_block) + len(ctx_candidates)) * n
+            # (round: 1 - 0.95 is 0.05000000000000004)
+            floor = math.ceil(round(keep * int(stats[pg].total), 6))
+            short = min(need + floor - int(stats[pg].available), reclaimable[pg])
+            if short > 0:
+                hooks.on_kv_deficit(pg, short, ctx_candidates[0])
 
     def _read_ctx_page_layout(self) -> dict[int, int]:
         """{GPU pool group holding prompt-length KV: life cycles sharing it}; empty disengages the budget."""
