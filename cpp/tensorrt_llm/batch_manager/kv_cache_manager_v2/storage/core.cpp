@@ -95,6 +95,22 @@ namespace
 //! free slot is handed out first (ready ones are preferred); every user of a slot still waits for
 //! its readyEvent, so this changes neither correctness nor contents, only how many cuEventQuery
 //! calls a migration of N pages issues (about 2 instead of 2N).
+//! TLLM_KV_CACHE_MANAGER_V2_DETERMINISTIC_SLOTS=1 (read once): takeFreeSlot() never looks at readiness: a
+//! never-used id first, then the front of the recycled queue. The ranks of an attention-TP instance run the same
+//! allocate / release sequence; with this rule they hand out the same slot ids (with the default rule, a recycled
+//! slot that is ready on one rank and not yet on another sends them apart for good). Every user
+//! of a slot still waits for its readyEvent, so contents and correctness do not change; only which slot is reused
+//! first. Off by default.
+bool deterministicSlotsEnabled() noexcept
+{
+    static bool const enabled = []()
+    {
+        char const* value = std::getenv("TLLM_KV_CACHE_MANAGER_V2_DETERMINISTIC_SLOTS");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
 bool lazySlotScrubEnabled() noexcept
 {
     static bool const enabled = []()
@@ -119,6 +135,26 @@ Slot SlotAllocator::allocate()
 Slot SlotAllocator::takeFreeSlot()
 {
     Slot slot;
+    if (deterministicSlotsEnabled())
+    {
+        if (mNumActiveSlots < std::min(mCapacity, mTargetCapacity))
+        {
+            slot.setSlotId(SlotId{mNumActiveSlots++});
+        }
+        else
+        {
+            KVCM2_HOT_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "no free slot");
+            slot = std::move(mRecycledSlots.front());
+            mRecycledSlots.pop_front();
+            if (mNumReadyRecycledSlots > 0)
+            {
+                --mNumReadyRecycledSlots;
+            }
+            KVCM2_HOT_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "recycled slot has no valid id");
+        }
+        mOccupiedMask.set(toSizeT(slot.slotId()));
+        return slot;
+    }
     if (mNumReadyRecycledSlots > 0)
     {
         KVCM2_HOT_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but deque is empty");
