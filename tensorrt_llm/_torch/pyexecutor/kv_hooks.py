@@ -73,7 +73,8 @@ METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulabl
            "on_kv_received", "take_over", "shutdown")
 
 #: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
-OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked")
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked",
+                    "lockstep_payload", "apply_lockstep")
 
 #: uses of the optional methods a pool may need to know this TensorRT-LLM makes (beyond the table above):
 #: ``ctx_page_budget_reclaimable`` = the page-budgeted context admission counts ``reclaimable_pages`` as available
@@ -122,6 +123,16 @@ class KvPoolHooks:
 
     def on_kv_deficit(self, pool_group: int, pages: int, request) -> None:
         """Optional: generation admission lacks ``pages`` in ``pool_group`` for ``request``; make room."""
+
+    def lockstep_payload(self) -> Optional[bytes]:
+        """Optional, attention TP: rank 0's bytes for this iteration's lockstep point (None: nothing). The executor
+        broadcasts them with the iteration's request count."""
+        return None
+
+    def apply_lockstep(self, payload: Optional[bytes]) -> None:
+        """Optional, attention TP: the lockstep point, on every TP rank at the same point of the same iteration with
+        rank 0's payload (None when it had nothing). The only place a pool may change a TP rank's KV cache manager
+        outside the engine's own calls: every rank then changes it identically, and their schedules stay equal."""
 
 
 def _spec() -> str:

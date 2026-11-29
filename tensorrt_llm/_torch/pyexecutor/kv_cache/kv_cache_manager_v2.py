@@ -1765,6 +1765,13 @@ def _spec_recompute_claim_limit(
 
 
 
+#: TLLM_KV_SLOT_DIGEST_LOG=1 (read once; diagnostic, read only): at every request's release, one log line per rank
+#: with a digest of its page indices per layer group. The ranks of an attention-TP server run the same allocations;
+#: comparing the lines across ranks shows whether they handed out the same slot ids
+#: (TLLM_KV_CACHE_MANAGER_V2_DETERMINISTIC_SLOTS).
+_SLOT_DIGEST_LOG = os.environ.get("TLLM_KV_SLOT_DIGEST_LOG", "0") == "1"
+
+
 def _kv_hooks():
     """The external KV pool hooks of this process (TRTLLM_KV_HOOKS, pyexecutor/kv_hooks.py), or None."""
     from .. import kv_hooks
@@ -6881,6 +6888,22 @@ class KVCacheManagerV2(BaseResourceManager):
             self.impl.clear_stats_excluded(request_id)
         return len(pending)
 
+    def _log_slot_digest(self, request, kv_cache) -> None:
+        """TLLM_KV_SLOT_DIGEST_LOG (see _SLOT_DIGEST_LOG): this rank's page indices of the request, per layer group,
+        as one digest line. Read only; a failure is logged and ignored."""
+        try:
+            import zlib
+
+            lgs = sorted({int(self.impl.get_layer_group_id(layer.layer_id)) for layer in self.impl.init_config.layers})
+            parts = []
+            for lg in lgs:
+                idx = [int(x) for x in kv_cache.get_base_page_indices(lg)]
+                parts.append(f"lg{lg}:{len(idx)}:{zlib.crc32(repr(idx).encode()):08x}")
+            rank = getattr(getattr(self, "mapping", None), "rank", -1)
+            logger.info(f"[kv-slot-digest] rank {rank} req {request.py_request_id} {' '.join(parts)}")
+        except Exception as exc:  # noqa: BLE001 - a diagnostic only
+            logger.warning(f"[kv-slot-digest] {exc!r}")
+
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while
         # its saves drain, and a dead entry here would block every later
@@ -6920,6 +6943,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self.impl.clear_stats_excluded(request.py_request_id)
             return
         kv_cache.discard_pending_stats()
+        if _SLOT_DIGEST_LOG:
+            self._log_slot_digest(request, kv_cache)
         if hooks is not None and hooks.take_over(request, kv_cache, kv_cache_manager=self):
             # the external KV pool keeps the cache (holder of the request's pages): detached, not closed
             if request.py_request_id in self._early_freed_index_requests:

@@ -1648,6 +1648,7 @@ class PyExecutor:
         # External KV pool hooks (TRTLLM_KV_HOOKS, kv_hooks.py; e.g. atrium); None when off.
         from . import kv_hooks
         self._kv_hooks = kv_hooks.load(self)
+        self._wire_kv_pool_lockstep()
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
         # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
         # (_dispatch_parked_prefix_loads). Off by default.
@@ -2862,6 +2863,19 @@ class PyExecutor:
     def should_stop_processing(self):
         return self.is_shutdown and len(self.active_requests) == 0 and \
             len(self.waiting_queue) == 0 and not self._has_pending_connector_transfers()
+
+    def _wire_kv_pool_lockstep(self) -> None:
+        """An external KV pool on an attention-TP server (TEP / TP, no pipeline parallelism) changes the ranks' KV
+        cache managers only at a lockstep point: rank 0's payload rides the per-iteration request-count broadcast
+        and every rank applies it there (RequestBroadcaster._lockstep_point)."""
+        hooks = self._kv_hooks
+        if hooks is None or self.enable_attention_dp or self.dist.tp_size <= 1 or self.dist.has_pp:
+            return
+        payload_fn = getattr(hooks, "lockstep_payload", None)
+        apply_fn = getattr(hooks, "apply_lockstep", None)
+        if callable(payload_fn) and callable(apply_fn):
+            self.request_broadcaster.lockstep = (payload_fn, apply_fn)
+            logger.info("KV pool lockstep channel on the request-count broadcast (attention TP)")
 
     def _stop_processing_together(self) -> bool:
         """should_stop_processing, decided by the attention-DP ranks together once shutdown is requested.
