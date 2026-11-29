@@ -2874,7 +2874,17 @@ class PyExecutor:
         payload_fn = getattr(hooks, "lockstep_payload", None)
         apply_fn = getattr(hooks, "apply_lockstep", None)
         if callable(payload_fn) and callable(apply_fn):
-            self.request_broadcaster.lockstep = (payload_fn, apply_fn)
+
+            def payload(_fn=payload_fn):
+                with _host_sub(self, "kv_pool.lockstep_payload"):  # (TLLM_HOST_PHASE_TIMING: a sub of its phase)
+                    return _fn()
+
+            def apply(data, _fn=apply_fn):
+                with _host_sub(self, "kv_pool.lockstep_apply"):
+                    _fn(data)
+
+            self.request_broadcaster.lockstep = (payload, apply)
+            self.request_broadcaster.lockstep_sub = lambda: _host_sub(self, "kv_pool.lockstep_bcast")
             logger.info("KV pool lockstep channel on the request-count broadcast (attention TP)")
 
     def _stop_processing_together(self) -> bool:
