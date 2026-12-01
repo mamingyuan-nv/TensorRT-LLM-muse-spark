@@ -28,6 +28,11 @@ from tensorrt_llm.logger import logger
 from .dispatch import TAG
 from .ops.fusions.finalize import SPARSE_MIN_TOKENS, dwdp_finalize
 
+#: The most rows whose router runs beside the pool projection on the block's prepare stream (the built-in block
+#: overlaps up to 128 rows, and up to 512 under ``MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP``; placement only, the same
+#: kernels on two streams, so bitwise).
+PREPARE_OVERLAP_MAX_TOKENS = 512
+
 
 class DwdpMoE(MuseSparkOpenMoE):
     """The built-in MoE block whose TP1 forward runs the target's finalize. Never constructed: re-classed in place."""
@@ -110,9 +115,12 @@ def install_dwdp_moe(model, plan, compute_capability=None) -> int:
             raise TypeError(f"{TAG} dwdp_moe adopts the built-in MuseSparkOpenMoE, got {type(moe).__name__}")
     for moe in moes:
         moe.__class__ = DwdpMoE
+        # Read by the built-in prepare_moe_inputs: the router beside the pool projection up to 512 rows.
+        moe._prepare_overlap_max_tokens = PREPARE_OVERLAP_MAX_TOKENS
     logger.info(
         f"{TAG} dwdp dwdp_moe installed on {len(moes)} MoE blocks: the finalize runs ops/fusions/finalize "
         f"(the tile kernel below {SPARSE_MIN_TOKENS} tokens, the sparse-slot kernel with the per-slot gain reload "
-        f"from {SPARSE_MIN_TOKENS}, the activation dtype at the store)"
+        f"from {SPARSE_MIN_TOKENS}, the activation dtype at the store); the router runs beside the pool projection "
+        f"up to {PREPARE_OVERLAP_MAX_TOKENS} rows"
     )
     return len(moes)
