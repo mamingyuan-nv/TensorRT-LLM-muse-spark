@@ -73,7 +73,8 @@ METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulabl
            "on_kv_received", "take_over", "shutdown")
 
 #: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
-OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked")
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked",
+                    "ready_view")
 
 #: uses of the optional methods a pool may need to know this TensorRT-LLM makes (beyond the table above):
 #: ``ctx_page_budget_reclaimable`` = the page-budgeted context admission counts ``reclaimable_pages`` as available

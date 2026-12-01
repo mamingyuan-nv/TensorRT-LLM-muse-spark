@@ -35,6 +35,11 @@ ENABLE_ENV = "TRTLLM_DWDP_MIN_BATCH_WAIT"
 TOKENS_ENV = "TRTLLM_DWDP_MIN_BATCH_TOKENS"
 WAIT_MS_ENV = "TRTLLM_DWDP_MIN_BATCH_WAIT_MS"
 POLL_MS_ENV = "TRTLLM_DWDP_MIN_BATCH_POLL_MS"
+#: TRTLLM_DWDP_MIN_BATCH_IDLE_MS (default 0 = as before): how long the wait may go on once the previous forward has
+#: finished (the GPU idles). A DWDP pass pays its weight pull (~0.5 s on DWDP4, ~0.9 s on DWDP8/16) however few tokens
+#: it carries, so idling briefly for landings about to finish beats a pass of a few K tokens. Keep it below half the
+#: pull floor.
+IDLE_MS_ENV = "TRTLLM_DWDP_MIN_BATCH_IDLE_MS"
 #: Seconds between the counter reports.
 REPORT_INTERVAL = 30.0
 
@@ -46,12 +51,14 @@ class MinBatchWaiter:
         self,
         min_tokens: int = 6144,
         max_wait_s: float = 0.2,
+        max_idle_s: float = 0.0,
         poll_s: float = 0.005,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ):
         self.min_tokens = int(min_tokens)
         self.max_wait_s = float(max_wait_s)
+        self.max_idle_s = float(max_idle_s)
         self.poll_s = float(poll_s)
         self._clock = clock
         self._sleep = sleep
@@ -96,7 +103,7 @@ class MinBatchWaiter:
             reason = "full"
         elif not work_expected():
             reason = "nothing_expected"
-        elif not busy():
+        elif not busy() and self.max_idle_s <= 0:
             reason = "gpu_idle"
         else:
             reason = None
@@ -107,6 +114,7 @@ class MinBatchWaiter:
         start = self._clock()
         before = ready
         reason = "max_wait"
+        idle_since = None if busy() else start
         while self._clock() - start < self.max_wait_s:
             self._sleep(self.poll_s)
             refresh()
@@ -115,8 +123,12 @@ class MinBatchWaiter:
                 reason = "full"
                 break
             if not busy():
-                reason = "gpu_idle"
-                break
+                # past the forward's end: go on only within the idle bound (default 0: stop at once, as before)
+                now = self._clock()
+                idle_since = now if idle_since is None else idle_since
+                if now - idle_since >= self.max_idle_s:
+                    reason = "gpu_idle"
+                    break
             if not work_expected():
                 reason = "nothing_expected"
                 break
@@ -157,5 +169,6 @@ def min_batch_waiter_from_env() -> Optional[MinBatchWaiter]:
     return MinBatchWaiter(
         min_tokens=int(os.environ.get(TOKENS_ENV, "6144")),
         max_wait_s=float(os.environ.get(WAIT_MS_ENV, "200")) / 1000.0,
+        max_idle_s=float(os.environ.get(IDLE_MS_ENV, "0")) / 1000.0,
         poll_s=float(os.environ.get(POLL_MS_ENV, "5")) / 1000.0,
     )

@@ -5807,6 +5807,15 @@ class PyExecutor:
         cache hit is unknown until admission, and over-counting only shortens the wait.
         """
         cap = self.max_num_tokens or (1 << 30)
+        view = self._min_batch_pool_view()
+        if view is not None:
+            cand = [r for r in self.active_requests
+                    if r.state == LlmRequestState.CONTEXT_INIT and r.request_id not in self.inflight_req_ids]
+            out = view(cand, kv_cache_manager=self.kv_cache_manager,
+                       context_init_state=LlmRequestState.CONTEXT_INIT.value, cap=cap)
+            if out is not None:
+                ready, self._min_batch_pool_coming = out
+                return int(ready)
         total = 0
         for req in self.active_requests:
             if (req.state != LlmRequestState.CONTEXT_INIT
@@ -5817,10 +5826,20 @@ class PyExecutor:
                 break
         return min(total, cap)
 
+    def _min_batch_pool_view(self):
+        """TRTLLM_DWDP_MIN_BATCH_POOL_VIEW=1 (default off): the external KV pool's ``ready_view`` hook (e.g. atrium),
+        so the waiter counts landed new tokens and waits for landings in flight; None otherwise."""
+        if os.environ.get("TRTLLM_DWDP_MIN_BATCH_POOL_VIEW", "0") != "1":
+            return None
+        hooks = getattr(self, "_kv_hooks", None)
+        return getattr(hooks, "ready_view", None) if hooks is not None else None
+
     def _min_batch_work_expected(self) -> bool:
         """Whether more work can show up within a short wait: a prefix load in flight or a queued request."""
         if self.should_stop_processing:
             return False
+        if self._min_batch_pool_view() is not None and getattr(self, "_min_batch_pool_coming", 0) > 0:
+            return True  # (the pool's landings in flight, counted by the last _ready_context_tokens)
         connector = getattr(self, "kv_connector_manager", None)
         loads = getattr(connector, "_prefix_loads", None) if connector is not None else None
         if loads and any(getattr(load, "is_async", False) for load in loads.values()):
