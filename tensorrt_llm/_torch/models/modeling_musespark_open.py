@@ -3878,6 +3878,9 @@ class MuseSparkOpenModel(DecoderModel):
         """
         if not _CTX_FUSIONS:
             return False
+        # A modeling_v2 target that re-classed the attention modules owns their prep (its own preattn_prep).
+        if any(type(layer.self_attn) is not MuseSparkOpenAttention for layer in self.layers):
+            return False
         from .._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep import (  # noqa: E501
             attention as _v2_attention,
         )
