@@ -604,13 +604,12 @@ TARGET_PATHS_DEP16 = {
 #: rank-local attention paths (they read nothing of an EP layout). The MoE keeps the built-in ConfigurableMoE call
 #: (our CuteDSL levers), which owns DWDP's per-layer wait_and_bind / record_compute_and_prefetch_next; the explicit
 #: EP1 chain is stage A3. sm103 only.
+#: The global layers' context FMHA keeps the built-in route (the multi-instance context FMHA, TRTLLM_MULTI_INSTANCE_CONTEXT_FMHA)
+#: unless MUSESPARK_OPEN_DWDP_CTX_FMHA_ROUTES=1 adds the DEP target's routes (FUSE / trtllm-gen generation kernel, chosen by
+#: its DEP-tuned cost model; measured +1.5..+2.2% on the full-attention time of DWDP's 8K / 16K passes, 11-30).
 DWDP_PATHS: frozenset = frozenset(
-    {
-        "preattn_prep",
-        "attention_norm_gate",
-        "context_gen_fmha",
-        "context_fuse_fmha",
-    }
+    {"preattn_prep", "attention_norm_gate"}
+    | ({"context_gen_fmha", "context_fuse_fmha"} if os.environ.get("MUSESPARK_OPEN_DWDP_CTX_FMHA_ROUTES", "0") == "1" else set())
 )
 _DWDP_PRECONDITIONS = (
     _dispatch.FUSED_RESIDUAL,
