@@ -32,6 +32,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenMode
 from tensorrt_llm.logger import logger
 
 from . import dispatch as _dispatch
+from .decoder import install_dwdp_joins
 
 
 def _mapping(model: MuseSparkOpenModel) -> Any:
@@ -955,6 +956,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("router_pool_overlap", install_router_pool_overlap),
     ("finalize_in_workspace", install_finalize_in_workspace),
     ("dense_gemm_table", install_dense_gemm_table),
+    ("dwdp_joins", install_dwdp_joins),
 )
 
 

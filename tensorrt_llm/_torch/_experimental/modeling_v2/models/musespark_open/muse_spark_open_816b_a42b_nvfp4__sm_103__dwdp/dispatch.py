@@ -313,6 +313,14 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         depends_on=("context_gen_fmha",),
     ),
+    FastPath(
+        "dwdp_joins",
+        "a DWDP instance's decoder layers run the built-in TP1 context forward with both residual joins "
+        "above 128 rows as target-owned ops, four tokens per program: the attention side also writes "
+        "the router's FP32 input, the FFN side DFlash's BF16 capture (decoder.DwdpDecoderLayer, "
+        "ops/fusions/residual_join; bitwise the built-in MUSESPARK_OPEN_CTX_FUSIONS joins)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
