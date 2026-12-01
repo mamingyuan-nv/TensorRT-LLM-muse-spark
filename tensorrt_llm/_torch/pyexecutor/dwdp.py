@@ -145,6 +145,7 @@ class DwdpManager:
         # Set by setup(model); None until then
         self._weight_manager: Optional[DWDPWeightManager] = None
         self._model_ref: Optional[weakref.ReferenceType[nn.Module]] = None
+        self._layer_hook = None
 
     # ------------------------------------------------------------------
     # DWDP MPI group
@@ -275,4 +276,13 @@ class DwdpManager:
         """
         if self._weight_manager is None:
             raise RuntimeError("DwdpManager.setup() has not been called yet")
+        if self._layer_hook is not None:
+            self._layer_hook()
         self._weight_manager.record_compute(layer_idx)
+
+    def set_layer_hook(self, hook) -> None:
+        """Host callback run at each MoE layer boundary before its prefetch is issued (None clears it).
+
+        The executor uses it to finish the previous batch while this forward is still being queued.
+        """
+        self._layer_hook = hook
