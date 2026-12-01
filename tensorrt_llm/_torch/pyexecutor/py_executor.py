@@ -91,6 +91,7 @@ from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
 from .gpu_keepalive import GpuKeepalive
+from .executor_affinity import EXECUTOR_PIN_ENV, maybe_pin_executor_thread
 from . import serving_jit as _serving_jit
 from .guided_decoder import GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
@@ -991,6 +992,13 @@ class PyExecutor:
         # _executor_loop_pp uses it -- see _start_pp_rebalance_drain.
         self._pp_rebalance_drain_iters: Optional[int] = None
         self.enable_early_first_token_response = enable_early_first_token_response
+        # Opt-in (TRTLLM_EARLY_PREV_BATCH): in the overlap loop the previous batch (responses, KV sends) is processed
+        # after the next forward has been queued; when that enqueue is paced by the GPU (DWDP weight prefetch) this
+        # delays responses by most of a pass. 1 = process it before queueing the next forward if it has finished;
+        # 2 = wait for it there; 3 = 1, else at the first DWDP layer boundary after it has finished.
+        self._early_prev_batch = int(os.environ.get("TRTLLM_EARLY_PREV_BATCH", "0") or 0)
+        self._early_prev_counts = [0, 0, 0]
+        self._early_prev_hook_state = [False]
         # See _unsent_context_state (crash guard; default off = b690's behaviour, the DEP recipes set 1).
         self._unsent_ctx_save_guard = os.environ.get(
             "TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD", "0") == "1"
@@ -2212,6 +2220,10 @@ class PyExecutor:
     def _event_loop_wrapper(self):
         crashed = False
         self._event_loop_completed = False
+        if os.environ.get(EXECUTOR_PIN_ENV, "0") == "1":
+            # Opt-in (default off): dedicated cores for this thread; see executor_affinity.
+            maybe_pin_executor_thread(getattr(getattr(self, "dist", None), "rank", -1),
+                                      getattr(self, "device_id", None))
         try:
             # Skip line profiler during warmup/memory estimation phase to avoid
             # saving incomplete results that would be overwritten anyway
@@ -7128,6 +7140,7 @@ class PyExecutor:
                     self._terminate_requests(scheduled_batch.paused_requests)
 
                 gpu_forward_events_from_perf_pool = False
+                early_prev_done = False
                 # Per-iteration scope labels for torch.profiler. The
                 # overlap loop runs ``_update_requests`` for the previous
                 # batch between the forward and the sampling region, so the
@@ -7272,6 +7285,15 @@ class PyExecutor:
                         self._collect_scheduled_batch_stats(scheduled_batch)
                         if iter_stats is not None else None)
 
+                    early_prev_hook = False
+                    if (self._early_prev_batch and not has_draft_batch
+                            and self._previous_batch_early_eligible()):
+                        if self._previous_batch_ready_or_wait():
+                            self._process_previous_batch_early()
+                            early_prev_done = True
+                        elif self._early_prev_batch == 3 and self.dwdp_manager is not None:
+                            early_prev_hook = self._arm_previous_batch_layer_hook()
+
                     # GPU timing for perf metrics
                     gpu_forward_start, gpu_forward_end, gpu_sample_end = self.perf_manager.create_timing_events(
                     )
@@ -7295,8 +7317,12 @@ class PyExecutor:
                         with self._step_scope(scheduled_batch):
                             if self.dwdp_manager is not None:
                                 self.dwdp_manager.prefetch_first_layers()
-                            batch_outputs = self._forward_step(
-                                scheduled_batch, previous_tensors_device)
+                            try:
+                                batch_outputs = self._forward_step(
+                                    scheduled_batch, previous_tensors_device)
+                            finally:
+                                if early_prev_hook:
+                                    early_prev_done = self._disarm_previous_batch_layer_hook()
                     if ht is not None:
                         ht.mark("forward")
                         ht.note_launch()
@@ -7314,9 +7340,10 @@ class PyExecutor:
                         should_process_previous_batch = False
                         # In-pass loads of this batch and the dropped previous one: never settled, retired once their
                         # loads have an outcome (their passes release on their own).
-                        self._drop_landings(scheduled_batch, self.previous_batch)
+                        self._drop_landings(scheduled_batch, None if early_prev_done else self.previous_batch)
                         prev = self.previous_batch
-                        if prev is not None and prev.gpu_forward_events_from_perf_pool:
+                        if (prev is not None and prev.gpu_forward_events_from_perf_pool
+                                and not early_prev_done):
                             self.perf_manager.release_forward_timing_events(
                                 prev.gpu_forward_start_event,
                                 prev.gpu_forward_end_event)
@@ -7339,7 +7366,8 @@ class PyExecutor:
                     self.kv_cache_manager.flush_deferred_closes()
                 self._kv_pool_after_launch()
 
-                if self.previous_batch is not None and should_process_previous_batch:
+                if (self.previous_batch is not None and should_process_previous_batch
+                        and not early_prev_done):
                     gca = getattr(self, "_gc_aligned", None)
                     if gca is not None:  # TLLM_EXECUTOR_GC_ALIGNED: collect while the previous step's GPU runs
                         sev = getattr(self.previous_batch.sample_state, "sampler_event", None)
@@ -7448,7 +7476,9 @@ class PyExecutor:
 
                 if ht is not None:
                     ht.mark("sample")
-                if self.previous_batch is not None and should_process_previous_batch:
+                if early_prev_done:
+                    pass  # processed (and its responses enqueued) before or while this iteration's forward was queued
+                elif self.previous_batch is not None and should_process_previous_batch:
                     self._commit_kv_cache_stats(
                         self.previous_batch.scheduled_requests)
                     # _process_previous_batch may terminate requests or resize
@@ -7606,6 +7636,78 @@ class PyExecutor:
             result_tensors.logits = target_outputs.logits
 
         return result_tensors, num_accepted_tokens
+
+    def _previous_batch_early_eligible(self) -> bool:
+        """TRTLLM_EARLY_PREV_BATCH: the previous batch may be processed before this iteration's forward has been
+        fully queued when it holds only context requests on a single-rank executor (no generation-side state
+        reads the next batch's metadata)."""
+        prev = self.previous_batch
+        return not (prev is None or prev.sample_state is None or self.enable_attention_dp
+                    or self.enable_early_first_token_response or self.dist.tp_size != 1
+                    or self.dist.pp_size != 1 or prev.scheduled_requests.generation_requests
+                    or getattr(prev.sample_state, "sampler_event", None) is None)
+
+    def _previous_batch_done(self) -> bool:
+        ev = self.previous_batch.sample_state.sampler_event
+        try:
+            return ((not ev.worker_futures or all(f.done() for f in ev.worker_futures))
+                    and ev.cuda_event.query()
+                    and (ev.side_stream_event is None or ev.side_stream_event.query()))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _count_early_prev(self, k: int) -> None:
+        c = self._early_prev_counts
+        c[k] += 1
+        if sum(c) % 500 == 1:
+            logger.info(f"TRTLLM_EARLY_PREV_BATCH={self._early_prev_batch}: previous batch processed before the "
+                        f"forward {c[0]}, during it {c[2]}, after it {c[1]} times")
+
+    def _previous_batch_ready_or_wait(self) -> bool:
+        """Mode 1 / 3: the previous batch has finished; mode 2: wait for it (its forward is already queued)."""
+        ready = self._early_prev_batch == 2 or self._previous_batch_done()
+        if ready:
+            self._count_early_prev(0)
+        elif self._early_prev_batch != 3 or self.dwdp_manager is None:
+            self._count_early_prev(1)
+        return ready
+
+    def _arm_previous_batch_layer_hook(self) -> bool:
+        """Mode 3 (DWDP): while this forward is being queued (the host waits on the weight prefetch between
+        layers), process the previous batch at the first layer boundary after it has finished."""
+        stream = torch.cuda.current_stream()
+        self._early_prev_hook_state = [False]
+
+        def hook():
+            st = self._early_prev_hook_state
+            if st[0] or not self._previous_batch_done():
+                return
+            st[0] = True
+            with torch.cuda.stream(stream):
+                self._process_previous_batch_early()
+        self.dwdp_manager.set_layer_hook(hook)
+        return True
+
+    def _disarm_previous_batch_layer_hook(self) -> bool:
+        self.dwdp_manager.set_layer_hook(None)
+        done = self._early_prev_hook_state[0]
+        self._count_early_prev(2 if done else 1)
+        return done
+
+    def _process_previous_batch_early(self):
+        """The overlap loop's post-forward processing of the previous batch, run before queueing this forward
+        (ported to the Atrium loop: in-pass landings are settled as in the loop's own path)."""
+        prev = self.previous_batch
+        self._update_requests_settling_landings(prev.scheduled_requests, prev.sample_state)
+        if self.speculation_gate is not None:
+            self._update_batch_acceptance_rate(prev.scheduled_requests, prev.sample_state,
+                                               iteration_id=self.iter_counter)
+        self._send_kv_async(prev.scheduled_requests.all_requests())
+        self.disagg.publish_ready_gen_receives()
+        self._commit_kv_cache_stats(prev.scheduled_requests)
+        self._wait_for_model_engine_input_copy()
+        self._process_previous_batch()
+        self.perf_manager.compute_batch_gpu_times(prev.scheduled_requests.all_requests())
 
     def _process_previous_batch(self):
         self._handle_canceled_requests()
