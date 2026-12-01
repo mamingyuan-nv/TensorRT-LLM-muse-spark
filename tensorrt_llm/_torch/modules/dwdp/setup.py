@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import traceback
 from typing import Dict, List, Optional, Tuple
 
@@ -63,7 +64,7 @@ from .vmm import (
     tensor_from_ptr,
 )
 from .weight_buffer import WeightBuffer
-from .weight_manager import DWDPWeightManager
+from .weight_manager import DWDPWeightManager, ct_memcpy_batch, pull_ctypes_enabled, pull_slice_bytes
 
 # Sentinel attribute to mark idempotent setup completion.
 # Must match the attribute name read in DeepseekV3Model.forward().
@@ -443,6 +444,17 @@ class DenseDWDP:
             w.data = shared.view(w.dtype).view(-1, *w.shape[1:])[: len(w)]
             w._capsule_wrapper = shared._capsule_wrapper
         self._stream = torch.cuda.Stream(device_id)
+        # One cudaMemcpyBatchAsync per layer with the peers' rows interleaved in pull_slice_bytes() pieces (as the
+        # MoE prefetch) instead of one whole-row copy per peer, which reads a single peer at a time
+        # (TRTLLM_DWDP_DENSE_BATCH=0: the per-peer copies). Same bytes, same destinations.
+        self._rank, self._size = rank, size
+        self._batch = os.environ.get("TRTLLM_DWDP_DENSE_BATCH", "1") != "0"
+        self._slice = pull_slice_bytes(size)
+        self._plans: Dict[int, Tuple[List[int], List[int], List[int]]] = {}
+        self._ctl = os.environ.get("TRTLLM_DWDP_PULL_SLICE_CTL") or None
+        self._ctl_mtime = None
+        self._ct = pull_ctypes_enabled()
+        self._ct_plans: Dict[int, tuple] = {}
         self._ready = [torch.cuda.Event() for _ in range(self._num_slots)]
         self._consumed = [torch.cuda.Event() for _ in range(self._num_slots)]
         self._holders = [-1] * self._num_slots
@@ -471,14 +483,82 @@ class DenseDWDP:
         comm.Barrier()
         return shared
 
+    def _poll_ctl(self) -> None:
+        # Measurement only (PULLPATH): the ctl file holds '<slice bytes> [dense batch 0|1]'.
+        try:
+            mt = os.stat(self._ctl).st_mtime_ns
+        except OSError:
+            return
+        if mt == self._ctl_mtime:
+            return
+        self._ctl_mtime = mt
+        try:
+            v = open(self._ctl).read().split()
+            self._slice = int(v[0])
+            if len(v) > 1:
+                self._batch = v[1] != "0"
+            if len(v) > 2:
+                self._ct = v[2] != "inline"
+        except (OSError, ValueError, IndexError):
+            return
+        self._plans.clear()
+        self._ct_plans.clear()
+
+    def _plan(self, i: int, slot: int) -> Tuple[List[int], List[int], List[int]]:
+        n = self._row
+        per = []
+        for p, rows in enumerate(self._store):
+            if p == self._rank:
+                continue
+            d0 = self._slots[slot, p * n : (p + 1) * n].data_ptr()
+            s0 = rows[i * n : (i + 1) * n].data_ptr()
+            per.append([(d0 + o, s0 + o, min(self._slice, n - o)) for o in range(0, n, self._slice)])
+        dst, src, size = [], [], []
+        for k in range(max((len(x) for x in per), default=0)):
+            for x in per:
+                if k < len(x):
+                    dst.append(x[k][0]); src.append(x[k][1]); size.append(x[k][2])
+        return dst, src, size
+
     def _fetch(self, i: int) -> None:
         slot, n = i % self._num_slots, self._row
         self._holders[slot] = i
+        if self._ctl is not None:
+            self._poll_ctl()
         with torch.cuda.stream(self._stream):
             self._stream.wait_event(self._consumed[slot])
-            for p, rows in enumerate(self._store):
-                dst = self._slots[slot, p * n : (p + 1) * n]
-                dst.copy_(rows[i * n : (i + 1) * n], non_blocking=True)
+            if self._batch:
+                key = i * self._num_slots + slot
+                plan = self._plans.get(key)
+                if plan is None:
+                    plan = self._plans[key] = self._plan(i, slot)
+                own = self._slots[slot, self._rank * n : (self._rank + 1) * n]
+                own.copy_(self._store[self._rank][i * n : (i + 1) * n], non_blocking=True)
+                if plan[0] and self._ct:
+                    arrs = self._ct_plans.get(key)
+                    if arrs is None or arrs[3] is not plan:
+                        import numpy as np
+
+                        arrs = self._ct_plans[key] = (np.array(plan[0], dtype=np.uint64),
+                                                      np.array(plan[1], dtype=np.uint64),
+                                                      np.array(plan[2], dtype=np.uint64), plan)
+                    err = ct_memcpy_batch(arrs[0], arrs[1], arrs[2], self._stream.cuda_stream)
+                    if err != 0:
+                        raise RuntimeError(f"cuMemcpyBatchAsync failed for DenseDWDP layer {i}: {err}")
+                elif plan[0]:
+                    from cuda.bindings import runtime as cudart
+
+                    attr = cudart.cudaMemcpyAttributes()
+                    attr.srcAccessOrder = cudart.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
+                    (err,) = cudart.cudaMemcpyBatchAsync(
+                        plan[0], plan[1], plan[2], len(plan[0]), [attr], [0], 1, self._stream.cuda_stream
+                    )
+                    if err != cudart.cudaError_t.cudaSuccess:
+                        raise RuntimeError(f"cudaMemcpyBatchAsync failed for DenseDWDP layer {i}: {err}")
+            else:
+                for p, rows in enumerate(self._store):
+                    dst = self._slots[slot, p * n : (p + 1) * n]
+                    dst.copy_(rows[i * n : (i + 1) * n], non_blocking=True)
             self._ready[slot].record()
 
     def _prime(self, *_) -> None:
