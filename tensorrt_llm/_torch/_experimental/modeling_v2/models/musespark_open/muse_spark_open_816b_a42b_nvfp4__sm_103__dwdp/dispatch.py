@@ -321,6 +321,14 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "ops/fusions/residual_join; bitwise the built-in MUSESPARK_OPEN_CTX_FUSIONS joins)",
         "construct",
     ),
+    FastPath(
+        "dwdp_routing",
+        "every MoE layer's routing (sigmoid, bias for selection, top 8, renormalize) on the target's fused op at "
+        "every row count, sorted at 1..128 rows and in the installed torch.topk accumulation order by eight "
+        "max-extractions above, with the built-in memo (dwdp_routing.DwdpRoutingMethod, ops/fusions/routing; "
+        "bitwise the built-in MUSESPARK_OPEN_FULL_ROUTING_* / CTX_FUSIONS routing)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
