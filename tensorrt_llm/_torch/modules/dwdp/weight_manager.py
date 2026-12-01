@@ -80,6 +80,33 @@ def pull_slice_bytes(dwdp_size: int) -> int:
     return max(1 << 19, min(MEMCPY_BATCH_SLICE_BYTES, 1 << (per_peer.bit_length() - 1)))
 
 
+def pull_peer_groups() -> int:
+    """TRTLLM_DWDP_PULL_PEER_GROUPS=G (default 0 = peers in rank order, one round-robin): order each rank's peers
+    starting after itself and pull them as G consecutive groups, round-robin inside a group, so one round over a
+    group stays within the copy engine's in-flight window at DWDP32 / 512 KiB slices. 1 = rotation only."""
+    return int(os.environ.get("TRTLLM_DWDP_PULL_PEER_GROUPS", "0") or 0)
+
+
+def interleave_peers(per_peer: Dict[int, List[Tuple[int, int, int]]], rank: int, size: int,
+                     groups: int) -> Tuple[List[int], List[int], List[int]]:
+    """Flatten per-peer ``(dst, src, size)`` sub-slices into one batch: round-robin across peers (groups == 0), or
+    across the peers of each of ``groups`` rotated groups in turn (see ``pull_peer_groups``)."""
+    peers = list(per_peer)
+    chunks = [peers]
+    if groups > 0 and peers:
+        peers.sort(key=lambda p: (p - rank) % size)
+        k = -(-len(peers) // groups)
+        chunks = [peers[i:i + k] for i in range(0, len(peers), k)]
+    dst, src, sizes = [], [], []
+    for chunk in chunks:
+        lists = [per_peer[p] for p in chunk]
+        for j in range(max(len(x) for x in lists)):
+            for x in lists:
+                if j < len(x):
+                    dst.append(x[j][0]); src.append(x[j][1]); sizes.append(x[j][2])
+    return dst, src, sizes
+
+
 _CT_BATCH = None
 
 
@@ -211,6 +238,7 @@ class DWDPWeightManager:
         "_use_batched_prefetch",
         "_batched_copy_plans",
         "_slice_bytes",
+        "_peer_groups",
         "_slice_ctl",
         "_slice_ctl_mtime",
         "_released",
@@ -337,6 +365,7 @@ class DWDPWeightManager:
         self._use_batched_prefetch = contention_opt
         self._batched_copy_plans: Dict[int, Tuple[List[int], List[int], List[int]]] = {}
         self._slice_bytes = pull_slice_bytes(dwdp_size)
+        self._peer_groups = pull_peer_groups()
         # Measurement only (PULLPATH A/B in one server lifetime): a file holding a slice size in bytes; when its
         # mtime changes the plans are rebuilt with that size. Unset in serving.
         self._slice_ctl = os.environ.get("TRTLLM_DWDP_PULL_SLICE_CTL") or None
@@ -382,7 +411,7 @@ class DWDPWeightManager:
             f"moe_layers={len(self._moe_layer_indices)}, "
             f"weights={self._weight_names}, "
             f"experts_per_rank={self._experts_per_rank}, "
-            f"contention_opt={contention_opt}, pull_slice_bytes={self._slice_bytes}, "
+            f"contention_opt={contention_opt}, pull_slice_bytes={self._slice_bytes}, pull_peer_groups={self._peer_groups}, "
             f"pull_issue={'thread' if self._issue_thread is not None else ('ctypes' if self._ct_fn is not None else 'binding')}"
         )
 
@@ -659,26 +688,8 @@ class DWDPWeightManager:
                     offset += sz
             peer_subslices[peer] = sub_list
 
-        # Step 3: round-robin across peers.  At each round, take the next
-        # sub-slice from every peer that still has one, then advance.
-        # Peers naturally drop out as their sub-slice lists exhaust.
-        dst_ptrs: List[int] = []
-        src_ptrs: List[int] = []
-        sizes: List[int] = []
-        cursors = {peer: 0 for peer in peer_subslices}
-        while cursors:
-            for peer in list(cursors):
-                idx = cursors[peer]
-                if idx < len(peer_subslices[peer]):
-                    d, s, sz = peer_subslices[peer][idx]
-                    dst_ptrs.append(d)
-                    src_ptrs.append(s)
-                    sizes.append(sz)
-                    cursors[peer] = idx + 1
-                else:
-                    del cursors[peer]
-
-        return dst_ptrs, src_ptrs, sizes
+        # Step 3: round-robin across peers (or across the peers of each rotated group in turn).
+        return interleave_peers(peer_subslices, self._dwdp_rank, self._dwdp_size, self._peer_groups)
 
     def _prefetch_layer_batched(self, layer_idx: int, stream: torch.cuda.Stream) -> None:
         """Batched prefetch: one ``cudaMemcpyBatchAsync`` per layer."""
@@ -690,12 +701,15 @@ class DWDPWeightManager:
             if mt is not None and mt != self._slice_ctl_mtime:
                 self._slice_ctl_mtime = mt
                 try:
-                    sb = int(open(self._slice_ctl).read().split()[0])
+                    v = open(self._slice_ctl).read().split()
+                    sb = int(v[0])
+                    pg = int(v[3]) if len(v) > 3 else self._peer_groups
                 except (OSError, ValueError, IndexError):
-                    sb = self._slice_bytes
-                if sb != self._slice_bytes:
-                    logger.info(f"[DWDPWeightManager] pull slice {self._slice_bytes} -> {sb} bytes (ctl file)")
-                    self._slice_bytes = sb
+                    sb, pg = self._slice_bytes, self._peer_groups
+                if sb != self._slice_bytes or pg != self._peer_groups:
+                    logger.info(f"[DWDPWeightManager] pull slice {self._slice_bytes} -> {sb} bytes, peer groups "
+                                f"{self._peer_groups} -> {pg} (ctl file)")
+                    self._slice_bytes, self._peer_groups = sb, pg
                     self._batched_copy_plans.clear()
         plan = self._batched_copy_plans.get(layer_idx)
         if plan is None:
