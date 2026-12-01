@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ModelingV2 target: muse-spark-open-816b-a42b-nvfp4 / sm_107 / dep8.
+"""ModelingV2 target: muse-spark-open-816b-a42b-nvfp4 / sm_103 / dwdp.
+
+DWDP (one TP1 context instance of a DWDP group) on GB300. Forked from the DEP target
+(``muse_spark_open_816b_a42b_nvfp4__sm_107__dep8``) on 11-30 as the start of option A; only the DWDP
+compositions (``TARGET_PATHS_DWDP``) are served. The DEP text below is the fork's and is being rewritten.
+
+Forked text: ModelingV2 target: muse-spark-open-816b-a42b-nvfp4 / sm_107 / dep8.
 
 Muse Spark Open, NVFP4 export: 62 decoder layers, hidden 8192, 128 query and 16
 key-value heads of width 64; every fourth layer counted from the last is a
@@ -593,16 +599,42 @@ TARGET_PATHS_DEP16 = {
 }
 
 
+#: The DWDP target (forked from the DEP target, option A, 11-30): one TP1 context instance of a DWDP group
+#: (``dispatch.dwdp_size``), all heads and, after DWDP's pull, all 256 experts on this GPU. An ALLOW-LIST: the
+#: rank-local attention paths (they read nothing of an EP layout). The MoE keeps the built-in ConfigurableMoE call
+#: (our CuteDSL levers), which owns DWDP's per-layer wait_and_bind / record_compute_and_prefetch_next; the explicit
+#: EP1 chain is stage A3. sm103 only.
+DWDP_PATHS: frozenset = frozenset(
+    {
+        "preattn_prep",
+        "attention_norm_gate",
+        "context_gen_fmha",
+        "context_fuse_fmha",
+    }
+)
+_DWDP_PRECONDITIONS = (
+    _dispatch.FUSED_RESIDUAL,
+    _dispatch.UNFUSED_PREATTENTION,
+)
+TARGET_PATHS_DWDP = {
+    (103, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
+        served=DWDP_PATHS,
+        topology=_dispatch.ONE_DWDP_INSTANCE,
+        preconditions=_DWDP_PRECONDITIONS,
+        ep_size=_dispatch.DWDP_EP_SIZE,
+    ),
+    (103, DFLASH7): _dispatch.TargetPaths(
+        served=DWDP_PATHS,
+        topology=_dispatch.ONE_DWDP_INSTANCE,
+        preconditions=_DWDP_PRECONDITIONS,
+        ep_size=_dispatch.DWDP_EP_SIZE,
+    ),
+}
+
+
 def compositions_for(mapping: Any) -> dict:
-    """The composition table of the deployment's attention-DP size: ``TARGET_PATHS_DEP4`` at four ranks,
-    ``TARGET_PATHS_DEP16`` at sixteen, else ``TARGET_PATHS`` (DEP8, and every layout no table serves:
-    ``dispatch.composition`` finds none there)."""
-    size = _dispatch.dep_size(mapping)
-    if size == 4:
-        return TARGET_PATHS_DEP4
-    if size == 16:
-        return TARGET_PATHS_DEP16
-    return TARGET_PATHS
+    """The DWDP compositions (the only layout this target serves; ``dispatch.composition`` finds none for another)."""
+    return TARGET_PATHS_DWDP
 
 
 def device_compute_capability() -> Optional[Tuple[int, int]]:
@@ -616,7 +648,7 @@ def device_compute_capability() -> Optional[Tuple[int, int]]:
     return tuple(torch.cuda.get_device_capability())
 
 
-class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditionalGeneration):
+class ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Dwdp(MuseSparkOpenOmniForConditionalGeneration):
     """Muse-Spark-Open-816B-A42B-NVFP4 at dep8 (sm107, and sm103 with ``SM103_PATHS``): the built-in model with
     the dep8 core. The names keep ``sm_107`` for the routing and the claims suite."""
 

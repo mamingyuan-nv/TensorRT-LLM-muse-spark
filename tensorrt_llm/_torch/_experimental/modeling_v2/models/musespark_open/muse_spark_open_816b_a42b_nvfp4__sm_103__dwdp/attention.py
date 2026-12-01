@@ -66,11 +66,10 @@ PREP_HEAD_DIM = 64
 #: ``norm_gate_retiled``, above it ``rmsnorm_gate``.
 NORM_GATE_SPLIT = 128
 
-#: Most rows a projection may carry for ``preattn_prep`` to run: the largest step a
-#: ``max_num_tokens`` of 8192 admits (the eager 8,000-token context step of this workload
-#: and every prefill CUDA-graph bucket are below it). The op's certified cells go to 8,000
-#: rows here and to 8,192 for the TEP target; above this the built-in prep runs.
-PREP_MAX_ROWS = 8192
+#: Most rows a projection may carry for ``preattn_prep`` to run. A DWDP TP1 instance runs 16-22K-token passes
+#: (chunk sized to hide the weight pull), so the cap covers a 32K chunk; the op is a per-row kernel (the dep8
+#: target capped it at its 8,192-token ``max_num_tokens``). Above this the built-in prep runs.
+PREP_MAX_ROWS = 32768
 
 
 def builtin_prep_kernel_mismatch() -> Optional[str]:

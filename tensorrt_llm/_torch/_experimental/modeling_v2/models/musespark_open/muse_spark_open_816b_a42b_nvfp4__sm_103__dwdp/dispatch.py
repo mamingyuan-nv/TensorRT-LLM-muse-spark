@@ -401,6 +401,20 @@ class Topology:
 
 #: The TP group on one node of four GPUs (DEP4; the TEP target's ``ONE_TRAY_OF_4``).
 ONE_TRAY_OF_4 = Topology("one node of 4 in one NVLink domain", 1)
+
+
+@dataclasses.dataclass(frozen=True)
+class DwdpTopology(Topology):
+    """A DWDP TP1 context instance: its TP group is the one GPU it runs on, whatever the GPUs per node the
+    instance sees (each DWDP rank sees one). The group's NVLink domain is DWDP's own fact (its fabric handles)."""
+
+    def holds(self, mapping: Any) -> bool:
+        """Whether ``mapping`` is one TP1 instance."""
+        return int(getattr(mapping, "tp_size", 0) or 0) == 1 and tp_group_nodes(mapping) == 1
+
+
+#: One DWDP TP1 context instance (``dwdp_size``).
+ONE_DWDP_INSTANCE = DwdpTopology("one DWDP TP1 instance", 1)
 #: The TP group over two nodes of four GPUs in one NVLink domain.
 TWO_TRAYS_OF_4 = Topology("two nodes of 4 in one NVLink domain", 2)
 #: The TP group over four nodes of four GPUs in one NVLink domain (DEP16; GLM's VR generation layout).
@@ -433,6 +447,29 @@ def dep_size(mapping: Any) -> Optional[int]:
         and bool(mapping.enable_attention_dp)
     )
     return int(size) if served else None
+
+
+#: The ``TargetPaths.ep_size`` of the DWDP compositions: no expert parallelism (the instance pulls its peers' experts).
+DWDP_EP_SIZE = 1
+
+
+def dwdp_size(mapping: Any) -> Optional[int]:
+    """N when ``mapping`` is one TP1 context instance of a DWDP group of N (all heads and, after the pull, all
+    experts on this GPU; ws = tp = moe_ep = moe_tp = pp = cp = 1, no attention DP, ``dwdp_size`` N > 1), else None."""
+    if mapping is None:
+        return None
+    size = int(getattr(mapping, "dwdp_size", 1) or 1)
+    served = (
+        size > 1
+        and mapping.world_size == 1
+        and mapping.tp_size == 1
+        and mapping.moe_ep_size == 1
+        and mapping.moe_tp_size == 1
+        and mapping.pp_size == 1
+        and mapping.cp_size == 1
+        and not bool(mapping.enable_attention_dp)
+    )
+    return size if served else None
 
 
 def dep8_layout(mapping: Any) -> bool:
@@ -525,7 +562,7 @@ class TargetPaths:
         missing = sorted(closure(self.served) - set(self.served))
         if missing:
             raise ValueError(f"{TAG} a served fast path builds on unserved {missing}")
-        if self.ep_size not in DEP_SIZES:
+        if self.ep_size not in DEP_SIZES + (DWDP_EP_SIZE,):
             raise ValueError(f"{TAG} a composition for attention DP over {self.ep_size} ranks; sizes {DEP_SIZES}")
 
 
@@ -614,7 +651,7 @@ def composition(
     whose size is not the entry's (``TargetPaths.ep_size``).
     """
     mapping = getattr(model_config, "mapping", None)
-    size = dep_size(mapping)
+    size = DWDP_EP_SIZE if dwdp_size(mapping) is not None else None
     if size is None or not nvfp4_checkpoint(model_config):
         return None
     key = (sm_of(compute_capability), speculation_of(getattr(model_config, "spec_config", None)))
@@ -1204,7 +1241,7 @@ def compose(
     local = missing_preconditions(text_model, model_config, preconditions(paths, served))
     missing = agreed_union(mapping, local)
     composed = (
-        f"{TAG} sm{sm_of(compute_capability)} dep{mapping.tp_size} on "
+        f"{TAG} sm{sm_of(compute_capability)} dwdp{dwdp_size(mapping)} on "
         f"{served.topology.description}, speculation "
         f"{speculation_of(getattr(model_config, 'spec_config', None))}"
     )

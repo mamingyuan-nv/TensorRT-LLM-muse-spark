@@ -130,6 +130,25 @@ def _sm103_tep8_f11(m: Any) -> bool:
     return int(m.tp_size) == 8 and os.environ.get(_SM103_TEP8_F11_ENV, "") == "1"
 
 
+def _dwdp(m: Any) -> bool:
+    """One TP1 context instance of a DWDP group: all heads and, after the DWDP pull, all experts on one GPU.
+
+    The same per-rank attention as attention DP, with no expert parallelism: DWDP pulls the peers' experts
+    instead of dispatching tokens. It selects the DWDP target (``muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp``), checked before
+    ``_tep``, which a TP1 mapping also satisfies.
+    """
+    return (
+        m.world_size == 1
+        and m.tp_size == 1
+        and m.moe_ep_size == 1
+        and m.moe_tp_size == 1
+        and m.pp_size == 1
+        and m.cp_size == 1
+        and not m.enable_attention_dp
+        and int(getattr(m, "dwdp_size", 1) or 1) > 1
+    )
+
+
 def route(
     pretrained_config: Any,
     mapping: Any,
@@ -164,6 +183,15 @@ def route(
         # isort: on
         # fmt: on
         return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
+
+    # A DWDP TP1 context instance on sm103: the DWDP target.
+    if shape == _SHAPE and capability == _SM103 and _dwdp(mapping):
+        # fmt: off
+        # isort: off
+        from .muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Dwdp
+        # isort: on
+        # fmt: on
+        return ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Dwdp
 
     served = capability in (_SM103, _SM107) and shape == _SHAPE and _tep(mapping)
     if not served:
