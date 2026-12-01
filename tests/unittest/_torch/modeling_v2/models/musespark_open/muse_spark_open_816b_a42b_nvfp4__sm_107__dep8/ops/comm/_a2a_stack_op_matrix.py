@@ -6,6 +6,8 @@ MPI rank per GPU).
     srun -N1 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP4, 128 experts)
     srun -N2 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP8, 256 experts)
     srun -N4 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP16, 256 experts; stack16)
+    srun -N1 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR --pad [--nloc 16]
+                                                                     (a2a_stack_pad_route; EP4, 128 or 64 experts)
 
 Not collected by pytest (leading underscore): an MPI world of one rank per GPU over MNNVL. One real
 ``NVLinkOneSided`` workspace re-classed by the target's own installers (``a2a_decode``, ``a2a_context_combine``) on a
@@ -51,6 +53,24 @@ ranks; a VERDICT line and file at the end):
   round vs the v2 round on the same inputs -- each first compared (``compare_rounds``: output bitwise / class), then 8
   rounds of each captured in one CUDA graph and replayed 10 x: microseconds per round, every rank (max and median over
   ranks reported). ``--only-timing`` skips the certification sections.
+* pad (``--pad``, only; gen lever ``a2a_stack_pad_route``): the stack round with the real-row word (``gen_pad_route``'s
+  ``RealRowsWriter``, each rank its own count) against the same round without it, at the gen operating points of
+  8 rows per request x {1, 20, 32} requests per rank. Rows at and past a rank's real rows are CUDA-graph padding:
+  copies of one dummy row whose top-8 are the same hot experts on every rank. Per cell (real rows per rank unequal,
+  ranks with no real row, a step without padding, an uneven step), per path (the served TRTLLM-Gen experts; the
+  ``cute_fc1`` CuTe FC1 + TRTLLM-Gen FC2, without and with ``cute_fc1_early_release``) and dispatch grid (rmax x ep,
+  token grid, its LEAN instantiation = the served one; the CuTe paths on LEAN): the received LX rows of every real
+  row, the FC1 rows and their block scales (read in the output layout of the tile: R128c4 at tile 128, R8c4 below),
+  the FC2 rows (each through its round's own permuted index), the
+  finalized rows and the combine output are bitwise the lever-off round's; the padding rows' ids are -1, their
+  finalized and combined rows 0; the routing metadata is the dispatch reference's with the real rows only; the round
+  with the word gives the same output whatever the padding rows hold (hot copies, other rows, NaN scales); both
+  regions clean. CUDA graph: two rounds captured once per path and rmax, replayed with the word rewritten in place
+  before each replay (``RealRowsWriter.before_forward`` on that rank's requests) and new inputs: each replay is
+  bitwise the eager rounds with the same word, its real rows the lever-off rounds', its padding rows 0. The stack
+  takes every round of the section (its band's lower edge is lowered to 1 token per rank: at EP16 a step of one
+  request per rank is a v2 round). ``--nloc 16`` runs the served DEP16 expert geometry (16 local experts, the
+  16-local tactic table: tile 128 at every operating point) on 4 ranks.
 
 The expert tactic of a round is the device's ``expert_tactics`` table (``EXPERT_TACTICS_BY_SM``: the sm107 table's
 config indices are not sm103's).
@@ -144,10 +164,11 @@ class Env:
         from tensorrt_llm.mapping import Mapping
 
         m = {n: importlib.import_module(f"{D8}.{n}") for n in (
-            "dispatch", "comm", "kernels.a2a_decode", "kernels.a2a_context_combine", "kernels.a2a_stack",
-            "kernels.a2a_stack.transport", "kernels.expert_tactics.table", "ops.comm._a2a.library",
-            "ops.moe._prerouted.library", "ops.comm.a2a_stack_dispatch", "ops.comm.a2a_stack_combine",
-            "ops.moe.finalize_push", "ops.moe.prerouted_experts", "ops.moe.finalize_bf16")}
+            "dispatch", "comm", "gen_levers", "kernels.a2a_decode", "kernels.a2a_context_combine", "kernels.a2a_stack",
+            "kernels.a2a_stack.transport", "kernels.a2a_stack.cute_fc1", "kernels.expert_tactics.table",
+            "kernels.flat_moe", "ops.comm._a2a.library", "ops.moe._prerouted.library", "ops.comm.a2a_stack_dispatch",
+            "ops.comm.a2a_stack_combine", "ops.moe.finalize_push", "ops.moe.prerouted_experts", "ops.moe.finalize_bf16",
+            "ops.moe.cute_fc1_prerouted")}
         self.m = types.SimpleNamespace(**{k.replace(".", "_"): v for k, v in m.items()})
         MnnvlMemory.initialize()
         self.mapping = Mapping(world_size=EP, rank=RANK, tp_size=EP, moe_ep_size=EP, enable_attention_dp=True,
@@ -872,6 +893,394 @@ def lean_section(env, cases=((20, "uniform"), (152, "uniform"), (256, "uniform")
     stack.token_grid, stack.lean = saved_grid, saved_lean
 
 
+# ----------------------------------------------------------------------------------------------- a2a_stack_pad_route
+
+#: Rows per generation request (DFlash: the token and its 7 drafts) and the requests per rank of the gen operating
+#: points: rmax 8, 160, 256.
+ROWS_PER_REQUEST = 8
+PAD_REQUESTS = (1, 20, 32)
+#: (token_grid, lean): the rmax x ep grid kernel, the token-grid kernel, its LEAN instantiation (the served one).
+PAD_GRIDS = ((False, False), (True, False), (True, True))
+SERVED_GRID = (True, True)
+#: The padding rows' contents: copies of one dummy row with the hot top-8 (CUDA-graph dummy requests), other rows
+#: with their own routing, NaN block scales and routing weights with all-ones payload bytes.
+PAD_KINDS = ("hot", "random", "nan")
+#: The stage checks of an eager cell, in emission order.
+PAD_CHECKS = ("word", "path_taken", "dispatch_real_rows", "dispatch_pad_ids_neg1", "dispatch_eq_reference",
+              "metadata_eq_reference", "slots_same", "fc1_rows", "fc1_scales", "fc2_rows", "finalize_real_rows",
+              "finalize_pad_rows_0", "combine_real_rows", "combine_pad_rows_0", "pad_values_independent", "clean")
+
+
+def hot_experts():
+    """The top-8 every padding row picks (identical hidden states route alike): four experts of rank 0 and four of
+    rank 2 % EP, so that without the word those ranks' experts compute every rank's padding."""
+    other = (2 % EP) * NLOC
+    ids = [1, 4, 9, NLOC - 2, other + 3, other + 6, other + 10, other + NLOC - 1]
+    assert len(set(ids)) == 8 and max(ids) < EXPERTS
+    return torch.tensor(ids, dtype=torch.int32, device="cuda")
+
+
+def pad_inputs(case, src, tokens, real, kind):
+    """Rank ``src``'s payloads of a padded step: rows before ``real`` its real rows (uniform routing), the rest
+    padding rows of ``kind`` (``PAD_KINDS``). The real rows are a pure function of (case, src, tokens)."""
+    x, sf, ids, sc = source_inputs(f"{case}/real", src, tokens, "uniform")
+    real = max(0, min(int(real), tokens))
+    if real == tokens:
+        return [x, sf, ids, sc]
+    p = slice(real, tokens)
+    n = tokens - real
+    if kind == "hot":
+        d = source_inputs("pad/dummy_row", 0, 1, "uniform")  # one dummy row, the same on every rank and step
+        x[p], sf[p], sc[p] = d[0].expand(n, -1), d[1].expand(n, -1), d[3].expand(n, -1)
+        ids[p] = hot_experts().expand(n, -1)
+    elif kind == "random":
+        r = source_inputs(f"{case}/pad_random", src, tokens, "uniform")
+        x[p], sf[p], ids[p], sc[p] = r[0][p], r[1][p], r[2][p], r[3][p]
+    elif kind == "nan":
+        x[p] = 0xFF
+        sf[p] = 0x7F  # e4m3fn NaN
+        ids[p] = hot_experts().expand(n, -1)
+        sc[p] = float("nan")
+    else:
+        raise ValueError(kind)
+    return [x, sf, ids, sc]
+
+
+def pad_cells(rmax):
+    """(name, art, real rows per rank) at one operating point: L = rmax on every rank (a CUDA-graph step) with unequal
+    real rows incl. ranks without any (skew, skew2); every rank full (no padding); no rank with a real row; and, above
+    one request per rank, an uneven step (a rank of one ADP dummy request, ranks without padding)."""
+    r = rmax // ROWS_PER_REQUEST
+    w = ROWS_PER_REQUEST
+    cyc = lambda vals: [vals[i % len(vals)] for i in range(EP)]  # noqa: E731
+    cells = [("skew", [rmax] * EP, cyc([w * v for v in (r, 0, -(-r // 2), 1)])),
+             ("skew2", [rmax] * EP, cyc([w * v for v in (0, r - 1, 1, r)])),
+             ("full", [rmax] * EP, [rmax] * EP),
+             ("none", [rmax] * EP, [0] * EP)]
+    if r > 1:
+        half = w * -(-r // 2)
+        cells.append(("uneven", cyc([rmax, w, half, rmax]), cyc([rmax - w, 0, half, rmax])))
+    return cells
+
+
+class PadRequests:
+    """A rank's scheduled requests of a gen step as ``RealRowsWriter.real_rows`` reads them: ``real`` rows of generation
+    requests, then CUDA-graph dummies up to ``batch`` requests (an ADP dummy first on a rank without any);
+    ``context``: a step with a context request (the word every row routes)."""
+
+    def __init__(self, real, batch, context=False):
+        req = lambda adp, cg: types.SimpleNamespace(is_attention_dp_dummy=adp, is_cuda_graph_dummy=cg)  # noqa: E731
+        n = int(real) // ROWS_PER_REQUEST
+        gen = [req(False, False) for _ in range(n)]
+        if n == 0:
+            gen.append(req(True, False))
+        gen += [req(False, True) for _ in range(max(0, batch - len(gen)))]
+        self.context_requests = [req(False, False)] if context else []
+        self.generation_requests = gen
+
+
+def pad_setup(env):
+    """The section's objects: ``gen_pad_route``'s writer (its word is every lever-on round's ``real_rows``), the flat
+    chain's MoE stand-in (the expert leaf ``StackProtocol.experts_and_finalize`` reads) and, when a round of the
+    section has tile 128, the ``cute_fc1`` call on that leaf: the stack buffers grown and the kernel compiled outside
+    any capture, as ``cute_fc1.install`` does."""
+    from tensorrt_llm._torch.utils import ActivationType
+
+    m = env.m
+    writer = m.gen_levers.RealRowsWriter(ROWS_PER_REQUEST)
+    backend = types.SimpleNamespace(
+        activation_type=ActivationType.Swiglu, w3_w1_weight=env.w1, w3_w1_weight_scale=env.s1, bias=False,
+        w3_w1_bias=None, act_alpha=None, act_beta=None, act_clamp=None, w2_weight=env.w2, w2_weight_scale=env.s2,
+        fc31_scale_c=env.args["output1_scale_scalar"], fc31_alpha=env.args["output1_scale_gate_scalar"],
+        fc2_alpha=env.args["output2_scale_scalar"], num_slots=EXPERTS, slot_start=RANK * NLOC,
+        expert_size_per_partition=NLOC, routing_method=types.SimpleNamespace(routing_method_type=1),
+        max_num_tokens=8192, use_dp=True, is_situ_activation=False)
+    args = m.kernels_flat_moe.expert_arguments(backend)
+    for k, v in env.args.items():  # the leaf's arguments are the harness's experts'
+        same = (torch.is_tensor(args[k]) and args[k].data_ptr() == v.data_ptr() and args[k].dtype == v.dtype
+                and args[k].shape == v.shape) if torch.is_tensor(v) else args[k] == v
+        assert same, f"pad: the stand-in leaf's {k} is not the harness's"
+    moe = types.SimpleNamespace(_d8_tactics=env.tactics, experts=types.SimpleNamespace(backend=backend),
+                                post_expert_norm_weight=env.nw, post_expert_norm_eps=EPS, expert_hidden_size=HIDDEN,
+                                top_k=TOPK)
+    op = m.ops_moe_cute_fc1_prerouted
+    pads = []
+    for req in PAD_REQUESTS:
+        rmax = req * ROWS_PER_REQUEST
+        tile, config = env.tactic(rmax)
+        if tile == op.TILE:
+            pads.append(env.moe_lib.sizes(tile, 0, EP * rmax, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)[0])
+    cute = None
+    if pads:
+        dev = torch.device("cuda", torch.cuda.current_device())
+        op.grow(env.buffers, max(pads))
+        op.prepare(dev, NLOC)
+        say = (lambda msg: print(f"INFO {msg}", flush=True)) if RANK == 0 else (lambda msg: None)
+        cf = m.kernels_a2a_stack_cute_fc1
+        cute = cf.CuteFc1Call(backend, 0, cf._Shared(say), dev, 0)
+    return types.SimpleNamespace(writer=writer, moe=moe, cute=cute, refs={},
+                                 all_rows=m.gen_levers.RealRowsWriter.ALL_ROWS)
+
+
+def pad_round(env, ps, payloads, art, word, probe=False):
+    """One stack round through the communication object and the protocol's own ``experts_and_finalize`` (the flat
+    chain's call), the dispatch reading ``word`` (None: lever off). ``probe``: also the round's stages, cloned: the
+    received LX rows (before the finalize resets them), the routing metadata, the FC1 rows and block scales, the FC2
+    rows, and the finalized rows (``finalize_push`` in local mode on the same FC2 rows, after the combine). Returns
+    (combine output, stages or None)."""
+    comm, stack = env.comm, env.stack
+    rmax = max(art)
+    rows = EP * rmax
+    stack.real_rows = word
+    comm._d8_flat_chain_round = True
+    try:
+        x, sf, ids, sc = comm.dispatch(payloads[0], payloads[1], payloads[2], payloads[3], list(art),
+                                       use_dp_padding=False)
+    finally:
+        comm._d8_flat_chain_round = False
+    if comm._dispatch_state.get("d8_protocol") is not stack:
+        raise RuntimeError(f"pad: the stack did not take a round of rmax {rmax} (art {art})")
+    meta = env.buffers
+    stages = None
+    if probe:
+        stages = dict(lx=[t.clone() for t in (x, sf, ids, sc)],
+                      meta=[t.clone() for t in (meta["e2p"][: rows * 8], meta["p2t"], meta["cta_batch"],
+                                                meta["cta_mnlim"], meta["num_nonexit"], meta["perm_size"])])
+    payload = stack.experts_and_finalize(comm, ps.moe, x, sf, ids, sc)
+    if probe:
+        tile, config = env.tactic(rmax)
+        sizes = env.moe_lib.sizes(tile, 0, rows, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)
+        stages.update(g1=meta["gemm1_output"].clone(), g1s=meta["gemm1_output_scale"].clone(),
+                      g2=meta["gemm2_output"].view(torch.bfloat16)[: sizes[2] * HIDDEN].view(sizes[2], HIDDEN).clone(),
+                      sizes=sizes, par=comm._dispatch_state["d8_stack_round"][0])
+    out = comm.combine(payload, all_rank_max_num_tokens=rmax)
+    if probe:
+        fin = torch.full((rows, HIDDEN), 7.0, dtype=torch.bfloat16, device="cuda")
+        env.m.ops_moe_finalize_push.finalize_push(
+            stages["g2"], stages["sizes"][2], stages["meta"][0], stages["lx"][3], env.nw, EPS, fin, None, None, RANK,
+            EP, rmax, stages["par"], False)
+        stages["fin"] = fin
+    return out, stages
+
+
+#: TRTLLM-Gen's scale-factor layouts of a block-scaled GEMM output (``trtllm/gen/SfLayoutDecl.h``). The C layout of a
+#: tile whose token dimension is not a multiple of 128 cannot be R128c4 (``GemmOptions``): R8c4 or Linear.
+SF_LAYOUTS = ("r128c4", "r8c4", "linear")
+
+
+def sf_layout_of(tile):
+    """The FC1 output scale layout the check reads at an expert tile: R128c4 (TRTLLM-Gen at tile 128; the CuTe FC1
+    writes it too), else R8c4."""
+    return "r128c4" if int(tile) % 128 == 0 else "r8c4"
+
+
+def _sf_index(r, k, layout, nk=INTER // 16):
+    """Byte of scale block ``k`` of FC1 output row ``r`` in ``layout`` (``SF_LAYOUTS``)."""
+    if layout == "r128c4":
+        return ((r // 128) * (nk // 4) + k // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + k % 4
+    if layout == "r8c4":
+        return ((r // 8) * (nk // 4) + k // 4) * 32 + (r % 8) * 4 + k % 4
+    return r * nk + k
+
+
+def pad_reference(env, ps, case, art, reals, tile):
+    """The dispatch reference of the step with the real rows only (cached: every path and grid of a case shares it)."""
+    key = (case, tuple(art), tuple(reals), tile)
+    if key not in ps.refs:
+        inputs = [pad_inputs(case, s, art[s], reals[s], "hot") for s in range(EP)]
+        ps.refs[key] = env.m.ops_comm_a2a_stack_dispatch.a2a_stack_dispatch.reference(
+            [i[2] for i in inputs], inputs, EP, EXPERTS, max(art), tile, per_rank_real_rows=list(reals))
+    return ps.refs[key]
+
+
+def pad_compare(art, reals, on, off, ref, tile):
+    """This rank's stage checks of the lever-on round ``on`` against the lever-off round ``off`` on the same real rows
+    (module docstring); every FC1 / FC2 row is compared through each round's own permuted index."""
+    rmax = max(art)
+    rows = EP * rmax
+    real_row = torch.zeros(rows, dtype=torch.bool)
+    pad_row = torch.zeros(rows, dtype=torch.bool)
+    for s in range(EP):
+        k = max(0, min(art[s], reals[s]))
+        real_row[s * rmax:s * rmax + k] = True
+        pad_row[s * rmax + k:s * rmax + art[s]] = True
+    lx_on = [t.cpu().contiguous().view(torch.uint8).view(rows, -1) for t in on["lx"]]
+    lx_off = [t.cpu().contiguous().view(torch.uint8).view(rows, -1) for t in off["lx"]]
+    res = {}
+    res["dispatch_real_rows"] = all(torch.equal(a[real_row], b[real_row]) for a, b in zip(lx_on, lx_off))
+    ids_on = on["lx"][2].cpu()
+    res["dispatch_pad_ids_neg1"] = bool((ids_on[pad_row] == -1).all())
+    routed = ref["routed"][RANK]
+    res["dispatch_eq_reference"] = torch.equal(ids_on, ref["ids"][RANK]) and all(
+        torch.equal(lx_on[p][routed], ref["rows"][RANK][p].contiguous().view(torch.uint8).view(rows, -1)[routed])
+        for p in range(4))
+    meta = ref["meta"][RANK]
+    e2p, p2t, cta_b, cta_m, nne, perm = (t.cpu() for t in on["meta"])
+    n = int(meta["num_nonexit"])
+    res["metadata_eq_reference"] = (torch.equal(e2p.view(rows, 8), meta["e2p"]) and int(nne) == n
+                                    and int(perm) == meta["perm_size"] and torch.equal(cta_b[:n], meta["cta_batch"])
+                                    and torch.equal(cta_m[:n], meta["cta_mnlim"])
+                                    and all(int(p2t[p]) == r for p, r in meta["p2t"].items()))
+    e_on = on["meta"][0].view(rows, 8).long()
+    e_off = off["meta"][0].view(rows, 8).long()
+    rr, pr = real_row.cuda(), pad_row.cuda()
+    res["slots_same"] = torch.equal(e_on[rr] >= 0, e_off[rr] >= 0) and bool((e_on[pr] == -1).all())
+    sel = rr[:, None] & (e_off >= 0) & (e_on >= 0)
+    a, b = e_on[sel], e_off[sel]  # the same (row, slot)s, row-major, through each round's index
+    w = INTER // 2
+    g1_on, g1_off = on["g1"], off["g1"]
+    g1_on = g1_on[: g1_on.numel() // w * w].view(-1, w)
+    g1_off = g1_off[: g1_off.numel() // w * w].view(-1, w)
+    res["fc1_rows"] = torch.equal(g1_on[a], g1_off[b])
+    kk = torch.arange(INTER // 16, device="cuda")[None, :]
+    scales = {lay: torch.equal(on["g1s"][_sf_index(a[:, None], kk, lay)], off["g1s"][_sf_index(b[:, None], kk, lay)])
+              for lay in SF_LAYOUTS}
+    res["fc1_scales"] = scales[sf_layout_of(tile)]
+    res["fc1_scale_layouts_equal"] = [lay for lay in SF_LAYOUTS if scales[lay]]
+    res["fc2_rows"] = torch.equal(bits(on["g2"][a]), bits(off["g2"][b]))
+    res["finalize_real_rows"] = torch.equal(bits(on["fin"][rr]), bits(off["fin"][rr]))
+    res["finalize_pad_rows_0"] = int((bits(on["fin"][pr]) != 0).sum()) == 0
+    res["slots_compared"] = int(a.numel())
+    # control: the (padding row, slot)s the lever-off round routed to this rank's experts (the hot experts' load)
+    res["off_pad_slots"] = int(((e_off >= 0) & pr[:, None]).sum())
+    return res
+
+
+def pad_cell(env, ps, path, grid, rmax, name, art, reals):
+    """One eager cell: the lever-off round (padding rows hot) and three lever-on rounds (padding rows hot / random /
+    NaN) on the same real rows; every check of the module docstring."""
+    stack = env.stack
+    stack.token_grid, stack.lean = grid
+    stack.cute_fc1 = ps.cute if path != "trtllm" else None
+    case = f"pad/{rmax}/{name}"
+    tile, config = env.tactic(rmax)
+    takes_cute = stack.cute_fc1 is not None and stack.cute_fc1.takes(tile, EP * rmax)
+    word = ps.writer.rows
+    ps.writer.before_forward(PadRequests(reals[RANK], art[RANK] // ROWS_PER_REQUEST))
+    word_ok = int(word.item()) == reals[RANK]
+    calls = ps.cute.calls if ps.cute is not None else 0
+    off_out, off = pad_round(env, ps, pad_inputs(case, RANK, art[RANK], reals[RANK], "hot"), art, None, probe=True)
+    outs, ons = {}, {}
+    for kind in PAD_KINDS:
+        outs[kind], ons[kind] = pad_round(env, ps, pad_inputs(case, RANK, art[RANK], reals[RANK], kind), art, word,
+                                          probe=kind == "hot")
+    torch.cuda.synchronize()
+    res = pad_compare(art, reals, ons["hot"], off, pad_reference(env, ps, case, art, reals, tile), tile)
+    k = max(0, min(art[RANK], reals[RANK]))
+    on = outs["hot"]
+    res["combine_real_rows"] = ndiff(on[:k], off_out[:k]) == 0
+    res["combine_pad_rows_0"] = int((bits(on[k:]) != 0).sum()) == 0
+    res["off_pad_rows_nonzero"] = int((bits(off_out[k:]) != 0).any(dim=-1).sum())  # control: without the word
+    res["pad_values_independent"] = all(ndiff(outs[kd], on) == 0 for kd in PAD_KINDS)
+    res["word"] = word_ok
+    res["path_taken"] = (ps.cute.calls - calls == 1 + len(PAD_KINDS)) if takes_cute else (
+        ps.cute is None or ps.cute.calls == calls)
+    res["clean"] = env.state.non_sentinel() == (0, 0)
+    tag = f"pad {path} grid={grid} rmax {rmax} {name} art {art} real {reals}"
+    row = dict(what="pad_cell", path=path, cute_fc1=takes_cute, token_grid=grid[0], lean=grid[1], rmax=rmax, cell=name,
+               art=art, real=reals, tactic=[tile, config])
+    for key in PAD_CHECKS:
+        row[key] = check(bool(res[key]), f"{tag}: {key}")
+    row["slots_compared_per_rank"] = COMM.allgather(res["slots_compared"])
+    row["off_pad_slots_per_rank"] = COMM.allgather(res["off_pad_slots"])
+    row["off_pad_rows_nonzero_per_rank"] = COMM.allgather(res["off_pad_rows_nonzero"])
+    row["fc1_scale_layout"] = sf_layout_of(tile)
+    row["fc1_scale_layouts_equal_per_rank"] = COMM.allgather(res["fc1_scale_layouts_equal"])
+    emit(**row)
+
+
+def pad_graph(env, ps, path, rmax):
+    """Two lever-on rounds captured once (L = rmax on every rank, the served LEAN grid), replayed with the word
+    rewritten in place before each replay (``RealRowsWriter.before_forward``) and new inputs (padding rows hot /
+    random / NaN in turn): each replay bitwise the eager rounds with the same word, its real rows the lever-off
+    rounds', its padding rows 0."""
+    stack, writer = env.stack, ps.writer
+    stack.token_grid, stack.lean = SERVED_GRID
+    stack.cute_fc1 = ps.cute if path != "trtllm" else None
+    takes_cute = stack.cute_fc1 is not None and stack.cute_fc1.takes(env.tactic(rmax)[0], EP * rmax)
+    art = [rmax] * EP
+    batch = rmax // ROWS_PER_REQUEST
+    word = writer.rows
+    tag = f"pad/graph/{path}/{rmax}"
+    if env.state.rounds % 2:  # capture at an even round boundary (the parity rule)
+        pad_round(env, ps, pad_inputs(f"{tag}/align", RANK, rmax, rmax, "hot"), art, word)
+    warm = ROWS_PER_REQUEST * (batch // 2)
+    static = [pad_inputs(f"{tag}/static/{i}", RANK, rmax, warm, "hot") for i in range(2)]
+    writer.before_forward(PadRequests(warm, batch))
+    for i in range(2):
+        pad_round(env, ps, static[i], art, word)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    COMM.Barrier()
+    with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
+        outs = [pad_round(env, ps, static[i], art, word)[0] for i in range(2)]
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    replays = [(reals, False) for name, cell_art, reals in pad_cells(rmax) if cell_art == art]
+    replays += [([rmax] * EP, True), replays[0]]  # a context step's word (ALL_ROWS), then back to the first
+    ok, diffs, words = True, [], []
+    for j, (reals, context) in enumerate(replays):
+        kind = PAD_KINDS[j % len(PAD_KINDS)]
+        fresh = [pad_inputs(f"{tag}/replay/{j}/{i}", RANK, rmax, reals[RANK], kind) for i in range(2)]
+        for i in range(2):
+            for buf, val in zip(static[i], fresh[i]):
+                buf.copy_(val)
+        writer.before_forward(PadRequests(reals[RANK], batch, context=context))
+        torch.cuda.synchronize()
+        words.append(int(word.item()))
+        COMM.Barrier()
+        g.replay()
+        torch.cuda.synchronize()
+        replayed = [o.clone() for o in outs]
+        eager_on = [pad_round(env, ps, fresh[i], art, word)[0] for i in range(2)]
+        eager_off = [pad_round(env, ps, fresh[i], art, None)[0] for i in range(2)]
+        k = max(0, min(rmax, reals[RANK]))
+        d = [(ndiff(replayed[i], eager_on[i]), ndiff(replayed[i][:k], eager_off[i][:k]),
+              int((bits(replayed[i][k:]) != 0).sum())) for i in range(2)]
+        diffs.append(d)
+        ok &= all(v == (0, 0, 0) for v in d) and words[-1] == (ps.all_rows if context else reals[RANK])
+    del g
+    stack.real_rows = None
+    emit(what="pad_graph", path=path, cute_fc1=takes_cute, rmax=rmax, rounds_per_graph=2,
+         replays=[("context" if c else r) for r, c in replays], words_per_rank=COMM.allgather(words),
+         diffs_per_rank=COMM.allgather(diffs),
+         replay_eq_eager_on_real_eq_off_pad_0=check(ok, f"{tag}: replay"),
+         clean=check(env.state.non_sentinel() == (0, 0), f"{tag}: regions"))
+
+
+def pad_section(env):
+    """``--pad``: the eager cells and graphs of ``a2a_stack_pad_route`` (module docstring): the TRTLLM-Gen experts on
+    every grid, then (rounds at tile 128) the CuTe FC1, then the CuTe FC1 with ``cute_fc1_early_release``."""
+    stack = env.stack
+    saved = (stack.min_tokens, stack.token_grid, stack.lean, stack.real_rows, stack.cute_fc1)
+    stack.min_tokens = 1
+    ps = pad_setup(env)
+    rmaxes = [req * ROWS_PER_REQUEST for req in PAD_REQUESTS]
+    emit(what="pad_setup", ep=EP, nloc=NLOC, experts=EXPERTS, hot_experts=hot_experts().tolist(),
+         tactics={r: list(env.tactic(r)) for r in rmaxes}, cute_fc1=ps.cute is not None)
+    for rmax in rmaxes:
+        for grid in PAD_GRIDS:
+            for name, art, reals in pad_cells(rmax):
+                pad_cell(env, ps, "trtllm", grid, rmax, name, art, reals)
+    for rmax in rmaxes:
+        pad_graph(env, ps, "trtllm", rmax)
+    if ps.cute is not None:
+        cute_rmax = [r for r in rmaxes if ps.cute.takes(env.tactic(r)[0], EP * r)]
+        for path in ("cute_fc1", "cute_fc1_early_release"):
+            if path == "cute_fc1_early_release":
+                installed = env.m.gen_levers.install_cute_fc1_early_release()
+                env.m.ops_moe_cute_fc1_prerouted.prepare(torch.device("cuda", torch.cuda.current_device()), NLOC)
+                emit(what="pad_early_release", installed=check(bool(installed), "cute_fc1_early_release not installed"))
+            for rmax in cute_rmax:
+                for name, art, reals in pad_cells(rmax):
+                    pad_cell(env, ps, path, SERVED_GRID, rmax, name, art, reals)
+            for rmax in cute_rmax:
+                pad_graph(env, ps, path, rmax)
+    stack.min_tokens, stack.token_grid, stack.lean, stack.real_rows, stack.cute_fc1 = saved
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -882,7 +1291,14 @@ def main():
     ap.add_argument("--stamp", action="store_true", help="also r25a's phase 3 -> 4 measurement (stack16 lab)")
     ap.add_argument("--lean", action="store_true", help="r25a lean dispatch: bitwise + timing vs served (and, with "
                     "--stamp, the lean build's stamps), only")
+    ap.add_argument("--pad", action="store_true", help="gen lever a2a_stack_pad_route: the round with the real-row "
+                    "word vs without it, eager and CUDA graph, TRTLLM-Gen and CuTe FC1, only")
+    ap.add_argument("--nloc", type=int, default=0, help="local experts per rank (default: 32 up to EP8, 16 above; 16 "
+                    "at EP4 is the served DEP16 expert geometry)")
     args = ap.parse_args()
+    global NLOC, EXPERTS
+    if args.nloc:
+        NLOC, EXPERTS = args.nloc, args.nloc * EP
     t0 = time.time()
     env = Env()
     digests = COMM.allgather((env.stack_lib.digest, env.moe_lib.digest))
@@ -893,6 +1309,16 @@ def main():
          clean_at_start=check(env.state.non_sentinel() == (0, 0), "regions not sentinel at start"),
          secs=round(time.time() - t0, 1))
 
+    if args.pad:
+        pad_section(env)
+        verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, nloc=NLOC,
+                       secs=round(time.time() - t0, 1))
+        emit(**verdict)
+        if RANK == 0:
+            os.makedirs(args.out, exist_ok=True)
+            with open(os.path.join(args.out, f"VERDICT_pad_ep{EP}_nloc{NLOC}.json"), "w") as f:
+                json.dump(verdict, f, indent=1)
+        return
     if args.lean:
         lean_section(env)
         if args.stamp:
