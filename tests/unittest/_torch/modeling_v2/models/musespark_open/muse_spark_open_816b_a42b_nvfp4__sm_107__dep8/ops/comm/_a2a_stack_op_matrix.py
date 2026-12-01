@@ -6,6 +6,8 @@ MPI rank per GPU).
     srun -N1 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP4, 128 experts)
     srun -N2 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP8, 256 experts)
     srun -N4 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP16, 256 experts; stack16)
+    srun -N1 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR --fin [--nloc 16]
+                                                                     (a2a_finalize_lean; EP4, 128 or 64 experts)
 
 Not collected by pytest (leading underscore): an MPI world of one rank per GPU over MNNVL. One real
 ``NVLinkOneSided`` workspace re-classed by the target's own installers (``a2a_decode``, ``a2a_context_combine``) on a
@@ -51,6 +53,25 @@ ranks; a VERDICT line and file at the end):
   round vs the v2 round on the same inputs -- each first compared (``compare_rounds``: output bitwise / class), then 8
   rounds of each captured in one CUDA graph and replayed 10 x: microseconds per round, every rank (max and median over
   ranks reported). ``--only-timing`` skips the certification sections.
+* fin (``--fin``, only; gen lever ``a2a_finalize_lean``): the stack round with the lean finalize
+  (``StackProtocol.finalize_lean``: ``fin2_lean_kernel``) against the same round with fin2, both pushing into the
+  sources' combine-in buffers over MNNVL, through the served ``StackProtocol.experts_and_finalize`` and the served
+  dispatch (token grid, LEAN), at 8 rows per request x {1, 20, 32} requests per rank. Loads: uniform, every other
+  token on the same 8 hot experts, every token on rank 0's experts, unequal tokens per rank (one rank without any).
+  Values (the FC2 rows the finalize reduces, through the experts' output scales and the activations' block scales):
+  the harness's, a wide dynamic range (2^-120 .. 2^120 output scales, overflow and underflow included), rows of +-inf,
+  NaN and 0, with gains of exactly 0. Paths: the TRTLLM-Gen experts; the served CuTe FC1 with
+  ``cute_fc1_early_release`` (+ TRTLLM-Gen FC2) at tile 128. Per cell (five rounds), on every rank: on inputs A, fin2
+  and the lean finalize each probed after the finalize (every rank synchronised; the kernel probed first alternates
+  per cell): the FC2 rows (the finalize's input) equal, this rank's combine-in buffers of the round's parity bitwise,
+  the same number of pushed rows, the combine output bitwise; on new inputs A', the lean finalize and fin2 in the
+  served flow (no host synchronisation between the finalize and the combine) bitwise a probed fin2 round on A'; every
+  probed finalize leaves no LX word but the sentinel (counted right after it and 50 ms later; a missed reset would be
+  read as valid by a later round of its parity); regions clean. A mismatch reports its first (rank, token, expert
+  rank, columns) or (rank, row, slot) and stage; LX words left are located per region, row and value. CUDA graph: two rounds captured with fin2 and two with the lean finalize,
+  each replayed six times with new inputs, loads and value kinds: the lean graph's outputs bitwise the fin2 graph's
+  and the eager fin2 rounds'. The stack takes every round of the section (its band's lower edge lowered to 1 token
+  per rank). ``--nloc 16`` runs the served DEP16 expert geometry (16 local experts) on 4 ranks.
 
 The expert tactic of a round is the device's ``expert_tactics`` table (``EXPERT_TACTICS_BY_SM``: the sm107 table's
 config indices are not sm103's).
@@ -144,10 +165,11 @@ class Env:
         from tensorrt_llm.mapping import Mapping
 
         m = {n: importlib.import_module(f"{D8}.{n}") for n in (
-            "dispatch", "comm", "kernels.a2a_decode", "kernels.a2a_context_combine", "kernels.a2a_stack",
-            "kernels.a2a_stack.transport", "kernels.expert_tactics.table", "ops.comm._a2a.library",
-            "ops.moe._prerouted.library", "ops.comm.a2a_stack_dispatch", "ops.comm.a2a_stack_combine",
-            "ops.moe.finalize_push", "ops.moe.prerouted_experts", "ops.moe.finalize_bf16")}
+            "dispatch", "comm", "gen_levers", "kernels.a2a_decode", "kernels.a2a_context_combine", "kernels.a2a_stack",
+            "kernels.a2a_stack.transport", "kernels.a2a_stack.cute_fc1", "kernels.expert_tactics.table",
+            "kernels.flat_moe", "ops.comm._a2a.library", "ops.moe._prerouted.library", "ops.comm.a2a_stack_dispatch",
+            "ops.comm.a2a_stack_combine", "ops.moe.finalize_push", "ops.moe.prerouted_experts", "ops.moe.finalize_bf16",
+            "ops.moe.cute_fc1_prerouted")}
         self.m = types.SimpleNamespace(**{k.replace(".", "_"): v for k, v in m.items()})
         MnnvlMemory.initialize()
         self.mapping = Mapping(world_size=EP, rank=RANK, tp_size=EP, moe_ep_size=EP, enable_attention_dp=True,
@@ -872,6 +894,400 @@ def lean_section(env, cases=((20, "uniform"), (152, "uniform"), (256, "uniform")
     stack.token_grid, stack.lean = saved_grid, saved_lean
 
 
+# ----------------------------------------------------------------------------------------------- a2a_finalize_lean
+
+#: Rows per generation request (DFlash: the token and its 7 drafts) and the requests per rank of the gen operating
+#: points: rmax 8, 160, 256.
+FIN_ROWS_PER_REQUEST = 8
+FIN_REQUESTS = (1, 20, 32)
+#: Per-rank loads: every rank full, uniform routing; every rank full with every other token on the same 8 hot experts;
+#: every token's experts in rank 0's window (one rank computes everything, the others push nothing); unequal token
+#: counts per rank (one rank without a token, one with a single token) with the hot half.
+FIN_LOADS = ("uniform", "hot", "one_rank", "uneven")
+#: The FC2 rows the finalize reduces, through the experts' output scales and the activations' block scales: the
+#: harness's (``normal``); per-expert output scales 2^-120 .. 2^120 and per-row activation scales 2^-8 .. 2^8 (rows of
+#: zeros, denormals and overflow to inf among them, ``wide``); two experts each with output scale +inf, NaN, 0 and -inf
+#: on every rank (rows of inf, NaN, -inf and 0, ``nonfinite``). Both non-normal kinds also take a gain of exactly 0
+#: every 301 columns and large gains every 509.
+FIN_VALUES = ("normal", "wide", "nonfinite")
+#: The CIN region's row: 4,096 BF16 values = 1,024 64-bit words.
+FIN_CIN_WORDS = 1024
+#: Eager cells run so far (the kernel probed first alternates with it); whether the setup ends with a barrier.
+FIN_CELLS_RUN = [0]
+FIN_SETUP_BARRIER = [True]
+
+
+def hot_experts():
+    """The top-8 of the hot rows (identical hidden states route alike): four experts of rank 0, four of rank 2 % EP."""
+    other = (2 % EP) * NLOC
+    ids = [1, 4, 9, NLOC - 2, other + 3, other + 6, other + 10, other + NLOC - 1]
+    assert len(set(ids)) == 8 and max(ids) < EXPERTS
+    return torch.tensor(ids, dtype=torch.int32, device="cuda")
+
+
+def fin_art(rmax, load):
+    """Tokens per rank of a load (``FIN_LOADS``)."""
+    if load == "uneven":
+        return [[rmax, 0, max(1, rmax // 2), 1][i % 4] for i in range(EP)]
+    return [rmax] * EP
+
+
+def fin_inputs(case, src, tokens, load, values):
+    """Rank ``src``'s payloads of a load / value kind; a pure function of its arguments."""
+    x, sf, ids, sc = source_inputs(f"{case}/{load}", src, tokens, "one_rank" if load == "one_rank" else "uniform")
+    if tokens and load in ("hot", "uneven"):
+        ids[0::2] = hot_experts().expand(len(range(0, tokens, 2)), -1)
+    if tokens and values != "normal":
+        g = torch.Generator(device="cuda").manual_seed(zlib.crc32(f"{case}/{load}/{src}/sf".encode()) & 0x7FFFFFFF)
+        k = torch.randint(-8, 9, (tokens, 1), generator=g, device="cuda").float()
+        scale = (torch.rand(tokens, 256, generator=g, device="cuda") * 0.5 + 0.5) * torch.exp2(k)
+        sf = scale.to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+    return [x, sf, ids, sc]
+
+
+def fin_scales(fs, values):
+    """The experts' output scales and the post-expert gain of a value kind, written in place (graphs read them)."""
+    o2 = torch.full((NLOC,), 1e-3)
+    nw = fs.nw0.clone()
+    if values == "wide":
+        perm = torch.randperm(NLOC, generator=torch.Generator().manual_seed(500 + RANK))
+        o2 = torch.exp2(torch.linspace(-120.0, 120.0, NLOC)[perm])
+    elif values == "nonfinite":
+        for idx, v in ((1, float("inf")), (3, float("inf")), (4, float("nan")), (6, float("nan")), (9, 0.0),
+                       (10, 0.0), (NLOC - 2, float("-inf")), (NLOC - 1, float("-inf"))):
+            o2[idx] = v
+    if values != "normal":
+        nw[::301] = -1.0  # gain exactly 0
+        nw[7::509] = 64.0
+    fs.o2.copy_(o2)
+    fs.nw.copy_(nw)
+
+
+def fin_setup(env):
+    """The section's objects: the flat chain's MoE stand-in (its expert leaf with its own output-scale tensor, its own
+    gain tensor), the served CuTe FC1 (``cute_fc1`` + ``cute_fc1_early_release``: early release installed before the
+    kernel is compiled; stack buffers grown as ``cute_fc1.install`` does), the CIN region's geometry."""
+    from tensorrt_llm._torch.utils import ActivationType
+
+    m = env.m
+    o2 = torch.full((NLOC,), 1e-3, device="cuda")
+    nw = env.nw.clone()
+    backend = types.SimpleNamespace(
+        activation_type=ActivationType.Swiglu, w3_w1_weight=env.w1, w3_w1_weight_scale=env.s1, bias=False,
+        w3_w1_bias=None, act_alpha=None, act_beta=None, act_clamp=None, w2_weight=env.w2, w2_weight_scale=env.s2,
+        fc31_scale_c=env.args["output1_scale_scalar"], fc31_alpha=env.args["output1_scale_gate_scalar"], fc2_alpha=o2,
+        num_slots=EXPERTS, slot_start=RANK * NLOC, expert_size_per_partition=NLOC,
+        routing_method=types.SimpleNamespace(routing_method_type=1), max_num_tokens=8192, use_dp=True,
+        is_situ_activation=False)
+    args = m.kernels_flat_moe.expert_arguments(backend)
+    for k, v in env.args.items():  # the leaf's arguments are the harness's experts', but for the FC2 output scale
+        if k == "output2_scale_scalar":
+            assert args[k].data_ptr() == o2.data_ptr()
+            continue
+        same = (torch.is_tensor(args[k]) and args[k].data_ptr() == v.data_ptr() and args[k].dtype == v.dtype
+                and args[k].shape == v.shape) if torch.is_tensor(v) else args[k] == v
+        assert same, f"fin: the stand-in leaf's {k} is not the harness's"
+    moe = types.SimpleNamespace(_d8_tactics=env.tactics, experts=types.SimpleNamespace(backend=backend),
+                                post_expert_norm_weight=nw, post_expert_norm_eps=EPS, expert_hidden_size=HIDDEN,
+                                top_k=TOPK)
+    op = m.ops_moe_cute_fc1_prerouted
+    pads = []
+    for req in FIN_REQUESTS:
+        rmax = req * FIN_ROWS_PER_REQUEST
+        tile, config = env.tactic(rmax)
+        if tile == op.TILE:
+            pads.append(env.moe_lib.sizes(tile, 0, EP * rmax, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)[0])
+    cute, early = None, False
+    if pads:
+        dev = torch.device("cuda", torch.cuda.current_device())
+        op.grow(env.buffers, max(pads))
+        early = bool(m.gen_levers.install_cute_fc1_early_release())
+        op.prepare(dev, NLOC)
+        say = (lambda msg: print(f"INFO {msg}", flush=True)) if RANK == 0 else (lambda msg: None)
+        cf = m.kernels_a2a_stack_cute_fc1
+        cute = cf.CuteFc1Call(backend, 0, cf._Shared(say), dev, 0)
+    st = env.state
+    half = (st.hy_bytes - st.cin_offset) // 2
+    assert half == EP * 256 * FIN_CIN_WORDS * 8, "CIN[parity] is not ep x 256 rows of 8,192 B"
+    if FIN_SETUP_BARRIER[0]:
+        torch.cuda.synchronize()
+        COMM.Barrier()  # the per-rank compiles above take unequal times: every rank enters the first round together
+    return types.SimpleNamespace(moe=moe, cute=cute, early_release=early, o2=o2, nw=nw, nw0=env.nw.clone(),
+                                 cin_off=st.cin_offset, half=half)
+
+
+def fin_round(env, fs, payloads, art, lean, probe=False):
+    """One stack round through the communication object and the protocol's ``experts_and_finalize`` (the flat chain's
+    call) with ``StackProtocol.finalize_lean`` = ``lean``, the finalize pushing. ``probe``: after the finalize, every
+    rank's work done and a barrier (every push into this rank's combine-in buffers landed), the round's stages, cloned:
+    the routing index and the FC2 rows of every (row, local slot) -- the finalize's input --, this rank's CIN copy of
+    the round's parity, and its LX words still not reset (right away and 50 ms later); a second barrier, then the
+    combine (no rank starts its next round, which writes into its peers' LX, while a peer still counts). Returns
+    (combine output, stages or None)."""
+    comm, stack = env.comm, env.stack
+    rmax = max(art)
+    rows = EP * rmax
+    stack.finalize_lean = bool(lean)
+    comm._d8_flat_chain_round = True
+    try:
+        x, sf, ids, sc = comm.dispatch(payloads[0], payloads[1], payloads[2], payloads[3], list(art),
+                                       use_dp_padding=False)
+    finally:
+        comm._d8_flat_chain_round = False
+    if comm._dispatch_state.get("d8_protocol") is not stack:
+        raise RuntimeError(f"fin: the stack did not take a round of rmax {rmax} (art {art})")
+    payload = stack.experts_and_finalize(comm, fs.moe, x, sf, ids, sc)
+    stages = None
+    if probe:
+        torch.cuda.synchronize()
+        COMM.Barrier()
+        par = comm._dispatch_state["d8_stack_round"][0]
+        tile, config = env.tactic(rmax)
+        sizes = env.moe_lib.sizes(tile, 0, rows, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)
+        meta = env.buffers
+        e2p = meta["e2p"][: rows * 8].view(rows, 8).long().clone()
+        local = (e2p >= 0) & (e2p < sizes[2])
+        g2 = meta["gemm2_output"].view(torch.bfloat16)[: sizes[2] * HIDDEN].view(sizes[2], HIDDEN)
+        lo = fs.cin_off + par * fs.half
+        stages = dict(e2p=e2p, pairs=local.nonzero(), fc2=g2[e2p[local]].clone(),
+                      cin=env.state.hy[RANK][lo:lo + fs.half].clone(), lx_left=env.state.non_sentinel()[0],
+                      lx_left_where=fin_lx_left(env, par, rows, local.any(-1)), par=par)
+        time.sleep(0.05)
+        torch.cuda.synchronize()
+        stages["lx_left_later"] = env.state.non_sentinel()[0]  # 50 ms later: a write still landing would add words
+        # every rank done probing before any goes on: a peer's next round would dispatch into this rank's LX
+        COMM.Barrier()
+    out = comm.combine(payload, all_rank_max_num_tokens=rmax)
+    return out, stages
+
+
+def fin_lx_left(env, par, n, local_rows):
+    """Where this rank's LX words that are not the sentinel lie: per region of the round's parity copy (``lx_off``:
+    x / sf / sc / ids / wr chunks of rows ``s * rmax + c``, the per-source histograms) the word count, the number of
+    rows holding them, how many of those rows have a local slot (``local_rows``: the finalize's ``any``), the first
+    rows and the first words' values; the words past the layout and the other parity copy's word count."""
+    st = env.state
+    lx = st.lx[RANK]
+    sentinel = torch.iinfo(torch.int32).min
+    cur = lx[par * st.lx_par_bytes:(par + 1) * st.lx_par_bytes].view(torch.int32)
+    other = lx[(1 - par) * st.lx_par_bytes:(2 - par) * st.lx_par_bytes].view(torch.int32)
+    regions = (("x", 0, n * 2048, 2048), ("sf", n * 2048, n * 2304, 256), ("sc", n * 2304, n * 2320, 16),
+               ("ids", n * 2320, n * 2352, 32), ("wr", n * 2352, n * 2368, 16),
+               ("hist", n * 2368, n * 2368 + EP * 64, 64))
+    out = {}
+    for name, lo, hi, per in regions:
+        words = cur[lo // 4:hi // 4]
+        nz = (words != sentinel).nonzero().flatten()
+        if nz.numel():
+            rows = sorted({int(v) for v in (nz * 4 // per).tolist()})
+            with_slot = sum(1 for r in rows if bool(local_rows[r])) if name != "hist" else None
+            vals = [hex(int(v) & 0xFFFFFFFF) for v in words[nz[:4]].tolist()]
+            out[name] = dict(words=int(nz.numel()), rows=len(rows), rows_with_local_slot=with_slot,
+                             first_rows=rows[:12], first_values=vals)
+    tail = int((cur[(n * 2368 + EP * 64) // 4:] != sentinel).sum())
+    if tail:
+        out["past_layout"] = tail
+    k = int((other != sentinel).sum())
+    if k:
+        out["other_parity"] = k
+    return out
+
+
+def fin_first_cin(a, b):
+    """The first differing 64-bit word of two CIN copies: (expert rank, token, word) or None."""
+    d = (a.view(torch.int64) != b.view(torch.int64)).view(EP, 256, FIN_CIN_WORDS)
+    if not bool(d.any()):
+        return None
+    e, c, w = (int(v) for v in d.nonzero()[0].tolist())
+    av, bv = (int(t.view(torch.int64).view(EP, 256, FIN_CIN_WORDS)[e, c, w]) & (2**64 - 1) for t in (a, b))
+    return dict(stage="cin", rank=RANK, token=c, expert_rank=e, cols=[4 * w, 4 * w + 3], fin2=hex(av), lean=hex(bv),
+                differing_words=int(d.sum()))
+
+
+def fin_first_out(a, b, stage):
+    """The first differing BF16 element of two combine outputs: (token, column) or None."""
+    if a.shape != b.shape:
+        return dict(stage=stage, rank=RANK, shapes=[list(a.shape), list(b.shape)])
+    d = bits(a) != bits(b)
+    if not bool(d.any()):
+        return None
+    r, c = (int(v) for v in d.nonzero()[0].tolist())
+    return dict(stage=stage, rank=RANK, token=r, col=c, fin2=hex(int(bits(a)[r, c]) & 0xFFFF),
+                lean=hex(int(bits(b)[r, c]) & 0xFFFF), differing=int(d.sum()))
+
+
+def fin_value_stats(fc2):
+    """What the finalize's input held (control): FC2 rows with NaN / inf / all zeros, the log2 range of the rest."""
+    f = fc2.float()
+    finite = f[torch.isfinite(f) & (f != 0)].abs()
+    return dict(rows=int(f.shape[0]), nan_rows=int(torch.isnan(f).any(-1).sum()),
+                inf_rows=int(torch.isinf(f).any(-1).sum()), zero_rows=int((f == 0).all(-1).sum()),
+                log2=[int(torch.floor(torch.log2(finite.min()))), int(torch.ceil(torch.log2(finite.max())))]
+                if finite.numel() else None)
+
+
+def fin_cell(env, fs, path, rmax, load, values):
+    """One eager cell of five rounds: on inputs A, fin2 and the lean finalize each probed after the finalize (the one
+    probed first alternates from cell to cell, so each kernel is probed at both LX parities and in both positions);
+    on new inputs A' (the same load and value kind), the lean finalize and fin2 in the served flow (no host
+    synchronisation between the finalize and the combine), then fin2 probed on A' as their reference. A word an LX
+    reset missed would be read as valid by a later round of its parity: the flow rounds' inputs differ from the
+    rounds' before them, so such a read shows as a combine mismatch, and every probe counts the LX words left."""
+    stack = env.stack
+    stack.token_grid, stack.lean = True, True  # the served dispatch (a2a_dispatch_tok + a2a_dispatch_lean)
+    stack.cute_fc1 = fs.cute if path != "trtllm" else None
+    tile, config = env.tactic(rmax)
+    takes_cute = stack.cute_fc1 is not None and stack.cute_fc1.takes(tile, EP * rmax)
+    art = fin_art(rmax, load)
+    case = f"fin/{rmax}/{load}/{values}"
+    fin_scales(fs, values)
+    pay = fin_inputs(case, RANK, art[RANK], load, values)
+    pay2 = fin_inputs(f"{case}/flow", RANK, art[RANK], load, values)
+    order = (False, True) if FIN_CELLS_RUN[0] % 2 == 0 else (True, False)
+    FIN_CELLS_RUN[0] += 1
+    calls = fs.cute.calls if fs.cute is not None else 0
+    outs, probes = {}, {}
+    for lean in order:
+        outs[lean], probes[lean] = fin_round(env, fs, pay, art, lean, probe=True)
+    out_lf, _ = fin_round(env, fs, pay2, art, True)
+    out_sf, _ = fin_round(env, fs, pay2, art, False)
+    out_ref, p_ref = fin_round(env, fs, pay2, art, False, probe=True)
+    torch.cuda.synchronize()
+    p_s, p_l, out_s, out_l = probes[False], probes[True], outs[False], outs[True]
+    first = []
+    res = {}
+    res["fc2_inputs_equal"] = torch.equal(p_s["e2p"], p_l["e2p"]) and torch.equal(bits(p_s["fc2"]), bits(p_l["fc2"]))
+    if not res["fc2_inputs_equal"] and torch.equal(p_s["e2p"], p_l["e2p"]):
+        i = int((bits(p_s["fc2"]) != bits(p_l["fc2"])).any(-1).nonzero()[0])
+        row, slot = (int(v) for v in p_s["pairs"][i].tolist())
+        first.append(dict(stage="fc2 input", rank=RANK, row=row, slot=slot))
+    cin = fin_first_cin(p_s["cin"], p_l["cin"])
+    res["cin_bitwise"] = cin is None
+    if cin is not None:
+        first.append(cin)
+    pushed = [int((t.view(torch.int64).view(EP, 256, FIN_CIN_WORDS) != -1).any(-1).sum()) for t in (p_s["cin"],
+                                                                                                    p_l["cin"])]
+    res["pushed_rows_equal"] = pushed[0] == pushed[1]
+    lx = [(p["lx_left"], p["lx_left_later"]) for p in (p_s, p_l, p_ref)]
+    res["lx_reset"] = all(a == 0 and b == 0 for a, b in lx)
+    for stage, ref, other in (("combine (probed, A)", out_s, out_l),
+                              ("combine (served flow, lean, A')", out_ref, out_lf),
+                              ("combine (served flow, fin2, A')", out_ref, out_sf)):
+        f = fin_first_out(ref, other, stage)
+        res[stage] = f is None
+        if f is not None:
+            first.append(f)
+    res["combine_bitwise"] = all(res[s] for s in ("combine (probed, A)", "combine (served flow, lean, A')",
+                                                  "combine (served flow, fin2, A')"))
+    res["path_taken"] = (fs.cute.calls - calls == 5) if takes_cute else (fs.cute is None or fs.cute.calls == calls)
+    res["clean"] = env.state.non_sentinel() == (0, 0)
+    firsts = [f for fl in COMM.allgather(first) for f in fl]
+    tag = f"fin {path} rmax {rmax} {load} {values} art {art}"
+    row = dict(what="fin_cell", path=path, cute_fc1=takes_cute, rmax=rmax, load=load, values=values, art=art,
+               tactic=[tile, config], probed_first="lean" if order[0] else "fin2",
+               probe_parity={"fin2": p_s["par"], "lean": p_l["par"], "fin2_ref": p_ref["par"]})
+    for key in ("path_taken", "fc2_inputs_equal", "cin_bitwise", "pushed_rows_equal", "lx_reset", "combine_bitwise",
+                "clean"):
+        row[key] = check(bool(res[key]), f"{tag}: {key}" + (f" (first: {firsts[0]})" if firsts else ""))
+    row["pushed_rows_per_rank"] = COMM.allgather(pushed[0])
+    # [fin2, lean, fin2 on A'] x (right after the finalize, 50 ms later)
+    row["lx_left_per_rank"] = COMM.allgather(lx)
+    where = COMM.allgather([p_s["lx_left_where"], p_l["lx_left_where"], p_ref["lx_left_where"]])  # every rank
+    if any(any(w) for w in where):
+        row["lx_left_where_per_rank"] = where
+    row["fc2_values_per_rank"] = COMM.allgather(fin_value_stats(p_s["fc2"]))
+    row["out_nonfinite_rows_per_rank"] = COMM.allgather(int((~torch.isfinite(out_s.float())).any(-1).sum()))
+    if firsts:
+        row["first_mismatch"] = firsts[0]
+    emit(**row)
+
+
+def fin_graph(env, fs, path, rmax):
+    """Two rounds captured once with fin2 and once with the lean finalize (every rank L = rmax, the served dispatch),
+    each graph replayed with new inputs, loads and value kinds written into its buffers in place: per replay, the
+    lean graph's outputs bitwise the fin2 graph's and the eager fin2 rounds'."""
+    stack = env.stack
+    stack.token_grid, stack.lean = True, True
+    stack.cute_fc1 = fs.cute if path != "trtllm" else None
+    takes_cute = stack.cute_fc1 is not None and stack.cute_fc1.takes(env.tactic(rmax)[0], EP * rmax)
+    art = [rmax] * EP
+    tag = f"fin/graph/{path}/{rmax}"
+    fin_scales(fs, "normal")
+    if env.state.rounds % 2:  # capture at an even round boundary (the parity rule)
+        fin_round(env, fs, fin_inputs(f"{tag}/align", RANK, rmax, "hot", "normal"), art, False)
+    static = [fin_inputs(f"{tag}/static/{i}", RANK, rmax, "hot", "normal") for i in range(2)]
+    for lean in (False, True):
+        for i in range(2):
+            fin_round(env, fs, static[i], art, lean)
+    torch.cuda.synchronize()
+    graphs = {}
+    for lean in (False, True):
+        g = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        COMM.Barrier()
+        with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
+            outs = [fin_round(env, fs, static[i], art, lean)[0] for i in range(2)]
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        graphs[lean] = (g, outs)
+    plan = [("hot", "normal"), ("hot", "wide"), ("one_rank", "nonfinite"), ("uniform", "wide"), ("hot", "nonfinite"),
+            ("one_rank", "normal")]
+    ok, diffs, first = True, [], None
+    for j, (load, values) in enumerate(plan):
+        fresh = [fin_inputs(f"{tag}/replay/{j}/{i}", RANK, rmax, load, values) for i in range(2)]
+        for i in range(2):
+            for buf, val in zip(static[i], fresh[i]):
+                buf.copy_(val)
+        fin_scales(fs, values)
+        replayed = {}
+        for lean in (False, True):
+            torch.cuda.synchronize()
+            COMM.Barrier()
+            graphs[lean][0].replay()
+            torch.cuda.synchronize()
+            replayed[lean] = [o.clone() for o in graphs[lean][1]]
+        eager = [fin_round(env, fs, fresh[i], art, False)[0] for i in range(2)]
+        torch.cuda.synchronize()
+        d = [(ndiff(replayed[True][i], replayed[False][i]), ndiff(replayed[True][i], eager[i])) for i in range(2)]
+        diffs.append(d)
+        if any(v != (0, 0) for v in d) and first is None:
+            i = next(i for i in range(2) if d[i] != (0, 0))
+            first = fin_first_out(replayed[False][i], replayed[True][i], f"graph replay {j} round {i}") or \
+                fin_first_out(eager[i], replayed[True][i], f"graph replay {j} round {i} vs eager")
+        ok &= all(v == (0, 0) for v in d)
+    del graphs
+    firsts = [f for f in COMM.allgather(first) if f is not None]
+    emit(what="fin_graph", path=path, cute_fc1=takes_cute, rmax=rmax, rounds_per_graph=2, replays=plan,
+         diffs_per_rank=COMM.allgather(diffs),
+         lean_graph_eq_fin2_graph_eq_eager=check(ok, f"{tag}: replay" + (f" (first: {firsts[0]})" if firsts else "")),
+         clean=check(env.state.non_sentinel() == (0, 0), f"{tag}: regions"),
+         **({"first_mismatch": firsts[0]} if firsts else {}))
+
+
+def fin_section(env):
+    """``--fin``: gen lever ``a2a_finalize_lean`` on the production path (module docstring): the TRTLLM-Gen experts,
+    then (rounds at tile 128) the served CuTe FC1 with early release; per path and operating point every eager cell,
+    then the graphs."""
+    stack = env.stack
+    saved = (stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean)
+    stack.min_tokens = 1
+    fs = fin_setup(env)
+    rmaxes = [req * FIN_ROWS_PER_REQUEST for req in FIN_REQUESTS]
+    emit(what="fin_setup", ep=EP, nloc=NLOC, experts=EXPERTS, hot_experts=hot_experts().tolist(),
+         tactics={r: list(env.tactic(r)) for r in rmaxes}, cute_fc1=fs.cute is not None,
+         cute_fc1_early_release=fs.early_release, cin_bytes_per_parity=fs.half)
+    for path in ("trtllm", "cute_fc1_early_release"):
+        for rmax in rmaxes:
+            if path != "trtllm" and (fs.cute is None or not fs.cute.takes(env.tactic(rmax)[0], EP * rmax)):
+                continue
+            for load in FIN_LOADS:
+                for values in FIN_VALUES:
+                    fin_cell(env, fs, path, rmax, load, values)
+            fin_graph(env, fs, path, rmax)
+    stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean = saved
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -882,7 +1298,16 @@ def main():
     ap.add_argument("--stamp", action="store_true", help="also r25a's phase 3 -> 4 measurement (stack16 lab)")
     ap.add_argument("--lean", action="store_true", help="r25a lean dispatch: bitwise + timing vs served (and, with "
                     "--stamp, the lean build's stamps), only")
+    ap.add_argument("--fin", action="store_true", help="gen lever a2a_finalize_lean: the lean finalize vs fin2, both "
+                    "pushing, eager and CUDA graph, TRTLLM-Gen and CuTe FC1, only")
+    ap.add_argument("--fin-no-barrier", action="store_true", help="--fin without the barrier after its setup (the "
+                    "ranks enter the first round as their compiles finish)")
+    ap.add_argument("--nloc", type=int, default=0, help="local experts per rank (default: 32 up to EP8, 16 above; 16 "
+                    "at EP4 is the served DEP16 expert geometry)")
     args = ap.parse_args()
+    global NLOC, EXPERTS
+    if args.nloc:
+        NLOC, EXPERTS = args.nloc, args.nloc * EP
     t0 = time.time()
     env = Env()
     digests = COMM.allgather((env.stack_lib.digest, env.moe_lib.digest))
@@ -893,6 +1318,18 @@ def main():
          clean_at_start=check(env.state.non_sentinel() == (0, 0), "regions not sentinel at start"),
          secs=round(time.time() - t0, 1))
 
+    if args.fin:
+        FIN_SETUP_BARRIER[0] = not args.fin_no_barrier
+        fin_section(env)
+        verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, nloc=NLOC,
+                       setup_barrier=FIN_SETUP_BARRIER[0], secs=round(time.time() - t0, 1))
+        emit(**verdict)
+        if RANK == 0:
+            os.makedirs(args.out, exist_ok=True)
+            name = f"VERDICT_fin_ep{EP}_nloc{NLOC}{'' if FIN_SETUP_BARRIER[0] else '_nb'}.json"
+            with open(os.path.join(args.out, name), "w") as f:
+                json.dump(verdict, f, indent=1)
+        return
     if args.lean:
         lean_section(env)
         if args.stamp:
