@@ -78,6 +78,7 @@ from ..speculative.spec_sampler_base import SampleStateTensorsSpec
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
+from .min_batch_wait import min_batch_waiter_from_env
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.landing_gate import (IN_PASS_HARD_ENV, IN_PASS_LOADS_ENV,
                                       IN_PASS_MAX_ENV, IN_PASS_WATCHDOG_ENV,
@@ -816,6 +817,13 @@ class PyExecutor:
             dwdp_manager: Optional[DwdpManager] = None,
             enable_kv_pool_rebalance: bool = False):
         super(PyExecutor, self).__init__()
+        # Opt-in (default off): interpreter GIL switch interval, in microseconds. Background store threads
+        # (Mooncake save/load/probe) running Python bookkeeping can hold the GIL for up to the switch interval
+        # (5 ms by default) each time this thread, which drops it at every CUDA/MPI call, wants it back.
+        _switch_us = os.environ.get("TRTLLM_PY_SWITCH_INTERVAL_US", "")
+        if _switch_us:
+            sys.setswitchinterval(float(_switch_us) * 1e-6)
+            logger.info(f"PyExecutor: GIL switch interval {float(_switch_us):g} us (TRTLLM_PY_SWITCH_INTERVAL_US)")
         self._metrics: dict[str, float | dict[str, float]] = {}
         self.device_id = torch.cuda.current_device()
         self.global_rank = dist.rank
@@ -1289,6 +1297,15 @@ class PyExecutor:
         # these requests until their prior execution state is safe to reuse.
         self.inflight_req_ids = ReqIdsSet()
         self._pending_recompute_pause_ids: set[int] = set()
+        # Opt-in (TRTLLM_DWDP_MIN_BATCH_WAIT=1): a bounded wait before scheduling a pass that would carry little new
+        # work, while the forward in flight still runs. Single-rank overlap executors only: every rank would have to
+        # wait identically, and without the overlap executor the GPU idles during any wait.
+        self._min_batch_waiter = min_batch_waiter_from_env()
+        if self._min_batch_waiter is not None and (self.dist.world_size > 1 or self.enable_attention_dp
+                                                   or self.disable_overlap_scheduler):
+            logger.warning(
+                "TRTLLM_DWDP_MIN_BATCH_WAIT is ignored: it needs a single-rank world and the overlap executor")
+            self._min_batch_waiter = None
 
         # Encoder-decoder models execute the encoder and decoder in separate
         # iterations in both executor loops. PP usage is very rare for these
@@ -1577,11 +1594,6 @@ class PyExecutor:
             self.event_loop = self._executor_loop if self.disable_overlap_scheduler else self._executor_loop_overlap
         if is_trace_enabled("TLLM_TRACE_EXECUTOR_LOOP"):
             self.event_loop = trace_func(self.event_loop)
-
-        if dwdp_manager is not None and not self.disable_overlap_scheduler:
-            raise ValueError(
-                "DWDP requires disable_overlap_scheduler=True. "
-                "Overlap scheduler is not yet supported with DWDP.")
 
         if self.drafter is not None:
             if self.event_loop.__name__ == self._executor_loop_pp.__name__:
@@ -5038,6 +5050,8 @@ class PyExecutor:
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
+        if getattr(self, "_min_batch_waiter", None) is not None and not self.should_stop_processing:
+            new_requests = new_requests + self._min_batch_wait()
         if self._stop_processing_together():
             return None, None
 
@@ -5756,6 +5770,51 @@ class PyExecutor:
             request.py_reset_cause = None
         self._pause_recompute_request(request)
         return True
+
+    def _min_batch_wait(self) -> List[LlmRequest]:
+        """Wait (bounded) for landed prefix loads and new arrivals before scheduling a small pass.
+
+        Returns the requests fetched while waiting; the caller treats them like this iteration's other new requests.
+        """
+        fetched: List[LlmRequest] = []
+
+        def refresh():
+            self._kv_connector_terminate_requests()
+            if self.should_stop_processing:
+                return
+            fetched.extend(self._fetch_and_activate_new_requests())
+
+        self._min_batch_waiter.run(self._ready_context_tokens,
+                                   self._min_batch_work_expected, refresh)
+        return fetched
+
+    def _ready_context_tokens(self) -> int:
+        """New context tokens the next pass could carry now (an upper bound).
+
+        A first-chunk request not admitted yet counts with its whole remaining prompt (capped at one chunk): its
+        cache hit is unknown until admission, and over-counting only shortens the wait.
+        """
+        cap = self.max_num_tokens or (1 << 30)
+        total = 0
+        for req in self.active_requests:
+            if (req.state != LlmRequestState.CONTEXT_INIT
+                    or req.request_id in self.inflight_req_ids):
+                continue
+            total += min(int(req.context_remaining_length), cap)
+            if total >= cap:
+                break
+        return min(total, cap)
+
+    def _min_batch_work_expected(self) -> bool:
+        """Whether more work can show up within a short wait: a prefix load in flight or a queued request."""
+        if self.should_stop_processing:
+            return False
+        connector = getattr(self, "kv_connector_manager", None)
+        loads = getattr(connector, "_prefix_loads", None) if connector is not None else None
+        if loads and any(getattr(load, "is_async", False) for load in loads.values()):
+            return True
+        return (self.executor_request_queue.get_request_queue_size() > 0
+                or len(self.waiting_queue) > 0)
 
     def _kv_connector_wait_for_save(self):
         if self._kv_connector_moves_kv:
@@ -7234,6 +7293,8 @@ class PyExecutor:
                     with self.perf_manager.record_perf_events(
                             gpu_forward_start, gpu_forward_end) as fwd_timing:
                         with self._step_scope(scheduled_batch):
+                            if self.dwdp_manager is not None:
+                                self.dwdp_manager.prefetch_first_layers()
                             batch_outputs = self._forward_step(
                                 scheduled_batch, previous_tensors_device)
                     if ht is not None:
@@ -10779,6 +10840,8 @@ class PyExecutor:
 
             with _host_sub(self, "wait_for_save"):
                 self._kv_connector_wait_for_save()
+            if getattr(self, "_min_batch_waiter", None) is not None:
+                self._min_batch_waiter.record_forward(torch.cuda.current_stream())
             if route_capture is not None:
                 route_capture.finish_forward()  # R3: disarm between forwards
 

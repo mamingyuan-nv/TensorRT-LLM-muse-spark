@@ -4167,6 +4167,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 7: permuted_idx_to_expanded_idx    - tensor
                 8: num_non_exiting_tiles           - tensor
                 9: global_sf                       - tensor
+                10: alpha_up (optional: split gate / up scales) - tensor
 
             ``out``: optional caller buffers ``(c, c_sf)`` the kernel writes
             instead of fresh ones (contiguous, at least ``m * n_out / 2`` and
@@ -4174,7 +4175,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
             """
             a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, \
                 tile_idx_to_mn_limit, permuted_idx_to_expanded_idx, \
-                num_non_exiting_tiles, global_sf = inputs
+                num_non_exiting_tiles, global_sf, *alpha_up = inputs
+            # Split gate / up global scales only when the caller passes them; without them the
+            # kernel, its compile arguments and its cache key are the single-alpha ones.
+            alpha_up = alpha_up[0] if alpha_up else None
+            if alpha_up is not None:
+                assert alpha_up.dtype == torch.float32 and alpha_up.dim() == 1
+                assert not self.trtllm_gen_gated_layout
 
             # Verify input dtypes and dimensions
             assert a.dtype == torch.float4_e2m1fn_x2
@@ -4285,6 +4292,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                 assumed_align=16)
             alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(),
                                  cute.AddressSpace.gmem)
+            alpha_ptrs = [alpha_ptr]
+            if alpha_up is not None:
+                alpha_ptrs.append(
+                    make_ptr(cutlass.Float32, alpha_up.data_ptr(),
+                             cute.AddressSpace.gmem))
             c_ptr = make_ptr(cutlass.Float4E2M1FN,
                              c.data_ptr(),
                              cute.AddressSpace.gmem,
@@ -4328,6 +4340,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                          self.use_expert_counts, self.num_local_experts,
                          self.situ_beta, self.situ_linear_beta,
                          self.trtllm_gen_gated_layout)
+            if alpha_up is not None:
+                cache_key += ("split_up_alpha", )
 
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
@@ -4356,7 +4370,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     b_sf_ptr,
                     c_ptr,
                     c_sf_ptr,
-                    alpha_ptr,
+                    *alpha_ptrs,
                     tile_idx_to_group_idx_ptr,
                     tile_idx_to_mn_limit_ptr,
                     permuted_idx_to_expanded_idx_ptr,
@@ -4371,7 +4385,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 ]
 
                 compiled_gemm = cute.compile(
-                    gemm.wrapper,
+                    gemm.wrapper if alpha_up is None else
+                    gemm.wrapper_split_up_alpha,
                     *compile_args,
                     tile_size=self.tile_size,
                     scaling_vector_size=self.scaling_vector_size,
@@ -4390,7 +4405,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 b_sf_ptr,
                 c_ptr,
                 c_sf_ptr,
-                alpha_ptr,
+                *alpha_ptrs,
                 tile_idx_to_group_idx_ptr,
                 tile_idx_to_mn_limit_ptr,
                 permuted_idx_to_expanded_idx_ptr,
@@ -4435,6 +4450,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        alpha_up: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """CuteDSL-based NVFP4 gather grouped GEMM with activation fusion.
 
@@ -4478,6 +4494,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             tile_idx_to_group_idx, tile_idx_to_mn_limit,
             permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf
         ]
+        if alpha_up is not None:
+            inputs.append(alpha_up)
 
         _, best_tactic = tuner.choose_one(
             "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
@@ -4513,6 +4531,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        alpha_up: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Meta-device shapes for the FC1 output and its block scales.
 

@@ -2235,7 +2235,8 @@ class MuseSparkOpenMoE(nn.Module):
         # ``do_finalize=False`` -- the per-expert norm needs the unfinalized
         # triple on every layer, and the generic BF16 fallback
         # (CutlassFusedMoE) does not provide it. The MEGAMOE families have no
-        # BF16 member at all, so those requests also drop to TRTLLM here.
+        # BF16 member at all, and CUTEDSL's BF16 path always finalizes, so
+        # those requests also drop to TRTLLM here.
         layer_model_config = model_config
         layer_quant_config = None
         global_quant_config = model_config.quant_config
@@ -2250,6 +2251,7 @@ class MuseSparkOpenMoE(nn.Module):
                 kv_cache_quant_algo=global_quant_config.kv_cache_quant_algo
             )
             if str(getattr(model_config, "moe_backend", "")).upper() in (
+                "CUTEDSL",
                 "MEGAMOE_CUTEDSL",
                 "MEGAMOE_DEEPGEMM",
             ):

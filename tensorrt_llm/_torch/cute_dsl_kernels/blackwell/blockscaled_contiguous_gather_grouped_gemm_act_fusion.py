@@ -2468,6 +2468,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     scale_c_val = alpha_tuple[0][(expert_idx, 1)]
                 else:
                     alpha_val = alpha_tuple[0][expert_idx]
+                    if cutlass.const_expr(len(alpha_tuple) > 1):
+                        # split gate / up global scales (wrapper_split_up_alpha)
+                        alpha_up_val = alpha_tuple[1][expert_idx]
 
                 #
                 # Slice to per mma tile index
@@ -2595,7 +2598,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         )
                     elif cutlass.const_expr(self.activation_type == ActivationType.Swiglu):
                         acc_vec_gate = tTR_rAcc_gate.load()
-                        self._apply_swiglu_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
+                        if cutlass.const_expr(len(alpha_tuple) > 1):
+                            self._apply_swiglu_epilogue(
+                                acc_vec_up, acc_vec_gate, alpha_val, tCompute, alpha_up_val
+                            )
+                        else:
+                            self._apply_swiglu_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
                     elif cutlass.const_expr(self.activation_type == ActivationType.SiTu):
                         acc_vec_gate = tTR_rAcc_gate.load()
                         self._apply_situ_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
@@ -2944,19 +2952,25 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         acc_vec_gate: cute.Tensor,
         alpha_val,
         tCompute: cute.Tensor,
+        alpha_up_val=None,
     ):
-        """SwiGLU: ``tCompute[i] = (alpha * up[i]) * silu(alpha * gate[i])``
+        """SwiGLU: ``tCompute[i] = (alpha_up * up[i]) * silu(alpha * gate[i])``
 
         ``up`` and ``gate`` come from the two interleaved accumulator
-        subtiles loaded by the caller.
+        subtiles loaded by the caller. ``alpha_up`` is ``alpha`` unless the
+        gate / up global scales are split; then the traced code is today's.
         """
+        if cutlass.const_expr(alpha_up_val is None):
+            up_alpha = alpha_val
+        else:
+            up_alpha = alpha_up_val
         if cutlass.const_expr(self.vectorized_f32):
             # Packed f32x2: compute silu via 1 / (1 + exp2(-log2_e * x))
             LOG2_E = cutlass.Float32(1.4426950408889634)
             for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
                 acc_vec_up_alpha = cute.arch.mul_packed_f32x2(
                     (acc_vec_up[i], acc_vec_up[i + 1]),
-                    (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val)),
+                    (cutlass.Float32(up_alpha), cutlass.Float32(up_alpha)),
                 )
                 acc_vec_gate_alpha = cute.arch.mul_packed_f32x2(
                     (acc_vec_gate[i], acc_vec_gate[i + 1]),
@@ -3002,7 +3016,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 )
         else:
             for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
-                acc_vec_up_alpha = acc_vec_up[i] * cutlass.Float32(alpha_val)
+                acc_vec_up_alpha = acc_vec_up[i] * cutlass.Float32(up_alpha)
                 acc_vec_gate_alpha = acc_vec_gate[i] * cutlass.Float32(alpha_val)
                 if cutlass.const_expr(self.has_swiglu_limit):
                     acc_vec_gate_alpha = fmin(acc_vec_gate_alpha, self.swiglu_limit)
@@ -3851,6 +3865,106 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             epilogue_op=epilogue_op,
         )
 
+    @cute.jit
+    def wrapper_split_up_alpha(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        a_sf_ptr: cute.Pointer,
+        b_sf_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        c_sf_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        alpha_up_ptr: cute.Pointer,
+        tile_idx_to_group_idx_ptr: cute.Pointer,
+        tile_idx_to_mn_limit_ptr: cute.Pointer,
+        token_id_mapping_ptr: cute.Pointer,
+        num_non_exiting_tiles_ptr: cute.Pointer,
+        global_sf_ptr: cute.Pointer,
+        orig_m: cutlass.Int64,
+        m: cutlass.Int64,
+        n: cutlass.Int64,
+        k: cutlass.Int64,
+        l: cutlass.Int64,  # noqa: E741
+        expert_capacity: cutlass.Int32,
+        tile_size: cutlass.Constexpr,
+        scaling_vector_size: cutlass.Constexpr,
+        max_active_clusters: cutlass.Constexpr,
+        stream: cuda.CUstream,
+        epilogue_op: cutlass.Constexpr = lambda x: x,
+        activation_type: cutlass.Constexpr = ActivationType.Swiglu,
+    ):
+        """``wrapper`` with separate gate / up global scales: ``alpha_ptr`` scales the gate half and
+        ``alpha_up_ptr`` the up half of each expert's FC1 (one float per expert each). A model whose
+        checkpoint has one scale per expert uses ``wrapper``, whose traced kernel this one leaves
+        unchanged. Swiglu with the interleaved layout only.
+        """
+        assert not self.trtllm_gen_gated_layout, "split up alpha: interleaved gate / up layout only"
+        assert activation_type == ActivationType.Swiglu, "split up alpha: Swiglu only"
+        is_gated = is_gated_activation(activation_type)
+        scale_k = k // scaling_vector_size
+        interm_size = n // 2 if is_gated else n
+        num_tiles = m // tile_size
+
+        a = cute.make_tensor(
+            a_ptr, layout=cute.make_ordered_layout((orig_m, k, 1), order=(1, 0, 2))
+        )
+        a_sf = cute.make_tensor(
+            a_sf_ptr, layout=cute.make_ordered_layout((orig_m, scale_k, 1), order=(1, 0, 2))
+        )
+        c = cute.make_tensor(
+            c_ptr, layout=cute.make_ordered_layout((m, interm_size, 1), order=(1, 0, 2))
+        )
+        c_sf = cute.make_tensor(
+            c_sf_ptr,
+            layout=cute.make_ordered_layout(
+                (32, 4, m // 128, 4, interm_size // (scaling_vector_size * 4), l),
+                order=(2, 1, 4, 0, 3, 5),
+            ),
+        )
+        if cutlass.const_expr(self.trtllm_gen_gated_layout):
+            alpha = cute.make_tensor(alpha_ptr, layout=cute.make_layout((l, 2), stride=(1, l)))
+        else:
+            alpha = cute.make_tensor(alpha_ptr, layout=cute.make_layout((l,)))
+        alpha_up = cute.make_tensor(alpha_up_ptr, layout=cute.make_layout((l,)))
+        b = cute.make_tensor(b_ptr, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2)))
+        b_sf = cute.make_tensor(
+            b_sf_ptr,
+            layout=cute.make_ordered_layout(
+                (32, 4, n // 128, 4, scale_k // 4, l), order=(2, 1, 4, 0, 3, 5)
+            ),
+        )
+
+        tile_idx_to_group_idx = cute.make_tensor(
+            tile_idx_to_group_idx_ptr, layout=cute.make_layout((num_tiles,))
+        )
+        tile_idx_to_mn_limit = cute.make_tensor(
+            tile_idx_to_mn_limit_ptr, layout=cute.make_layout((num_tiles,))
+        )
+        token_id_mapping = cute.make_tensor(token_id_mapping_ptr, layout=cute.make_layout((m,)))
+        num_non_exiting_tiles = cute.make_tensor(
+            num_non_exiting_tiles_ptr, layout=cute.make_layout((1,))
+        )
+        global_sf = cute.make_tensor(global_sf_ptr, layout=cute.make_layout((1,)))
+
+        return self(
+            a,
+            b,
+            c,
+            a_sf,
+            b_sf,
+            c_sf,
+            global_sf,
+            tile_idx_to_group_idx,
+            tile_idx_to_mn_limit,
+            token_id_mapping,
+            num_non_exiting_tiles,
+            (alpha, alpha_up),
+            expert_capacity,
+            max_active_clusters=max_active_clusters,
+            stream=stream,
+            epilogue_op=epilogue_op,
+        )
 
 @cute.jit
 def cvt_sf_MKL_to_M32x4xrm_K4xrk_L(
