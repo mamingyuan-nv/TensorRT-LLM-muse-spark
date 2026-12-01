@@ -45,6 +45,8 @@ SWIGLU_LIMIT_SCALAR_DISABLED = -1.0
 _CUTEDSL_FC2_N_TILE_SIZE_ENV = "TRTLLM_CUTEDSL_FC2_N_TILE_SIZE"
 _CUTEDSL_FC2_N_TILE_SIZES = (128, 256)
 _CUTEDSL_FC2_DEFAULT_N_TILE_SIZE = 128
+# Opt-in: the NVFP4 gather FC1 releases its overlapping accumulator after the epilogue's first TMEM load.
+_CUTEDSL_FC1_EARLY_ACC_RELEASE = os.environ.get("TRTLLM_CUTEDSL_FC1_EARLY_ACC_RELEASE", "0") == "1"
 
 # Legacy Rubin ops use a float sentinel for absent SiTU soft-caps.
 # The Blackwell act-fusion op accepts Optional[float] directly.
@@ -3986,6 +3988,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             """
             super().__init__()
             self.trtllm_gen_gated_layout = trtllm_gen_gated_layout
+            self.acc_release_by_iteration = _CUTEDSL_FC1_EARLY_ACC_RELEASE
             self.activation_type = validate_activation_type(activation_type)
             self.is_gated = is_gated_activation(self.activation_type)
             self.situ_beta = situ_beta
@@ -4149,11 +4152,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
             return self.__class__.tuning_config_cache[key]
 
-        def forward(self,
-                    inputs: List,
-                    tactic: Optional[tuple],
-                    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-                    ) -> torch.Tensor:
+        def forward(self, inputs: List,
+                    tactic: Optional[tuple]) -> torch.Tensor:
             """Forward pass.
 
             Input layout:
@@ -4167,21 +4167,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 7: permuted_idx_to_expanded_idx    - tensor
                 8: num_non_exiting_tiles           - tensor
                 9: global_sf                       - tensor
-                10: alpha_up (optional: split gate / up scales) - tensor
-
-            ``out``: optional caller buffers ``(c, c_sf)`` the kernel writes
-            instead of fresh ones (contiguous, at least ``m * n_out / 2`` and
-            ``m * n_out / sf_vec`` bytes; returned as views of that shape).
+                10: alpha_up (optional, else alpha) - tensor
             """
             a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, \
                 tile_idx_to_mn_limit, permuted_idx_to_expanded_idx, \
                 num_non_exiting_tiles, global_sf, *alpha_up = inputs
-            # Split gate / up global scales only when the caller passes them; without them the
-            # kernel, its compile arguments and its cache key are the single-alpha ones.
-            alpha_up = alpha_up[0] if alpha_up else None
-            if alpha_up is not None:
-                assert alpha_up.dtype == torch.float32 and alpha_up.dim() == 1
-                assert not self.trtllm_gen_gated_layout
+            alpha_up = alpha_up[0] if alpha_up else alpha
 
             # Verify input dtypes and dimensions
             assert a.dtype == torch.float4_e2m1fn_x2
@@ -4251,27 +4242,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
             assert global_sf.dtype == torch.float32
             assert global_sf.numel() == 1
 
-            # Allocate output tensors (or view the caller's)
-            if out is None:
-                c = torch.empty(m,
-                                interm_size // 2,
-                                dtype=a.dtype,
-                                device=a.device)
-                c_sf = torch.empty(m * interm_size //
-                                   self.scaling_vector_size,
-                                   dtype=a_sf.dtype,
-                                   device=a_sf.device)
-            else:
-                c_buf, c_sf_buf = out
-                c_bytes = m * interm_size // 2
-                sf_bytes = m * interm_size // self.scaling_vector_size
-                assert c_buf.is_contiguous() and c_sf_buf.is_contiguous()
-                assert c_buf.numel() * c_buf.element_size() >= c_bytes
-                assert c_sf_buf.numel() * c_sf_buf.element_size(
-                ) >= sf_bytes
-                c = c_buf.view(torch.uint8).reshape(-1)[:c_bytes].view(
-                    a.dtype).view(m, interm_size // 2)
-                c_sf = c_sf_buf.view(torch.uint8).reshape(-1)[:sf_bytes]
+            # Allocate output tensors
+            c = torch.empty(m, interm_size // 2, dtype=a.dtype, device=a.device)
+            c_sf = torch.empty(m * interm_size // self.scaling_vector_size,
+                               dtype=a_sf.dtype,
+                               device=a_sf.device)
 
             # Create pointers.
             a_ptr = make_ptr(cutlass.Float4E2M1FN,
@@ -4292,11 +4267,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                 assumed_align=16)
             alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(),
                                  cute.AddressSpace.gmem)
-            alpha_ptrs = [alpha_ptr]
-            if alpha_up is not None:
-                alpha_ptrs.append(
-                    make_ptr(cutlass.Float32, alpha_up.data_ptr(),
-                             cute.AddressSpace.gmem))
+            alpha_up_ptr = make_ptr(cutlass.Float32, alpha_up.data_ptr(),
+                                    cute.AddressSpace.gmem)
             c_ptr = make_ptr(cutlass.Float4E2M1FN,
                              c.data_ptr(),
                              cute.AddressSpace.gmem,
@@ -4339,9 +4311,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                          self.activation_type, self.swiglu_limit_scalar,
                          self.use_expert_counts, self.num_local_experts,
                          self.situ_beta, self.situ_linear_beta,
-                         self.trtllm_gen_gated_layout)
-            if alpha_up is not None:
-                cache_key += ("split_up_alpha", )
+                         self.trtllm_gen_gated_layout,
+                         self.acc_release_by_iteration)
 
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
@@ -4358,6 +4329,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     situ_beta=self.situ_beta,
                     situ_linear_beta=self.situ_linear_beta,
                     trtllm_gen_gated_layout=self.trtllm_gen_gated_layout,
+                    acc_release_by_iteration=self.acc_release_by_iteration,
                 )
                 hardware_info = cutlass.utils.HardwareInfo()
                 max_active_clusters = hardware_info.get_max_active_clusters(
@@ -4370,7 +4342,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     b_sf_ptr,
                     c_ptr,
                     c_sf_ptr,
-                    *alpha_ptrs,
+                    alpha_ptr,
+                    alpha_up_ptr,
                     tile_idx_to_group_idx_ptr,
                     tile_idx_to_mn_limit_ptr,
                     permuted_idx_to_expanded_idx_ptr,
@@ -4385,8 +4358,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 ]
 
                 compiled_gemm = cute.compile(
-                    gemm.wrapper if alpha_up is None else
-                    gemm.wrapper_split_up_alpha,
+                    gemm.wrapper,
                     *compile_args,
                     tile_size=self.tile_size,
                     scaling_vector_size=self.scaling_vector_size,
@@ -4405,7 +4377,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 b_sf_ptr,
                 c_ptr,
                 c_sf_ptr,
-                *alpha_ptrs,
+                alpha_ptr,
+                alpha_up_ptr,
                 tile_idx_to_group_idx_ptr,
                 tile_idx_to_mn_limit_ptr,
                 permuted_idx_to_expanded_idx_ptr,
