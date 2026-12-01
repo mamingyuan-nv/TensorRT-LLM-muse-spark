@@ -608,7 +608,7 @@ TARGET_PATHS_DEP16 = {
 #: unless MUSESPARK_OPEN_DWDP_CTX_FMHA_ROUTES=1 adds the DEP target's routes (FUSE / trtllm-gen generation kernel, chosen by
 #: its DEP-tuned cost model; measured +1.5..+2.2% on the full-attention time of DWDP's 8K / 16K passes, 11-30).
 DWDP_PATHS: frozenset = frozenset(
-    {"preattn_prep", "attention_norm_gate", "dwdp_joins", "dwdp_routing"}
+    {"preattn_prep", "attention_norm_gate", "dwdp_joins", "dwdp_routing", "dwdp_moe"}
     | ({"context_gen_fmha", "context_fuse_fmha"} if os.environ.get("MUSESPARK_OPEN_DWDP_CTX_FMHA_ROUTES", "0") == "1" else set())
 )
 _DWDP_PRECONDITIONS = (

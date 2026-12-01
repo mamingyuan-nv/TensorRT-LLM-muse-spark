@@ -33,6 +33,7 @@ from tensorrt_llm.logger import logger
 
 from . import dispatch as _dispatch
 from .decoder import install_dwdp_joins
+from .dwdp_moe import install_dwdp_moe
 from .dwdp_routing import install_dwdp_routing
 
 
@@ -959,6 +960,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("dense_gemm_table", install_dense_gemm_table),
     ("dwdp_joins", install_dwdp_joins),
     ("dwdp_routing", install_dwdp_routing),
+    ("dwdp_moe", install_dwdp_moe),
 )
 
 

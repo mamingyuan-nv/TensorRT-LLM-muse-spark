@@ -329,6 +329,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "bitwise the built-in MUSESPARK_OPEN_FULL_ROUTING_* / CTX_FUSIONS routing)",
         "construct",
     ),
+    FastPath(
+        "dwdp_moe",
+        "a DWDP instance's MoE blocks run the built-in TP1 forward (router and pool, the built-in experts call "
+        "with DWDP's per-layer hooks, the routing memo's weights, finalize, cast, unpooler) with the finalize on "
+        "the target's op: the tile kernel below 160 tokens, the sparse-slot kernel with the per-slot gain reload "
+        "from 160, the activation dtype at the store (dwdp_moe.DwdpMoE, ops/fusions/finalize; bitwise the built-in "
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT / LARGE_FINALIZE_SPARSE / CTX_FUSIONS finalize)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
