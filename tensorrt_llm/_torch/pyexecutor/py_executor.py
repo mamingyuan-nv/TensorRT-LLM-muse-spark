@@ -480,6 +480,19 @@ def _forward_sub(executor, name: str):
     return _host_sub(executor, name) if _FORWARD_SUBS else _NO_SUB
 
 
+#: TLLM_HOST_PHASE_SCHEDULE_SUBS=1 (default off; with TLLM_HOST_PHASE_TIMING): the schedule phase's pieces as
+#: sub-timers -- sched.fetch (new requests: fetch, ADP placement, request objects), sched.disagg_poll (transfer polls
+#: and timeouts), sched.pad (the ADP pad reserve and dummy), sched.schedule (the capacity scheduler, incl. KV
+#: allocation for generation-init requests), sched.admit (the transfer window), sched.receive (generation-init
+#: receives) and inside it recv.prepare (the resource managers' preparation for them). Read once; diagnostic only.
+_SCHEDULE_SUBS = os.environ.get("TLLM_HOST_PHASE_SCHEDULE_SUBS", "0") == "1"
+
+
+def _schedule_sub(executor, name: str):
+    """``_host_sub`` for the schedule phase's pieces when _SCHEDULE_SUBS is on; the shared no-op context otherwise."""
+    return _host_sub(executor, name) if _SCHEDULE_SUBS else _NO_SUB
+
+
 #: TLLM_EXECUTOR_GC_FREEZE=1 (default off; read when warmup ends): once, at the end of the executor's warmup, a full
 #: collection, then gc.freeze() (every object alive then -- the model, the KV cache manager, the pool's tables -- moves
 #: to the permanent generation, so no later collection walks it) and generation 0's threshold raised to
@@ -5037,20 +5050,23 @@ class PyExecutor:
         self._l1_scheduling_gate(False)
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
-        new_requests = self._fetch_and_activate_new_requests()
+        with _schedule_sub(self, "sched.fetch"):
+            new_requests = self._fetch_and_activate_new_requests()
         if self._stop_processing_together():
             return None, None
 
         self._handle_control_request()
 
-        self.disagg.prepare_context_schedulable(new_requests)
-        self.disagg.poll_gen_transfers()
-        self.disagg.check_transfer_timeouts()
+        with _schedule_sub(self, "sched.disagg_poll"):
+            self.disagg.prepare_context_schedulable(new_requests)
+            self.disagg.poll_gen_transfers()
+            self.disagg.check_transfer_timeouts()
 
         iter_stats = self._init_iter_stats_if_sampled(len(new_requests))
 
-        self._acquire_adp_pad_reserve()
-        self._pad_attention_dp_dummy_request(defer_gen_pad_to_reserve=True)
+        with _schedule_sub(self, "sched.pad"):
+            self._acquire_adp_pad_reserve()
+            self._pad_attention_dp_dummy_request(defer_gen_pad_to_reserve=True)
 
         self._prefetch_for_context_requests()
 
@@ -5124,8 +5140,9 @@ class PyExecutor:
                 request.draft_tokens = [0] * self.max_total_draft_tokens
 
         self._l1_scheduling_gate(True)
-        scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
-        )
+        with _schedule_sub(self, "sched.schedule"):
+            scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
+            )
 
         # Must run after _schedule(): the empty scheduled batch it repairs does
         # not exist until the capacity scheduler has returned its verdict.
@@ -5137,11 +5154,13 @@ class PyExecutor:
 
         if self.kv_cache_transceiver:
             wait_for_disagg_gen_transfer_progress = False
-            admitted_disagg_gen_init_requests, wait_for_disagg_gen_transfer_progress = (
-                self.disagg.admit(scheduler_fitting_disagg_gen_init_requests))
+            with _schedule_sub(self, "sched.admit"):
+                admitted_disagg_gen_init_requests, wait_for_disagg_gen_transfer_progress = (
+                    self.disagg.admit(scheduler_fitting_disagg_gen_init_requests))
             # Prepare KV cache manager resources only for requests admitted
             # into the transfer window this iteration.
-            self.disagg.receive_gen_init(admitted_disagg_gen_init_requests)
+            with _schedule_sub(self, "sched.receive"):
+                self.disagg.receive_gen_init(admitted_disagg_gen_init_requests)
 
             self.disagg.poll_progress_when_idle()
 
@@ -10191,6 +10210,10 @@ class PyExecutor:
         """Prepare resource-manager state for gen-init requests about to
         receive their KV cache; the coordinator calls this right before it
         starts the receive."""
+        with _schedule_sub(self, "recv.prepare"):
+            self._prepare_disagg_gen_resources_impl(requests)
+
+    def _prepare_disagg_gen_resources_impl(self, requests: List[LlmRequest]) -> None:
         disagg_gen_init_to_prepare = ScheduledRequests()
         disagg_gen_init_to_prepare.context_requests_last_chunk = requests
 
