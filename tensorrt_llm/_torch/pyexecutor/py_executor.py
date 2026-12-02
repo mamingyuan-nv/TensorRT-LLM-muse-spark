@@ -4,6 +4,7 @@
 import atexit
 import dataclasses
 import datetime
+import json
 import math
 import os
 import sys
@@ -799,6 +800,11 @@ class PyExecutor:
     # close (TRTLLM_KV_DEFER_CLOSE=1). Declared on the class so instances built
     # without running __init__ read it too.
     _kv_defer_close_armed = False
+    # TRTLLM_GEN_HOST_BUDGET=1 (default off): the per-step host budget
+    # (step_host_budget.StepHostBudget) for KV admits and deferred closes; None
+    # when off. Declared on the class for instances built without __init__.
+    _host_budget = None
+    _host_budget_log_every = 0
 
     def __init__(
             self,
@@ -1664,6 +1670,7 @@ class PyExecutor:
         # External KV pool hooks (TRTLLM_KV_HOOKS, kv_hooks.py; e.g. atrium); None when off.
         from . import kv_hooks
         self._kv_hooks = kv_hooks.load(self)
+        self._maybe_init_host_budget()
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
         # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
         # (_dispatch_parked_prefix_loads). Off by default.
@@ -7006,6 +7013,56 @@ class PyExecutor:
             return torch.cuda.stream(self.execution_stream)
         return nullcontext()
 
+    def _maybe_init_host_budget(self) -> None:
+        """The per-step host budget for KV admits and deferred closes.
+
+        TRTLLM_GEN_HOST_BUDGET=1 gives this rank one StepHostBudget:
+        TRTLLM_GEN_HOST_BUDGET_PRE_MS (default 5) for the admits before the
+        launch, TRTLLM_GEN_HOST_BUDGET_POST_MS (default 15) for the deferred
+        closes after it (0: unlimited). The scheduler (admit deferral,
+        pressure flush), the KV cache manager (budgeted flush, pending-close
+        pages) and the scheduler's page holder (OR'ed with the gen relay's)
+        share it. Reset at each overlap-loop iteration's start; its stats are
+        logged every TRTLLM_GEN_HOST_BUDGET_LOG_EVERY (default 4000)
+        iterations. Host-only bookkeeping: no collective, no CUDA call. The
+        closes are budgeted only with TRTLLM_KV_DEFER_CLOSE=1 (without it they
+        run where the requests finish, outside the budget). Needs
+        KVCacheManagerV2, KVCacheV2Scheduler and the overlap loop; off
+        otherwise."""
+        if os.environ.get("TRTLLM_GEN_HOST_BUDGET", "0") != "1":
+            return
+        if not self._is_kv_manager_v2 or not hasattr(self.scheduler, "set_host_budget"):
+            logger.warning("TRTLLM_GEN_HOST_BUDGET=1 needs KVCacheManagerV2 and the V2 scheduler: host budget off")
+            return
+        if self.disable_overlap_scheduler or self.dist.pp_size > 1:
+            # Only the overlap loop resets it each iteration: elsewhere one step's allowance would never refill.
+            logger.warning("TRTLLM_GEN_HOST_BUDGET=1 needs the overlap executor loop (no PP): host budget off")
+            return
+        from .step_host_budget import StepHostBudget
+
+        pre = float(os.environ.get("TRTLLM_GEN_HOST_BUDGET_PRE_MS", "5"))
+        post = float(os.environ.get("TRTLLM_GEN_HOST_BUDGET_POST_MS", "15"))
+        self._host_budget = StepHostBudget(pre, post)
+        self._host_budget_log_every = max(0, int(os.environ.get("TRTLLM_GEN_HOST_BUDGET_LOG_EVERY", "4000")))
+        self.scheduler.set_host_budget(self._host_budget)
+        self.scheduler.add_page_holder(self._host_budget.pending)
+        self.kv_cache_manager._host_budget = self._host_budget
+        deferred = getattr(self.kv_cache_manager, "_defer_close_enabled", False)
+        logger.info(f"Host budget on: pre-launch {pre} ms, post-launch {post} ms a step; deferred close "
+                    f"{'on' if deferred else 'OFF (closes are not budgeted)'}")
+
+    def _host_budget_step(self) -> None:
+        """The host budget at an overlap-loop iteration's start, before scheduling: the step that ended into the
+        budget's histograms; every TRTLLM_GEN_HOST_BUDGET_LOG_EVERY iterations one stats line."""
+        budget = self._host_budget
+        budget.reset(self.iter_counter, self._latest_prev_device_step_time_ms)
+        every = self._host_budget_log_every
+        if every and self.iter_counter > 0 and self.iter_counter % every == 0:
+            stats = budget.stats()
+            stats.update(self.scheduler.host_budget_stats())
+            logger.info(f"Host budget stats rank {self.dist.rank} iter {self.iter_counter}: "
+                        f"{json.dumps(stats, separators=(',', ':'))}")
+
     def _executor_loop_overlap(self):
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
@@ -7059,6 +7116,8 @@ class PyExecutor:
                     self._wait_for_model_engine_input_copy()
                 if ht is not None:
                     ht.mark("head")
+                if self._host_budget is not None:
+                    self._host_budget_step()
                 scheduled_batch, iter_stats = self._prepare_and_schedule_batch()
                 if ht is not None:
                     ht.mark("schedule")
@@ -7296,8 +7355,11 @@ class PyExecutor:
                 if self._kv_defer_close_armed:
                     # Close the caches of requests that finished in the
                     # previous iteration here, after this iteration's forward
-                    # step is queued and before waiting for the previous one.
-                    self.kv_cache_manager.flush_deferred_closes()
+                    # step is queued and before waiting for the previous one
+                    # (with the host budget: oldest first, within its
+                    # post-launch allowance; the rest at the next flush).
+                    self.kv_cache_manager.flush_deferred_closes(
+                        budget=self._host_budget)
                 self._kv_pool_after_launch()
 
                 if self.previous_batch is not None and should_process_previous_batch:

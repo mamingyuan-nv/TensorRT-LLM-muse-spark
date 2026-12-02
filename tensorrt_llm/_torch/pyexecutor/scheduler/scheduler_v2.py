@@ -1004,6 +1004,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._async_transfer_manager = None
         # Registered by PyExecutor under the gen relay; see set_page_holder.
         self._page_holder = None
+        # Registered by PyExecutor beside it (OR'ed, never replacing it); see add_page_holder.
+        self._extra_page_holders: list = []
+        # TRTLLM_GEN_HOST_BUDGET (default off): the executor's per-step host budget; see set_host_budget.
+        self._host_budget = None
+        self._admit_budget_deferred = 0
+        self._pressure_flushes = 0
+        self._pressure_flush_closes = 0
 
         # Opt-out escape hatch for the blocked-pending-context fast path (see
         # _pending_ctx_certainly_blocked). On by default: the skip is decision-
@@ -1118,6 +1125,30 @@ class KVCacheV2Scheduler(RequestScheduler):
         come back without any scheduling (the gen relay's copy, connectors/mooncake_store/gen_relay.py), so a pass
         that cannot allocate meanwhile is not a deadlock."""
         self._page_holder = holds_pages
+
+    def add_page_holder(self, holds_pages) -> None:
+        """Register one more `holds_pages() -> bool`, OR'ed with the one set_page_holder registered (and every other
+        added one) rather than replacing it: the host budget's deferred admits and closes."""
+        self._extra_page_holders.append(holds_pages)
+
+    def _pages_held(self) -> bool:
+        return (self._page_holder is not None and self._page_holder()) or any(h() for h in self._extra_page_holders)
+
+    def set_host_budget(self, budget) -> None:
+        """Register the executor's StepHostBudget (TRTLLM_GEN_HOST_BUDGET; pyexecutor/step_host_budget.py).
+
+        With it, phase 1 (a) keeps a generation-init request in DISAGG_GENERATION_INIT for a later pass when this
+        pass already admitted one and the admit's predicted cost would overrun the pre-launch allowance -- reporting
+        no deficit, committing nothing to the headroom gate -- and times every admit into the budget; (b) on a
+        headroom refusal, reports each short pool group's deficit and, while the KV cache manager holds deferred
+        closes (TRTLLM_KV_DEFER_CLOSE), closes the oldest of them at once until the group fits or none is left, then
+        asks the gate again (the pressure flush: deferring the closes never makes an admission wait). None: off."""
+        self._host_budget = budget
+
+    def host_budget_stats(self) -> dict:
+        """The scheduler's side of the host budget's stats line."""
+        return {"admit_budget_deferred": self._admit_budget_deferred, "pressure_flushes": self._pressure_flushes,
+                "pressure_flush_closes": self._pressure_flush_closes}
 
     def set_async_transfer_manager(self, mgr) -> None:
         """Register the AsyncTransferManager the deadlock detector consults.
@@ -1402,11 +1433,29 @@ class KVCacheV2Scheduler(RequestScheduler):
                         req.prompt_len + draft + getattr(mgr, "_kv_alloc_extra_tokens", mgr.num_extra_kv_tokens)
                     )
                     why = gen_headroom.refusal(req, prompt_tokens, draft)
+                    if why is not None and self._host_budget is not None:
+                        why = self._host_budget_refusal(gen_headroom, req, prompt_tokens, draft)
                     if why is not None:
                         self._note_gen_init_hold(req, why)
                         req_it += 1
                         continue
+                host_budget = self._host_budget
+                if host_budget is not None:
+                    blocks = self._gen_init_blocks(
+                        req, gen_headroom, prompt_tokens if gen_headroom is not None else None
+                    )
+                    if not host_budget.allow("admit", blocks):
+                        # Past the pre-launch allowance and not this pass's first admit: retried next pass. No
+                        # deficit (the pages may well be there) and nothing committed to the gate.
+                        host_budget.note_deferred("admit")
+                        self._admit_budget_deferred += 1
+                        req_it += 1
+                        continue
+                    t_admit = time.perf_counter()
                 action, tokens = self._try_schedule_disagg_gen_init(req, budget)
+                if host_budget is not None:
+                    host_budget.charge("admit", time.perf_counter() - t_admit, blocks,
+                                       measured=action is ScheduleAction.SCHEDULED)
                 if action is ScheduleAction.STOP:
                     break
                 if action is ScheduleAction.SKIP:
@@ -3601,6 +3650,40 @@ class KVCacheV2Scheduler(RequestScheduler):
         }
         return {pg: (int(stats[pg].available), windows) for pg, windows in windows_by_group.items()}
 
+    def _gen_init_blocks(
+        self, req: LlmRequest, gate: Optional[_GenInitHeadroom], prompt_tokens: Optional[int]
+    ) -> int:
+        """The pages an admit allocates (its cost model's unit): the gate's prompt pages over every GPU pool group,
+        or without the gate the prompt's full-attention pages."""
+        if gate is not None and prompt_tokens is not None:
+            return sum(gate.prompt_pages(pg, prompt_tokens) for pg in gate.free)
+        return -(-int(req.prompt_len) // max(1, int(self.kv_cache_manager.tokens_per_block))) + 1
+
+    def _host_budget_refusal(self, gate: _GenInitHeadroom, req: LlmRequest, prompt_tokens: int,
+                             draft: int) -> Optional[str]:
+        """The host budget on a headroom refusal: report every short pool group's deficit to it and, while the
+        manager holds deferred closes, close the oldest at once until that group fits (the pressure flush), then
+        refresh the gate's free pages and ask it again. Returns the gate's answer after that."""
+        budget = self._host_budget
+        mgr = self.kv_cache_manager
+        growth = gate.growth_tokens(req, draft)
+        missing = {}
+        for pg in gate.free:
+            need = gate.prompt_pages(pg, prompt_tokens) + gate.growth_pages(pg, growth) + gate.reserve[pg]
+            if gate.free[pg] < need:
+                missing[pg] = need - gate.free[pg]
+                budget.note_deficit(pg, missing[pg], gate.free[pg])
+        flush = getattr(mgr, "flush_deferred_closes_for", None)
+        if not missing or flush is None or not getattr(mgr, "_deferred_closes", ()):
+            return gate.refusal(req, prompt_tokens, draft)
+        gained = flush(missing, budget)  # {pool group: pages the closes gave back}
+        self._pressure_flushes += 1
+        self._pressure_flush_closes += gained.pop("closes", 0)
+        for pg, n in gained.items():
+            if pg in gate.free:
+                gate.free[pg] += n
+        return gate.refusal(req, prompt_tokens, draft)
+
     def _note_gen_init_hold(self, req: LlmRequest, why: str) -> None:
         self._gen_init_holds += 1
         if self._gen_init_holds == 1 or self._gen_init_holds % 1000 == 0:
@@ -4644,7 +4727,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ) or (
             self._async_transfer_manager is not None
             and self._async_transfer_manager.has_any_inflight_requests()
-        ) or (self._page_holder is not None and self._page_holder()) or self._kv_pool_holds_pages()
+        ) or self._pages_held() or self._kv_pool_holds_pages()
         if transfer_holding:
             if self._stalled_schedules:
                 logger.debug(

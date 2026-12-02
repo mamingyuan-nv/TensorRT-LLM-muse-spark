@@ -1810,6 +1810,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _defer_close_armed: bool = False
     _defer_close_scope: bool = False
     _deferred_closes: Tuple[Tuple[int, _KVCache], ...] = ()
+    # TRTLLM_GEN_HOST_BUDGET (default off): the executor's StepHostBudget; see flush_deferred_closes.
+    _host_budget = None
     # Under TRTLLM_KV_SWA_ENDPOINT_RETIRE: the conversation manager, which also
     # takes SWA branch snapshots (see _SwaEndpointRetirer).
     _swa_retirer: Optional["_SwaEndpointRetirer"] = None
@@ -6872,14 +6874,76 @@ class KVCacheManagerV2(BaseResourceManager):
         finally:
             self._defer_close_scope = outer
 
-    def flush_deferred_closes(self) -> int:
+    def flush_deferred_closes(self, budget=None) -> int:
         """Close the caches whose close() free_resources deferred, in the order
-        their requests finished. Returns how many were closed."""
-        pending, self._deferred_closes = self._deferred_closes, ()
+        their requests finished. Returns how many were closed.
+
+        With ``budget`` (the executor's StepHostBudget, the overlap loop's flush
+        after the launch): oldest first while ``budget.allow("close", ...)``
+        lets them go -- at least one a step, past the post-launch allowance
+        only a close that covers this step's refused admission (or the recent
+        need) -- each timed into the budget; the rest stay queued for the next
+        flush. Without it every deferred close runs, as before (the idle wait,
+        a control request, disarm and shutdown flush everything)."""
+        if budget is None:
+            pending, self._deferred_closes = self._deferred_closes, ()
+            for request_id, kv_cache in pending:
+                blocks = int(kv_cache.num_blocks) if self._host_budget is not None else 0
+                kv_cache.close()
+                self.impl.clear_stats_excluded(request_id)
+                if self._host_budget is not None:
+                    self._host_budget.note_closed({-1: blocks})
+            return len(pending)
+        pending = self._deferred_closes
+        done = 0
+        free_now = None
         for request_id, kv_cache in pending:
+            blocks = int(kv_cache.num_blocks)
+            gives = {-1: blocks}
+            if not budget.allow("close", blocks, gives=gives):
+                if free_now is None:
+                    stats = self._get_storage_statistics(GPU_LEVEL)
+                    free_now = {pg: int(st.available) for pg, st in enumerate(stats)}
+                if not budget.allow("close", blocks, gives=gives, free_now=free_now):
+                    break
+            t0 = time.perf_counter()
             kv_cache.close()
+            budget.charge("close", time.perf_counter() - t0, blocks, gives=gives)
             self.impl.clear_stats_excluded(request_id)
-        return len(pending)
+            budget.note_closed(gives)
+            done += 1
+        self._deferred_closes = pending[done:]
+        for _, kv_cache in self._deferred_closes:
+            budget.note_deferred("close", {-1: int(kv_cache.num_blocks)})
+        return done
+
+    def flush_deferred_closes_for(self, missing, budget=None) -> dict:
+        """The host budget's pressure flush (the scheduler, on a refused generation-init admission, before the launch):
+        close deferred caches, oldest first, until every pool group in ``missing`` ({pool group: pages}) gained
+        that many available GPU pages or none is left; each close timed into ``budget`` and its pages taken off the
+        step's shortfall. Returns {pool group: pages gained, ..., "closes": how many closed}."""
+        if not self._deferred_closes:
+            return {"closes": 0}
+        start = [int(st.available) for st in self._get_storage_statistics(GPU_LEVEL)]
+        gained = {pg: 0 for pg in range(len(start))}
+        closes = 0
+        while self._deferred_closes:
+            (request_id, kv_cache), self._deferred_closes = self._deferred_closes[0], self._deferred_closes[1:]
+            blocks = int(kv_cache.num_blocks)
+            t0 = time.perf_counter()
+            kv_cache.close()
+            seconds = time.perf_counter() - t0
+            self.impl.clear_stats_excluded(request_id)
+            closes += 1
+            if budget is not None:
+                budget.charge("close", seconds, blocks, gives={-1: blocks})
+                budget.note_closed({-1: blocks})
+            now = self._get_storage_statistics(GPU_LEVEL)
+            gained = {pg: int(now[pg].available) - start[pg] for pg in range(len(start))}
+            if all(gained.get(int(pg), 0) >= int(n) for pg, n in missing.items()):
+                break
+        gained["closes"] = closes
+        return gained
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while
@@ -6937,6 +7001,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._detach_index_slot(kv_cache)
                 self.index_mapper.remove_sequence(request.py_request_id)
             self._deferred_closes = (*self._deferred_closes, (request.py_request_id, kv_cache))
+            if self._host_budget is not None:
+                self._host_budget.note_pending_close({-1: int(kv_cache.num_blocks)})
             return
         if self._kvcm_timer is None:
             kv_cache.close()
