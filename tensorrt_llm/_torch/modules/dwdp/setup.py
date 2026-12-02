@@ -63,6 +63,7 @@ from .vmm import (
     release_handle,
     tensor_from_ptr,
 )
+from .split_moe import SplitBf16OpBackend, split_large_enabled
 from .weight_buffer import WeightBuffer
 from .weight_manager import (DWDPWeightManager, ct_memcpy_batch, interleave_peers, pull_ctypes_enabled,
                              pull_peer_groups, pull_slice_bytes)
@@ -247,6 +248,8 @@ def setup_dwdp(
 
     # 5. WeightBuffer: composite VA layout
     logger.info("[DWDP Setup] Creating weight buffer (composite VA layout)...")
+    # RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1): the layers whose MoE can run in expert windows.
+    split_layers = _split_capable_layers(model, layer_indices) if split_large_enabled() else None
     try:
         weight_buffer = WeightBuffer.create(
             layer_weight_specs=layer_weight_specs,
@@ -256,6 +259,8 @@ def setup_dwdp(
             dwdp_size=mapping.dwdp_size,
             device_id=device_id,
             num_slots=num_prefetch_slots,
+            peer_ranges=transport.get_peer_ranges() if split_layers is not None else None,
+            split_layers=split_layers,
         )
     except BaseException:
         _release_during_rollback(transport, "transport")
@@ -319,6 +324,10 @@ def setup_dwdp(
             decoder_model.dwdp_dense = DenseDWDP(
                 model, comm, mapping.dwdp_rank, device_id, num_dense_slots
             )
+        for layer_idx in layer_indices:
+            if weight_buffer.is_split_layer(layer_idx):
+                _, leaf = _get_moe_and_experts(decoder_model.layers[layer_idx])
+                leaf.op_backend = SplitBf16OpBackend(leaf.op_backend, weight_manager, layer_idx)
     except BaseException:
         _release_during_rollback(weight_manager, "weight manager")
         raise
@@ -331,6 +340,20 @@ def setup_dwdp(
 
     logger.info("[DWDP Setup] Setup complete.")
     return weight_manager
+
+
+def _split_capable_layers(model: nn.Module, layer_indices: List[int]) -> List[int]:
+    """RING-SPLIT: the MoE layers whose leaf is FlashInfer's TRTLLM-Gen BF16 MoE (``run_moe`` ->
+    ``op_backend.run_bf16_moe``, routing separated): those can run in expert windows."""
+    layers = _get_decoder_model(model).layers
+    out = []
+    for layer_idx in layer_indices:
+        _, leaf = _get_moe_and_experts(layers[layer_idx])
+        if (leaf is not None and type(leaf).__name__ == "FlashinferTrtllmGenBf16Impl"
+                and hasattr(getattr(leaf, "op_backend", None), "run_bf16_moe")):
+            out.append(layer_idx)
+    logger.info(f"[DWDP Setup] RING-SPLIT: layers that can run in expert windows: {out}")
+    return out
 
 
 def teardown_dwdp(

@@ -261,6 +261,10 @@ class DWDPWeightManager:
         "_issue_err",
         "_device_id",
         "_issue_ctl_mtime",
+        "_units",
+        "_unit_slots",
+        "_first_unit",
+        "_split_done",
     )
 
     def __init__(
@@ -405,6 +409,17 @@ class DWDPWeightManager:
         self._issue_ctl_mtime = None
         if use_thread and self._use_batched_prefetch:
             self._start_issue_thread()
+        # RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1, planned by the weight buffer): the pass is a sequence of units
+        # (a layer, or one part of a split layer); unit u uses ring slot unit_slot(u). None: today's per-layer ring.
+        self._units = weight_buffer.split_units() if hasattr(weight_buffer, "split_units") else None
+        if self._units is not None:
+            self._unit_slots = [weight_buffer.unit_slot(u) for u in range(len(self._units))]
+            self._first_unit = {}
+            for u, (layer, _) in enumerate(self._units):
+                self._first_unit.setdefault(layer, u)
+            self._split_done = set()
+            if self._pull_stats is not None:
+                self._pull_stats = PullStats(self._pull_stats.every, 0)  # keyed by unit index
 
         logger.info(
             f"[DWDPWeightManager] Initialized: rank={dwdp_rank}/{dwdp_size}, "
@@ -532,6 +547,9 @@ class DWDPWeightManager:
 
     def _issue_prefetch(self, layer_idx: int, buf_idx: int, stream: torch.cuda.Stream, last_buf) -> None:
         """Enqueue one layer's pull on ``stream`` (on the executor thread, or on the issue thread)."""
+        if isinstance(layer_idx, tuple):  # RING-SPLIT unit ("unit", u)
+            self._issue_unit(layer_idx[1], buf_idx, stream, last_buf)
+            return
         with torch.cuda.stream(stream):
             # WAR hazard: wait until compute finishes reading this buffer slot
             # before overwriting it with new P2P data.
@@ -790,6 +808,9 @@ class DWDPWeightManager:
             raise KeyError(
                 f"Layer {layer_idx} is not a MoE layer. Valid layers: {self._moe_layer_indices}"
             )
+        if getattr(self, "_units", None) is not None:
+            self._wait_and_bind_units(backend_module, layer_idx)
+            return
 
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         compute_stream = torch.cuda.current_stream(
@@ -840,6 +861,9 @@ class DWDPWeightManager:
             raise KeyError(
                 f"Layer {layer_idx} is not a MoE layer. Valid layers: {self._moe_layer_indices}"
             )
+        if getattr(self, "_units", None) is not None:
+            self._record_compute_units(layer_idx)
+            return
 
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         compute_stream = torch.cuda.current_stream(
@@ -854,6 +878,9 @@ class DWDPWeightManager:
 
     def start_forward(self) -> None:
         """Issue, in sequence order, every copy whose buffer slot is free."""
+        if getattr(self, "_units", None) is not None:
+            self._start_forward_units()
+            return
         num_layers = len(self._moe_layer_indices)
         while True:
             layer_idx = self._moe_layer_indices[self._next_issue % num_layers]
@@ -863,6 +890,215 @@ class DWDPWeightManager:
             self._busy_slots.update(slots)
             self.prefetch_layer(layer_idx)
             self._next_issue += 1
+
+    # --- RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1): units instead of layers ---
+
+    def _compute_stream(self):
+        return torch.cuda.current_stream(torch.device("cuda", self._weight_buffer.device_id))
+
+    def _start_forward_units(self) -> None:
+        """Issue, in unit order, every unit pull whose ring slot is free."""
+        n = len(self._units)
+        while True:
+            u = self._next_issue % n
+            slot = self._unit_slots[u]
+            if slot in self._busy_slots:
+                return
+            self._busy_slots.add(slot)
+            self._prefetch_unit(u)
+            self._next_issue += 1
+
+    def _prefetch_unit(self, u: int) -> None:
+        if self._slice_ctl is not None:
+            self._poll_issue_ctl()
+        buf_idx = self._unit_slots[u]
+        stream = self._copy_streams[self._issue_seq % len(self._copy_streams)]
+        self._issue_seq += 1
+        last_buf = self._last_issued_buf if len(self._copy_streams) > 1 else None
+        self._last_issued_buf = buf_idx
+        if self._issue_thread is not None:
+            with self._issue_cv:
+                self._issue_enq += 1
+                self._buf_issue_seq[buf_idx] = self._issue_enq
+                self._issue_jobs.append((self._issue_enq, ("unit", u), buf_idx, stream, last_buf))
+                self._issue_cv.notify_all()
+        else:
+            self._issue_unit(u, buf_idx, stream, last_buf)
+
+    def _issue_unit(self, u: int, buf_idx: int, stream: torch.cuda.Stream, last_buf) -> None:
+        """Enqueue unit ``u``'s pull on ``stream``: a whole layer, or one part of a split layer."""
+        layer_idx, part = self._units[u]
+        with torch.cuda.stream(stream):
+            stream.wait_event(self._consume_events[buf_idx])
+            if last_buf is not None:
+                stream.wait_event(self._prefetch_events[last_buf])
+            stats = self._pull_stats
+            if stats is not None:
+                t0 = stats.mark(stream)
+            if part is None:
+                if self._use_batched_prefetch:
+                    self._prefetch_layer_batched(layer_idx, stream)
+                else:
+                    self._prefetch_layer_per_slice(layer_idx)
+                nbytes = self._layer_pull_bytes(layer_idx) if stats is not None else 0
+            else:
+                plan = self._part_plan(layer_idx, part)
+                self._run_plan((layer_idx, part), plan, stream)
+                nbytes = int(sum(plan[2]))
+            self._prefetch_events[buf_idx].record(stream)
+            if stats is not None:
+                stats.issued(u, t0, stats.mark(stream), nbytes)
+
+    def _part_plan(self, layer_idx: int, part: int):
+        """``(dst, src, size)`` of one part: each piece's experts from its owner into the part view, sliced and
+        interleaved across peers like a layer's plan."""
+        key = (layer_idx, part)
+        plan = self._batched_copy_plans.get(key)
+        if plan is not None:
+            return plan
+        wb = self._weight_buffer
+        per_peer: Dict[int, List[Tuple[int, int, int]]] = {}
+        for name in wb.weight_names(layer_idx):
+            view = wb.part_view(layer_idx, part, name)
+            pos = 0
+            for owner, a, b in wb.split_parts(layer_idx)[part]:
+                peer_start = self._peer_ranges[owner][0]
+                src = self._peer_views[(owner, layer_idx, name)][a - peer_start: b - peer_start]
+                dst = view[pos: pos + b - a]
+                total = dst.numel() * dst.element_size()
+                lst = per_peer.setdefault(owner, [])
+                off = 0
+                while off < total:
+                    sz = min(self._slice_bytes, total - off)
+                    lst.append((dst.data_ptr() + off, src.data_ptr() + off, sz))
+                    off += sz
+                pos += b - a
+        plan = interleave_peers(per_peer, self._dwdp_rank, self._dwdp_size, self._peer_groups)
+        self._batched_copy_plans[key] = plan
+        return plan
+
+    def _run_plan(self, key, plan, stream: torch.cuda.Stream) -> None:
+        """Issue a cached ``(dst, src, size)`` plan as one batched copy (ctypes when enabled)."""
+        dst_ptrs, src_ptrs, sizes = plan
+        if not dst_ptrs:
+            return
+        if self._ct_fn is not None:
+            arrs = self._ct_plans.get(key)
+            if arrs is None or arrs[3] is not plan:
+                import numpy as np
+
+                arrs = (np.array(dst_ptrs, dtype=np.uint64), np.array(src_ptrs, dtype=np.uint64),
+                        np.array(sizes, dtype=np.uint64), plan)
+                self._ct_plans[key] = arrs
+            nd, ns, nz, _ = arrs
+            n = len(nd)
+            step = self._issue_chunk if self._issue_chunk > 0 else n
+            attr_ptr = int(self._ct_attr.getPtr())
+            for a in range(0, n, step):
+                m = min(step, n - a)
+                err = self._ct_fn(nd.ctypes.data + 8 * a, ns.ctypes.data + 8 * a, nz.ctypes.data + 8 * a, m,
+                                  attr_ptr, self._ct_idx.ctypes.data, 1, stream.cuda_stream)
+                if err != 0:
+                    raise RuntimeError(f"cuMemcpyBatchAsync failed for DWDP prefetch ({key}, copies={m}): {err}")
+            return
+        from cuda.bindings import runtime as cudart
+
+        attr = cudart.cudaMemcpyAttributes()
+        attr.srcAccessOrder = cudart.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
+        (err,) = cudart.cudaMemcpyBatchAsync(dst_ptrs, src_ptrs, sizes, len(dst_ptrs), [attr], [0], 1,
+                                             stream.cuda_stream)
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"cudaMemcpyBatchAsync failed for DWDP prefetch ({key}, copies={len(dst_ptrs)}): {err}")
+
+    def _sync_units_to(self, layer_idx: int) -> None:
+        """The pass must be at ``layer_idx``'s first unit; otherwise drop the queued copies and restart there."""
+        u0 = self._first_unit[layer_idx]
+        if self._next_bind % len(self._units) != u0:
+            self._wait_issued(None)
+            torch.cuda.synchronize(self._weight_buffer.device_id)
+            self._next_bind = self._next_issue = u0
+            self._busy_slots.clear()
+            self._split_done.clear()
+            if self._pull_stats is not None:
+                self._pull_stats.reset()
+
+    def _wait_and_bind_units(self, backend_module: torch.nn.Module, layer_idx: int) -> None:
+        self._sync_units_to(layer_idx)
+        self._start_forward_units()
+        u0 = self._first_unit[layer_idx]
+        if not self._weight_buffer.is_split_layer(layer_idx):
+            slot = self._unit_slots[u0]
+            compute_stream = self._compute_stream()
+            if self._pull_stats is not None:
+                self._pull_stats.needed(u0, self._pull_stats.mark(compute_stream))
+            self._wait_issued(slot)
+            compute_stream.wait_event(self._prefetch_events[slot])
+        else:
+            self._split_done.discard(layer_idx)
+        # A split layer binds without waiting: its windowed call waits per part (wait_part).
+        for name in self._weight_buffer.weight_names(layer_idx):
+            getattr(backend_module, name).data = self._weight_buffer.get_full_tensor(layer_idx, name)
+
+    def wait_part(self, layer_idx: int, part: int) -> None:
+        """Compute stream waits for part ``part`` of split layer ``layer_idx`` (must be the next unit to bind)."""
+        u = self._first_unit[layer_idx] + part
+        if self._next_bind % len(self._units) != u:
+            raise RuntimeError(f"DWDP RING-SPLIT: layer {layer_idx} part {part} is not the next unit "
+                               f"({self._next_bind % len(self._units)} != {u}); parts must run once, in order")
+        slot = self._unit_slots[u]
+        compute_stream = self._compute_stream()
+        if self._pull_stats is not None:
+            self._pull_stats.needed(u, self._pull_stats.mark(compute_stream))
+        self._wait_issued(slot)
+        compute_stream.wait_event(self._prefetch_events[slot])
+
+    def done_part(self, layer_idx: int, part: int) -> None:
+        """After part ``part``'s kernel is enqueued: release its slot and issue the pulls this unblocks."""
+        u = self._first_unit[layer_idx] + part
+        slot = self._unit_slots[u]
+        self._consume_events[slot].record(self._compute_stream())
+        self._busy_slots.discard(slot)
+        self._next_bind += 1
+        if u + 1 == len(self._units) or self._units[u + 1][0] != layer_idx:
+            self._split_done.add(layer_idx)
+        self._start_forward_units()
+
+    def num_parts(self, layer_idx: int) -> int:
+        return len(self._weight_buffer.split_parts(layer_idx))
+
+    def split_windows(self, layer_idx: int, gemm1_weights: torch.Tensor, gemm2_weights: torch.Tensor):
+        """The windows of split layer ``layer_idx``: the local experts (no wait), then each part."""
+        from .split_moe import Window
+
+        wb = self._weight_buffer
+        ls, le = wb.local_start, wb.local_end
+        wins = [Window(gemm1_weights[ls:le], gemm2_weights[ls:le], ls, le - ls)]
+        g1, g2 = "w3_w1_weight", "w2_weight"
+        for p in range(self.num_parts(layer_idx)):
+            v1, v2 = wb.part_view(layer_idx, p, g1), wb.part_view(layer_idx, p, g2)
+            wins.append(Window(v1, v2, 0, v1.shape[0], wb.part_lut(layer_idx, p),
+                               wait=(lambda p=p: self.wait_part(layer_idx, p)),
+                               done=(lambda p=p: self.done_part(layer_idx, p))))
+        return wins
+
+    def _record_compute_units(self, layer_idx: int) -> None:
+        compute_stream = self._compute_stream()
+        u0 = self._first_unit[layer_idx]
+        n = len(self._units)
+        if self._weight_buffer.is_split_layer(layer_idx):
+            # Parts the windowed call did not release (a call that ran unsplit, or no call): release them now.
+            while (layer_idx not in self._split_done and self._next_bind % n >= u0
+                   and self._units[self._next_bind % n][0] == layer_idx):
+                p = self._next_bind % n - u0
+                self.wait_part(layer_idx, p)
+                self.done_part(layer_idx, p)
+            self._split_done.discard(layer_idx)
+            return
+        slot = self._unit_slots[u0]
+        self._consume_events[slot].record(compute_stream)
+        self._busy_slots.discard(slot)
+        self._next_bind += 1
+        self._start_forward_units()
 
     def _layer_pull_bytes(self, layer_idx: int) -> int:
         """Bytes a layer's prefetch copies from its peers (cached per layer; for the pull statistics)."""
