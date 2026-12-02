@@ -165,6 +165,51 @@ def test_without_a_budget_a_refusal_never_flushes():
     assert mgr.prepared == []
 
 
+# ---------------------------------------------------------------- the external pool's deficit report
+
+
+def pool_reports(monkeypatch):
+    """An external KV pool's hooks (kv_hooks.on_kv_deficit, which the headroom gate's on_deficit calls): its reports."""
+    reports = []
+    hooks = SimpleNamespace(on_kv_deficit=lambda pg, pages, req: reports.append((pg, pages, req.py_request_id)))
+    monkeypatch.setattr(gh.sv2, "_kv_hooks", lambda: hooks)
+    return reports
+
+
+def test_a_refusal_is_reported_to_the_pool_once_with_or_without_the_budget(monkeypatch):
+    reports = pool_reports(monkeypatch)
+    schedule(tight(), [gh.decoding(1), gh.decoding(2), gh.incoming(9)], holding_ids={1, 2})
+    assert len(reports) == 1 and reports[0][0] == 0 and reports[0][2] == 9 and reports[0][1] > 0
+    unbudgeted = reports[0]
+    reports.clear()
+    b = budget()
+    b.reset(0)
+    schedule(tight(), [gh.decoding(1), gh.decoding(2), gh.incoming(9)], holding_ids={1, 2}, host_budget=b)
+    assert reports == [unbudgeted]  # nothing deferred to flush: the same single report
+
+
+def test_after_a_pressure_flush_the_pool_hears_once_what_is_still_missing(monkeypatch):
+    reports = pool_reports(monkeypatch)
+    schedule(tight(), [gh.decoding(1), gh.decoding(2), gh.incoming(9)], holding_ids={1, 2})
+    missing = reports[0][1]
+    reports.clear()
+    b = budget()
+    b.reset(0)
+    mgr, sched, _ = schedule(tight(), [gh.decoding(1), gh.decoding(2), gh.incoming(9)], holding_ids={1, 2},
+                             host_budget=b, deferred=(((3, Mock()),), lambda m, bud: {0: 3, "closes": 1}))
+    assert sched._pressure_flushes == 1 and mgr.prepared == []
+    assert reports == [(0, missing - 3, 9)]  # one report, less what the deferred close gave back
+
+
+def test_a_pressure_flush_that_covers_the_refusal_reports_nothing_to_the_pool(monkeypatch):
+    reports = pool_reports(monkeypatch)
+    b = budget()
+    b.reset(0)
+    mgr, _, _ = schedule(tight(), [gh.decoding(1), gh.decoding(2), gh.incoming(9)], holding_ids={1, 2},
+                         host_budget=b, deferred=(((3, Mock()),), lambda m, bud: {0: m[0], "closes": 1}))
+    assert mgr.prepared == [9] and reports == []
+
+
 # ---------------------------------------------------------------- the page holders
 
 

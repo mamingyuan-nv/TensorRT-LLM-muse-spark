@@ -624,15 +624,16 @@ class _GenInitHeadroom:
             self.reserve[pg] += self.growth_pages(pg, tokens)
         self.holders += 1
 
-    def refusal(self, req: LlmRequest, prompt_tokens: int, draft: int) -> Optional[str]:
-        """Why admitting ``req`` now would eat the reserve, or None when it may be admitted."""
+    def refusal(self, req: LlmRequest, prompt_tokens: int, draft: int, report: bool = True) -> Optional[str]:
+        """Why admitting ``req`` now would eat the reserve, or None when it may be admitted. ``report=False``: a
+        refusal is not told to ``on_deficit`` (a caller that asks again after making room reports once, then)."""
         if self.holders == 0:
             return None
         growth = self.growth_tokens(req, draft)
         for pg in self.free:
             need = self.prompt_pages(pg, prompt_tokens) + self.growth_pages(pg, growth)
             if self.free[pg] < need + self.reserve[pg]:
-                if self.on_deficit is not None:
+                if report and self.on_deficit is not None:
                     self.on_deficit(pg, need + self.reserve[pg] - self.free[pg], req, free=self.free[pg])
                 return (
                     f"pool group {pg}: {self.free[pg]} free pages < {need} for the request "
@@ -1432,7 +1433,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     prompt_tokens = (
                         req.prompt_len + draft + getattr(mgr, "_kv_alloc_extra_tokens", mgr.num_extra_kv_tokens)
                     )
-                    why = gen_headroom.refusal(req, prompt_tokens, draft)
+                    # With the host budget the refusal is reported once, by _host_budget_refusal, after its
+                    # pressure flush (what is still missing then); without it, here as before.
+                    why = gen_headroom.refusal(req, prompt_tokens, draft, report=self._host_budget is None)
                     if why is not None and self._host_budget is not None:
                         why = self._host_budget_refusal(gen_headroom, req, prompt_tokens, draft)
                     if why is not None:
@@ -3663,7 +3666,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                              draft: int) -> Optional[str]:
         """The host budget on a headroom refusal: report every short pool group's deficit to it and, while the
         manager holds deferred closes, close the oldest at once until that group fits (the pressure flush), then
-        refresh the gate's free pages and ask it again. Returns the gate's answer after that."""
+        refresh the gate's free pages and ask it again. Returns the gate's answer after that; that last ask is the
+        refusal's one report to the gate's ``on_deficit`` (the external KV pool's), so a pool hears what the deferred
+        closes did not give, once a pass."""
         budget = self._host_budget
         mgr = self.kv_cache_manager
         growth = gate.growth_tokens(req, draft)
