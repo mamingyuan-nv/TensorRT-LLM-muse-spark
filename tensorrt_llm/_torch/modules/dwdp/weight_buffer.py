@@ -260,8 +260,9 @@ class WeightBuffer:
             gib = 1 << 30
             if split is not None:
                 logger.info(
-                    f"[WeightBuffer] RING-SPLIT: layers {sorted(split['parts'])} pulled in "
-                    f"{[len(split['parts'][x]) for x in sorted(split['parts'])]} parts "
+                    f"[WeightBuffer] RING-SPLIT ({'front' if split.get('front') else 'balanced'}): layers "
+                    f"{sorted(split['parts'])} pulled in {[len(split['parts'][x]) for x in sorted(split['parts'])]} parts "
+                    f"of {[[round(b / gib, 2) for b, (l, p) in zip(split['unit_bytes'], split['units']) if l == x] for x in sorted(split['parts'])]} GiB "
                     f"(largest {max(b for b, (_, p) in zip(split['unit_bytes'], split['units']) if p is not None) / gib:.2f} GiB), "
                     f"{len(split['units'])} units per pass over {num_slots} slots; "
                     f"ring {sum(slot_sizes) / gib:.2f} GiB (slots {[round(x / gib, 2) for x in slot_sizes]})"
@@ -499,7 +500,9 @@ class WeightBuffer:
             rem = [e for e in range(num_experts) if not self._local_start <= e < self._local_end]
             runs = owner_runs(rem, lambda e: lookup_owner(e, peer_ranges))
             large[layer] = (runs, [x.expert_bytes for x in ws.values()])
-        plan = plan_units(self._moe_layer_indices, regular, large, num_slots)
+        from .split_moe import split_front
+
+        plan = plan_units(self._moe_layer_indices, regular, large, num_slots, front=split_front())
         if plan is None:
             logger.warning("[WeightBuffer] RING-SPLIT off: a large layer has no part count that fits a slot")
             return None
@@ -609,6 +612,12 @@ class WeightBuffer:
     def part_lut(self, layer_idx: int, part: int) -> torch.Tensor:
         """``[num_experts]`` int32 on the device: expert id -> its position in the part, ``n_p`` elsewhere."""
         return self._split["luts"][layer_idx][part]
+
+    def local_window_position(self, layer_idx: int) -> int:
+        """Where the local-expert window runs among a split layer's parts: after the parts the ring can pull before
+        the layer starts (front plan), so it covers the pull of the next one; first in the balanced plan."""
+        front = self._split.get("front")
+        return 0 if front is None else min(front, len(self._split["parts"][layer_idx]))
 
     def is_split_layer(self, layer_idx: int) -> bool:
         return self._split is not None and layer_idx in self._split["parts"]

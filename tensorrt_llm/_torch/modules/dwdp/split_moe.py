@@ -22,7 +22,13 @@ import triton.language as tl
 
 
 def split_large_enabled() -> bool:
-    return os.environ.get("TRTLLM_DWDP_SPLIT_LARGE", "0") == "1"
+    """TRTLLM_DWDP_SPLIT_LARGE=1: slot-sized leading parts, local experts after them; =balanced: K equal parts, local
+    experts first (the first measured variant)."""
+    return os.environ.get("TRTLLM_DWDP_SPLIT_LARGE", "0") in ("1", "balanced")
+
+
+def split_front() -> bool:
+    return os.environ.get("TRTLLM_DWDP_SPLIT_LARGE", "0") != "balanced"
 
 
 def split_token_chunk() -> int:

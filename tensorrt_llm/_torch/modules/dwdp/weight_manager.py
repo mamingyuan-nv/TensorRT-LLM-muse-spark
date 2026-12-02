@@ -1072,13 +1072,14 @@ class DWDPWeightManager:
 
         wb = self._weight_buffer
         ls, le = wb.local_start, wb.local_end
-        wins = [Window(gemm1_weights[ls:le], gemm2_weights[ls:le], ls, le - ls)]
+        wins = []
         g1, g2 = "w3_w1_weight", "w2_weight"
         for p in range(self.num_parts(layer_idx)):
             v1, v2 = wb.part_view(layer_idx, p, g1), wb.part_view(layer_idx, p, g2)
             wins.append(Window(v1, v2, 0, v1.shape[0], wb.part_lut(layer_idx, p),
                                wait=(lambda p=p: self.wait_part(layer_idx, p)),
                                done=(lambda p=p: self.done_part(layer_idx, p))))
+        wins.insert(wb.local_window_position(layer_idx), Window(gemm1_weights[ls:le], gemm2_weights[ls:le], ls, le - ls))
         return wins
 
     def _record_compute_units(self, layer_idx: int) -> None:
