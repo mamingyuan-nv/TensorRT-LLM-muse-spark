@@ -484,7 +484,10 @@ def _forward_sub(executor, name: str):
 #: sub-timers -- sched.fetch (new requests: fetch, ADP placement, request objects), sched.disagg_poll (transfer polls
 #: and timeouts), sched.pad (the ADP pad reserve and dummy), sched.schedule (the capacity scheduler, incl. KV
 #: allocation for generation-init requests), sched.admit (the transfer window), sched.receive (generation-init
-#: receives) and inside it recv.prepare (the resource managers' preparation for them). Read once; diagnostic only.
+#: receives) and inside it recv.prepare (the resource managers' preparation for them); inside sched.fetch: fetch.gather
+#: (the ADP rank-state all-gather), fetch.rank_states_hook, fetch.enqueue (the request queue), fetch.pop, fetch.deliver
+#: (light broadcast: the placed requests' full payloads), fetch.merge (the LlmRequest objects), fetch.validate and
+#: fetch.new_requests_hook. Read once; diagnostic only.
 _SCHEDULE_SUBS = os.environ.get("TLLM_HOST_PHASE_SCHEDULE_SUBS", "0") == "1"
 
 
@@ -8462,10 +8465,12 @@ class PyExecutor:
             # clear stats once every rank is aligned.
             iter_stats_payload = (self._adp_iter_stats.next_payload()
                                   if self.enable_iter_perf_stats else None)
-            all_rank_states = self.adp_router.gather_all_rank_states(
-                active_requests, iter_stats_payload=iter_stats_payload)
+            with _schedule_sub(self, "fetch.gather"):
+                all_rank_states = self.adp_router.gather_all_rank_states(
+                    active_requests, iter_stats_payload=iter_stats_payload)
             if getattr(self, "_kv_hooks", None) is not None:
-                self._kv_hooks.on_rank_states(all_rank_states)
+                with _schedule_sub(self, "fetch.rank_states_hook"):
+                    self._kv_hooks.on_rank_states(all_rank_states)
             if self.enable_iter_perf_stats:
                 for record in self._adp_iter_stats.finalize(
                         all_rank_states, is_rank0=self.dist.rank == 0):
@@ -8491,8 +8496,9 @@ class PyExecutor:
             all_rank_states = None
 
         # 2. Fetch and enqueue to waiting queue
-        enqueued = self._fetch_and_enqueue_requests(waiting_queue,
-                                                    total_num_live_requests)
+        with _schedule_sub(self, "fetch.enqueue"):
+            enqueued = self._fetch_and_enqueue_requests(waiting_queue,
+                                                        total_num_live_requests)
 
         # 3. Pop requests from waiting queue
         # (getattr: executors built without __init__, as in unit-test harnesses, have late binding off)
@@ -8507,9 +8513,10 @@ class PyExecutor:
         late_room = (late_bind_room(all_rank_states, late_slots, getattr(self, "_ctx_late_bind_park", 0))
                      if late_slots and all_rank_states is not None else None)
         num_waiting = len(waiting_queue)
-        new_requests = self._pop_from_waiting_queue(
-            waiting_queue, total_num_active_requests,
-            all_ranks_num_active_requests, late_room)
+        with _schedule_sub(self, "fetch.pop"):
+            new_requests = self._pop_from_waiting_queue(
+                waiting_queue, total_num_active_requests,
+                all_ranks_num_active_requests, late_room)
 
         # 4. Update performance metrics (before DP scheduling to clear all start_times)
         if self.enable_iter_perf_stats and self.dist.rank == 0:
@@ -8572,8 +8579,9 @@ class PyExecutor:
                         len(new_requests))
             if self._adp_light_broadcast:
                 # The full requests reach the ranks they are placed on.
-                self.request_broadcaster.deliver_placed_requests(
-                    all_ranks_new_requests)
+                with _schedule_sub(self, "fetch.deliver"):
+                    self.request_broadcaster.deliver_placed_requests(
+                        all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
             if getattr(self, "_early_owner", None):
                 self._settle_early_owners(all_ranks_new_requests)
@@ -8590,13 +8598,15 @@ class PyExecutor:
             new_requests = new_requests_cur_rank
 
         # 7. Merge requests
-        return merge_requests(new_requests,
-                              cp_config=self.dist.cp_config,
-                              cp_rank=self.dist.cp_rank,
-                              cp_size=self.dist.cp_size,
-                              exclude_last_generation_logits=self.
-                              _should_exclude_last_generation_logits(),
-                              fast_input_tokens=self._fast_request_build)
+        with _schedule_sub(self, "fetch.merge"):
+            merged = merge_requests(new_requests,
+                                    cp_config=self.dist.cp_config,
+                                    cp_rank=self.dist.cp_rank,
+                                    cp_size=self.dist.cp_size,
+                                    exclude_last_generation_logits=self.
+                                    _should_exclude_last_generation_logits(),
+                                    fast_input_tokens=self._fast_request_build)
+        return merged
 
     def _handle_special_queue_items(
             self,
@@ -8712,12 +8722,14 @@ class PyExecutor:
         new_requests_cur_rank = self._fetch_new_requests(
             self.waiting_queue, self.active_requests)
 
-        validated_requests = [
-            request for request in new_requests_cur_rank
-            if not _respond_if_invalid(request)
-        ]
+        with _schedule_sub(self, "fetch.validate"):
+            validated_requests = [
+                request for request in new_requests_cur_rank
+                if not _respond_if_invalid(request)
+            ]
         if getattr(self, "_kv_hooks", None) is not None and validated_requests:
-            self._kv_hooks.on_new_requests(validated_requests)
+            with _schedule_sub(self, "fetch.new_requests_hook"):
+                self._kv_hooks.on_new_requests(validated_requests)
 
         self.active_requests.extend(validated_requests)
         return validated_requests
