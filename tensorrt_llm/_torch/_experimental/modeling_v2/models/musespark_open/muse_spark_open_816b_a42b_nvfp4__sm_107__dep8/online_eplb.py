@@ -109,13 +109,13 @@ def _kernel():
         import triton.language as tl
 
         @triton.jit
-        def _remap_count(ids_ptr, table_ptr, counts_ptr, n, num_experts, BLOCK: tl.constexpr):
+        def _remap_count(ids_ptr, out_ptr, table_ptr, counts_ptr, n, num_experts, BLOCK: tl.constexpr):
             offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
             mask = offs < n
             e = tl.load(ids_ptr + offs, mask=mask, other=0)
             ok = mask & (e >= 0) & (e < num_experts)
             slot = tl.load(table_ptr + e, mask=ok, other=0)
-            tl.store(ids_ptr + offs, slot, mask=ok)
+            tl.store(out_ptr + offs, tl.where(ok, slot, e), mask=mask)
             tl.atomic_add(counts_ptr + e, 1, mask=ok)
 
         _KERNEL = (_remap_count, triton)
@@ -134,14 +134,16 @@ class LayerEplb:
         self.counts = counts
 
     def ids(self, ids: torch.Tensor) -> torch.Tensor:
-        """The routed ids rewritten into slots (in place when they can be), counted."""
+        """The routed ids rewritten into slots, counted. Out of place: the routing method may still hold ``ids`` in
+        its memo (``_routing_memo``), which must keep the checkpoint ids."""
         if ids.dtype == torch.int32 and ids.is_contiguous() and ids.is_cuda:
+            out = torch.empty_like(ids)
             n = ids.numel()
             if n:
                 kernel, triton = _kernel()
-                kernel[(triton.cdiv(n, self.BLOCK),)](ids, self.table, self.counts, n, NUM_EXPERTS,
+                kernel[(triton.cdiv(n, self.BLOCK),)](ids, out, self.table, self.counts, n, NUM_EXPERTS,
                                                       BLOCK=self.BLOCK)
-            return ids
+            return out
         return self._torch_ids(ids)
 
     def _torch_ids(self, ids: torch.Tensor) -> torch.Tensor:
