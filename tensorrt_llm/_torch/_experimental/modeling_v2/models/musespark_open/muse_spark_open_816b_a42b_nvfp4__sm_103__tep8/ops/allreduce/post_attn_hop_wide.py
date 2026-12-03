@@ -2497,6 +2497,26 @@ DIRECT128 = _sm103_tep8_hop_direct128()
 #: direct hop to 129..256 rows (o_proj's producer covers 3..4 token tiles, or 64-row chunks); 128 is the hop128 default.
 DIRECT128_MAX_ROWS = _sm103_tep8_hop_direct_max_rows() if DIRECT128 else 128
 DIRECT128_PAD_ROWS = (0, 64)
+#: S1 H1 (gen_dep16, opt-in): from this many rows (129..256; 0 = off, the default) a direct-hop step runs the one-wave
+#: producer (128 x 128 scatter tiles) and the one-wave two-rows-per-thread consumer of ``ops/team/s1_hop`` -- the same
+#: bits on the same workspace and transport. Read from the environment only.
+SINGLE_WAVE_MIN_ROWS = int(_sm107_env("MUSESPARK_OPEN_TEP8_HOP_SINGLE_WAVE_MIN_ROWS", "0") or 0)
+if SINGLE_WAVE_MIN_ROWS and not 129 <= SINGLE_WAVE_MIN_ROWS <= 256:
+    raise ValueError(
+        f"MUSESPARK_OPEN_TEP8_HOP_SINGLE_WAVE_MIN_ROWS={SINGLE_WAVE_MIN_ROWS}: expected 0 (off) or 129..256"
+    )
+
+
+def single_wave_takes(rows: int, workspace) -> bool:
+    """Whether a direct-hop step of ``rows`` rows on ``workspace`` runs S1 H1's one-wave kernels (the row count and
+    construction-time facts only: every rank alike)."""
+    if not SINGLE_WAVE_MIN_ROWS or rows < SINGLE_WAVE_MIN_ROWS:
+        return False
+    from ..team import s1_hop as _s1
+
+    return _s1.takes(rows, workspace) and _s1.scatter128_takes(rows, workspace)
+
+
 if DIRECT128:
     SERVED_DIRECT_ROWS = (SERVED_DIRECT_ROWS[0], max(SERVED_DIRECT_ROWS[1], DIRECT128_MAX_ROWS))
 #: sm107_defaults.sm103_tep8_hop128_producer: ``(mode, ab_stages)`` of the 65..128-row o_proj producer --
@@ -2596,6 +2616,12 @@ class DirectPublication:
                 key="musespark_open.tep8x20.copied_partial",
             )
             self.workspace.scatter_copy(branch, parity)
+        if single_wave_takes(residual.shape[0], self.workspace):
+            from ..team import s1_hop as _s1
+
+            return _s1.launch(
+                self.workspace, residual, alpha, beta, weight, post_eps, pre_eps, norm_fp32, parity
+            )
         return self.workspace.launch(
             residual, alpha, beta, weight, post_eps, pre_eps, norm_fp32, parity
         )

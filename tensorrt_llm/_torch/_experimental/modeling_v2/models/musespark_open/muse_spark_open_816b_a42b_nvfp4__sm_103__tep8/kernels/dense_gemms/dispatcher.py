@@ -1123,6 +1123,18 @@ class DenseGemmDispatcher:
         b = weight.t()
         slots = publication.target_slots()
         mode, stages = _wide.DIRECT128_PRODUCER
+        if _wide.single_wave_takes(rows, publication.workspace):
+            # S1 H1 (MUSESPARK_OPEN_TEP8_HOP_SINGLE_WAVE_MIN_ROWS): the 128 x 128-tile scatter producer, one wave,
+            # every element stored where the served producer stores it (same bits, split_k 1).
+            from ...ops.team import s1_hop as _s1
+
+            _s1.run_scatter128(a, b, publication.chunk_view(view, 0, rows), plan.enable_pdl, peer_stride, slots)
+            logger.info_once(
+                f"[musespark_open] S1 H1: o_proj of {_wide.SINGLE_WAVE_MIN_ROWS}..{_wide.DIRECT128_MAX_ROWS}-row steps "
+                "in one wave (128 x 128 scatter tiles); the direct consumer two rows a thread",
+                key="musespark_open.s1h1.producer",
+            )
+            return view.view(*input_tensor.shape[:-1], int(weight.shape[0]))
         if mode != "chunks":
             # MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER=grid|tile128: the whole call in one launch, same bits.
             if not fb_layout:
