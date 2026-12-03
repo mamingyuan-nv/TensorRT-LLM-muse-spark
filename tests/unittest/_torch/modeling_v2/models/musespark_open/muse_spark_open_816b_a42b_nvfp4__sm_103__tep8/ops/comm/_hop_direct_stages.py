@@ -324,10 +324,11 @@ class HopChain:
         self._traced_kernels = {}
 
     def set_mode(self, mode: str, stages: int) -> None:
-        """65..256 rows: the hop128 producer mode (grid / tile128)."""
+        """65..256 rows: the hop128 producer mode (grid / tile128), or ``w128`` (S1 H1-P's 128 x 128 tiles)."""
         if self.rows > 64:
             self.mode = mode
-            self.tactic = self.wide.hop128_tactic(mode, stages)
+            self.tactic = None if mode == "w128" else self.wide.hop128_tactic(mode, stages)
+            self.stages = stages
 
     def _chunk_view(self, view):
         full = torch.as_strided(view, (self.ws.max_rows * HIDDEN,), (1,), view.storage_offset())
@@ -337,6 +338,10 @@ class HopChain:
         wide, ws = self.wide, self.ws
         view = self.views[parity][: self.rows]
         a, b = self.a[l], self.w[l].t()
+        if self.traced is None and self.mode == "w128":
+            s1 = importlib.import_module(F11 + ".ops.team.s1_hop")
+            s1.run_scatter128(a, b, self._chunk_view(view), True, ws.peer_stride, self.slots, self.stages)
+            return
         if self.traced is None:
             if self.rows <= 64:
                 wide.run_splitk_scatter(a, b, view, True, self.tactic, ws.peer_stride, ws.fb_layout, self.slots)
@@ -447,6 +452,8 @@ def main():
     ap.add_argument("--layers", type=int, default=16)
     ap.add_argument("--skew-us", type=float, default=10.0)
     ap.add_argument("--skip", default="", help="comma list of measurements to skip")
+    ap.add_argument("--h1-producer", action="store_true",
+                    help="the two_row measurement also runs S1 H1-P's 128 x 128 producer (129..256 rows): full H1")
     ap.add_argument("--consumer-variants", default="",
                     help="extra consumer launch variants to time as wait_first:early_launch pairs, e.g. 0:1,1:0 "
                          "(the served one is 1:1; launch order only, compared byte for byte with it)")
@@ -514,7 +521,10 @@ def main():
                       us_per_layer_by_rank=[round(x / L, 3) for x in h.allgather(us)]))
         # other hop128 producer launches (65..256 rows): time and bits against the served one
         if rows > 64 and "tile128" not in skip:
-            for mode, stages in (("tile128", 4), ("tile128", 2), ("grid", 2)):
+            variants = [("tile128", 4), ("tile128", 2), ("grid", 2)] if "variants" not in skip else []
+            if rows > 128:
+                variants += [("w128", 3), ("w128", 2)]
+            for mode, stages in variants:
                 ref = [(u.clone(), n.clone()) for u, n in c.chain()]
                 torch.cuda.synchronize()
                 c.align(lambda: c.chain())
@@ -589,11 +599,15 @@ def main():
             except Exception as exc:  # noqa: BLE001
                 s1 = None
                 emit(dict(info, what="two_row", error=repr(exc)[:300]))
-            if s1 is not None and s1.takes(rows, ws):
+            producers = ["served"] + (["w128"] if a.h1_producer and s1 is not None and s1.scatter128_takes(rows, ws)
+                                      else [])
+            for prod in (producers if s1 is not None and s1.takes(rows, ws) else []):
                 c2 = HopChain(h, ws, wide, rows, 1)
                 c2.a, c2.w, c2.layers = c.a, c.w, L
                 c2.residual, c2.alpha, c2.beta, c2.weight = c.residual, c.alpha, c.beta, c.weight
                 c2.two_row = s1
+                if prod == "w128":
+                    c2.set_mode("w128", 3)
                 ref = [(u.clone(), n.clone()) for u, n in c.chain()]
                 torch.cuda.synchronize()
                 c.align(lambda: c.chain())
@@ -604,7 +618,8 @@ def main():
                            for (x, xn), (y, yn) in zip(ref, got))
                 c2.align(lambda: c2.chain())
                 us = graph_us(h, lambda: c2.chain(), lambda: c2.align(lambda: c2.chain()))
-                emit(dict(info, what="two_row", bits_equal_served=bool(all(h.allgather(same))),
+                emit(dict(info, what="two_row" if prod == "served" else "h1", producer=c2.mode,
+                          bits_equal_served=bool(all(h.allgather(same))),
                           us_per_layer_by_rank=[round(x / L, 3) for x in h.allgather(us)]))
                 del c2
                 torch.cuda.synchronize()
