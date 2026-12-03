@@ -166,11 +166,13 @@ from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenMode
 from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
     MuseSparkOpenOmniForConditionalGeneration,
 )
+from tensorrt_llm.logger import logger
 
 from . import dispatch as _dispatch
 from . import ctx_levers as _ctx_levers
 from . import gen_levers as _gen_levers
 from . import layers as _layers
+from . import pad_slim as _pad_slim
 from . import weights as _weights
 
 
@@ -184,6 +186,8 @@ class Dep8Core(MuseSparkOpenModel):
 
     _prefill: "PrefillTarget"
     _decode: "DecodeTarget"
+    #: ``pad_slim.PadTarget`` when ``MUSESPARK_OPEN_DEP8_PAD_SLIM=1``, else None (the default: unchanged).
+    _pad: "Optional[_pad_slim.PadTarget]" = None
     _plan: "_dispatch.Plan"
 
     @classmethod
@@ -212,17 +216,24 @@ class Dep8Core(MuseSparkOpenModel):
         model._plan = plan
         model._prefill = PrefillTarget(model)
         model._decode = DecodeTarget(model)
+        model._pad = _pad_slim.PadTarget(model, model._decode) if _pad_slim.enabled() else None
+        if model._pad is not None:
+            logger.info(
+                f"{_dispatch.TAG} dep8 pad_slim armed ({_pad_slim.ENV}=1): a forward whose every row is the "
+                "attention-DP padding reserve runs only its MoE rounds and head-split helper duties"
+            )
         return model
 
-    def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
+    def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget | _pad_slim.PadTarget":
         """Which target runs this step.
 
         One host-side integer read and nothing else: a decode-only CUDA graph is a
         per-capture constant environment. A mixed batch -- context and generation rows in
         one step -- goes to prefill, so prefill is the general case and decode the
-        specialization that may assume it has no context rows.
+        specialization that may assume it has no context rows. With ``pad_slim`` armed, a
+        decode forward whose every row is the attention-DP padding reserve goes to ``_pad``.
         """
-        return self._decode if attn_metadata.num_contexts == 0 else self._prefill
+        return _pad_slim.choose(self._prefill, self._decode, self._pad, attn_metadata)
 
     def forward(
         self,
