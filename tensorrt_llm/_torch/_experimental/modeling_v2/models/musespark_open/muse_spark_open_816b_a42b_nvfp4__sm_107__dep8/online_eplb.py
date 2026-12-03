@@ -302,6 +302,7 @@ class Controller:
         # a private communicator with every pair connected cost 7.9 GiB per GPU outside torch on a DEP16 gen (acc_B
         # 2575131: 10.86 against 2.95 GiB after load), which the KV pool then lacked (warm-up OOM at fraction 0.98).
         self.mapping = mapping
+        self._warm_allgather()
         for li, moe in enumerate(self.moes):
             moe._d8_eplb = LayerEplb(self.layers[li], self.table[li], self.counts[li])
         self.tensors: List[List[Tuple[str, torch.Tensor]]] = []
@@ -318,6 +319,20 @@ class Controller:
             f"{_dispatch.TAG} dep8 online_eplb ({role}): {n} NVFP4 MoE layers ({self.layers[0]}..{self.layers[-1]}), "
             f"EP {self.ranks} x {self.local} experts, start = the built-in order (nothing read from disk); {conf}; "
             f"self-check {'on' if check else 'off'}")
+
+    def _warm_allgather(self) -> None:
+        """One all-gather of a move's chunk size over the TP group now: NCCL creates the group's communicator and the
+        all-gather's connections at their first use (~2 s in the GPU unit test), which would otherwise be the first
+        update, after the KV cache was sized; done here, the memory profile that sizes the KV pool sees them."""
+        from tensorrt_llm._torch.distributed.ops import allgather
+
+        start = time.perf_counter()
+        probe = torch.zeros(self.CHUNK, dtype=torch.uint8, device=self.device)
+        got = allgather(probe, self.mapping, dim=0)
+        torch.cuda.synchronize(self.device)
+        del got, probe
+        logger.info(f"{_dispatch.TAG} dep8 online_eplb: TP-group all-gather warmed ({self.ranks} ranks, "
+                    f"{self.CHUNK >> 20} MiB a rank) in {time.perf_counter() - start:.2f} s")
 
     def _bind(self) -> bool:
         """Find every layer's per-expert tensors (at the first serving forward, when the load and every post-load
