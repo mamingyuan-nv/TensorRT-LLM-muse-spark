@@ -110,6 +110,7 @@ import torch
 from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenLogitsProcessor
 from tensorrt_llm._torch.modules import low_m_gemm as _low_m
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
+from tensorrt_llm._torch.modules.logit_soft_cap import soft_capped_logits
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.logger import logger
 
@@ -125,6 +126,14 @@ from ...ops.spec import head_sampler as _hs
 #: gathered split-sampler path; otherwise that row is allocated and never written. A collective, and the
 #: env is the same on every rank. Unset: the image's behaviour.
 VP_FILL_LOGITS = os.environ.get("MUSESPARK_OPEN_VP_FILL_LOGITS", "0") == "1"
+#: MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP=1 (default off; read at import, the same on every rank): ``materialize`` -- the FP32
+#: capped logits of the pending rows that rejection sampling reads -- runs the built-in fused kernel
+#: (``modules/logit_soft_cap.soft_capped_logits``: one read of the row, one FP32 write) instead of
+#: ``head_sampler.reference_capped``'s torch chain (the widening, ``* multiplier``, ``/ soft_cap``, ``tanh``,
+#: ``soft_cap *``: five passes over the row). Bit for bit: the kernel computes the chain's three FP32 products in its
+#: order with the host's FP32 reciprocal for the division and an accurate ``tanhf`` that keeps subnormals, as
+#: ``soft_capped_logits`` documents and the built-in processor relies on. ``install`` builds its Triton variants first.
+FUSED_SOFT_CAP = os.environ.get("MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP", "0") == "1"
 #: The installed head's ``(multiplier, soft_cap)``, for readers of the BF16 uncapped row these
 #: fast paths return as the step's logits (a drift check caps it with
 #: ``head_sampler.reference_capped``, the built-in processor's chain). None until ``install``.
@@ -668,6 +677,10 @@ class TargetHead:
         gathered = self._gather_now(logits)
         if gathered is not None and VP_FILL_LOGITS:
             logits.copy_(gathered)  # VP_FILL_LOGITS: the step's returned row holds the real values
+        if FUSED_SOFT_CAP:
+            return soft_capped_logits(
+                logits if gathered is None else gathered, self.multiplier, self.soft_cap
+            )
         return _hs.reference_capped(
             logits if gathered is None else gathered, self.multiplier, self.soft_cap
         )
@@ -919,6 +932,17 @@ def widen(llm) -> bool:
     return True
 
 
+def warm_fused_soft_cap(device: torch.device, multiplier: float, soft_cap: float) -> None:
+    """Build ``soft_capped_logits``' Triton variants before any capture: BF16 and FP32 rows, and a column count that
+    is a multiple of 16 and one that is not (the kernel's integer specialization)."""
+    for dtype in (torch.bfloat16, torch.float32):
+        for cols in (32, 24):
+            soft_capped_logits(
+                torch.zeros(1, cols, dtype=dtype, device=device), multiplier, soft_cap
+            )
+    torch.cuda.synchronize(device)
+
+
 def install(
     llm,
     mapping,
@@ -970,6 +994,8 @@ def install(
     )
     global CAP_CONSTANTS
     CAP_CONSTANTS = (head.multiplier, head.soft_cap)
+    if FUSED_SOFT_CAP:
+        warm_fused_soft_cap(head.device, head.multiplier, head.soft_cap)
     processor.__class__ = SplitSamplerLogitsProcessor
     processor._split_head = head
     composed = attach_worker(worker, head)
@@ -998,6 +1024,11 @@ def install(
             f"each rank's own shard (no logits all-gather), {head.vp.nbytes() / 2**20:.1f} MiB of "
             "fabric buffers on this rank"
             if head.vp is not None
+            else ""
+        )
+        + (
+            "; MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP: rejection sampling's capped rows on the fused soft-cap kernel"
+            if FUSED_SOFT_CAP
             else ""
         )
         + f"; library {head.library} (load {head.load_seconds:.2f} s); "
