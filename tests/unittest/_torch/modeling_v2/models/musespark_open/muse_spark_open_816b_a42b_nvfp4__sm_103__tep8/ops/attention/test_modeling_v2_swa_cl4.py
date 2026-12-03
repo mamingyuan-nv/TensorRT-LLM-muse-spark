@@ -247,9 +247,9 @@ def test_cl4_requests_independent(cl4, monkeypatch, reqs):
     s = _step(reqs, seed=100 + reqs)
     pool_all, pool_parts = s["pool"].clone(), s["pool"].clone()
     out = _call(op, s, pool_all)
-    monkeypatch.setattr(
-        sb, "_cl4_floor", lambda num_kv_heads: 1
-    )  # CL4 also takes the 2..8-request groups
+    # CL4 also takes the 2..8-request groups (the CL8 gate off: its branch would take them first)
+    monkeypatch.setattr(sb, "_cl4_floor", lambda num_kv_heads: 1)
+    monkeypatch.setattr(sb, "_TEP8_SWA_CL8", "0")
     parts, first = [], 0
     for size in SPLITS[reqs]:
         assert sb._cl4_serves(2, size)
