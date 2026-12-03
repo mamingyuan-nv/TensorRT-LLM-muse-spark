@@ -52,8 +52,9 @@ LEAN_RX_BATCH = 4
 
 def token_grid_instantiation(ep: int) -> Tuple[int, int]:
     """The ``<MAX_SRC, MAX_LOC>`` instantiation of ``lxm_dispatch_tok_kernel`` the library launches for ``ep`` ranks
-    (stack16): ``<8, 32>`` (the pre-stack16 kernel) up to 8 ranks, ``<16, 16>`` for 9..16."""
-    return (8, 32) if ep <= 8 else (16, 16)
+    (stack16): ``<8, 32>`` (the pre-stack16 kernel) up to 8 ranks, ``<16, 16>`` for 9..16; (stack32, DEP32) ``<32, 8>``
+    for 17..32."""
+    return (8, 32) if ep <= 8 else ((16, 16) if ep <= 16 else (32, 8))
 
 
 def _note_token_grid(ep: int, rmax: int) -> None:
@@ -327,9 +328,9 @@ def layer_refusal(moe: Any, comm: Any) -> Optional[str]:
     ep = getattr(comm, "ep_size", 0)
     experts = getattr(comm, "num_experts", 0)
     local = experts // max(ep, 1)
-    if not 1 <= ep <= 16 or experts % max(ep, 1) or local > (32 if ep <= 8 else 16):
+    if not 1 <= ep <= 32 or experts % max(ep, 1) or local > (32 if ep <= 8 else (16 if ep <= 16 else 8)):
         reasons.append(f"{experts} experts over {ep} ranks: the routing metadata takes at most 32 local experts over "
-                       "<= 8 ranks or 16 over 9..16 ranks (stack16), evenly")
+                       "<= 8 ranks, 16 over 9..16 ranks (stack16) or 8 over 17..32 ranks (stack32), evenly")
     if getattr(comm, "top_k", 0) != 8:
         reasons.append(f"top_k {getattr(comm, 'top_k', None)}")
     if getattr(moe, "expert_hidden_size", 0) != 4096:

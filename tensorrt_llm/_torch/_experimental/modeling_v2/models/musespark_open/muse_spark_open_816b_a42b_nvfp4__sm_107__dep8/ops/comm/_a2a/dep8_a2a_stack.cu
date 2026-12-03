@@ -60,7 +60,7 @@ EXPORT int dep8_a2a_stack_sizes(int64_t* out, int ep)
     out[8] = kMaxLocal;
     out[9] = kHyOffEpochD;
     out[10] = kHyOffEpochC;
-    out[11] = 16;
+    out[11] = 32; // stack32 (DEP32): the token-grid dispatch's max ep
     out[12] = lx_off(256, 9, 147);
     out[13] = lx_hist_off(256, 3, 2);
     return 0;
@@ -82,17 +82,18 @@ EXPORT int dep8_a2a_stack_dispatch(LXMArgs const* a, int pdl, cudaStream_t s)
 
 // G2a v1 (GEN r20g): the same dispatch, writes and envelope, on the token grid (lxm_dispatch_tok_kernel<META = true>):
 // grid rmax CTAs of 160, CTA c loops over the ep peers. stack16 (r24d): ep <= 8 launches <8, 32> (the pre-stack16
-// kernel), ep 9..16 <16, 16>; the envelope of each is its arrays' (nloc <= 32 / 16). `stamp` 1 launches the STAMP
+// kernel), ep 9..16 <16, 16>, ep 17..32 <32, 8> (stack32, DEP32 12-02); the envelope of each is its arrays' (nloc <= 32 /
+// 16 / 8). `stamp` 1 launches the STAMP
 // instantiation (lab only: a->stamps = rmax x 32 u64 per-CTA phase clocks); the served path passes 0.
 // `lean` 1 (r25a, gen lever a2a_dispatch_lean) launches the LEAN instantiation: the same writes and values, the receive
 // and histogram polls issued per group of sources instead of one source after another (as_kernels.cuh L1 / L2 / L3).
 static int dispatch_tok(LXMArgs const* a, int pdl, cudaStream_t s, int stamp, int lean)
 {
-    if (a->ep < 1 || a->ep > 16 || a->rmax < 1 || a->rmax > kLXMaxTok || a->L < 0 || a->L > a->rmax)
+    if (a->ep < 1 || a->ep > 32 || a->rmax < 1 || a->rmax > kLXMaxTok || a->L < 0 || a->L > a->rmax)
         return -1;
     if (a->par < 0 || a->par > 1 || a->trig_mode < 0 || a->trig_mode > 1)
         return -2;
-    int const max_loc = a->ep <= 8 ? 32 : 16;
+    int const max_loc = a->ep <= 8 ? 32 : (a->ep <= 16 ? 16 : 8);
     if (a->nloc < 1 || a->nloc > max_loc || a->ep_rem != 0 || a->nloc != a->ep_base || a->loc_off != a->me * a->nloc
         || a->tile_log2 < 0 || a->tile_log2 > 8)
         return -3;
@@ -104,14 +105,20 @@ static int dispatch_tok(LXMArgs const* a, int pdl, cudaStream_t s, int stamp, in
         if (a->ep <= 8)
             return stamp ? launch(lxm_dispatch_tok_kernel<8, 32, true, true, true>, grid, block, s, pdl, *a)
                          : launch(lxm_dispatch_tok_kernel<8, 32, true, false, true>, grid, block, s, pdl, *a);
-        return stamp ? launch(lxm_dispatch_tok_kernel<16, 16, true, true, true>, grid, block, s, pdl, *a)
-                     : launch(lxm_dispatch_tok_kernel<16, 16, true, false, true>, grid, block, s, pdl, *a);
+        if (a->ep <= 16)
+            return stamp ? launch(lxm_dispatch_tok_kernel<16, 16, true, true, true>, grid, block, s, pdl, *a)
+                         : launch(lxm_dispatch_tok_kernel<16, 16, true, false, true>, grid, block, s, pdl, *a);
+        return stamp ? launch(lxm_dispatch_tok_kernel<32, 8, true, true, true>, grid, block, s, pdl, *a)
+                     : launch(lxm_dispatch_tok_kernel<32, 8, true, false, true>, grid, block, s, pdl, *a);
     }
     if (a->ep <= 8)
         return stamp ? launch(lxm_dispatch_tok_kernel<8, 32, true, true>, grid, block, s, pdl, *a)
                      : launch(lxm_dispatch_tok_kernel<8, 32, true, false>, grid, block, s, pdl, *a);
-    return stamp ? launch(lxm_dispatch_tok_kernel<16, 16, true, true>, grid, block, s, pdl, *a)
-                 : launch(lxm_dispatch_tok_kernel<16, 16, true, false>, grid, block, s, pdl, *a);
+    if (a->ep <= 16)
+        return stamp ? launch(lxm_dispatch_tok_kernel<16, 16, true, true>, grid, block, s, pdl, *a)
+                     : launch(lxm_dispatch_tok_kernel<16, 16, true, false>, grid, block, s, pdl, *a);
+    return stamp ? launch(lxm_dispatch_tok_kernel<32, 8, true, true>, grid, block, s, pdl, *a)
+                 : launch(lxm_dispatch_tok_kernel<32, 8, true, false>, grid, block, s, pdl, *a);
 }
 
 EXPORT int dep8_a2a_stack_dispatch_tok(LXMArgs const* a, int pdl, cudaStream_t s)
@@ -141,7 +148,7 @@ EXPORT int dep8_a2a_stack_dispatch_tok_lean_stamp(LXMArgs const* a, int pdl, cud
 // written to `out` (the bitwise test's local mode). grid ep * rmax CTAs of 128.
 EXPORT int dep8_a2a_stack_finalize(FinArgs const* a, int push, int pdl, cudaStream_t s)
 {
-    if (a->rmax < 1 || a->rmax > kLXMaxTok || a->ep < 1 || a->ep > 16 || a->g2_rows < 0)
+    if (a->rmax < 1 || a->rmax > kLXMaxTok || a->ep < 1 || a->ep > 32 || a->g2_rows < 0)
         return -1;
     if (a->par < 0 || a->par > 1 || a->trig_mode < 0 || a->trig_mode > 1 || (push != 0 && push != 1))
         return -2;
@@ -155,7 +162,7 @@ EXPORT int dep8_a2a_stack_finalize(FinArgs const* a, int push, int pdl, cudaStre
 // its combine-in buffer and reduces them with the production tree. grid max(L, 1) * split CTAs.
 EXPORT int dep8_a2a_stack_combine(dep8a2a::V2CombineArgs const* a, int pdl, cudaStream_t s)
 {
-    if (a->ep < 1 || a->ep > 16 || a->rmax < 1 || a->rmax > kHyMaxTok || a->L < 0 || a->L > a->rmax)
+    if (a->ep < 1 || a->ep > 32 || a->rmax < 1 || a->rmax > kHyMaxTok || a->L < 0 || a->L > a->rmax)
         return -1;
     if (a->L > 0 && a->out == nullptr)
         return -2;

@@ -507,7 +507,8 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
 // Every write keeps its address, value and writer condition with j looped (CPU emulation: emu_g2a_r20g.py).
 // EP-generalized (stack16, r24d 11-14): <MAX_SRC, MAX_LOC> bounds every [source][local expert] array; the EP x local
 // product is the model's 256 experts at every size, so the arrays keep their 256 ints. <8, 32> serves EP <= 8 and is
-// the pre-stack16 kernel (the same source with the literals named); <16, 16> serves EP 9..16. A source's META
+// the pre-stack16 kernel (the same source with the literals named); <16, 16> serves EP 9..16; <32, 8> serves EP 17..32
+// (stack32, DEP32 12-02: one histogram chunk per source). A source's META
 // histogram is MAX_LOC / 8 chunks of 8 u16 counts: the sender threads 148.., the receiver's chunk loop and the layout
 // [ep][64 B] agree on it, and fin2's reset of 4 chunks per source covers both sizes. CPU emulation: emu_stack16_r24d.py.
 // ==================================================================================================================
@@ -516,7 +517,10 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
 {
     static_assert(MAX_SRC * MAX_LOC == 256, "the [source][local expert] arrays hold the model's 256 experts");
     static_assert(MAX_LOC % 8 == 0 && MAX_LOC <= 32, "the warp-0 table holds one expert per lane; 8 counts per chunk");
-    static_assert(MAX_SRC * 8 <= 160 && 148 + MAX_LOC / 8 <= 160, "thread roles of the 160-thread block");
+    // stack32 (DEP32, 12-02): the per-source arrays s_rids / s_rwr ([MAX_SRC][8]) are initialised by a block-stride loop,
+    // so MAX_SRC * 8 may exceed the 160 threads (<32, 8>: 256 entries); the fixed roles (ids 0-1, data 2-146, META wr 147,
+    // histograms 148..) do not depend on MAX_SRC.
+    static_assert(148 + MAX_LOC / 8 <= 160, "thread roles of the 160-thread block");
     constexpr int kHistChunks = MAX_LOC / 8; // 16-B chunks of 8 u16 counts per source
     constexpr int kHistLog2 = kHistChunks == 4 ? 2 : (kHistChunks == 2 ? 1 : 0);
     static_assert((1 << kHistLog2) == kHistChunks, "the chunk count is a power of two");
@@ -544,10 +548,10 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs 
             (&s_hloc[0][0])[i] = 0;
         if (tid < 40)
             s_wcnt[tid >> 3][tid & 7] = 0;
-        if (tid < MAX_SRC * 8)
+        for (int i = tid; i < MAX_SRC * 8; i += blockDim.x)
         {
-            (&s_rids[0][0])[tid] = -1;
-            (&s_rwr[0][0])[tid] = 0;
+            (&s_rids[0][0])[i] = -1;
+            (&s_rwr[0][0])[i] = 0;
         }
         __syncthreads();
     }
