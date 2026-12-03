@@ -362,6 +362,9 @@ class HopChain:
 
     def consume(self, parity: int, trace_ptr: int = 0):
         ws = self.ws
+        if getattr(self, "two_row", None) is not None:
+            return self.two_row.launch(ws, self.residual, self.alpha, self.beta, self.weight, EPS, EPS, NORM_FP32,
+                                       parity)
         if self.traced is None:
             return ws.launch(self.residual, self.alpha, self.beta, self.weight, EPS, EPS, NORM_FP32, parity)
         wide_kind, pad = ws.variant(self.rows)
@@ -579,6 +582,33 @@ def main():
             everyone = h.allgather(per)
             emit(dict(info, what="trace", traced_bits_equal=bool(all(h.allgather(same))), traced_us=round(us / L, 3),
                       by_rank=everyone))
+        # S1 H1-C: the one-wave two-rows-per-thread consumer (ops/team/s1_hop) on the same workspace and producer
+        if "two_row" not in skip:
+            try:
+                s1 = importlib.import_module(F11 + ".ops.team.s1_hop")
+            except Exception as exc:  # noqa: BLE001
+                s1 = None
+                emit(dict(info, what="two_row", error=repr(exc)[:300]))
+            if s1 is not None and s1.takes(rows, ws):
+                c2 = HopChain(h, ws, wide, rows, 1)
+                c2.a, c2.w, c2.layers = c.a, c.w, L
+                c2.residual, c2.alpha, c2.beta, c2.weight = c.residual, c.alpha, c.beta, c.weight
+                c2.two_row = s1
+                ref = [(u.clone(), n.clone()) for u, n in c.chain()]
+                torch.cuda.synchronize()
+                c.align(lambda: c.chain())
+                got = c2.chain()
+                torch.cuda.synchronize()
+                same = all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) and
+                           torch.equal(xn.view(torch.uint8), yn.view(torch.uint8))
+                           for (x, xn), (y, yn) in zip(ref, got))
+                c2.align(lambda: c2.chain())
+                us = graph_us(h, lambda: c2.chain(), lambda: c2.align(lambda: c2.chain()))
+                emit(dict(info, what="two_row", bits_equal_served=bool(all(h.allgather(same))),
+                          us_per_layer_by_rank=[round(x / L, 3) for x in h.allgather(us)]))
+                del c2
+                torch.cuda.synchronize()
+                h.barrier()
         # consumer launch variants (each its own workspace): time, and bits against the served chain
         for spec in [v for v in a.consumer_variants.split(",") if v]:
             wf, el = (bool(int(x)) for x in spec.split(":"))

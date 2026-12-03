@@ -90,6 +90,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", default="48,64,96,112,128")
     ap.add_argument("--layers", type=int, default=16)
+    ap.add_argument("--clusters", default="8", help="K splits per 16-row cluster to run (8 = the TEP8 default); "
+                    "every one is compared byte for byte with the first")
     a = ap.parse_args()
     h = Harness(tag="push_stages")
     os.makedirs(a.out, exist_ok=True)
@@ -100,54 +102,60 @@ def main():
     weights = [(torch.randn(EXPERTS, HIDDEN, device=dev, generator=g) * 0.02).float().contiguous() for _ in range(L)]
     scale = 2.5
     results = []
+    pushes = {}
+    for cl in [int(x) for x in a.clusters.split(",")]:
+        pushes[cl] = push_mod.RouterPush.from_mapping(h.mapping, dev, cluster=cl)
     for rows in [int(x) for x in a.rows.split(",")]:
         xs = [(torch.randn(rows, HIDDEN, device=dev, generator=h.generator("push_x", rows, l, rank=0)) * 0.5)
               .to(torch.bfloat16) for l in range(L)]
-        out0 = push_mod.logits(h.mapping, xs[0], weights[0], scale)
-        torch.cuda.synchronize()
-        if out0 is None:
+        first = None
+        for cl, push in pushes.items():
+            k = push.build_for(rows)
+            if k is None:
+                if h.rank == 0:
+                    print("PUSH " + json.dumps(dict(rows=rows, cluster=cl, declined=True)), flush=True)
+                continue
+            grid = k.clusters(rows) * k.cluster
+            neg = push_mod.EXPERTS // h.world // 16
+            tim = torch.zeros(L, grid * 8, dtype=torch.int64, device=dev)
+            outs = [torch.empty(rows, EXPERTS, dtype=torch.float32, device=dev) for _ in range(L)]
+
+            def served():
+                for l in range(L):
+                    push(xs[l], weights[l], scale, out=outs[l])
+
+            def timed():
+                for l in range(L):
+                    push(xs[l], weights[l], scale, out=outs[l], timing=tim[l])
+
+            us_served, gs = graph_us(h, served)
+            ref = [o.clone() for o in outs]
+            if first is None:
+                first = ref
+            same_first = all(torch.equal(r.view(torch.int32), o.view(torch.int32)) for r, o in zip(first, ref))
+            us_timed, gt = graph_us(h, timed)
+            same = all(torch.equal(r.view(torch.int32), o.view(torch.int32)) for r, o in zip(ref, outs))
+            per = []
+            for _ in range(5):
+                tim.zero_()
+                torch.cuda.synchronize()
+                h.comm.Barrier()
+                gt.replay()
+                torch.cuda.synchronize()
+                per.extend(stages(tim.cpu(), k.cluster, neg))
+            med = {key: round(statistics.median(p[key] for p in per), 3) for key in per[0]}
+            row = dict(rows=rows, cluster=k.cluster, grid=grid, tpl=k.tpl, neg=neg, max_clusters=k.max_clusters,
+                       regs=k.regs, smem=k.smem, timed_bits_equal=bool(all(h.allgather(same))),
+                       bits_equal_first_cluster=bool(all(h.allgather(same_first))),
+                       us_served=[round(x / L, 3) for x in h.allgather(us_served)],
+                       us_timed=[round(x / L, 3) for x in h.allgather(us_timed)],
+                       stages_by_rank=h.allgather(med))
             if h.rank == 0:
-                print("PUSH " + json.dumps(dict(rows=rows, declined=True)), flush=True)
-            continue
-        push = push_mod._PUSH[dev.index]
-        k = push.build_for(rows)
-        grid = k.clusters(rows) * k.cluster
-        neg = push_mod.EXPERTS // h.world // 16
-        tim = torch.zeros(L, grid * 8, dtype=torch.int64, device=dev)
-        outs = [torch.empty(rows, EXPERTS, dtype=torch.float32, device=dev) for _ in range(L)]
-
-        def served():
-            for l in range(L):
-                push(xs[l], weights[l], scale, out=outs[l])
-
-        def timed():
-            for l in range(L):
-                push(xs[l], weights[l], scale, out=outs[l], timing=tim[l])
-
-        us_served, gs = graph_us(h, served)
-        ref = [o.clone() for o in outs]
-        us_timed, gt = graph_us(h, timed)
-        same = all(torch.equal(r.view(torch.int32), o.view(torch.int32)) for r, o in zip(ref, outs))
-        per = []
-        for _ in range(5):
-            tim.zero_()
+                print("PUSH " + json.dumps(row), flush=True)
+                results.append(row)
+            del gs, gt
             torch.cuda.synchronize()
-            h.comm.Barrier()
-            gt.replay()
-            torch.cuda.synchronize()
-            per.extend(stages(tim.cpu(), k.cluster, neg))
-        med = {key: round(statistics.median(p[key] for p in per), 3) for key in per[0]}
-        row = dict(rows=rows, grid=grid, tpl=k.tpl, cluster=k.cluster, neg=neg, max_clusters=k.max_clusters,
-                   regs=k.regs, smem=k.smem, timed_bits_equal=bool(all(h.allgather(same))),
-                   us_served=[round(x / L, 3) for x in h.allgather(us_served)],
-                   us_timed=[round(x / L, 3) for x in h.allgather(us_timed)],
-                   stages_by_rank=h.allgather(med))
-        if h.rank == 0:
-            print("PUSH " + json.dumps(row), flush=True)
-            results.append(row)
-        del gs, gt
-        torch.cuda.synchronize()
-        h.barrier()
+            h.barrier()
     if h.rank == 0:
         with open(os.path.join(a.out, "push_stages.jsonl"), "w") as f:
             for r in results:
