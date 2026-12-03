@@ -24,7 +24,9 @@ attribute is unset is the built-in step:
   scheduler's zero-row padding, so such a step keeps the BF16 norm and the leaf's quant);
 * ``router_pool_overlap`` (``_d8_overlap``) where the steps run at 1..128 local rows: pool and
   quant on the current stream, captured first (so the pool GEMM is the previous kernel's
-  in-stream successor), router and top-8 on the side stream, joined before the dispatch;
+  in-stream successor), router and top-8 on the side stream, joined before the dispatch; with
+  the gen lever ``router_first`` (``_d8_router_first``) the two swap streams: router and top-8
+  on the current stream, captured first, pool and quant on the side stream;
 * ``expert_tactics`` (``_d8_tactics``) the expert runner's tactic, named per tuning bucket of the
   dispatched rows (an agreed fact: ``ep_size x max(all_rank_num_tokens)``);
 * ``cute_experts`` (``_d8_cute``) the expert runner of a round of 640..8192 tokens per rank (an
@@ -95,6 +97,9 @@ class Dep8MoE(MuseSparkOpenMoE):
     _d8_quant_gain: Optional[torch.Tensor] = None
     #: router_pool_overlap: the side stream router and top-8 run on.
     _d8_overlap: Optional[torch.cuda.Stream] = None
+    #: gen lever router_first: in ``router_pool_overlap``, router + top-8 on the current stream (captured first: the
+    #: previous kernel's in-stream PDL successor) and pool + quant on the side stream. Placement only (bitwise).
+    _d8_router_first: bool = False
     #: router_pool_overlap: the largest local row count it overlaps (the gen lever
     #: ``router_pool_overlap_512`` raises it to ``OVERLAP_LARGE_MAX_ROWS`` on every layer).
     _d8_overlap_max_rows: int = 128
@@ -256,10 +261,25 @@ class Dep8MoE(MuseSparkOpenMoE):
         """``router_pool_overlap``: pool + quant on the current stream, captured first (a graph
         continues the parent stream with the first child node, so the pool GEMM stays the
         previous kernel's in-stream PDL successor); router + top-8 on the side stream; the
-        current stream waits for both before the dispatch."""
+        current stream waits for both before the dispatch.
+
+        ``router_first`` (gen lever): the streams swap -- router + top-8 on the current stream, captured
+        first (the dispatch waits for the router path, whose GEMM otherwise starts only as the pool GEMM,
+        already resident as the PDL successor, frees SMs), pool + quant on the side stream. The same calls
+        on the same inputs: the same bits."""
         main = torch.cuda.current_stream()
         side = self._d8_overlap
         side.wait_stream(main)
+        if self._d8_router_first:
+            with self.nvtx("router"):
+                logits, ids, scales = self._d8_route(hidden_states)
+            with torch.cuda.stream(side), self.nvtx("pool"):
+                x = self._d8_expert_input(self._d8_pool(hidden_states), fused=True)
+            main.wait_stream(side)
+            if not torch.cuda.is_current_stream_capturing():
+                hidden_states.record_stream(side)
+                x.record_stream(main)
+            return x, ids, scales
         with self.nvtx("pool"):
             x = self._d8_expert_input(self._d8_pool(hidden_states), fused=True)
         with torch.cuda.stream(side), self.nvtx("router"):

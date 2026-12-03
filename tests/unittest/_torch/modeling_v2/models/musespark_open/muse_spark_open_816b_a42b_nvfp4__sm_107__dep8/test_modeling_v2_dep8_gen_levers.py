@@ -635,6 +635,26 @@ def test_a2a_fin_combine_switches_every_stack_protocol(monkeypatch):
     assert gen_levers.install_a2a_fin_combine(shell) is False
 
 
+def test_router_first_switches_every_overlapping_moe_layer(monkeypatch):
+    """gen16 item 2: the construct lever sets Dep8MoE._d8_router_first on every flat MoE layer with the
+    router_pool_overlap side stream (idempotent), leaves the others, refuses a model without any, and installs right
+    after router_staged."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.moe import (  # noqa: E501
+        Dep8MoE,
+    )
+
+    assert gen_levers.LEVERS.index("router_first") == gen_levers.LEVERS.index("router_staged") + 1
+    assert Dep8MoE._d8_router_first is False
+    moes = [object.__new__(Dep8MoE) for _ in range(3)]
+    moes[0]._d8_overlap, moes[1]._d8_overlap, moes[2]._d8_overlap = object(), None, object()
+    model = SimpleNamespace(layers=[SimpleNamespace(feed_forward=m) for m in moes] + [SimpleNamespace()])
+    assert gen_levers.install_router_first(model) == 2
+    assert [m._d8_router_first for m in moes] == [True, False, True]
+    assert gen_levers.install_router_first(model) == 2
+    with pytest.raises(ValueError, match="no MoE layer runs router_pool_overlap"):
+        gen_levers.install_router_first(SimpleNamespace(layers=[SimpleNamespace(feed_forward=moes[1])]))
+
+
 def test_step_folds_check_at_load_and_install_at_post(monkeypatch):
     """GEN r22g item 3: verify_fold / path_walk_tail refuse a non-dflash7 deployment at either stage, do nothing at
     "load" on dflash7, and at "post" need the worker (and, for path_walk_tail, a DFlash 2 selector), then hand both to

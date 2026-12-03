@@ -95,6 +95,13 @@ live in ``levers``):
   logits, experts and weights (lab OCI 1778286: 28 cases x 4 builds; GEN r14g). At 256 rows beside the pool GEMM +
   pre-expert quant the router's exposed time per layer 15.67 -> 10.65 us (mgS1g measured 0.79 ms/step of dispatch
   waits on the router side stream). Refuses a layer without ``router_tail``.
+* ``router_first`` (construct, after ``router_staged``; gen16 item 2): in ``router_pool_overlap``
+  (``Dep8MoE._d8_prepare_overlapped``) the router + top-8 run on the current stream, captured first, and the pool + pre-expert
+  quant on the side stream, instead of the reverse. The dispatch waits for both; the router path (the BF16x3 GEMM +
+  ``router_tail``) is the longer one, and as the side branch its GEMM only got SMs as the pool GEMM -- resident early as the
+  previous kernel's PDL successor -- released them (GB300 trace at ~11 requests per rank: router GEMM 23.6 us beside a 16.0
+  us pool GEMM, the prologue 33.5 us from the residual's end to the dispatch). Placement only: the same calls on the same
+  inputs, bitwise. Needs ``router_pool_overlap`` (refuses a composition without its side stream).
 * ``prep_append_fold`` (construct; ``kernels/prep_append_fold``): on a pure decode step of 2..128 requests of up to 8 rows
   each, every layer's ``preattn_prep`` runs as the colleague's TEP ``multi_request_prep_append`` -- the prep plus the K/V
   append, the E4M3 query, the FMHA scale words and the cumulative query lengths in ONE launch -- and the built-in
@@ -324,7 +331,8 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "swa_tc_decode", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
-                            "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
+                            "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "router_first",
+                            "sm103_expert_stack",
                             "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_finalize_lean", "a2a_fin_combine",
                             "expert_tactic_rows", "cute_fc1", "cute_fc1_early_release", "bf16_expert_tactics_gen",
                             "drafter_conv_fused",
@@ -526,6 +534,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "router_staged" in names:
         install_router_staged(text_model)
         installed.append("router_staged")
+    if "router_first" in names:
+        install_router_first(text_model)
+        installed.append("router_first")
     if "prep_append_fold" in names:
         from .kernels.prep_append_fold import layer as _fold
 
@@ -874,6 +885,34 @@ def install_router_staged(text_model: Any) -> int:
         f"{_dispatch.TAG} dep8 gen lever router_staged: {count} MoE layers run the staged router GEMM (c8e7ae6, build "
         f"{epi_mode}{' + weight prologue' if prologue else ''}) at {_tail.STAGED_MIN_ROWS}..{_tail.STAGED_MAX_ROWS} rows "
         "(GEN LEVER, bitwise the served GEMM)"
+    )
+    return count
+
+
+def install_router_first(text_model: Any) -> int:
+    """``router_first``: every flat MoE layer that runs ``router_pool_overlap`` (its side stream set) runs the router
+    + top-8 on the current stream and the pool + quant on the side stream (``Dep8MoE._d8_router_first``). Returns how
+    many layers (idempotent).
+
+    Raises:
+        ValueError: when no MoE layer runs ``router_pool_overlap`` (the lever would do nothing).
+    """
+    from .moe import Dep8MoE
+
+    count = 0
+    for layer in getattr(text_model, "layers", ()):
+        moe = getattr(layer, "feed_forward", None)
+        if isinstance(moe, Dep8MoE) and moe._d8_overlap is not None:
+            moe._d8_router_first = True
+            count += 1
+    if not count:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever router_first: no MoE layer runs router_pool_overlap "
+            "(the composition has no overlap fast path)"
+        )
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever router_first: {count} MoE layers run the router + top-8 on the current stream "
+        f"and the pool + quant on the side stream (GEN LEVER, placement only, bitwise)"
     )
     return count
 
