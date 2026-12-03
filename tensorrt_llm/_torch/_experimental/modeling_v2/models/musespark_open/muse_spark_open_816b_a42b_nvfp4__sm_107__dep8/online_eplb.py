@@ -298,6 +298,14 @@ class Controller:
         self.window = np.zeros((n, NUM_EXPERTS), dtype=np.float64)
         self.window_steps = 0.0
         self.last_forwards = 0
+        # The counts reach the host asynchronously: an update copies its window into pinned memory and plans on the copy
+        # the previous update made (one period older, long complete), so no update waits for the step in flight. The
+        # new table goes to the device from pinned memory for the same reason.
+        self.host_counts = torch.zeros((n, NUM_EXPERTS), dtype=torch.int32, pin_memory=True)
+        self.host_table = torch.zeros((n, NUM_EXPERTS), dtype=torch.int32, pin_memory=True)
+        self.counts_event: Optional[torch.cuda.Event] = None
+        self.table_event: Optional[torch.cuda.Event] = None
+        self.pending_steps = 0
         # The moves ride the TP group's NCCL communicator (all EP ranks under attention DP) through TRT-LLM's all-gather:
         # a private communicator with every pair connected cost 7.9 GiB per GPU outside torch on a DEP16 gen (acc_B
         # 2575131: 10.86 against 2.95 GiB after load), which the KV pool then lacked (warm-up OOM at fraction 0.98).
@@ -384,15 +392,25 @@ class Controller:
 
     def update(self) -> None:
         start = time.perf_counter()
-        local = self.counts.to("cpu").numpy().astype(np.int64)
+        local = None
+        if self.counts_event is not None:
+            self.counts_event.synchronize()  # recorded one period ago: complete
+            local = self.host_counts.numpy().astype(np.int64)
+            steps = self.pending_steps
+        self.host_counts.copy_(self.counts, non_blocking=True)
         self.counts.zero_()
+        self.counts_event = torch.cuda.Event()
+        self.counts_event.record()
+        self.pending_steps = self.forwards - self.last_forwards
+        self.last_forwards = self.forwards
+        if local is None:  # the first update only starts the pipeline (every rank alike)
+            return
         total = np.empty_like(local)
         from mpi4py import MPI
 
         self.comm.Allreduce(local, total, op=MPI.SUM)
         self.window = self.window * self.conf.decay + total
-        self.window_steps = self.window_steps * self.conf.decay + (self.forwards - self.last_forwards)
-        self.last_forwards = self.forwards
+        self.window_steps = self.window_steps * self.conf.decay + steps
         swaps: List[Tuple[int, int, int]] = []
         before, after = [], []
         for li in range(len(self.moes)):
@@ -411,7 +429,12 @@ class Controller:
             if self._bind() and self.check:
                 raise RuntimeError(f"{_dispatch.TAG} dep8 online_eplb: the expert tensors moved after serving began")
             self._move(swaps)
-            self.table.copy_(torch.from_numpy(self.slot_of.astype(np.int32)))
+            if self.table_event is not None:
+                self.table_event.synchronize()  # the previous upload (an update ago) no longer reads host_table
+            self.host_table.copy_(torch.from_numpy(self.slot_of.astype(np.int32)))
+            self.table.copy_(self.host_table, non_blocking=True)
+            self.table_event = torch.cuda.Event()
+            self.table_event.record()
             self._refresh_caches({li for li, _, _ in swaps})
         self.updates += 1
         self.moved += len(swaps)
