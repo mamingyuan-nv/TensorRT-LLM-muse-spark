@@ -183,4 +183,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # the served pool producer publishes only outside autograd (projection_publish._splitk_tactic), as the engine runs
+    with torch.inference_mode():
+        main()
