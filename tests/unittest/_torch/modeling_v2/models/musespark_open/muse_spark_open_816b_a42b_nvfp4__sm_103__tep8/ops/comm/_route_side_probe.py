@@ -22,6 +22,7 @@ Outputs of every mode are compared byte for byte with ``serial``'s (logits, sele
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
@@ -182,7 +183,18 @@ def main():
                         ok = ok and torch.equal(p.view(torch.uint8), q.view(torch.uint8))
             return bool(all(h.allgather(ok)))
 
-        emit(dict(info, us_per_layer_by_rank=us,
+        def sha(m):
+            got = outs.get(m)
+            if got is None:
+                return None
+            hsh = hashlib.sha256()
+            for key in ("route", "pool"):
+                for item in got[key]:
+                    for t in item:
+                        hsh.update(t.contiguous().view(torch.uint8).cpu().numpy().tobytes())
+            return h.allgather(hsh.hexdigest()[:16])
+
+        emit(dict(info, sha_serial_by_rank=sha("serial"), us_per_layer_by_rank=us,
                   us_per_layer_max={k: (max(v) if isinstance(v, list) else v) for k, v in us.items()},
                   bits_equal_serial={m: same(m) for m in ("concurrent", "concurrent_rf", "pool_first")}))
     if h.rank == 0:
