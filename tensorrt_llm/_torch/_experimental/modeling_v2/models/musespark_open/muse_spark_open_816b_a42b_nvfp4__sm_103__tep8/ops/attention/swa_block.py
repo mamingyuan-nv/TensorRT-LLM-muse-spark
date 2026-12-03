@@ -189,6 +189,9 @@ _CL4_TEP8_MAX_REQUESTS = (
 #: MUSESPARK_OPEN_TEP8_SWA_CL4_VFP8=1 (A/B only): CL4 keeps the window's V as its FP8 bytes in SMEM (74 KB) and
 #: widens them to f16 (exactly, the same values) at every P.V MMA instead of once on load.
 _CL4_VFP8 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_VFP8", "0") == "1"
+#: MUSESPARK_OPEN_TEP8_SWA_CL4_QK16=1 (A/B only): CL4's S = Q K^T as four chained f16 k16 MMAs per tile (the FP8 MMA's
+#: widened operands, without its separate f32 add of each k32 product).
+_CL4_QK16 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_QK16", "0") == "1"
 #: CL4's dynamic SMEM: the layout's end (SMEM_END in the source), V in f16 / in FP8.
 _CL4_SMEM = {False: 110_736, True: 75_920}
 #: CL8 debug knobs (engine failure): MUSESPARK_OPEN_SWA_CL8_PDL=0 launches CL8 without PDL;
@@ -356,19 +359,45 @@ __device__ __forceinline__ void st_cluster2(u32 addr, float a, float b) {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sm32(dst)), "l"(__cvta_generic_to_global(src)) : "memory");
 }
-// S = Q K^T of one 16-key chunk (two n8 tiles; K rows krow0 ..): CL8's ldmatrix / MMA statements for tiles n, n + 1
-__device__ __forceinline__ void cl4_qk(u32 sk, int krow0, const u32 (&qa)[2][4], int mi, int rin, float* s0, float* s1) {
+// S = Q K^T of one 16-key chunk (two n8 tiles): CL8's ldmatrix / MMA statements for tiles n, n + 1. ka[kk] is the
+// lane's ldmatrix address of dims 32kk.. in the chunk (swz8 of a row 16c + r is swz8 of row r + 1024c bytes)
+#ifndef CL4_QK16
+#define CL4_QK16 0
+#endif
+#if CL4_QK16
+// CL4_QK16: the FP8 MMA as sm_103 runs it (both operands widened to f16 exactly, two k16 MMAs per k32), with the four
+// k16 MMAs of a tile chained into one f32 accumulator (no separate add of each k32 product into S): qa holds Q widened,
+// [kk][half][4], half 0 / 1 the low / high byte pairs of each FP8 register
+typedef u32 cl4_q_t[2][2][4];
+__device__ __forceinline__ void cl4_qk(const u32 (&ka)[2], const cl4_q_t& qa, float* s0, float* s1) {
 #pragma unroll
   for (int e = 0; e < 4; ++e) s0[e] = s1[e] = 0.f;
 #pragma unroll
   for (int kk = 0; kk < 2; ++kk) {
-    const int krow = krow0 + 8 * (mi >> 1) + rin;  // codespell:ignore
     u32 b0, b1, b2, b3;
-    ldsm4(sk + swz8(krow, 2 * kk + (mi & 1)), b0, b1, b2, b3);
+    ldsm4(ka[kk], b0, b1, b2, b3);
+#pragma unroll
+    for (int hf = 0; hf < 2; ++hf) {
+      const u32* a = qa[kk][hf];
+      mma16816(s0, a[0], a[1], a[2], a[3], e4m3x2_f16x2(b0 >> (16 * hf)), e4m3x2_f16x2(b1 >> (16 * hf)));
+      mma16816(s1, a[0], a[1], a[2], a[3], e4m3x2_f16x2(b2 >> (16 * hf)), e4m3x2_f16x2(b3 >> (16 * hf)));
+    }
+  }
+}
+#else
+typedef u32 cl4_q_t[2][4];
+__device__ __forceinline__ void cl4_qk(const u32 (&ka)[2], const cl4_q_t& qa, float* s0, float* s1) {
+#pragma unroll
+  for (int e = 0; e < 4; ++e) s0[e] = s1[e] = 0.f;
+#pragma unroll
+  for (int kk = 0; kk < 2; ++kk) {
+    u32 b0, b1, b2, b3;
+    ldsm4(ka[kk], b0, b1, b2, b3);
     mma16832(s0, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b0, b1);
     mma16832(s1, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b2, b3);
   }
 }
+#endif
 // CL8's mask of one n8 tile at key jt: rows lo (s[0], s[1]) and hi (s[2], s[3]) keep the keys of their ranges
 __device__ __forceinline__ void cl4_mask(float* s, int jt, int c4, int jlo_lo, int jhi_lo, int jlo_hi, int jhi_hi) {
   const bool in_lo = jt >= jlo_lo && jt + 7 <= jhi_lo, in_hi = jt >= jlo_hi && jt + 7 <= jhi_hi;
@@ -628,19 +657,6 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
     const u32 g2 = *reinterpret_cast<const u32*>(gate + (long long)(req * M + rank) * gate_tok_stride +
                                                  (long long)(h * GQ + warp) * gate_head_stride + 2 * lane);
     gv0 = bf2f(g2); gv1 = bf2f(g2 >> 16);
-  }
-#else
-  // gates of the tokens this CTA merges (rank, rank + S, ...): warp = query head, two columns per lane
-  float gv[GQ / S][2];
-#pragma unroll
-  for (int lt = 0; lt < GQ / S; ++lt) {
-    gv[lt][0] = gv[lt][1] = 0.f;
-    const int t = rank + lt * S;
-    if (t < M && warp < 8) {
-      const u32 g2 = *reinterpret_cast<const u32*>(gate + (long long)(req * M + t) * gate_tok_stride +
-                                                   (long long)(h * GQ + warp) * gate_head_stride + 2 * lane);
-      gv[lt][0] = bf2f(g2); gv[lt][1] = bf2f(g2 >> 16);
-    }
   }
 #endif
   // query rows: row = token * 8 + query head, four threads per row (16 dims each). The q loads are issued first,
@@ -904,6 +920,18 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) ldsm4(sq + swz8(row, 2 * kk + (mi >> 1)), qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3]);
   }
+#if CL4_QK16
+  cl4_q_t qk;
+#pragma unroll
+  for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      qk[kk][0][i] = e4m3x2_f16x2(qa[kk][i]);
+      qk[kk][1][i] = e4m3x2_f16x2(qa[kk][i] >> 16);
+    }
+#else
+  const cl4_q_t& qk = qa;
+#endif
   const int t_lo = 2 * rb, t_hi = t_lo + 1;
   const int qp_lo = past + t_lo, qp_hi = past + t_hi;
   const int jlo_lo = max(lo, qp_lo - WINDOW + 1), jhi_lo = t_lo < M ? qp_lo : -1;
@@ -912,14 +940,23 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
   const int kbase = key0 + kh * HK;
   // the chunks that hold a key of [jlo_lo, jhi_u]; every other chunk is masked whole (P = 0: adds exactly nothing)
   const int c_first = max(0, (jlo_lo - kbase) >> 4), c_last = min(NCH - 1, (jhi_u - kbase) >> 4);
-  const u32 sk = sm32(smem + SK_OFF), sv = sm32(smem + SV_OFF);
+  // chunks [c_in0, c_in1] lie inside both rows' ranges ([jlo_hi, min(jhi_lo, jhi_hi)]): the mask leaves them as they are
+  const int c_in0 = (jlo_hi - kbase + 15) >> 4, c_in1 = (min(jhi_lo, jhi_hi) - kbase - 15) >> 4;
+  // the lane's ldmatrix addresses in chunk 0 of the warp's keys (K: + 1024 B per chunk, V: + 16 rows per chunk)
+  u32 ka[2];
+#pragma unroll
+  for (int kk = 0; kk < 2; ++kk)
+    ka[kk] = sm32(smem + SK_OFF) + swz8(kh * HK + 8 * (mi >> 1) + rin, 2 * kk + (mi & 1));  // codespell:ignore
   float m_lo = NEG_INF, m_hi = NEG_INF;
 #pragma unroll 1
   for (int c = c_first; c <= c_last; ++c) {
     float s0[4], s1[4];
-    cl4_qk(sk, kh * HK + 16 * c, qa, mi, rin, s0, s1);
-    cl4_mask(s0, kbase + 16 * c, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
-    cl4_mask(s1, kbase + 16 * c + 8, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    const u32 kc[2] = {ka[0] + 1024 * c, ka[1] + 1024 * c};
+    cl4_qk(kc, qk, s0, s1);
+    if (c < c_in0 || c > c_in1) {
+      cl4_mask(s0, kbase + 16 * c, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+      cl4_mask(s1, kbase + 16 * c + 8, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    }
     m_lo = fmaxf(m_lo, fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1])));
     m_hi = fmaxf(m_hi, fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3])));
   }
@@ -930,17 +967,20 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #pragma unroll
   for (int n = 0; n < 8; ++n) oa[n][0] = oa[n][1] = oa[n][2] = oa[n][3] = 0.f;
   const u32 ones = (g == 0) ? 0x3C003C00u : 0u;  // B column 0 of the extra tile: two f16 1.0
+  const int vrow0 = kh * HK + (mi & 1) * 8 + rin;  // codespell:ignore
 #pragma unroll 1
   for (int c = c_first; c <= c_last; ++c) {
     float s0[4], s1[4];
-    cl4_qk(sk, kh * HK + 16 * c, qa, mi, rin, s0, s1);
-    cl4_mask(s0, kbase + 16 * c, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
-    cl4_mask(s1, kbase + 16 * c + 8, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    const u32 kc[2] = {ka[0] + 1024 * c, ka[1] + 1024 * c};
+    cl4_qk(kc, qk, s0, s1);
+    if (c < c_in0 || c > c_in1) {
+      cl4_mask(s0, kbase + 16 * c, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+      cl4_mask(s1, kbase + 16 * c + 8, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    }
     const u32 a0 = ex2h2(f16x2(fmaf(s0[0], qk_scale, -ms_lo), fmaf(s0[1], qk_scale, -ms_lo)));
     const u32 a1 = ex2h2(f16x2(fmaf(s0[2], qk_scale, -ms_hi), fmaf(s0[3], qk_scale, -ms_hi)));
     const u32 a2 = ex2h2(f16x2(fmaf(s1[0], qk_scale, -ms_lo), fmaf(s1[1], qk_scale, -ms_lo)));
     const u32 a3 = ex2h2(f16x2(fmaf(s1[2], qk_scale, -ms_hi), fmaf(s1[3], qk_scale, -ms_hi)));
-    const int vrow = kh * HK + 16 * c + (mi & 1) * 8 + rin;  // codespell:ignore
 #if V_FP8
     // FP8 V rows: one transposed ldmatrix gives a lane dims 2g, 2g + 1 of keys 2c4, 2c4 + 1 (bytes d0k0 d1k0 d0k1
     // d1k1); bytes 0, 2 are the key pair of the even dim, 1, 3 the odd one's, widened to f16 exactly. Tile 2j + 0 / 1
@@ -948,7 +988,7 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #pragma unroll
     for (int q2 = 0; q2 < 2; ++q2) {
       u32 r0, r1, r2, r3;
-      ldsm4t(sv + swz8(vrow, 2 * q2 + (mi >> 1)), r0, r1, r2, r3);
+      ldsm4t(sm32(smem + SV_OFF) + swz8(vrow0, 2 * q2 + (mi >> 1)) + 1024 * c, r0, r1, r2, r3);
       mma16816(oa[4 * q2 + 0], a0, a1, a2, a3, e4m3x2_f16x2(__byte_perm(r0, 0u, 0x20u)), e4m3x2_f16x2(__byte_perm(r1, 0u, 0x20u)));
       mma16816(oa[4 * q2 + 1], a0, a1, a2, a3, e4m3x2_f16x2(__byte_perm(r0, 0u, 0x31u)), e4m3x2_f16x2(__byte_perm(r1, 0u, 0x31u)));
       mma16816(oa[4 * q2 + 2], a0, a1, a2, a3, e4m3x2_f16x2(__byte_perm(r2, 0u, 0x20u)), e4m3x2_f16x2(__byte_perm(r3, 0u, 0x20u)));
@@ -958,7 +998,7 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
       u32 b0, b1, b2, b3;
-      ldsm4t(sv + swz(vrow, 2 * q + (mi >> 1)), b0, b1, b2, b3);
+      ldsm4t(sm32(smem + SV_OFF) + swz(vrow0, 2 * q + (mi >> 1)) + 2048 * c, b0, b1, b2, b3);
       mma16816(oa[2 * q], a0, a1, a2, a3, b0, b1);
       mma16816(oa[2 * q + 1], a0, a1, a2, a3, b2, b3);
     }
@@ -1037,6 +1077,15 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #if S != 8
   // ---------------- merge tokens rank, rank + S, ... once their S partials (one per CTA) have landed: query head = warp
   if (rank < M && warp < 8) {
+    // gates of these tokens (warp = query head, two columns per lane), loaded while the partials land
+    u32 g2[GQ / S];
+#pragma unroll
+    for (int lt = 0; lt < GQ / S; ++lt) {
+      const int t = rank + lt * S;
+      g2[lt] = t < M ? *reinterpret_cast<const u32*>(gate + (long long)(req * M + t) * gate_tok_stride +
+                                                     (long long)(h * GQ + warp) * gate_head_stride + 2 * lane)
+                     : 0u;
+    }
     const u32 bar = sm32(smem + BAR_OFF);
     u32 done = 0;
     while (!done) {
@@ -1068,8 +1117,8 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #pragma unroll
       for (int o = 1; o < 32; o <<= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
       const float inv = f_rsqrt(sq * 0.015625f + gate_eps);
-      const float r0 = bf16r(a0 * inv) * bf16r(1.f / (1.f + __expf(-gv[lt][0])));
-      const float r1 = bf16r(a1 * inv) * bf16r(1.f / (1.f + __expf(-gv[lt][1])));
+      const float r0 = bf16r(a0 * inv) * bf16r(1.f / (1.f + __expf(-bf2f(g2[lt]))));
+      const float r1 = bf16r(a1 * inv) * bf16r(1.f / (1.f + __expf(-bf2f(g2[lt] >> 16))));
       *reinterpret_cast<u32*>(out + (long long)(req * M + t) * out_stride + (h * GQ + warp) * D + 2 * lane) =
           (u32)f2bf(r0) | ((u32)f2bf(r1) << 16);
     }
@@ -1273,7 +1322,7 @@ def _cl4_function(device: torch.device, pos64: bool, vfp8: Optional[bool] = None
     a capture is running."""
     vfp8 = _CL4_VFP8 if vfp8 is None else bool(vfp8)
     index = device.index if device.index is not None else torch.cuda.current_device()
-    key = (index, bool(pos64), vfp8)
+    key = (index, bool(pos64), vfp8, _CL4_QK16)
     fn = _CL4_FN.get(key)
     if fn is not None:
         return fn
@@ -1303,6 +1352,8 @@ def _cl4_function(device: torch.device, pos64: bool, vfp8: Optional[bool] = None
     ]
     if vfp8:
         opts.append(b"-DV_FP8=1")
+    if _CL4_QK16:
+        opts.append(b"-DCL4_QK16=1")
     if pos64:
         opts.append(b"-DCL8_POS64")
     if _CL8_TRIGGER_END:
