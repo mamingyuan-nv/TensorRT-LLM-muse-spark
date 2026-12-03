@@ -459,3 +459,124 @@ def launch(workspace, residual, alpha, beta, next_weight, post_eps, pre_eps, nor
         stream,
     )
     return updated, normalized
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# S1 H1-P (opt-in, lab stage): the direct hop's producer -- o_proj split_k 1 with the scatter epilogue -- in one wave at
+# 129..256 rows: 128 x 128 tiles (64 feature tiles x 2 token tiles = 128 CTAs, one a SM) instead of the served
+# hop128 ``grid`` producer's 64 x 64 (128 x 4 = 512 CTAs, two a SM: 1.7 waves at 248 rows).
+#
+# Bits: split_k 1, so every output element is one K-ordered chain of K16 MMAs accumulated in TMEM and rounded once;
+# the tile's M (an instruction shape) and the stage count change only the launch (the served producers' 64 x 64 /
+# 64 x 128 tiles at 2..4 stages are byte-identical, gen_dep16 README 8.2; this one is checked the same way).
+# The store: a 128-feature tile spans two 64-feature blocks of the fb layout ([feature block][slots][64]); every
+# element still lands at its served address (feature block f // 64, token slot t0 / 8 + s, feature f % 64) on owner
+# t % 8, stored once from the epilogue.
+# ----------------------------------------------------------------------------------------------------------------
+HAS_SCATTER128 = HAS_CUTE_DSL and getattr(_wide, "HAS_SCATTER_GEMM", False)
+#: The 129..256-row producer tile and stages.
+SCATTER128_TACTIC = (128, 128, 1, 3)
+
+if HAS_SCATTER128:
+    import cutlass.utils.blackwell_helpers as sm100_utils  # noqa: F401  (the base kernel's module scope)
+    from cutlass.cute import experimental as cute_ext
+
+    from ..gemm import splitk_gemm as _sk
+
+    class Scatter128Kernel(_wide.SplitKScatterKernel):
+        """``SplitKScatterKernel`` (wide tiles, fb layout) at 128-feature tiles: only the store map differs."""
+
+        def __init__(self, *, tactic, use_pdl: bool, slots: int) -> None:
+            _sk.SplitKDenseGemmKernel.__init__(self, tactic=tactic, use_pdl=use_pdl, has_bias=False, mailbox_v4=True)
+            if tactic.split_k != 1 or tactic.mma_m != 128 or tactic.mma_n not in (64, 128):
+                raise ValueError(f"the 128-feature scatter serves split_k 1, 128 x (64 | 128) tiles, got {tactic}")
+            if slots < 8 or slots % 8:
+                raise ValueError(f"the scatter epilogue's slots per source are a multiple of 8, got {slots}")
+            self.wide_tiles = True
+            self.fb_layout = True
+            self.scatter = True
+            self.slots = int(slots)
+            self.scatter_smem = ((_sk._smem_bytes(tactic, tactic.ab_stages) + 1023) // 1024) * 1024 + 1024
+
+        @cute.experimental.jit
+        def scatter_store(
+            self,
+            thr_t2r,
+            rD,
+            sA,
+            gD_tile: cute.Tensor,
+            epi_tid: cutlass.Int32,
+            c_dtype: cutlass.Constexpr,
+            peer_stride_el,
+            rows,
+        ):
+            """The tile staged token-major in sA (free once the last MMA completed), then per token row and owner
+            ``t % 8`` two 128-byte runs (one per 64-feature block) of 16-byte stores: thread (warp, lane) takes
+            feature chunk ``lane % 16`` of token ``p + 8 s`` with ``p = warp + 4 (j % 2)``,
+            ``s = 2 (j // 2) + lane // 16``."""
+            pitch = self.cta_m + 8
+            bidx = cute.arch.block_idx()[0]
+            sT = cute.make_tensor(
+                cute.recast_ptr(sA.iterator, dtype=c_dtype),
+                cute.make_layout((self.cta_m, self.cta_n), stride=(1, pitch)),
+            )
+            cute_ext.partition_and_copy(thr_t2r, rD, sT)
+            cute.arch.barrier(barrier_id=1, number_of_threads=self.epilog_threads)
+            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), c_dtype, num_bits_per_copy=128)
+            vec = cute.make_rmem_tensor(cute.make_layout((8,)), c_dtype)
+            warp = epi_tid // 32
+            lane = epi_tid % 32
+            fchunk = lane % 16
+            t0 = cutlass.Int32(cute.arch.block_idx()[1]) * self.cta_n
+            for j in cutlass.range_constexpr(self.cta_n // 8):
+                p = warp + 4 * (j % 2)
+                s = 2 * (j // 2) + lane // 16
+                tok = p + 8 * s
+                if t0 + tok < rows:
+                    cute.copy(
+                        atom,
+                        cute.make_tensor((sT.iterator + tok * pitch + fchunk * 8).align(16), cute.make_layout((8,))),
+                        vec,
+                    )
+                    dst = (
+                        gD_tile.iterator
+                        + cutlass.Int64(bidx) * ((self.slots - 1) * self.cta_m)
+                        + cutlass.Int64(p) * peer_stride_el
+                        + cutlass.Int64(fchunk // 8) * (self.slots * 64)
+                        + cutlass.Int64(t0 // 8 + s) * 64
+                        + (fchunk % 8) * 8
+                    )
+                    cute.copy(atom, vec, cute.make_tensor(dst.align(16), cute.make_layout((8,))))
+
+    @functools.cache
+    def _compiled_scatter128(dtype, tactic, use_pdl: bool, leading_dims, slots: int):
+        kernel = Scatter128Kernel(tactic=tactic, use_pdl=use_pdl, slots=slots)
+        a_rep, b_rep, c_rep, _ = _sk._make_compile_repr_tensors(dtype, False, *leading_dims)
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        return cute_ext.compile(
+            _wide._bmm_scatter, kernel, a_rep, b_rep, c_rep, cutlass.Int64(0), cutlass.Int32(0), stream
+        )
+
+
+def scatter128_takes(rows: int, workspace) -> bool:
+    """Whether the 128-tile producer serves a ``rows``-row call into ``workspace`` (fb layout, 129..256 rows)."""
+    return HAS_SCATTER128 and MIN_ROWS <= rows <= min(MAX_ROWS, workspace.max_rows) and workspace.fb_layout
+
+
+def run_scatter128(a, b, out, pdl: bool, peer_stride_bytes: int, slots: int, stages: int = SCATTER128_TACTIC[3]):
+    """``run_splitk_scatter_wide`` at 128 x 128 tiles: ``out`` is the producer view of token 0 (the hop128 call's
+    ``chunk_view(view, 0, rows)``); token t lands at owner t % 8, slot t // 8, exactly where the served producer
+    stores it."""
+    m, n, k = _sk._validate_runtime_tensors(a, b, None, out)
+    tactic = _sk.SplitKTactic(SCATTER128_TACTIC[0], SCATTER128_TACTIC[1], 1, int(stages))
+    if not 1 <= m <= 256 or n != 8192 or k <= 0 or k % _sk._CTA_K or peer_stride_bytes % 16:
+        raise ValueError(f"128-tile scatter: 1..256 rows, 8192 columns, K a multiple of {_sk._CTA_K}; got {m}x{n}x{k}")
+    if slots * 8 < m or slots % 8:
+        raise ValueError(f"128-tile scatter: {slots} slots per source do not hold {m} rows")
+    if _sk._smem_bytes(tactic, tactic.ab_stages) + 2048 > _sk._SMEM_CAPACITY_BYTES:
+        raise ValueError(f"128-tile scatter: {tactic} does not fit {_sk._SMEM_CAPACITY_BYTES} B of shared memory")
+    cute_tensors = _sk._to_cute_swap(a, b, out, None)
+    compiled = _compiled_scatter128(a.dtype, tactic, bool(pdl), cute_tensors[4], int(slots))
+    stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
+    compiled(*cute_tensors[:3], cutlass.Int64(peer_stride_bytes // 2), cutlass.Int32(m), stream)
+    return out
