@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 HIDDEN, POOLED, EXPERTS = 2048, 1024, 256
 
 
-def _stand_in(side, router_first, seen):
+def _stand_in(side, router_first, seen, quantized=False):
     g = torch.Generator(device="cuda").manual_seed(7)
     w_router = (torch.randn(EXPERTS, HIDDEN, generator=g, device="cuda") * 0.02).to(torch.bfloat16)
     w_pool = (torch.randn(POOLED, HIDDEN, generator=g, device="cuda") * 0.02).to(torch.bfloat16)
@@ -48,7 +48,14 @@ def _stand_in(side, router_first, seen):
         assert fused
         seen["quant"] = torch.cuda.current_stream().cuda_stream
         v = pooled.float()
-        return (v * torch.rsqrt(v.square().mean(-1, keepdim=True) + 1e-5)).to(torch.bfloat16)
+        normed = (v * torch.rsqrt(v.square().mean(-1, keepdim=True) + 1e-5)).to(torch.bfloat16)
+        if quantized:
+            # the served fused pre-expert quant returns an Fp4QuantizedTensor (no record_stream of its own)
+            from tensorrt_llm._torch.utils import Fp4QuantizedTensor
+
+            return Fp4QuantizedTensor(normed.view(torch.uint8)[:, : normed.shape[1]].contiguous(),
+                                      normed.view(torch.uint8)[:, :16].contiguous())
+        return normed
 
     return SimpleNamespace(_d8_overlap=side, _d8_router_first=router_first, nvtx=lambda name: contextlib.nullcontext(),
                            _d8_route=route, _d8_pool=pool, _d8_expert_input=expert_input)
@@ -60,7 +67,23 @@ def _one_stream(moe, h):
 
 
 def _bits(t):
+    if not isinstance(t, torch.Tensor):  # an Fp4QuantizedTensor: both its tensors
+        return torch.cat([t.fp4_tensor.flatten(), t.scaling_factor.flatten()])
     return t.contiguous().view(torch.int16) if t.dtype == torch.bfloat16 else t.contiguous()
+
+
+@pytest.mark.parametrize("router_first", [False, True], ids=["pool_first", "router_first"])
+def test_eager_placement_with_the_served_quantized_activation(router_first):
+    """The served fused quant returns an Fp4QuantizedTensor: the eager path's record_stream must reach its tensors
+    (job 2556102's arm b failed on 'Fp4QuantizedTensor' object has no attribute 'record_stream')."""
+    side = torch.cuda.Stream()
+    moe = _stand_in(side, router_first, {}, quantized=True)
+    h = torch.randn(40, HIDDEN, device="cuda").to(torch.bfloat16)
+    got = Dep8MoE._d8_prepare_overlapped(moe, h)
+    want = _one_stream(moe, h)
+    torch.cuda.synchronize()
+    for a, b in zip(got, want):
+        assert torch.equal(_bits(a), _bits(b))
 
 
 @pytest.mark.parametrize("router_first", [False, True], ids=["pool_first", "router_first"])

@@ -278,7 +278,7 @@ class Dep8MoE(MuseSparkOpenMoE):
             main.wait_stream(side)
             if not torch.cuda.is_current_stream_capturing():
                 hidden_states.record_stream(side)
-                x.record_stream(main)
+                _record_stream(x, main)
             return x, ids, scales
         with self.nvtx("pool"):
             x = self._d8_expert_input(self._d8_pool(hidden_states), fused=True)
@@ -523,6 +523,18 @@ class Dep8MoE(MuseSparkOpenMoE):
         if in_workspace and payload.data_ptr() != out.data_ptr():
             raise RuntimeError(f"{TAG} dep8 finalize_in_workspace: the finalize did not write the combine region")
         return payload, in_workspace
+
+
+def _record_stream(x: Any, stream: torch.cuda.Stream) -> None:
+    """``record_stream`` on a tensor, or on every tensor field of a quantized activation (the fused pre-expert quant
+    returns an ``Fp4QuantizedTensor``, which has no ``record_stream`` of its own)."""
+    if isinstance(x, torch.Tensor):
+        x.record_stream(stream)
+        return
+    for name in ("fp4_tensor", "scaling_factor", "unquantized_hidden_states", "reciprocal_scale"):
+        t = getattr(x, name, None)
+        if isinstance(t, torch.Tensor):
+            t.record_stream(stream)
 
 
 def _round_experts(comm: Any):
