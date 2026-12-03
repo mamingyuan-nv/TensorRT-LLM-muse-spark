@@ -444,6 +444,9 @@ def main():
     ap.add_argument("--layers", type=int, default=16)
     ap.add_argument("--skew-us", type=float, default=10.0)
     ap.add_argument("--skip", default="", help="comma list of measurements to skip")
+    ap.add_argument("--consumer-variants", default="",
+                    help="extra consumer launch variants to time as wait_first:early_launch pairs, e.g. 0:1,1:0 "
+                         "(the served one is 1:1; launch order only, compared byte for byte with it)")
     a = ap.parse_args()
     skip = set(x for x in a.skip.split(",") if x)
     h = Harness(tag="hop_direct")
@@ -576,6 +579,32 @@ def main():
             everyone = h.allgather(per)
             emit(dict(info, what="trace", traced_bits_equal=bool(all(h.allgather(same))), traced_us=round(us / L, 3),
                       by_rank=everyone))
+        # consumer launch variants (each its own workspace): time, and bits against the served chain
+        for spec in [v for v in a.consumer_variants.split(",") if v]:
+            wf, el = (bool(int(x)) for x in spec.split(":"))
+            ws2 = wide.WideDirectWorkspace(
+                h.mapping, multicast=True, variants=[(EPS, EPS, NORM_FP32)], early_launch=el,
+                max_rows=wide.DIRECT128_MAX_ROWS, wide_min_rows=wide.SERVED_DIRECT_WIDE_MIN_ROWS,
+                smem_pad=wide.SERVED_DIRECT_PAD, pad_rows=wide.DIRECT128_PAD_ROWS, wait_first=wf, fb_layout=True,
+            )
+            c2 = HopChain(h, ws2, wide, rows, 1)
+            c2.a, c2.w, c2.layers = c.a, c.w, L
+            c2.residual, c2.alpha, c2.beta, c2.weight = c.residual, c.alpha, c.beta, c.weight
+            ref = [(u.clone(), n.clone()) for u, n in c.chain()]
+            torch.cuda.synchronize()
+            c.align(lambda: c.chain())
+            got = c2.chain()
+            torch.cuda.synchronize()
+            same = all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) and
+                       torch.equal(xn.view(torch.uint8), yn.view(torch.uint8)) for (x, xn), (y, yn) in zip(ref, got))
+            c2.align(lambda: c2.chain())
+            us = graph_us(h, lambda: c2.chain(), lambda: c2.align(lambda: c2.chain()))
+            emit(dict(info, what="consumer_variant", wait_first=wf, early_launch=el,
+                      bits_equal_served=bool(all(h.allgather(same))),
+                      us_per_layer_by_rank=[round(x / L, 3) for x in h.allgather(us)]))
+            del c2
+            torch.cuda.synchronize()
+            h.barrier()
         del c
         torch.cuda.synchronize()
         h.barrier()
