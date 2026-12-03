@@ -45,6 +45,28 @@ _STRICT_BUFFER_CHECK = _strict_buffer_check_enabled()
 
 # A large prime number used for dummy request IDs to avoid collisions
 CUDA_GRAPH_DUMMY_REQUEST_ID = (1 << 64) - 1
+
+#: Opt-in: the capture error mode of the decode CUDA graphs (``torch.cuda.graph(capture_error_mode=...)``).
+#: Unset or ``global`` keeps the default. ``thread_local`` confines the capture's unsafe-call check to the
+#: capturing thread: a potentially unsafe CUDA call made meanwhile by another thread of the process (a
+#: transfer agent's progress or IO thread, a pool client, a stats thread) no longer invalidates the capture.
+#: The captured graph is the same either way; only which threads are checked changes.
+CAPTURE_ERROR_MODE_ENV = "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE"
+_CAPTURE_ERROR_MODES = ("global", "thread_local", "relaxed")
+
+
+def _capture_error_mode() -> str:
+    mode = (os.environ.get(CAPTURE_ERROR_MODE_ENV) or "global").strip().lower()
+    if mode not in _CAPTURE_ERROR_MODES:
+        raise ValueError(f"{CAPTURE_ERROR_MODE_ENV}={mode!r}: not one of {list(_CAPTURE_ERROR_MODES)}")
+    if mode != "global" and not _CAPTURE_MODE_LOGGED:
+        _CAPTURE_MODE_LOGGED.append(mode)
+        logger.info(f"CUDA graph capture error mode {mode} ({CAPTURE_ERROR_MODE_ENV})")
+    return mode
+
+
+_CAPTURE_MODE_LOGGED: List[str] = []
+
 # Gen dummies get prompt_len = token_num - 1. Before capturing enc-dec decode
 # graphs, EncoderDecoderRunner._prepare_capture_batch temporarily runs each
 # dummy generation request as a one-token context chunk to write its cross-KV
@@ -752,7 +774,8 @@ class CUDAGraphRunner:
             # Do not keep the eager result live from this runner across graph
             # setup/capture; release its reference before entering.
             output = None
-            with torch.cuda.graph(graph, pool=self.memory_pool):
+            with torch.cuda.graph(graph, pool=self.memory_pool,
+                                  capture_error_mode=_capture_error_mode()):
                 output = forward_fn(capture_inputs)
             # Snapshot before postprocessing so the check compares against
             # the addresses the graph actually baked in.
