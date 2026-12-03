@@ -679,6 +679,12 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             requires=("step_loop_on_execution_stream",),
             conflicts=("lm_head_inbox",),
         ),
+        # Served on sm103 TEP8 under F11 only (``modeling._SM103_TEP8_F11_OPT_IN``). Sampled
+        # drafts (rejection sampling) on the draft head's lattice in one launch, the sm_103__tep
+        # target's walk; against the built-in sharded sampled path they differ only where
+        # exactly tied logits order differently (the built-in tops each shard first), so the
+        # draws come from the same distributions. On only by its knob.
+        "draft_head_sampled": Lever(Kind.FLAGGED, _flagged),
         "half_window_experts": Lever(
             Kind.COMPOSITION,
             _at_most("MAX_BATCH"),

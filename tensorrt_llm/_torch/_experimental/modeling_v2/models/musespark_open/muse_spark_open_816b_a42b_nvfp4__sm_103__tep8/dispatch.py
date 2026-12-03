@@ -527,6 +527,12 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "the NVFP4 experts of 4096..8192-row calls on the Rubin CuTe DSL GEMMs",
         "load",
     ),
+    FastPath(
+        "draft_head_sampled",
+        "sampled drafts (rejection sampling) on the draft head's lattice, walked in one launch",
+        "draft",
+        ("draft_head",),
+    ),
 )
 
 #: The name of every fast path.
@@ -551,6 +557,7 @@ LEVER_NAMES: FrozenSet[str] = frozenset(
         "head_sampler_coop_fold",
         "head_multimem_gather",
         "prefill_cutedsl_experts",
+        "draft_head_sampled",
     }
 )
 #: The fast paths a composition is built from; a composition lists its levers explicitly.
@@ -1190,7 +1197,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition(
         "ninja and nvcc for the head sampler's build (torch.utils.cpp_extension)",
         _head_sampler_toolchain,
-        ("split_sampler",),
+        ("split_sampler", "draft_head_sampled"),
     ),
 )
 

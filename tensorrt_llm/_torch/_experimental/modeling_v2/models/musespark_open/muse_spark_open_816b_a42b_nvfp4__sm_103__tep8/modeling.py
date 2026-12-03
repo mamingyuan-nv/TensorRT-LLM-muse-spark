@@ -367,7 +367,10 @@ order:
   multi-request window attention;
 * ``draft_head`` on the DFlash worker and the drafter's logits processor, then
   ``wide_draft_topk`` (tep4 on sm_103 only) on the draft head's key all-reduce: draft
-  steps of 33 or more rows exchange each rank's own top-k keys;
+  steps of 33 or more rows exchange each rank's own top-k keys; then, where its knob
+  turns it on (sm_103 TEP8 under F11, ``_SM103_TEP8_F11_OPT_IN``), ``draft_head_sampled``
+  on the draft head's worker: sampled drafts walk the draft head's lattice in one
+  launch (it loads the head sampler library);
 * ``drafter_fc_shard``, ``fused_accept`` and ``drafter_fixed_gemms`` on the
   drafter's ``fc`` and GEMMs and on the worker's acceptance -- after
   ``draft_head``, because ``fused_accept`` derives its worker class from
@@ -1290,9 +1293,18 @@ _SM103_TEP8_F11_EXCLUDED_PATHS = (
 #: finalize transport's token cap to 152 rows (``TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS`` lowers the end) as
 #: one two-shot kernel over the trays' fabric, bitwise the built-in fused kernel up to 128 rows.
 _SM103_TEP8_F11_EXTRA_PATHS = _paths_from_env("MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS")
+#: The opt-in levers the sm_103 F11 TEP8 composition serves on top of the sm107 TEP8 set, each
+#: off unless its knob says ``on`` (``levers.LEVERS``): ``draft_head_sampled``
+#: (``MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED=on``), the sampled drafts of rejection sampling
+#: on the draft head's lattice, walked in one launch -- the sm_103 TEP target's sampled walk.
+#: Off, the sampled drafts take the built-in sharded path, as before: each rank's transformed
+#: FP32 shard, its own ``torch.topk``, an all-gather of the (id, value) pairs, the selector and
+#: the per-position sampling loop.
+_SM103_TEP8_F11_OPT_IN = frozenset({"draft_head_sampled"})
 _SM103_TEP8_F11_TARGET = _dispatch.TargetPaths(
     served=(_SM107_TEP8_PATHS - _SM103_TEP8_F11_EXCLUDED_PATHS)
     | _SM103_TEP8_F11_EXTRA_PATHS
+    | _SM103_TEP8_F11_OPT_IN
     | _PREFETCH_LEVERS
     | _SM107_LEVERS
     | _SM107_TEP8_LEVERS,
