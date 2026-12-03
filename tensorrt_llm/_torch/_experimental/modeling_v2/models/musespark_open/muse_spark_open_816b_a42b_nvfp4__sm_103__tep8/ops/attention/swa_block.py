@@ -170,6 +170,27 @@ _CL8_TEP8_BASE_MAX_REQUESTS = 8
 #: one-CTA build (the capped build spills and is slower there). Unset or "0" = unchanged.
 _CL8_2CTA = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA", "0") == "1"
 _CL8_SMEM_2CTA = 100 * 1024
+#: MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS=M (default 0 = off; 17..31, other positive values clamp into it): TEP8
+#: decode steps of more requests than the layer takes without it (8, or MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS
+#: under the CL8 gate) and at most M run the sliding-window block as CL4: the CL8 source built with a 4-CTA cluster
+#: per (request, KV head) (``-DS=4 -DPAGES=17``: 544 keys per CTA), two CTAs per SM (96 registers, 108 KB of dynamic
+#: SMEM: Q and K are overlaid by the merge mailbox once the attention is past them), so 31 requests x 2 KV heads = 248
+#: CTAs run in one wave where CL8's two-CTA build takes two. Each attention warp takes one softmax segment of 272 keys
+#: (two passes: the maxima, then P = 2^(s * scale - m) in f16 and P.V / P.1 as CL8 computes them) and each row merges
+#: 4 partials instead of 8, so the output is not bit-identical to CL8 (a tolerance item); the K/V cache bytes are the
+#: image's, and each (request, KV head) is its own cluster, so a request's bits do not depend on the other requests of
+#: the step. ``swa_block_multi_attention`` and ``wide_swa_block`` take steps of up to M requests on 2-KV-head layers;
+#: a step in CL4's range that CL4 cannot serve raises. Unset or "0" = unchanged. Compiled with NVRTC on the first eager
+#: call per device (a CL4-range call inside a capture before that raises).
+_CL4_TEP8_MAX_REQUESTS = int(_sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS", "0") or 0)
+_CL4_TEP8_MAX_REQUESTS = (
+    0 if _CL4_TEP8_MAX_REQUESTS <= 0 else min(31, max(17, _CL4_TEP8_MAX_REQUESTS))
+)
+#: MUSESPARK_OPEN_TEP8_SWA_CL4_VFP8=1 (A/B only): CL4 keeps the window's V as its FP8 bytes in SMEM (74 KB) and
+#: widens them to f16 (exactly, the same values) at every P.V MMA instead of once on load.
+_CL4_VFP8 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_VFP8", "0") == "1"
+#: CL4's dynamic SMEM: the layout's end (SMEM_END in the source), V in f16 / in FP8.
+_CL4_SMEM = {False: 110_736, True: 75_920}
 #: CL8 debug knobs (engine failure): MUSESPARK_OPEN_SWA_CL8_PDL=0 launches CL8 without PDL;
 #: MUSESPARK_OPEN_SWA_CL8_TRIGGER=end lets dependents launch only after the output store (default: right after the wait).
 _CL8_PDL = _sm107_env("MUSESPARK_OPEN_SWA_CL8_PDL", "1") != "0"
@@ -198,8 +219,17 @@ typedef unsigned long long u64;
 #endif
 #define GQ 8
 #define R 64
+// The cluster: S CTAs per (request, KV head), PAGES 32-key pages each. S = 8, PAGES = 9 is CL8 (the default build);
+// -DS=4 -DPAGES=17 builds CL4 (the "#if S != 8" parts below), and in CL4 -DV_FP8=1 keeps V as FP8 bytes in SMEM.
+#ifndef S
 #define S 8
+#endif
+#ifndef PAGES
 #define PAGES 9
+#endif
+#ifndef V_FP8
+#define V_FP8 0
+#endif
 #define KEYS (PAGES * PG)
 #define RM (R / S)
 #define NPART S
@@ -207,6 +237,13 @@ typedef unsigned long long u64;
 #define ROWF 68
 #define NT 320
 #define NTM 256  // the attention warps 0-7; warps 8-9 prep the step's new keys and values
+#if S != 8 && (defined(CL8_DEBUG) || defined(CL8_INSTR) || defined(CL8_ABL))
+#error "the CL8 debug / instrumentation builds are CL8 (S = 8) only"
+#endif
+#if S == 8 && V_FP8
+#error "V_FP8 is a CL4 build option"
+#endif
+#if S == 8
 #define SK_OFF 0                         // K: FP8 [288][64 B]
 #define SV_OFF (KEYS * D)                // V: f16 [288][128 B]
 #define SQ_OFF (SV_OFF + KEYS * D * 2)   // Q: FP8 [64][64 B]
@@ -217,6 +254,27 @@ typedef unsigned long long u64;
 #define SCR_OFF (CS_OFF + 8 * 64 * 4)          // key-half combine scratch [4][36][32] floats
 #define BAR_OFF (SCR_OFF + 4 * 36 * 32 * 4)
 #define RECV_BYTES (S * RM * 66 * 4)            // 8 senders x 8 rows x (64 O + m + l)
+#else
+// CL4: 544 keys per CTA. Q and K come first; once every attention warp of the CTA is past them (named barrier 1),
+// the merge mailbox (RECV) and the key-half combine scratch (SCR) take their place, so the CTA ends at 108 KB with V
+// in f16 (74 KB with V_FP8) and two CTAs fit an SM. Peers write RECV only after the cluster barrier, which this CTA
+// arrives at once its attention warps are past K.
+#define HK (KEYS / 2)                   // keys per attention warp (one key half)
+#define NCH (HK / 16)                   // 16-key chunks per attention warp
+#define CL4_CH ((PAGES * 128 + NTM - 1) / NTM)  // 16-byte chunks of K (and of V) each attention thread loads
+#define SQ_OFF 0                        // Q: FP8 [64][64 B]
+#define SK_OFF (R * D)                  // K: FP8 [544][64 B]
+#define SV_OFF (SK_OFF + KEYS * D)      // V: f16 [544][128 B] (V_FP8: FP8 [544][64 B])
+#define SV_BYTES (KEYS * D * (V_FP8 ? 1 : 2))
+#define RECV_OFF 0                      // after the attention: [S senders][16 rows][ROWF] floats
+#define SCR_OFF (RECV_OFF + NPART * RM * ROWF * 4)
+#define WID_OFF (SV_OFF + SV_BYTES)
+#define CS_OFF (WID_OFF + 128)
+#define BAR_OFF (CS_OFF + 8 * 64 * 4)
+#define SMEM_END (BAR_OFF + 16)
+static_assert(HK % 16 == 0, "16-key chunks");
+static_assert(SCR_OFF + 4 * 36 * 32 * 4 <= SV_OFF, "RECV and SCR alias Q and K only");
+#endif
 #define NEG_INF __int_as_float(0xff800000)
 #ifdef CL8_POS64
 typedef long long pos_t;  // int64 position ids (a compile-time variant: a runtime select costs ~2 us here)
@@ -293,6 +351,37 @@ __device__ __forceinline__ u32 mapa(u32 a, u32 rank) { u32 r; asm volatile("mapa
 __device__ __forceinline__ void st_cluster2(u32 addr, float a, float b) {
   asm volatile("st.shared::cluster.v2.f32 [%0], {%1, %2};" :: "r"(addr), "f"(a), "f"(b) : "memory");
 }
+#if S != 8
+// 16 bytes global -> shared, at L2 (cp.async.cg): the window's cached K (and V_FP8's V) land without registers
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sm32(dst)), "l"(__cvta_generic_to_global(src)) : "memory");
+}
+// S = Q K^T of one 16-key chunk (two n8 tiles; K rows krow0 ..): CL8's ldmatrix / MMA statements for tiles n, n + 1
+__device__ __forceinline__ void cl4_qk(u32 sk, int krow0, const u32 (&qa)[2][4], int mi, int rin, float* s0, float* s1) {
+#pragma unroll
+  for (int e = 0; e < 4; ++e) s0[e] = s1[e] = 0.f;
+#pragma unroll
+  for (int kk = 0; kk < 2; ++kk) {
+    const int krow = krow0 + 8 * (mi >> 1) + rin;  // codespell:ignore
+    u32 b0, b1, b2, b3;
+    ldsm4(sk + swz8(krow, 2 * kk + (mi & 1)), b0, b1, b2, b3);
+    mma16832(s0, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b0, b1);
+    mma16832(s1, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b2, b3);
+  }
+}
+// CL8's mask of one n8 tile at key jt: rows lo (s[0], s[1]) and hi (s[2], s[3]) keep the keys of their ranges
+__device__ __forceinline__ void cl4_mask(float* s, int jt, int c4, int jlo_lo, int jhi_lo, int jlo_hi, int jhi_hi) {
+  const bool in_lo = jt >= jlo_lo && jt + 7 <= jhi_lo, in_hi = jt >= jlo_hi && jt + 7 <= jhi_hi;
+  if (!(in_lo && in_hi)) {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int j = jt + 2 * c4 + e;
+      if ((unsigned)(j - jlo_lo) > (unsigned)(jhi_lo - jlo_lo)) s[e] = NEG_INF;
+      if ((unsigned)(j - jlo_hi) > (unsigned)(jhi_hi - jlo_hi)) s[2 + e] = NEG_INF;
+    }
+  }
+}
+#endif
 
 // preattn_prep's norm (+ scale) and RoPE of one thread's 16 dims (quarter `qt` = lanes 2qt, 2qt+1 of a 64-wide
 // head). The head's four quarters are lanes 4k .. 4k+3 of the warp (lane ^ 1, lane ^ 2). y: BF16 values as fp32.
@@ -366,12 +455,26 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
   int* wpid = reinterpret_cast<int*>(smem + WID_OFF);
   float* cs = reinterpret_cast<float*>(smem + CS_OFF);
   const int* btr = bt + (long long)req * bt_req_stride;
+#if S != 8
+  if (tid == 0) {
+    u32 dyn;
+    asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(dyn));
+    if (dyn < SMEM_END) __trap();
+  }
+#endif
   if (tid == 0) {
     const u32 bar = sm32(smem + BAR_OFF);
     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(bar) : "memory");
+#if S == 8
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(bar), "r"(RECV_BYTES) : "memory");
+#else
+    // the tokens this CTA merges are rank, rank + S, ... < M: S senders x 8 rows x (64 O + m + l) each
+    const int own = rank < M ? (M - 1 - rank) / S + 1 : 0;
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(bar), "r"(own * S * GQ * 66 * 4) : "memory");
+#endif
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
+#if S == 8
   // arrive now, wait right before the first push (by then every peer's mbarrier is armed): off the critical path
   asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
   // warps 0-7: the window's cached K/V into registers, each thread loading its own pages' ids (no SMEM hand-off):
@@ -401,6 +504,51 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
     for (int i = 0; i < 9; ++i) pids_dbg[i] = pids[i];
 #endif
   } else {
+#else
+  // CL4, warps 0-7: the window's cached K straight into SMEM (cp.async), V into registers to be widened to f16 after
+  // the wait (V_FP8: also cp.async, as its bytes); keys < past only, keys >= L and missing pages zero, keys in
+  // [past, L) the step's own (warps 8-9). Chunk i of thread tid: page 2 i + tid / 128, 16-byte chunk tid % 128.
+  // This CTA arrives at the cluster barrier only once its attention warps are past Q and K (RECV and SCR alias them).
+#if !V_FP8
+  uint4 rb[CL4_CH];
+#endif
+  if (tid < NTM) {
+    const int w = tid & 127;
+    int pk[CL4_CH], pv[CL4_CH];
+#pragma unroll
+    for (int i = 0; i < CL4_CH; ++i) {
+      const int p = 2 * i + (tid >> 7), page = first_page + p;
+      const bool cached = p < PAGES && page * PG < past;
+      pk[i] = cached ? LDP(btr + page) : -1;
+      pv[i] = cached ? LDP(btr + bt_kv_stride + page) : -1;
+    }
+#pragma unroll
+    for (int i = 0; i < CL4_CH; ++i) {
+      const int p = 2 * i + (tid >> 7), krow = p * PG + (w >> 2), key = key0 + krow;
+      if (p < PAGES) {
+        const bool step_row = key >= past && key < L;
+        uint4* dk = reinterpret_cast<uint4*>(smem + SK_OFF + swz8(krow, w & 3));
+        if (pk[i] >= 0 && key < past)
+          cp_async16(dk, pool + ((long long)pk[i] * HKV + h) * (PG * D) + w * 16);
+        else if (!step_row)
+          *dk = make_uint4(0u, 0u, 0u, 0u);
+#if V_FP8
+        uint4* dv = reinterpret_cast<uint4*>(smem + SV_OFF + swz8(krow, w & 3));
+        if (pv[i] >= 0 && key < past)
+          cp_async16(dv, pool + ((long long)pv[i] * HKV + h) * (PG * D) + w * 16);
+        else if (!step_row)
+          *dv = make_uint4(0u, 0u, 0u, 0u);
+#else
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (pv[i] >= 0 && key < past)
+          v = LDP(reinterpret_cast<const uint4*>(pool + ((long long)pv[i] * HKV + h) * (PG * D) + w * 16));
+        rb[i] = v;
+#endif
+      }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  } else {
+#endif
     // warps 8-9: the new rows' page ids and the step's RoPE rows
     const int u = tid - NTM;
     if (u < 16) {
@@ -473,6 +621,7 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
   }
 #endif
   TSTAMP(2);
+#if S == 8
   // gate of the token this CTA merges (token `rank`): warp = query head, two columns per lane
   float gv0 = 0.f, gv1 = 0.f;
   if (rank < M && warp < 8) {
@@ -480,6 +629,20 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
                                                  (long long)(h * GQ + warp) * gate_head_stride + 2 * lane);
     gv0 = bf2f(g2); gv1 = bf2f(g2 >> 16);
   }
+#else
+  // gates of the tokens this CTA merges (rank, rank + S, ...): warp = query head, two columns per lane
+  float gv[GQ / S][2];
+#pragma unroll
+  for (int lt = 0; lt < GQ / S; ++lt) {
+    gv[lt][0] = gv[lt][1] = 0.f;
+    const int t = rank + lt * S;
+    if (t < M && warp < 8) {
+      const u32 g2 = *reinterpret_cast<const u32*>(gate + (long long)(req * M + t) * gate_tok_stride +
+                                                   (long long)(h * GQ + warp) * gate_head_stride + 2 * lane);
+      gv[lt][0] = bf2f(g2); gv[lt][1] = bf2f(g2 >> 16);
+    }
+  }
+#endif
   // query rows: row = token * 8 + query head, four threads per row (16 dims each). The q loads are issued first,
   // the window's K/V tiles are written while they are in flight, then the prep runs.
   if (warp < 8) {
@@ -491,6 +654,7 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #pragma unroll
       for (int i = 0; i < 16; ++i) x[i] = 0.f;
     }
+#if S == 8
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
       const int c = i * NTM + tid, pl = c >> 7, w = c & 127, kv = pl / PAGES, p = pl % PAGES;
@@ -508,6 +672,21 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
         *reinterpret_cast<uint4*>(smem + SV_OFF + swz(krow, 2 * part + 1)) = b;
       }
     }
+#elif !V_FP8
+    // CL4: the window's V tiles, widened to f16 (exact) as CL8 does
+#pragma unroll
+    for (int i = 0; i < CL4_CH; ++i) {
+      const int p = 2 * i + (tid >> 7), w = tid & 127, krow = p * PG + (w >> 2), part = w & 3;
+      const int key = key0 + krow;
+      if (p >= PAGES || (key >= past && key < L)) continue;  // the step's own keys: warps 8-9 write them
+      const uint4 v = rb[i];
+      uint4 a, b;
+      a.x = e4m3x2_f16x2(v.x); a.y = e4m3x2_f16x2(v.x >> 16); a.z = e4m3x2_f16x2(v.y); a.w = e4m3x2_f16x2(v.y >> 16);
+      b.x = e4m3x2_f16x2(v.z); b.y = e4m3x2_f16x2(v.z >> 16); b.z = e4m3x2_f16x2(v.w); b.w = e4m3x2_f16x2(v.w >> 16);
+      *reinterpret_cast<uint4*>(smem + SV_OFF + swz(krow, 2 * part)) = a;
+      *reinterpret_cast<uint4*>(smem + SV_OFF + swz(krow, 2 * part + 1)) = b;
+    }
+#endif
     if (CL8_ABL == 5) {
 #pragma unroll
       for (int i = 0; i < 16; ++i) y[i] = x[i];
@@ -554,14 +733,26 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
       if (kvsel == 0) {
         *reinterpret_cast<uint4*>(smem + SK_OFF + swz8(row, qt)) = make_uint4(e8[0], e8[1], e8[2], e8[3]);
       } else {
+#if V_FP8
+        *reinterpret_cast<uint4*>(smem + SV_OFF + swz8(row, qt)) = make_uint4(e8[0], e8[1], e8[2], e8[3]);
+#else
         *reinterpret_cast<uint4*>(smem + SV_OFF + swz(row, 2 * qt)) = make_uint4(w[0], w[1], w[2], w[3]);
         *reinterpret_cast<uint4*>(smem + SV_OFF + swz(row, 2 * qt + 1)) = make_uint4(w[4], w[5], w[6], w[7]);
+#endif
       }
     }
   }
+#if S != 8
+  asm volatile("cp.async.wait_all;" ::: "memory");  // this thread's K (and V_FP8 V) chunks; the barrier shares them
+#endif
   __syncthreads();
   TSTAMP(3);
 
+#if S != 8
+  // warps 8-9 are done with SMEM: they arrive at the cluster barrier now (the attention warps after Q and K)
+  if (warp >= 8) asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+#endif
+#if S == 8
   if (warp < 8) {  // ======== attention warps
   // ---------------- S = Q K^T: warp w = row block rb (rows 16rb.., tokens 2rb, 2rb+1) x key half kh (144 keys)
   const int rb = warp & 3, kh = warp >> 2;
@@ -698,7 +889,192 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
     }
   }
   }  // ======== attention warps
+#else
+  if (warp < 8) {  // ======== CL4 attention warps
+  // warp w = row block rb (rows 16rb.., tokens 2rb, 2rb+1) x key half kh (HK = 272 keys), in 16-key chunks. HK keys
+  // of scores do not fit the 2-CTA register budget, so the softmax of the warp's keys takes two passes: the row
+  // maxima, then S again (the same MMAs, so the same values), P = 2^(s * scale - m) in f16 and O = P V, l = P . 1 as
+  // CL8 computes them. One softmax segment per warp, as in CL8 (272 keys instead of 144).
+  const int rb = warp & 3, kh = warp >> 2;
+  const int g = lane >> 2, c4 = lane & 3, mi = lane >> 3, rin = lane & 7;  // codespell:ignore
+  u32 qa[2][4];
+  {
+    const u32 sq = sm32(smem + SQ_OFF);
+    const int row = rb * 16 + (mi & 1) * 8 + rin;  // codespell:ignore
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) ldsm4(sq + swz8(row, 2 * kk + (mi >> 1)), qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3]);
+  }
+  const int t_lo = 2 * rb, t_hi = t_lo + 1;
+  const int qp_lo = past + t_lo, qp_hi = past + t_hi;
+  const int jlo_lo = max(lo, qp_lo - WINDOW + 1), jhi_lo = t_lo < M ? qp_lo : -1;
+  const int jlo_hi = max(lo, qp_hi - WINDOW + 1), jhi_hi = t_hi < M ? qp_hi : -1;
+  const int jhi_u = max(jhi_lo, jhi_hi);  // the union of both rows' ranges is [jlo_lo, jhi_u]
+  const int kbase = key0 + kh * HK;
+  // the chunks that hold a key of [jlo_lo, jhi_u]; every other chunk is masked whole (P = 0: adds exactly nothing)
+  const int c_first = max(0, (jlo_lo - kbase) >> 4), c_last = min(NCH - 1, (jhi_u - kbase) >> 4);
+  const u32 sk = sm32(smem + SK_OFF), sv = sm32(smem + SV_OFF);
+  float m_lo = NEG_INF, m_hi = NEG_INF;
+#pragma unroll 1
+  for (int c = c_first; c <= c_last; ++c) {
+    float s0[4], s1[4];
+    cl4_qk(sk, kh * HK + 16 * c, qa, mi, rin, s0, s1);
+    cl4_mask(s0, kbase + 16 * c, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    cl4_mask(s1, kbase + 16 * c + 8, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    m_lo = fmaxf(m_lo, fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1])));
+    m_hi = fmaxf(m_hi, fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3])));
+  }
+  m_lo = fmaxf(m_lo, __shfl_xor_sync(0xffffffffu, m_lo, 1)); m_lo = fmaxf(m_lo, __shfl_xor_sync(0xffffffffu, m_lo, 2));
+  m_hi = fmaxf(m_hi, __shfl_xor_sync(0xffffffffu, m_hi, 1)); m_hi = fmaxf(m_hi, __shfl_xor_sync(0xffffffffu, m_hi, 2));
+  const float ms_lo = fmaxf(m_lo * qk_scale, -1.0e30f), ms_hi = fmaxf(m_hi * qk_scale, -1.0e30f);
+  float oa[8][4], la[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int n = 0; n < 8; ++n) oa[n][0] = oa[n][1] = oa[n][2] = oa[n][3] = 0.f;
+  const u32 ones = (g == 0) ? 0x3C003C00u : 0u;  // B column 0 of the extra tile: two f16 1.0
+#pragma unroll 1
+  for (int c = c_first; c <= c_last; ++c) {
+    float s0[4], s1[4];
+    cl4_qk(sk, kh * HK + 16 * c, qa, mi, rin, s0, s1);
+    cl4_mask(s0, kbase + 16 * c, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    cl4_mask(s1, kbase + 16 * c + 8, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
+    const u32 a0 = ex2h2(f16x2(fmaf(s0[0], qk_scale, -ms_lo), fmaf(s0[1], qk_scale, -ms_lo)));
+    const u32 a1 = ex2h2(f16x2(fmaf(s0[2], qk_scale, -ms_hi), fmaf(s0[3], qk_scale, -ms_hi)));
+    const u32 a2 = ex2h2(f16x2(fmaf(s1[0], qk_scale, -ms_lo), fmaf(s1[1], qk_scale, -ms_lo)));
+    const u32 a3 = ex2h2(f16x2(fmaf(s1[2], qk_scale, -ms_hi), fmaf(s1[3], qk_scale, -ms_hi)));
+    const int vrow = kh * HK + 16 * c + (mi & 1) * 8 + rin;  // codespell:ignore
+#if V_FP8
+    // FP8 V rows: one transposed ldmatrix gives a lane dims 2g, 2g + 1 of keys 2c4, 2c4 + 1 (bytes d0k0 d1k0 d0k1
+    // d1k1); bytes 0, 2 are the key pair of the even dim, 1, 3 the odd one's, widened to f16 exactly. Tile 2j + 0 / 1
+    // holds the even / odd dims of 16-byte chunk j (dims 16j + 2col + 0 / 1).
+#pragma unroll
+    for (int q2 = 0; q2 < 2; ++q2) {
+      u32 r0, r1, r2, r3;
+      ldsm4t(sv + swz8(vrow, 2 * q2 + (mi >> 1)), r0, r1, r2, r3);
+      mma16816(oa[4 * q2 + 0], a0, a1, a2, a3, e4m3x2_f16x2(__byte_perm(r0, 0u, 0x20u)), e4m3x2_f16x2(__byte_perm(r1, 0u, 0x20u)));
+      mma16816(oa[4 * q2 + 1], a0, a1, a2, a3, e4m3x2_f16x2(__byte_perm(r0, 0u, 0x31u)), e4m3x2_f16x2(__byte_perm(r1, 0u, 0x31u)));
+      mma16816(oa[4 * q2 + 2], a0, a1, a2, a3, e4m3x2_f16x2(__byte_perm(r2, 0u, 0x20u)), e4m3x2_f16x2(__byte_perm(r3, 0u, 0x20u)));
+      mma16816(oa[4 * q2 + 3], a0, a1, a2, a3, e4m3x2_f16x2(__byte_perm(r2, 0u, 0x31u)), e4m3x2_f16x2(__byte_perm(r3, 0u, 0x31u)));
+    }
+#else
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      u32 b0, b1, b2, b3;
+      ldsm4t(sv + swz(vrow, 2 * q + (mi >> 1)), b0, b1, b2, b3);
+      mma16816(oa[2 * q], a0, a1, a2, a3, b0, b1);
+      mma16816(oa[2 * q + 1], a0, a1, a2, a3, b2, b3);
+    }
+#endif
+    mma16816(la, a0, a1, a2, a3, ones, ones);
+  }
+  const float l_lo = __shfl_sync(0xffffffffu, la[0], lane & ~3), l_hi = __shfl_sync(0xffffffffu, la[2], lane & ~3);
+  // every attention warp is past Q and K: SCR and RECV may now be written over them
+  asm volatile("bar.sync 1, 256;" ::: "memory");
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+  // ---------------- combine the two key halves of each row block in the CTA (warp rb + 4 into warp rb), as CL8
+  float* scr = reinterpret_cast<float*>(smem + SCR_OFF) + rb * 36 * 32 + lane;
+  if (kh == 1) {
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) scr[(4 * n + e) * 32] = oa[n][e];
+    }
+    scr[32 * 32] = ms_lo; scr[33 * 32] = ms_hi; scr[34 * 32] = l_lo; scr[35 * 32] = l_hi;
+  }
+  asm volatile("bar.sync 1, 256;" ::: "memory");
+  if (kh == 0) {
+    const float m1_lo = scr[32 * 32], m1_hi = scr[33 * 32], l1_lo = scr[34 * 32], l1_hi = scr[35 * 32];
+    const float mlo = fmaxf(ms_lo, m1_lo), mhi = fmaxf(ms_hi, m1_hi);
+    const float a_lo = f_ex2(ms_lo - mlo), b_lo = f_ex2(m1_lo - mlo);
+    const float a_hi = f_ex2(ms_hi - mhi), b_hi = f_ex2(m1_hi - mhi);
+    const float L_lo = l_lo * a_lo + l1_lo * b_lo, L_hi = l_hi * a_hi + l1_hi * b_hi;
+    // push: token t to CTA t % S, row (t / S) * 8 + query head of this sender's block (only tokens < M)
+    float* recv = reinterpret_cast<float*>(smem + RECV_OFF);
+    const u32 slot_lo = sm32(recv + (rank * RM + (t_lo / S) * GQ + g) * ROWF);
+    const u32 slot_hi = sm32(recv + (rank * RM + (t_hi / S) * GQ + g) * ROWF);
+    const u32 bar = sm32(smem + BAR_OFF);
+    const u32 ra_lo = mapa(slot_lo, t_lo % S), ra_hi = mapa(slot_hi, t_hi % S);
+    const u32 rb_lo = mapa(bar, t_lo % S), rb_hi = mapa(bar, t_hi % S);
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+#if V_FP8
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {  // dims 16j + 4c4 + 0..3 are (even tile col 0, odd col 0, even col 1, odd col 1)
+      const int ev = 2 * j, od = 2 * j + 1;
+      const float e0 = (oa[ev][0] * a_lo + scr[(4 * ev + 0) * 32] * b_lo) * dequant;
+      const float o0 = (oa[od][0] * a_lo + scr[(4 * od + 0) * 32] * b_lo) * dequant;
+      const float e1 = (oa[ev][1] * a_lo + scr[(4 * ev + 1) * 32] * b_lo) * dequant;
+      const float o1 = (oa[od][1] * a_lo + scr[(4 * od + 1) * 32] * b_lo) * dequant;
+      const float e2 = (oa[ev][2] * a_hi + scr[(4 * ev + 2) * 32] * b_hi) * dequant;
+      const float o2 = (oa[od][2] * a_hi + scr[(4 * od + 2) * 32] * b_hi) * dequant;
+      const float e3 = (oa[ev][3] * a_hi + scr[(4 * ev + 3) * 32] * b_hi) * dequant;
+      const float o3 = (oa[od][3] * a_hi + scr[(4 * od + 3) * 32] * b_hi) * dequant;
+      if (t_lo < M) {
+        st_async2(ra_lo + (16 * j + 4 * c4) * 4, e0, o0, rb_lo);
+        st_async2(ra_lo + (16 * j + 4 * c4 + 2) * 4, e1, o1, rb_lo);
+      }
+      if (t_hi < M) {
+        st_async2(ra_hi + (16 * j + 4 * c4) * 4, e2, o2, rb_hi);
+        st_async2(ra_hi + (16 * j + 4 * c4 + 2) * 4, e3, o3, rb_hi);
+      }
+    }
+#else
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      const float o0 = (oa[n][0] * a_lo + scr[(4 * n + 0) * 32] * b_lo) * dequant;
+      const float o1 = (oa[n][1] * a_lo + scr[(4 * n + 1) * 32] * b_lo) * dequant;
+      const float o2 = (oa[n][2] * a_hi + scr[(4 * n + 2) * 32] * b_hi) * dequant;
+      const float o3 = (oa[n][3] * a_hi + scr[(4 * n + 3) * 32] * b_hi) * dequant;
+      if (t_lo < M) st_async2(ra_lo + (8 * n + 2 * c4) * 4, o0, o1, rb_lo);
+      if (t_hi < M) st_async2(ra_hi + (8 * n + 2 * c4) * 4, o2, o3, rb_hi);
+    }
+#endif
+    if (c4 == 0) {
+      if (t_lo < M) st_async2(ra_lo + 64 * 4, mlo, L_lo, rb_lo);
+      if (t_hi < M) st_async2(ra_hi + 64 * 4, mhi, L_hi, rb_hi);
+    }
+  }
+  }  // ======== CL4 attention warps
+#endif
   TSTAMP(7);
+#if S != 8
+  // ---------------- merge tokens rank, rank + S, ... once their S partials (one per CTA) have landed: query head = warp
+  if (rank < M && warp < 8) {
+    const u32 bar = sm32(smem + BAR_OFF);
+    u32 done = 0;
+    while (!done) {
+      asm volatile("{\n\t.reg .pred p;\n\tmbarrier.try_wait.parity.shared::cta.b64 p, [%1], 0;\n\tselp.u32 %0, 1, 0, p;\n\t}"
+                   : "=r"(done) : "r"(bar) : "memory");
+    }
+    const float* recv = reinterpret_cast<const float*>(smem + RECV_OFF);
+#pragma unroll
+    for (int lt = 0; lt < GQ / S; ++lt) {
+      const int t = rank + lt * S, row = lt * GQ + warp;
+      if (t >= M) break;
+      float ms[NPART], ls[NPART], mmax = NEG_INF;
+#pragma unroll
+      for (int s = 0; s < NPART; ++s) {
+        const float2 ml = *reinterpret_cast<const float2*>(recv + (s * RM + row) * ROWF + 64);
+        ms[s] = ml.x; ls[s] = ml.y;
+        mmax = fmaxf(mmax, ms[s]);
+      }
+      float den = 0.f, n0 = 0.f, n1 = 0.f;
+#pragma unroll
+      for (int s = 0; s < NPART; ++s) {
+        const float w = ls[s] > 0.f ? f_ex2(ms[s] - mmax) : 0.f;
+        den += w * ls[s];
+        const float2 o = *reinterpret_cast<const float2*>(recv + (s * RM + row) * ROWF + 2 * lane);
+        n0 += o.x * w; n1 += o.y * w;
+      }
+      const float a0 = bf16r(n0 / den), a1 = bf16r(n1 / den);
+      float sq = a0 * a0 + a1 * a1;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+      const float inv = f_rsqrt(sq * 0.015625f + gate_eps);
+      const float r0 = bf16r(a0 * inv) * bf16r(1.f / (1.f + __expf(-gv[lt][0])));
+      const float r1 = bf16r(a1 * inv) * bf16r(1.f / (1.f + __expf(-gv[lt][1])));
+      *reinterpret_cast<u32*>(out + (long long)(req * M + t) * out_stride + (h * GQ + warp) * D + 2 * lane) =
+          (u32)f2bf(r0) | ((u32)f2bf(r1) << 16);
+    }
+  }
+#else
   // ---------------- merge token `rank` once its 8 partials (one per CTA) have landed: query head = warp
   if (rank < M && warp < 8 && CL8_ABL != 6) {
     const u32 bar = sm32(smem + BAR_OFF);
@@ -733,6 +1109,7 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
     *reinterpret_cast<u32*>(out + (long long)(req * M + rank) * out_stride + (h * GQ + warp) * D + 2 * lane) =
         (u32)f2bf(r0) | ((u32)f2bf(r1) << 16);
   }
+#endif
   TSTAMP(8);
 #ifdef CL8_TRIGGER_END
   if (pdl) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -850,19 +1227,20 @@ def _cl8_function(device: torch.device, pos64: bool, hkv: int, ctas: int = 1):
     return _CL8_FN[key]
 
 
-def _cl8_max_clusters(f, smem: int, hkv: int) -> int:
-    """The 8-CTA clusters of the CL8 build ``f`` the device keeps co-resident (cuOccupancyMaxActiveClusters); 0 when
-    the query fails (the 2-CTA build is then never chosen)."""
+def _cl8_max_clusters(f, smem: int, hkv: int, cluster: int = 8) -> int:
+    """The 8-CTA (``cluster``-CTA) clusters of the CL8 (CL4) build ``f`` the device keeps co-resident
+    (cuOccupancyMaxActiveClusters); 0 when the query fails (the 2-CTA build is then never chosen)."""
     try:
         from cuda.bindings import driver as cu
 
         cfg = cu.CUlaunchConfig()
-        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = 8, hkv, _CL8_TEP8_MAX_REQUESTS
+        cfg.gridDimX, cfg.gridDimY = cluster, hkv
+        cfg.gridDimZ = _CL8_TEP8_MAX_REQUESTS if cluster == 8 else 31
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 320, 1, 1
         cfg.sharedMemBytes = smem
         a = cu.CUlaunchAttribute()
         a.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-        a.value.clusterDim.x, a.value.clusterDim.y, a.value.clusterDim.z = 8, 1, 1
+        a.value.clusterDim.x, a.value.clusterDim.y, a.value.clusterDim.z = cluster, 1, 1
         cfg.attrs = [a]
         cfg.numAttrs = 1
         return int(_cl8_check(cu.cuOccupancyMaxActiveClusters(f, cfg)))
@@ -884,6 +1262,112 @@ def _cl8_tep8_function(device: torch.device, pos64: bool, hkv: int, reqs: int):
         return fn
     fn2 = _cl8_function(device, pos64, hkv, 2)
     return fn2 if fn2 is not None and fn2[3] >= reqs * hkv else fn
+
+
+_CL4_FN = {}
+
+
+def _cl4_function(device: torch.device, pos64: bool, vfp8: Optional[bool] = None):
+    """The compiled CL4 kernel of ``device`` (TEP8: 2 KV heads per rank; the CL8 source with ``-DS=4 -DPAGES=17``,
+    two CTAs per SM; ``vfp8``: V kept as FP8 in SMEM, default ``_CL4_VFP8``); ``None`` if it is not compiled yet and
+    a capture is running."""
+    vfp8 = _CL4_VFP8 if vfp8 is None else bool(vfp8)
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    key = (index, bool(pos64), vfp8)
+    fn = _CL4_FN.get(key)
+    if fn is not None:
+        return fn
+    if torch.cuda.is_current_stream_capturing():
+        if ("cl4",) + key not in _CL8_WARNED:
+            _CL8_WARNED.add(("cl4",) + key)
+            _cl8_log(
+                "[musespark_open] swa_block CL4 (TEP8): first call inside a CUDA-graph capture; this capture "
+                "raises on CL4-range steps (compile happens on an eager call)",
+                warning=True,
+            )
+        return None
+    from cuda.bindings import driver as cu
+    from cuda.bindings import nvrtc
+
+    major, minor = torch.cuda.get_device_capability(index)
+    src = _CL8_SRC.replace("__launch_bounds__(NT, 1)", "__launch_bounds__(NT, 2)")
+    smem = _CL4_SMEM[vfp8]
+    prog = _cl8_check(nvrtc.nvrtcCreateProgram(src.encode(), b"swa_cl8.cu", 0, [], []))
+    opts = [
+        f"--gpu-architecture=sm_{major}{minor}".encode(),
+        b"-std=c++17",
+        b"-default-device",
+        b"-DHKV=2",
+        b"-DS=4",
+        b"-DPAGES=17",
+    ]
+    if vfp8:
+        opts.append(b"-DV_FP8=1")
+    if pos64:
+        opts.append(b"-DCL8_POS64")
+    if _CL8_TRIGGER_END:
+        opts.append(b"-DCL8_TRIGGER_END")
+    if _CL8_NO_PREWAIT:
+        opts.append(b"-DCL8_NO_PREWAIT")
+    if _CL8_PREWAIT_CG:
+        opts.append(b"-DCL8_PREWAIT_CG")
+    if _CL8_RESTRICT_PRODUCED:
+        opts.append(b"-DCL8_RESTRICT_PRODUCED")
+    r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
+    n = _cl8_check(nvrtc.nvrtcGetProgramLogSize(prog))
+    log = b" " * n
+    nvrtc.nvrtcGetProgramLog(prog, log)
+    if int(r[0]) != 0:
+        raise RuntimeError("swa_block CL4 NVRTC compile failed:\n" + log.decode(errors="replace"))
+    n = _cl8_check(nvrtc.nvrtcGetCUBINSize(prog))
+    cubin = b" " * n
+    _cl8_check(nvrtc.nvrtcGetCUBIN(prog, cubin))
+    with torch.cuda.device(index):
+        mod = _cl8_check(cu.cuModuleLoadData(cubin))
+        f = _cl8_check(cu.cuModuleGetFunction(mod, b"swa_cl8"))
+        _cl8_check(
+            cu.cuFuncSetAttribute(
+                f, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem
+            )
+        )
+    regs = int(
+        _cl8_check(cu.cuFuncGetAttribute(cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS, f))
+    )
+    lmem = int(
+        _cl8_check(
+            cu.cuFuncGetAttribute(cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f)
+        )
+    )
+    clusters = _cl8_max_clusters(f, smem, 2, cluster=4)
+    _CL4_FN[key] = (f, mod, smem, clusters, regs, lmem)
+    _cl8_log(
+        f"[musespark_open] swa_block CL4 (TEP8): MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS={_CL4_TEP8_MAX_REQUESTS} "
+        f"compiled for sm_{major}{minor} on device {index} (regs {regs}, local {lmem} B, smem {smem} B, 2 CTA/SM "
+        f"build, {clusters} co-resident 4-CTA clusters, cluster 4, 320 threads, 544 keys per CTA, V in SMEM as "
+        f"{'FP8' if vfp8 else 'f16'}, {'int64' if pos64 else 'int32'} positions, PDL {'on' if _CL8_PDL else 'off'})"
+    )
+    return _CL4_FN[key]
+
+
+def _cl4_floor(num_kv_heads: int) -> int:
+    """The requests a ``num_kv_heads`` layer takes without CL4 (ONE2's 8, CL8's knob under its gate, else 4): CL4
+    serves the steps above it, up to MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS."""
+    top = MULTI_MAX_REQUESTS
+    if num_kv_heads == 2:
+        if _SWA_ONE2:
+            top = max(top, _ONE2_MAX_REQUESTS)
+        if _TEP8_SWA_CL8 == "1" and _CL8_TEP8_MAX_REQUESTS > _CL8_TEP8_BASE_MAX_REQUESTS:
+            top = max(top, _CL8_TEP8_MAX_REQUESTS)
+    return top
+
+
+def _cl4_serves(num_kv_heads: int, reqs: int) -> bool:
+    """A ``reqs``-request step of a ``num_kv_heads`` layer is in CL4's range (MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS)."""
+    return (
+        num_kv_heads == 2
+        and _CL4_TEP8_MAX_REQUESTS > 0
+        and _cl4_floor(num_kv_heads) < reqs <= _CL4_TEP8_MAX_REQUESTS
+    )
 
 
 def _cl8_eligible(
@@ -966,6 +1450,7 @@ def _cl8_launch(
     qkv_permuted,
     enable_pdl,
     rope,
+    cluster: int = 8,
 ):
     import ctypes
 
@@ -981,13 +1466,14 @@ def _cl8_launch(
     gts = gate.stride(0)
     ghs = gate.stride(1) if gate.dim() == 3 else HEAD_DIM
     cfg = cu.CUlaunchConfig()
-    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = 8, hkv, reqs
+    # one cluster of ``cluster`` CTAs (8: CL8, 4: CL4) per (request, KV head)
+    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = cluster, hkv, reqs
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 320, 1, 1
     cfg.sharedMemBytes = fn[2]
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream)
     a1 = cu.CUlaunchAttribute()
     a1.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-    a1.value.clusterDim.x, a1.value.clusterDim.y, a1.value.clusterDim.z = 8, 1, 1
+    a1.value.clusterDim.x, a1.value.clusterDim.y, a1.value.clusterDim.z = cluster, 1, 1
     attrs = [a1]
     if enable_pdl:
         a2 = cu.CUlaunchAttribute()
@@ -1024,7 +1510,7 @@ def _cl8_launch(
             v_col0,
             int(rope),
             int(bool(enable_pdl)),
-            _cl8_dbg_ptr(qkv.device),
+            _cl8_dbg_ptr(qkv.device) if cluster == 8 else 0,
         ),
         (
             vp,
@@ -3006,14 +3492,19 @@ MULTI_MAX_REQUESTS = 4
 
 def multi_max_requests(num_kv_heads: int) -> int:
     """The most sequences ``swa_block_multi_attention`` takes on a layer of ``num_kv_heads`` KV heads per rank:
-    ``MULTI_MAX_REQUESTS``; at 2 KV heads (TEP8) ONE2's 8, and ``MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS`` above it."""
-    top = MULTI_MAX_REQUESTS
-    if num_kv_heads == 2:
-        if _SWA_ONE2:
-            top = max(top, _ONE2_MAX_REQUESTS)
-        if _TEP8_SWA_CL8 == "1" and _CL8_TEP8_MAX_REQUESTS > _CL8_TEP8_BASE_MAX_REQUESTS:
-            top = max(top, _CL8_TEP8_MAX_REQUESTS)
+    ``MULTI_MAX_REQUESTS``; at 2 KV heads (TEP8) ONE2's 8, ``MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS`` above it, and
+    ``MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS`` above that."""
+    top = _cl4_floor(num_kv_heads)
+    if num_kv_heads == 2 and _CL4_TEP8_MAX_REQUESTS > top:
+        top = _CL4_TEP8_MAX_REQUESTS
     return top
+
+
+def wide_step(num_kv_heads: int, reqs: int) -> bool:
+    """A step of ``reqs`` requests on a ``num_kv_heads`` layer that only CL8 above 8 requests
+    (MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS) or CL4 (MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS) serve: 2 KV heads,
+    9..``multi_max_requests(2)`` requests. Both run only with the output norm-gate fused (up to 31 x 8 rows)."""
+    return num_kv_heads == 2 and _CL8_TEP8_BASE_MAX_REQUESTS < reqs <= multi_max_requests(2)
 
 
 class SwaBlockMultiAttention(OpWrapper):
@@ -3266,9 +3757,58 @@ class SwaBlockMultiAttention(OpWrapper):
                     enable_pdl and _CL8_PDL,
                     rope,
                 )
+        if (
+            _CL4_TEP8_MAX_REQUESTS
+            and page == BLOCK_N
+            and _cl4_serves(num_kv_heads, reqs)
+            and _cl8_eligible(
+                qkv,
+                kv_pool,
+                num_q_heads,
+                num_kv_heads,
+                window,
+                rows,
+                q_fp8,
+                fused_prep,
+                gate,
+                cos_sin,
+                position_ids,
+                2,
+            )
+        ):
+            # MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS: the 4-CTA cluster build above the layer's other paths' range.
+            fn = _cl4_function(qkv.device, rope and positions.dtype == torch.int64)
+            if fn is not None:
+                out = torch.empty(
+                    (total, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device
+                )
+                return _cl8_launch(
+                    fn,
+                    qkv,
+                    kv_pool,
+                    block_tables,
+                    seq_lens,
+                    kv_scale_orig_quant,
+                    cos_sin,
+                    positions,
+                    prep_eps,
+                    q_scale,
+                    gate,
+                    gate_eps,
+                    out,
+                    qkv_permuted,
+                    enable_pdl and _CL8_PDL,
+                    rope,
+                    cluster=4,
+                )
         if num_kv_heads == 2 and reqs > _CL8_TEP8_BASE_MAX_REQUESTS:
-            # MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS: only CL8 serves TEP8 steps of more than 8 requests (the kernels below
-            # are certified up to 8); loud rather than another kernel outside its range.
+            # MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS / ..._CL4_MAX_REQUESTS: only CL8 and CL4 serve TEP8 steps of more
+            # than 8 requests (the kernels below are certified up to 8); loud rather than another kernel outside its range.
+            if _cl4_serves(num_kv_heads, reqs):
+                raise RuntimeError(
+                    f"swa_block_multi: a {reqs}-request TEP8 step was not taken by CL4 (MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_"
+                    f"REQUESTS={_CL4_TEP8_MAX_REQUESTS}; the 4-CTA cluster kernel is unavailable or the call does not fit it)"
+                )
             raise RuntimeError(
                 f"swa_block_multi: a {reqs}-request TEP8 step was not taken by CL8 (MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS="
                 f"{_CL8_TEP8_MAX_REQUESTS}; the one-cluster kernel is unavailable or the call does not fit it)"

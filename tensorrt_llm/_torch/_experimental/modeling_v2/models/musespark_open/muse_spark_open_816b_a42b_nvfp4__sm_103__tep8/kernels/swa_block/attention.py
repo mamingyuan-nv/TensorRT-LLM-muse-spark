@@ -80,6 +80,7 @@ from ...ops.attention.swa_block import (
     max_blocks,
     swa_block_attention,
     swa_block_multi_attention,
+    wide_step,
 )
 
 
@@ -274,7 +275,7 @@ class _SwaBlock:
             # launch at prep's entry.
             q = self._prep_now(q, trigger_at_entry=True)
             raw = False
-        gate = self._swa_gate if plan.fused_gate and self._fits_fused_gate(q) else None
+        gate = self._swa_gate if plan.fused_gate and self._fits_fused_gate(q, requests) else None
         logger.info_once(
             f"[musespark_open] swa_block: sliding-window decode attention block runs swa_block "
             f"(fused_prep={raw}, fused_gate={gate is not None}, q_fp8={decode.q_fp8})",
@@ -286,8 +287,10 @@ class _SwaBlock:
         self._swa_gated = gate is not None
         return out, None
 
-    def _fits_fused_gate(self, q: torch.Tensor) -> bool:
-        """Exactly when the built-in ``apply_output_gate`` would launch its Triton kernel."""
+    def _fits_fused_gate(self, q: torch.Tensor, requests: int = 1) -> bool:
+        """Exactly when the built-in ``apply_output_gate`` would launch its Triton kernel; and on a step only CL8's
+        request knob or CL4 serve (``wide_step``: more than 8 requests, up to 31 x 8 rows), which run only with the
+        norm-gate fused (unset knobs: no such step, unchanged)."""
         gate = self._swa_gate
         rows = q.shape[0]
         return (
@@ -300,7 +303,7 @@ class _SwaBlock:
             and gate.shape[0] == rows
             and gate.numel() == rows * self.num_heads * self.head_dim
             and (gate.ndim == 2 or gate.shape[-1] == self.head_dim)
-            and 0 < rows <= 128
+            and (0 < rows <= 128 or wide_step(self.num_key_value_heads, requests))
         )
 
     def _step_requests(self, md) -> int:
@@ -313,7 +316,7 @@ class _SwaBlock:
         rows = md.num_tokens
         seq_lens = getattr(md, "seq_lens", None)
         # MUSESPARK_OPEN_SWA_ONE2: TEP8 layers (2 KV heads) take up to 8 sequences, MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS
-        # up to its value (ops/attention/swa_block).
+        # up to its value, MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS up to its (ops/attention/swa_block).
         cap = multi_max_requests(self.num_key_value_heads)
         if (
             not 2 <= n <= cap
@@ -474,9 +477,9 @@ def install_multi(model) -> int:
             and attention.num_key_value_heads == 2
             and hasattr(attention, "_mr_append_min_seqs")
         ):
-            # MUSESPARK_OPEN_SWA_ONE2 (and MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS): the one-launch block of 5..8 (..N)
-            # sequences does its own prep and K/V append on these layers, so multi_request_prep_append (installed
-            # before this) folds only larger steps here.
+            # MUSESPARK_OPEN_SWA_ONE2 (and MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS / ..._CL4_MAX_REQUESTS): the
+            # one-launch block of 5..8 (..N, ..M) sequences does its own prep and K/V append on these layers, so
+            # multi_request_prep_append (installed before this) folds only larger steps here.
             attention._mr_append_min_seqs = max(
                 attention._mr_append_min_seqs, multi_max_requests(2) + 1
             )
