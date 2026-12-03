@@ -258,7 +258,11 @@ def validate_tactic(
     """Reject a tactic that cannot serve ``(m, n, k)``."""
     if tactic.mma_m not in _SUPPORTED_MMA_M:
         raise ValueError(f"unsupported mma_m={tactic.mma_m}")
-    if tactic.mma_n not in _SUPPORTED_MMA_N and not (tactic.mma_n == 64 and _wide64_enabled()):
+    if (
+        tactic.mma_n not in _SUPPORTED_MMA_N
+        and not (tactic.mma_n == 64 and _wide64_enabled())
+        and not (tactic.mma_n in _WIDE_M_MMA_N and _wide_m_enabled())
+    ):
         raise ValueError(f"unsupported mma_n={tactic.mma_n}")
     if tactic.split_k not in _SUPPORTED_SPLIT_K and not (
         tactic.split_k in _RS_ONLY_SPLIT_K and _rs_env()
@@ -268,7 +272,7 @@ def validate_tactic(
         raise ValueError(
             f"ab_stages must be in [{_MIN_AB_STAGES}, {_MAX_AB_STAGES}], got {tactic.ab_stages}"
         )
-    max_m = _WIDE64_MAX_M if _wide64_enabled() else _MAX_M
+    max_m = _WIDE_M_MAX_M if _wide_m_enabled() else _WIDE64_MAX_M if _wide64_enabled() else _MAX_M
     if not 1 <= m <= max_m:
         raise ValueError(f"this low-M policy requires 1 <= M <= {max_m}, got {m}")
     if n <= 0:
@@ -1270,13 +1274,26 @@ def _wide64_enabled() -> bool:
     return _sm107_env(WIDE64_ENV, "0") == "1"
 
 
+#: MUSESPARK_OPEN_TEP8_SPLITK_WIDE_M=1 (default off; lab and the opt-in wide QKV): calls of up to ``_WIDE_M_MAX_M``
+#: public rows in one launch (grid-y already packs ``ceil(M / mma_n)`` kernel-N tiles with the cluster rank), with
+#: kernel-N tiles of 64, 128 or 256 rows. Validation only, as for wide64: a row's bits still depend only on
+#: ``split_k``. Calls above 32 rows take the conflict-free mailbox, as wide64's do.
+WIDE_M_ENV = "MUSESPARK_OPEN_TEP8_SPLITK_WIDE_M"
+_WIDE_M_MAX_M = 256
+_WIDE_M_MMA_N = (64, 128, 256)
+
+
+def _wide_m_enabled() -> bool:
+    return _sm107_env(WIDE_M_ENV, "0") == "1"
+
+
 def _launch_options(rows: int, split_k: int) -> dict:
     """The epilogue options a call of ``rows`` public rows at ``split_k`` compiles with: the reduce-scatter epilogue (at
     the sizes RS_ONLY lets through), else the conflict-free mailbox (MAILBOX_V4, or the wide64 calls above 32
     rows), else flashinfer's kernel. ``run_splitk_dense`` launches with them and ``producer_key`` keys on them."""
     if _rs_for(split_k):
         return {"mailbox_v4": _mailbox_v4_enabled(), "rs": True}
-    if _mailbox_v4_enabled() or (_wide64_enabled() and rows > _MAX_M):
+    if _mailbox_v4_enabled() or ((_wide64_enabled() or _wide_m_enabled()) and rows > _MAX_M):
         return {"mailbox_v4": True}
     return {}
 
