@@ -160,3 +160,38 @@ def test_cl8_wide_refuses_loudly(wide, monkeypatch):
     s = _step(9, seed=3)
     with pytest.raises(RuntimeError, match="not taken by CL8"):
         _call(sb.swa_block_multi_attention, s, s["pool"].clone())
+
+
+def _attention_module():
+    return importlib.import_module(f"{TARGET}.kernels.swa_block.attention")
+
+
+@pytest.mark.parametrize("knob", [8, 16])
+def test_step_routing_beyond_the_knob_is_the_image_path(monkeypatch, knob):
+    """With N = knob: the layer takes 2..N-request steps on the block and hands every larger step (17..31 at N = 16)
+    to the base class, as with the knob unset; ``multi_request_prep_append`` keeps folding exactly those larger
+    steps. So a 17..31-request step runs the same kernels with the knob at 16 as without it."""
+    from types import SimpleNamespace
+
+    sb = _sb()
+    att = _attention_module()
+    monkeypatch.setattr(sb, "_TEP8_SWA_CL8", "1")
+    monkeypatch.setattr(sb, "_SWA_ONE2", True)
+    monkeypatch.setattr(sb, "_CL8_TEP8_MAX_REQUESTS", knob)
+    layer = SimpleNamespace(_swa_multi=True, num_key_value_heads=2)
+    for n in range(2, 32):
+        md = SimpleNamespace(
+            num_seqs=n, num_tokens=8 * n, num_generations=n, seq_lens=torch.full((n,), 8)
+        )
+        assert att._SwaBlock._step_requests(layer, md) == (n if n <= knob else 1), n
+
+    class FakeSlidingAttention(att._SwaBlock):
+        is_sliding = True
+        num_key_value_heads = 2
+        _mr_append_min_seqs = 2
+
+    attention = FakeSlidingAttention()
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attention, layer_idx=0)])
+    assert att.install_multi(model) == 1
+    assert attention._swa_multi is True
+    assert attention._mr_append_min_seqs == knob + 1
