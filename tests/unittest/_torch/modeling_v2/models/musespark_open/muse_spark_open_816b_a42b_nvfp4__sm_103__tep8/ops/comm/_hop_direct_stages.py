@@ -112,6 +112,14 @@ def _extract(src: str, start: str, end: str) -> str:
     return src[i:j]
 
 
+def _drop_init(cls_text: str) -> str:
+    """Remove the copied ``__init__`` (the traced class inherits the original's; a copied one's ``super()`` would
+    skip a level)."""
+    i = cls_text.index("        def __init__(")
+    j = cls_text.index("\n        @", i)
+    return cls_text[:i] + cls_text[j + 1:]
+
+
 def _sub(text: str, old: str, new: str, count: int = 1) -> str:
     n = text.count(old)
     if n != count:
@@ -129,6 +137,7 @@ def generate_traced(out_dir: str) -> str:
     # ---- consumer: _WideDirectKernel.__call__ / kernel with a trace pointer and stamps
     d = _extract(src, "    class _WideDirectKernel(_WideHop2wKernel):", "    _DIRECT_POINTER_DTYPES")
     d = _sub(d, "    class _WideDirectKernel(_WideHop2wKernel):", "    class TracedDirect(_WideDirectKernel):")
+    d = _drop_init(d)
     d = _sub(d, "            dry: Int32,\n            stream: cuda.CUstream,",
              "            dry: Int32,\n            trace: Int64,\n            stream: cuda.CUstream,")
     d = _sub(d, "                dry,\n            ).launch(", "                dry,\n                trace,\n            ).launch(")
@@ -173,6 +182,7 @@ def generate_traced(out_dir: str) -> str:
                  "    @cute.experimental.jit\n    def _bmm_scatter(")
     p = _sub(p, "    class SplitKScatterKernel(SplitKDenseGemmKernel):",
              "    class TracedScatter(SplitKScatterKernel):")
+    p = _drop_init(p)
     p = _sub(p, "            rows: cutlass.Int32,\n            stream: _cuda.CUstream,",
              "            rows: cutlass.Int32,\n            trace: cutlass.Int64,\n            stream: _cuda.CUstream,")
     p = _sub(p, "self.kernel(a, b, c, c, peer_stride_el, rows).launch(",
@@ -496,22 +506,31 @@ def main():
             sleep_us = s.elapsed_time(e) * 100.0 / L
             emit(dict(info, what="skew", rank0_sleep_us=round(sleep_us, 3),
                       us_per_layer_by_rank=[round(x / L, 3) for x in h.allgather(us)]))
-        # tile128 producer (65..256 rows): time and bits against grid
+        # other hop128 producer launches (65..256 rows): time and bits against the served one
         if rows > 64 and "tile128" not in skip:
-            ref = [(u.clone(), n.clone()) for u, n in c.chain()]
-            torch.cuda.synchronize()
-            c.align(lambda: c.chain())
-            mode0, tactic0 = c.mode, c.tactic
-            c.set_mode("tile128", 4)
-            got = c.chain()
-            torch.cuda.synchronize()
-            same = all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for (x, _), (y, _) in zip(ref, got)) and \
-                all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for (_, x), (_, y) in zip(ref, got))
-            c.align(lambda: c.chain())
-            us = graph_us(h, lambda: c.chain(), lambda: c.align(lambda: c.chain()))
-            emit(dict(info, what="tile128", producer="tile128", bits_equal_grid=bool(all(h.allgather(same))),
-                      us_per_layer_by_rank=[round(x / L, 3) for x in h.allgather(us)]))
-            c.mode, c.tactic = mode0, tactic0
+            for mode, stages in (("tile128", 4), ("tile128", 2), ("grid", 2)):
+                ref = [(u.clone(), n.clone()) for u, n in c.chain()]
+                torch.cuda.synchronize()
+                c.align(lambda: c.chain())
+                mode0, tactic0 = c.mode, c.tactic
+                try:
+                    c.set_mode(mode, stages)
+                    got = c.chain()
+                    torch.cuda.synchronize()
+                    same = all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) and
+                               torch.equal(xn.view(torch.uint8), yn.view(torch.uint8))
+                               for (x, xn), (y, yn) in zip(ref, got))
+                    c.align(lambda: c.chain())
+                    us = graph_us(h, lambda: c.chain(), lambda: c.align(lambda: c.chain()))
+                    emit(dict(info, what="producer_variant", producer=mode, stages=stages,
+                              bits_equal_served=bool(all(h.allgather(same))),
+                              us_per_layer_by_rank=[round(x / L, 3) for x in h.allgather(us)]))
+                except Exception as exc:  # noqa: BLE001 - a variant that does not fit is reported, not fatal
+                    emit(dict(info, what="producer_variant", producer=mode, stages=stages, error=repr(exc)[:300]))
+                finally:
+                    c.mode, c.tactic = mode0, tactic0
+                    torch.cuda.synchronize()
+                    h.barrier()
         # traced chain
         if traced is not None:
             ct = HopChain(h, ws, wide, rows, L, traced=traced)
