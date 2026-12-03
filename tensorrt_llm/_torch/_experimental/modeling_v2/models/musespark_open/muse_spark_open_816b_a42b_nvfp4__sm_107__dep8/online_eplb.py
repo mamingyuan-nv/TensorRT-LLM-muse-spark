@@ -298,9 +298,10 @@ class Controller:
         self.window = np.zeros((n, NUM_EXPERTS), dtype=np.float64)
         self.window_steps = 0.0
         self.last_forwards = 0
-        # NCCL point-to-point for the moves: created now, collectively, before the KV cache is sized.
-        self.nccl = torch.classes.trtllm.NcclCommunicatorOp(int(mapping.world_size), int(mapping.rank))
-        self._connect()
+        # The moves ride the TP group's NCCL communicator (all EP ranks under attention DP) through TRT-LLM's all-gather:
+        # a private communicator with every pair connected cost 7.9 GiB per GPU outside torch on a DEP16 gen (acc_B
+        # 2575131: 10.86 against 2.95 GiB after load), which the KV pool then lacked (warm-up OOM at fraction 0.98).
+        self.mapping = mapping
         for li, moe in enumerate(self.moes):
             moe._d8_eplb = LayerEplb(self.layers[li], self.table[li], self.counts[li])
         self.tensors: List[List[Tuple[str, torch.Tensor]]] = []
@@ -317,23 +318,6 @@ class Controller:
             f"{_dispatch.TAG} dep8 online_eplb ({role}): {n} NVFP4 MoE layers ({self.layers[0]}..{self.layers[-1]}), "
             f"EP {self.ranks} x {self.local} experts, start = the built-in order (nothing read from disk); {conf}; "
             f"self-check {'on' if check else 'off'}")
-
-    def _connect(self) -> None:
-        """Open every point-to-point connection now: NCCL opens one lazily at its first send / receive, which would
-        stall the first update (~1 s, GPU unit test) and allocate its buffers after the KV cache was sized."""
-        start = time.perf_counter()
-        tiny = torch.zeros(256, dtype=torch.uint8, device=self.device)
-        for lo in range(self.ranks):
-            for hi in range(lo + 1, self.ranks):
-                if self.rank == lo:
-                    self.nccl.send(tiny, hi)
-                    self.nccl.recv(tiny, hi)
-                elif self.rank == hi:
-                    self.nccl.recv(tiny, lo)
-                    self.nccl.send(tiny, lo)
-        torch.cuda.synchronize(self.device)
-        logger.info(f"{_dispatch.TAG} dep8 online_eplb: {self.ranks * (self.ranks - 1) // 2} point-to-point pairs "
-                    f"connected in {time.perf_counter() - start:.2f} s")
 
     def _bind(self) -> bool:
         """Find every layer's per-expert tensors (at the first serving forward, when the load and every post-load
@@ -423,7 +407,8 @@ class Controller:
             a = np.array(after) if after else np.ones(1)
             logger.info(
                 f"{_dispatch.TAG} dep8 online_eplb ({self.role}) update {self.updates} at forward {self.forwards}: "
-                f"{int(total.sum())} routed rows since the last, {len(before)} layers planned, {len(swaps)} swaps "
+                f"{int(total.sum())} routed rows since the last, {len(before)} layers planned, {len(swaps)} swaps in "
+                f"{getattr(self, 'rounds', 0) if swaps else 0} rounds "
                 f"({len(swaps) * 2 * self.expert_bytes / 2**30:.2f} GiB moved over all ranks; {self.moved} so far); "
                 f"max/mean rank {self.conf.objective} mean {b.mean():.3f} -> {a.mean():.3f}, worst {b.max():.3f} -> {a.max():.3f}; "
                 f"plan {1e3 * (planned - start):.1f} ms, total {1e3 * (time.perf_counter() - start):.1f} ms")
@@ -435,23 +420,50 @@ class Controller:
                 slot_of[a], slot_of[b] = slot_of[b], slot_of[a]
         return slot_of
 
+    #: bytes a rank contributes to one all-gather of a round (the gathered buffer is ranks x this)
+    CHUNK = 4 << 20
+
     def _move(self, swaps: Sequence[Tuple[int, int, int]]) -> None:
-        """Every swap in the same order on every rank; a rank takes part in the swaps of its own slots."""
+        """Every swap, the same on every rank. Swaps go in rounds where a rank takes part in at most one swap; a swap's
+        round is after every earlier swap of either of its ranks (so a slot's swaps keep their order). In a round every
+        rank packs the expert it gives away, the round's chunked all-gathers over the TP group carry every packed expert
+        to every rank, and each rank unpacks its peer's part into the slot it gave away."""
+        from tensorrt_llm._torch.distributed.ops import allgather
+
+        last = [-1] * self.ranks
+        rounds: List[List[Tuple[int, int, int]]] = []
         for li, a, b in swaps:
-            sa, sb = int(self.slot_of[li][a]), int(self.slot_of[li][b])
-            ra, rb = sa // self.local, sb // self.local
-            if self.rank in (ra, rb):
-                mine, peer = (sa, rb) if self.rank == ra else (sb, ra)
-                index = mine - self.rank * self.local
-                self._pack(li, index)
-                if self.rank < peer:
-                    self.nccl.send(self.stage_out, peer)
-                    self.nccl.recv(self.stage_in, peer)
-                else:
-                    self.nccl.recv(self.stage_in, peer)
-                    self.nccl.send(self.stage_out, peer)
-                self._unpack(li, index)
-            self.slot_of[li][a], self.slot_of[li][b] = sb, sa
+            ra, rb = int(self.slot_of[li][a]) // self.local, int(self.slot_of[li][b]) // self.local
+            r = max(last[ra], last[rb]) + 1
+            last[ra] = last[rb] = r
+            while len(rounds) <= r:
+                rounds.append([])
+            rounds[r].append((li, a, b))
+            # the plan's slots after this swap (the rounds read the slots in swap order below)
+            self.slot_of[li][a], self.slot_of[li][b] = self.slot_of[li][b], self.slot_of[li][a]
+        # undo, then replay round by round (a swap's slots are read when its round runs)
+        for li, a, b in reversed(swaps):
+            self.slot_of[li][a], self.slot_of[li][b] = self.slot_of[li][b], self.slot_of[li][a]
+        for items in rounds:
+            mine = None
+            for li, a, b in items:
+                sa, sb = int(self.slot_of[li][a]), int(self.slot_of[li][b])
+                ra, rb = sa // self.local, sb // self.local
+                if self.rank in (ra, rb):
+                    mine = (li, sa if self.rank == ra else sb, rb if self.rank == ra else ra)
+            if mine is not None:
+                self._pack(mine[0], mine[1] - self.rank * self.local)
+            for start in range(0, self.expert_bytes, self.CHUNK):
+                end = min(start + self.CHUNK, self.expert_bytes)
+                got = allgather(self.stage_out[start:end], self.mapping, dim=0)
+                if mine is not None:
+                    peer = mine[2]
+                    self.stage_in[start:end].copy_(got[peer * (end - start):(peer + 1) * (end - start)])
+            if mine is not None:
+                self._unpack(mine[0], mine[1] - self.rank * self.local)
+            for li, a, b in items:
+                self.slot_of[li][a], self.slot_of[li][b] = self.slot_of[li][b], self.slot_of[li][a]
+        self.rounds = len(rounds)
 
     def _views(self, stage: torch.Tensor, li: int, index: int):
         for (name, t), off in zip(self.tensors[li], self.offsets):
