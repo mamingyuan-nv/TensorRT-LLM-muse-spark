@@ -27,6 +27,7 @@ from ..speculative.spec_sampler_base import SampleStateTensorsSpec
 from ..speculative.utils import get_draft_kv_cache_manager
 from ..utils import make_weak_ref, piecewise_cuda_graph
 from .llm_request import LlmRequest, get_draft_token_length
+from . import twin_lockstep as _twin_lockstep
 from .resource_manager import (BaseResourceManager, ResourceManager,
                                ResourceManagerType)
 from .sampler import SampleStateTensors
@@ -572,6 +573,18 @@ class CUDAGraphRunner:
         is_mixed_encoder_decoder = self._is_mixed_encoder_decoder_batch(batch)
         can_run_cuda_graph = self._can_run_cuda_graph_batch(batch)
         batch_size = batch.batch_size
+        # TRTLLM_TWIN_LOCKSTEP (twin_lockstep): a batch inside the lockstep band forwarding alone runs eagerly (the band's
+        # graphs are lockstep forwards); a lockstep step must replay the graph of the common padded size.
+        twin_step = _twin_lockstep.current_step() if _twin_lockstep.enabled() else None
+        if twin_step is not None and twin_step.force_eager:
+            return None, None, None
+        if twin_step is not None and twin_step.lockstep:
+            want = self._round_up_batch_size(twin_step.pad_batch)
+            if not (self.enabled and can_run_cuda_graph and batch_size == want):
+                raise RuntimeError(
+                    f"twin lockstep step {twin_step.seq}: this side would forward {batch_size} rows "
+                    f"(graphs {'on' if self.enabled else 'off'}, graph-eligible {can_run_cuda_graph}), the common "
+                    f"graph is {want}; the other instance would wait in its exchanges")
         # The sampling tier joins the graph key, so it has to agree across the
         # attention-DP ranks or they would replay different graphs -- the same
         # reason can_run_cuda_graph and batch_size are all-gathered here. Ranks
@@ -1015,6 +1028,14 @@ class CUDAGraphRunner:
             if all_can_run_cuda_graph:
                 new_batch_size = max(rank_info[1]
                                      for rank_info in graph_batch_info)
+
+        twin_step = _twin_lockstep.current_step() if _twin_lockstep.enabled() else None
+        if twin_step is not None:
+            if twin_step.force_eager:
+                return 0
+            if twin_step.lockstep:
+                # Both instances pad to the graph of the larger of their two batches.
+                new_batch_size = max(new_batch_size, twin_step.pad_batch)
 
         if (not self.enabled or not self.padding_enabled
                 or not can_run_cuda_graph

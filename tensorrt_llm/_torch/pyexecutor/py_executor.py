@@ -91,6 +91,7 @@ from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      RequestAdmissionState, RequestQueueItem)
 from .gpu_keepalive import GpuKeepalive
 from . import serving_jit as _serving_jit
+from . import twin_lockstep as _twin_lockstep
 from .guided_decoder import GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
 from .handle_logits import HandleLogits
@@ -933,6 +934,14 @@ class PyExecutor:
         self._head_split_step = 0
         self._head_split_logged = 0
         self._head_split_stats = Counter()
+        # TRTLLM_TWIN_LOCKSTEP=1 (twin_lockstep): this instance forwards its decode steps together with a second instance
+        # of the same deployment, rank by rank (None: off, the executor is unchanged).
+        self._twin = None
+        if _twin_lockstep.enabled():
+            if self.enable_attention_dp or self.dist.has_pp or self.dist.cp_size > 1:
+                raise ValueError(f"{_twin_lockstep.ENABLE_ENV}=1 pairs two TP instances: attention DP, pipeline and "
+                                 "context parallelism are not supported")
+            self._twin = _twin_lockstep.get(self.dist.rank, self.dist.world_size)
         self._head_split_report_t = time.monotonic()
         # The plan's share-count rule (TLLM_HEAD_SPLIT_PLANNER: greedy = today's, search = K3's planner v2); it travels in the
         # gathered row, so ranks that read different settings get no plan instead of different plans.
@@ -1324,6 +1333,10 @@ class PyExecutor:
         # passes that require matching pp_recv on the later stages.
         with _StartupTimer("pre_warmup_rank_barrier"):
             self.dist.barrier()
+        if self._twin is not None:
+            # Both instances warm up (and capture their graphs) together, in the same order: a model's cross-instance
+            # exchanges inside those forwards pair up.
+            self._twin.barrier("warmup")
 
         # During warmup, we don't enable the profiler
         # Run warmup on the execution_stream for proper synchronization with
@@ -4706,10 +4719,81 @@ class PyExecutor:
                 can_queue = False
                 self._last_all_idle = True
             can_queue_this_rank = scheduled_batch.batch_size > 0
+        elif getattr(self, "_twin", None) is not None:
+            can_queue, can_queue_this_rank = self._twin_can_queue(scheduled_batch)
         else:
             can_queue = can_queue_this_rank = scheduled_batch.batch_size > 0
 
         return can_queue, can_queue_this_rank
+
+    def _twin_can_queue(self, scheduled_batch) -> Tuple[bool, bool]:
+        """``_can_queue`` under TRTLLM_TWIN_LOCKSTEP: exchange this iteration's batch with the other instance and take
+        the common verdict (``twin_lockstep.Twin.decide``). A lockstep step forwards on both sides, an empty side with a
+        generation dummy (``_twin_pad``); otherwise this instance forwards its own batch alone, if it has one. Padding
+        dummies are not this side's work: a batch of nothing else counts as empty (an empty side's verdict lets it
+        process its previous batch, which retires such a dummy)."""
+        if getattr(self, "_twin_refusal_checked", False) is False:
+            self._twin_refusal_checked = True
+            if self._kv_connector_moves_kv or self._head_split is not None:
+                raise NotImplementedError(
+                    f"{_twin_lockstep.ENABLE_ENV}=1: a KV connector that moves KV (a second _can_queue in the "
+                    "iteration) is not supported yet")
+        real = PyExecutor._real_rows(scheduled_batch)
+        context = sum(1 for r in scheduled_batch.context_requests
+                      if not getattr(r, "is_attention_dp_dummy", False))
+        can_pad = real > 0 or self._twin_can_pad()
+        step = self._twin.decide(real, context, can_pad)
+        _twin_lockstep.set_step(step)
+        if step.pad_dummy and not any(getattr(r, "is_attention_dp_dummy", False)
+                                      for r in scheduled_batch.generation_requests):
+            self._twin_pad(scheduled_batch)
+        if step.lockstep:
+            return True, True
+        return real > 0, real > 0
+
+    def _twin_can_pad(self) -> bool:
+        """Whether ``_twin_pad`` will find room for its generation dummy (asked before the exchange, so both sides
+        know the other can pad before they decide)."""
+        if len(self.active_requests) >= self.max_num_active_requests:
+            return False
+        if any(r.py_request_id == ATTENTION_DP_DUMMY_REQUEST_ID for r in self.active_requests):
+            return True
+        token_num = 1 + self.max_total_draft_tokens
+        return self.kv_cache_manager.get_num_available_tokens(
+            token_num_upper_bound=token_num, max_num_draft_tokens=self.max_total_draft_tokens) >= token_num
+
+    def _twin_pad(self, scheduled_batch) -> None:
+        """Pad this side's empty batch with one generation dummy for a lockstep step (as the attention-DP empty-batch
+        pad does; retired after the forward like it). The other side forwards on the promise of ``_twin_can_pad``,
+        so a failure here raises rather than leave it waiting."""
+        dummy_request_ids = [ATTENTION_DP_DUMMY_REQUEST_ID]
+        live = [r for r in self.active_requests if r.py_request_id == ATTENTION_DP_DUMMY_REQUEST_ID]
+        if live:
+            dummy_request = live[0]
+        else:
+            try:
+                dummy_requests = self.kv_cache_manager.add_dummy_requests(
+                    request_ids=dummy_request_ids,
+                    token_nums=None,
+                    is_gen=True,
+                    prepare_resource=True,
+                    max_num_draft_tokens=self.max_total_draft_tokens,
+                )
+            except (OutOfPagesError, NoFreeSlotsError) as exc:
+                raise RuntimeError(f"twin lockstep: the generation dummy of a lockstep step failed: {exc}") from exc
+            if not dummy_requests:
+                raise RuntimeError("twin lockstep: the generation dummy of a lockstep step could not be allocated")
+            dummy_request = dummy_requests[0]
+            spec_resource_manager = self.resource_manager.get_resource_manager(
+                ResourceManagerType.SPEC_RESOURCE_MANAGER)
+            if spec_resource_manager is not None:
+                spec_resource_manager.add_dummy_requests(dummy_request_ids)
+            dummy_request.is_attention_dp_dummy = True
+            # Never grown by the V2 scheduler, so `_revert_gen_alloc` must skip it.
+            dummy_request.py_skip_gen_alloc_revert = True
+            self.active_requests.append(dummy_request)
+            self._pending_adp_dummy_request = dummy_request
+        scheduled_batch.generation_requests.append(dummy_request)
 
     @staticmethod
     def _real_rows(scheduled_batch) -> int:
@@ -7882,6 +7966,9 @@ class PyExecutor:
             # reaches the broadcast path regularly to prevent trtllm-serve timeout when idle.
             timeout = datetime.timedelta(
                 seconds=1200) if self._disable_mpi else None
+            if getattr(self, "_twin", None) is not None:
+                # The other instance may need this one in the next lockstep step: keep iterating.
+                timeout = datetime.timedelta(seconds=_twin_lockstep.idle_poll_s())
         else:
             timeout = datetime.timedelta(0)
 

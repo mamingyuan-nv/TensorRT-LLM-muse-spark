@@ -39,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunnerConfig,
     get_mrope_dummy_seq_slot,
 )
+from tensorrt_llm._torch.pyexecutor import twin_lockstep as _twin_lockstep
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -4646,6 +4647,13 @@ class DecoderRunner(ScheduledModelRunner):
             )
 
             can_run_graph = key is not None
+            if not can_run_graph and _twin_lockstep.enabled():
+                twin_step = _twin_lockstep.current_step()
+                if twin_step is not None and twin_step.lockstep:
+                    raise RuntimeError(
+                        f"twin lockstep step {twin_step.seq}: no graph for the common padded batch "
+                        f"({padded_graph_requests.batch_size} rows); the other instance would wait in its exchanges"
+                    )
             if can_run_graph:
                 attn_metadata = maybe_attn_metadata
                 spec_metadata = maybe_spec_metadata
