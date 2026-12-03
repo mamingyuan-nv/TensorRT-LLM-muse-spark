@@ -124,8 +124,33 @@ EXPERT_TACTICS_SM103_L16: Dict[int, Tuple[int, int]] = {
     8192: (256, 1),
 }
 
+#: sm103 at 8 local experts (EP32; stack32, DEP32 12-02). Derived on one GB300 (job 2555474, tests/l8_table.py): per bucket of
+#: the EP32 attention-DP rule, the first candidate the runner LISTS at EVERY dispatched row of the bucket's span, candidates
+#: in order the 16-local entry, the 32-local entry, then the runner's own list at the span's first row. Buckets 4..8192 keep
+#: the 16-local entries; buckets 1 and 2 (1..127 dispatched rows, fewer than 4 tokens per rank) take the runner's first
+#: listed pair (the 16- / 32-local pairs are not listed there). Valid, NOT timed (to be tuned like the 16-local table).
+EXPERT_TACTICS_SM103_L8: Dict[int, Tuple[int, int]] = {
+    1: (32, 0),
+    2: (128, 0),
+    4: (128, 4),
+    8: (128, 4),
+    16: (128, 4),
+    32: (128, 4),
+    64: (128, 4),
+    128: (128, 5),
+    256: (128, 5),
+    512: (128, 4),
+    1024: (128, 5),
+    2048: (256, 1),
+    4096: (256, 1),
+    8192: (256, 1),
+}
+
 #: Tables of an (SM, local experts) geometry that differs from the SM's 32-local table (``ExpertTactics.for_call``).
-EXPERT_TACTICS_BY_SM_LOCAL: Dict[Tuple[int, int], Dict[int, Tuple[int, int]]] = {(103, 16): EXPERT_TACTICS_SM103_L16}
+EXPERT_TACTICS_BY_SM_LOCAL: Dict[Tuple[int, int], Dict[int, Tuple[int, int]]] = {
+    (103, 16): EXPERT_TACTICS_SM103_L16,
+    (103, 8): EXPERT_TACTICS_SM103_L8,
+}
 
 #: The tables per SM number (``dispatch.sm_of``). sm103 has no entry above 8192 tokens per rank yet: a layer whose
 #: rule's top bucket exceeds 8192 (the ctx role's ``max_num_tokens`` 12288) misses it and ``check_table`` refuses.
