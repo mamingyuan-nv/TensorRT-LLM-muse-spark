@@ -251,5 +251,5 @@ def install(model: MuseSparkOpenModel) -> FinalizeTwoShotSwitch:
     else:
         min_rows = max(min_rows, int(getattr(wrapped, "max_tokens", 0)) + 1)
     max_rows = min(max_rows, workspace.max_rows)
-    _two.log_once_enabled(len(model.layers), max_rows, min_rows)
+    _two.log_once_enabled(len(model.layers), max_rows, min_rows, workspace.mcast_gather)
     return FinalizeTwoShotSwitch(workspace, moes, min_rows, max_rows)

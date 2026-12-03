@@ -35,9 +35,18 @@ def _workspace(h):
 
 
 def _clean(ws) -> bool:
-    """Every scatter and gather word holds the sentinel (no slot is left written after a call)."""
+    """Every scatter and gather word holds the sentinel (no slot is left written after a call). With the
+    multicast gather (``MCAST_GATHER_ENV``) the gather slots of the tokens this rank owns hold its own copies
+    and are never read: they are left out."""
     torch.cuda.synchronize()
-    return bool((ws._uc[ws.rank] == -(2**31)).all())
+    words = ws._uc[ws.rank]
+    if not getattr(ws, "mcast_gather", False):
+        return bool((words == -(2**31)).all())
+    base = _two.BUFFERS * ws.ranks * (ws.max_rows // ws.ranks) * _two.ROW_BYTES // 4
+    scatter_ok = bool((words[:base] == -(2**31)).all())
+    gather = words[base:].view(_two.BUFFERS, ws.max_rows, _two.ROW_BYTES // 4)
+    peers = torch.arange(ws.max_rows, device=words.device) % ws.ranks != ws.rank
+    return scatter_ok and bool((gather[:, peers] == -(2**31)).all())
 
 
 class TwoShotFinalize:
@@ -67,7 +76,8 @@ class TwoShotFinalize:
         return dict(two_shot=_clean(self.ws))
 
     def describe(self):
-        return f"FinalizeTwoShotWorkspace.launch (owner per row, layout {self.ws.max_rows})"
+        gather = "multicast" if getattr(self.ws, "mcast_gather", False) else "unicast"
+        return f"FinalizeTwoShotWorkspace.launch (owner per row, {gather} gather, layout {self.ws.max_rows})"
 
 
 _SERVED = {}

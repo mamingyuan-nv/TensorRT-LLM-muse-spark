@@ -52,6 +52,17 @@ Ownership, per call:
   ``(t, v)`` after its scatter polls complete, read and reset once by ``r``'s thread
   ``(t, v)``. A rank never reads the gather slot of a token it owns.
 
+Multicast gather (opt-in, ``MCAST_GATHER_ENV``; eight ranks over the fabric only). The owner
+publishes a token's sum with one 16-byte store to the multicast address of gather slot
+``(b, t, v)`` -- the fabric writes it into that slot on every rank -- instead of one unicast
+store per peer: its egress per owned token drops from ``(ranks - 1) * 8 KiB`` to ``8 KiB``,
+which is what a rank that arrives last waits on. Every peer's slot receives the same words as
+before, so every token's bits are unchanged, and the ownership above holds for every rank
+``r != o``. The owner's own gather slot receives the copy as well; it is never read or reset
+(the owner of token ``t`` is ``t % ranks`` in every call), so it is the one slot that does
+not hold the sentinel between calls. Control words 0..1 hold the multicast base of the
+receive memory, written once at construction.
+
 Buffer reuse (the buffer ``b`` is the call's parity). Scatter: rank ``r`` writes call
 ``n + 2`` into ``o``'s scatter area only after its call ``n + 1`` completed; that call
 read ``o``'s gather words of call ``n + 1`` for a token ``o`` owns (a call has at
@@ -160,8 +171,17 @@ WIDE_MIN_BLOCKS = 2
 #: Read at import.
 PAIRS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_PAIRS"
 PAIRS = os.environ.get(PAIRS_ENV, "0").strip() == "1"
-#: Control words: 2 holds the free-running arrival counter (0, 1 and 3 unused).
+#: Opt-in (default off): ``TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MCAST_GATHER=1`` publishes each owner's sum with
+#: one multicast store instead of one unicast store per peer (module docstring, "Multicast gather"); about
+#: 0.5-0.8 us less per call at 64..128 tokens on GB300 TP8, most of it when one rank arrives late
+#: (``g8a/README.md``). Eight ranks only (ignored at four). Every token's bits are the same either way.
+#: Read at import.
+MCAST_GATHER_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MCAST_GATHER"
+MCAST_GATHER = os.environ.get(MCAST_GATHER_ENV, "0").strip() == "1"
+#: Control words: 0..1 hold the multicast base of the receive memory (multicast gather only), 2 the
+#: free-running arrival counter (3 unused).
 CONTROL_WORDS = 4
+MCAST_WORD = 0
 COUNTER_WORD = 2
 
 
@@ -201,8 +221,22 @@ if HAS_CUTE_DSL:
         _red_add,
         _reset_x4,
         _stale_bit,
+        _store_multicast_x4,
         _store_peer_x4_if,
     )
+
+    @dsl_user_op
+    def _load_b64(address, *, loc=None, ip=None):
+        """A 64-bit control word the host wrote before the first launch (never written on the device)."""
+        result = _asm(
+            T.i64(),
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "ld.global.b64 $0, [$1];",
+            "=l,l",
+            loc,
+            ip,
+        )
+        return Int64(result)
 
     @dsl_user_op
     def _globaltimer(*, loc=None, ip=None):
@@ -237,9 +271,15 @@ if HAS_CUTE_DSL:
             max_rows: int,
             min_blocks: int,
             pairs: bool = False,
+            mcast_gather: bool = False,
         ):
             if ranks not in RANK_COUNTS:
                 raise ValueError(f"the two-shot finalize serves {RANK_COUNTS} ranks, got {ranks}")
+            if mcast_gather and ranks != 8:
+                raise ValueError("the multicast gather serves eight ranks over the fabric")
+            #: ``MCAST_GATHER_ENV``: the owner's gather is one store to the multicast base held in control
+            #: words 0..1 (module docstring, "Multicast gather").
+            self.mcast_gather = bool(mcast_gather)
             #: ``PAIRS_ENV``: CTA ``b`` handles tokens ``b`` and ``b + grid`` (an even call of up to two tokens per
             #: SM in one wave of one 512-thread CTA per SM); every token's statements are the single-token
             #: kernel's (``kernel_pairs``).
@@ -456,6 +496,8 @@ if HAS_CUTE_DSL:
                     )
                     row_words.append(_load_row_x4(gemm_address + offset * 2, valid))
                 norm_words = _load_input_x4(norm.toint() + Int64(column) * 2, Uint32(1))
+                if cutlass.const_expr(self.mcast_gather):
+                    mcast_base = _load_b64(control.toint() + MCAST_WORD * 4)
 
                 # This call's buffer, then this CTA's arrival.
                 counter_address = control.toint() + COUNTER_WORD * 4
@@ -582,15 +624,21 @@ if HAS_CUTE_DSL:
                             total_out[2 * w + 1] = total_out[2 * w + 1] + high
                     for w in cutlass.range_constexpr(4):
                         reduced[w] = _pack_bf16x2(total_out[2 * w], total_out[2 * w + 1])
-                    for p in cutlass.range_constexpr(self.ranks):
-                        _store_peer_x4_if(
-                            peers[p].toint() + gather,
-                            Uint32(rank != p),
-                            reduced[0],
-                            reduced[1],
-                            reduced[2],
-                            reduced[3],
+                    if cutlass.const_expr(self.mcast_gather):
+                        # One store reaches this slot on every rank (the owner's copy is never read).
+                        _store_multicast_x4(
+                            mcast_base + gather, reduced[0], reduced[1], reduced[2], reduced[3]
                         )
+                    else:
+                        for p in cutlass.range_constexpr(self.ranks):
+                            _store_peer_x4_if(
+                                peers[p].toint() + gather,
+                                Uint32(rank != p),
+                                reduced[0],
+                                reduced[1],
+                                reduced[2],
+                                reduced[3],
+                            )
                 # Past the last transport access: a dependent may start its prologue now;
                 # its griddepcontrol.wait still returns only once this grid has completed.
                 if cutlass.const_expr(self.pdl):
@@ -681,6 +729,8 @@ if HAS_CUTE_DSL:
                     row_weight.append(t_weight)
                     row_words.append(t_words)
                 norm_words = _load_input_x4(norm.toint() + Int64(column) * 2, Uint32(1))
+                if cutlass.const_expr(self.mcast_gather):
+                    mcast_base = _load_b64(control.toint() + MCAST_WORD * 4)
 
                 # This call's buffer, then this CTA's arrival (``kernel``'s counter protocol).
                 counter_address = control.toint() + COUNTER_WORD * 4
@@ -800,15 +850,24 @@ if HAS_CUTE_DSL:
                                 total_out[2 * w + 1] = total_out[2 * w + 1] + high
                         for w in cutlass.range_constexpr(4):
                             reduced[i, w] = _pack_bf16x2(total_out[2 * w], total_out[2 * w + 1])
-                        for p in cutlass.range_constexpr(self.ranks):
-                            _store_peer_x4_if(
-                                peers[p].toint() + gathers[i],
-                                Uint32(rank != p),
+                        if cutlass.const_expr(self.mcast_gather):
+                            _store_multicast_x4(
+                                mcast_base + gathers[i],
                                 reduced[i, 0],
                                 reduced[i, 1],
                                 reduced[i, 2],
                                 reduced[i, 3],
                             )
+                        else:
+                            for p in cutlass.range_constexpr(self.ranks):
+                                _store_peer_x4_if(
+                                    peers[p].toint() + gathers[i],
+                                    Uint32(rank != p),
+                                    reduced[i, 0],
+                                    reduced[i, 1],
+                                    reduced[i, 2],
+                                    reduced[i, 3],
+                                )
                 # The non-owner's waits for the owners' sums.
                 for i in cutlass.range_constexpr(2):
                     if owners[i] != rank:
@@ -858,8 +917,11 @@ if HAS_CUTE_DSL:
         max_rows: int,
         min_blocks: int,
         pairs: bool = False,
+        mcast_gather: bool = False,
     ):
-        kernel = _FinalizeTwoShotKernel(ranks, pdl, timeout_ns, max_rows, min_blocks, pairs)
+        kernel = _FinalizeTwoShotKernel(
+            ranks, pdl, timeout_ns, max_rows, min_blocks, pairs, mcast_gather
+        )
         with torch.cuda.device(device_index):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             return cute.compile(
@@ -944,6 +1006,9 @@ class FinalizeTwoShotWorkspace:
         self.active = False
         self.device = torch.device("cuda", _mnnvl_device_index(mapping))
         self.workspace_bytes = workspace_bytes(self.ranks, self.max_rows)
+        #: ``MCAST_GATHER_ENV`` at eight ranks (the same on every rank).
+        self.mcast_gather = MCAST_GATHER and self.ranks == 8
+        self._mc = None
         self._comm = _get_mnnvl_workspace_comm(mapping)
         error: Optional[BaseException] = None
         try:
@@ -965,9 +1030,13 @@ class FinalizeTwoShotWorkspace:
                 self._handle.get_uc_buffer(peer, (words,), torch.int32, 0)
                 for peer in range(self.ranks)
             ]
+            if self.mcast_gather:
+                self._mc = self._handle.get_mc_buffer((words,), torch.int32, 0)
             with torch.cuda.device(self.device):
                 self._uc[self.rank].fill_(-(2**31))
                 self.control = torch.zeros(CONTROL_WORDS, dtype=torch.int32, device=self.device)
+                if self._mc is not None:
+                    self.control.view(torch.int64)[MCAST_WORD // 2] = self._mc.data_ptr()
                 torch.cuda.synchronize(self.device)
         except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
             error = exc
@@ -994,6 +1063,8 @@ class FinalizeTwoShotWorkspace:
                     self.timeout_ns,
                     self.max_rows,
                     blocks,
+                    False,
+                    self.mcast_gather,
                 )
                 for blocks in (MIN_BLOCKS, WIDE_MIN_BLOCKS)
             }
@@ -1007,6 +1078,7 @@ class FinalizeTwoShotWorkspace:
                     self.max_rows,
                     MIN_BLOCKS,
                     True,
+                    self.mcast_gather,
                 )
             # Dry launches load the modules now, not inside a capture.
             dummy = self.control.data_ptr()
@@ -1257,10 +1329,13 @@ class FinalizeTwoShot(OpWrapper):
 finalize_two_shot = FinalizeTwoShot()
 
 
-def log_once_enabled(layers: int, max_rows: int = MAX_ROWS, min_rows: int = MIN_ROWS) -> None:
+def log_once_enabled(
+    layers: int, max_rows: int = MAX_ROWS, min_rows: int = MIN_ROWS, mcast_gather: bool = False
+) -> None:
+    gather = "multicast" if mcast_gather else "unicast"
     logger.info(
         f"[musespark_open] finalize_two_shot: fused expert finalize + two-shot all-reduce of all "
         f"{layers} layers on decode steps of {min_rows}..{max_rows} rows (owner per row, "
-        "unicast scatter and gather, stale-only polling); the built-in kernel and the unfused "
-        "combine + all-reduce otherwise"
+        f"unicast scatter, {gather} gather, stale-only polling); the built-in kernel and the "
+        "unfused combine + all-reduce otherwise"
     )
