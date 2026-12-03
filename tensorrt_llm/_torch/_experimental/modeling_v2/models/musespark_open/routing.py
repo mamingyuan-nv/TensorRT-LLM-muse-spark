@@ -57,8 +57,9 @@ _SM107 = (10, 7)
 #: target's ``modeling.TARGET_PATHS``; sm103's leaves out the sm107-only kernels and VR tables).
 _DEP8_SMS = (_SM103, _SM107)
 #: The attention-DP sizes the DEP target claims: eight ranks (``modeling.TARGET_PATHS``), four ranks
-#: (``modeling.TARGET_PATHS_DEP4``) and sixteen ranks (``modeling.TARGET_PATHS_DEP16``).
-_DEP_SIZES = (8, 4, 16)
+#: (``modeling.TARGET_PATHS_DEP4``), sixteen ranks (``modeling.TARGET_PATHS_DEP16``) and thirty-two ranks
+#: (``modeling.TARGET_PATHS_DEP32``).
+_DEP_SIZES = (8, 4, 16, 32)
 
 # The checkpoint's config shape, read off the flat config; see the gpt_oss routing
 # module for what shape-sniffing does and does not pin. The attention fields fix

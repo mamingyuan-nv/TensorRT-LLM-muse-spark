@@ -596,6 +596,34 @@ TARGET_PATHS_DEP16 = {
 }
 
 
+#: DEP32 (attention data-parallel over thirty-two ranks on eight nodes of four GPUs in one NVLink domain, the experts
+#: EP32: 8 per rank). An ALLOW-LIST like ``DEP16_PATHS`` and the same fourteen paths, each EP-size independent by the fact
+#: noted at ``DEP4_PATHS`` (rank-local attention; rows-only routing; flat_moe / finalize over ep_size x tokens per rank;
+#: a2a_decode and a2a_context_combine up to EP 64; the placement file of the deployment's EP size). sm103 only. The
+#: a2a_stack protocol (gen lever sm103_expert_stack and the levers on it) refuses EP above 16 (its token-grid
+#: instantiations stop at <16, 16>), so a DEP32 generation server runs the v2 one-hop a2a_decode protocol.
+DEP32_PATHS: frozenset = frozenset(DEP16_PATHS)
+if not DEP32_PATHS <= SM103_PATHS:
+    raise ValueError(f"{_dispatch.TAG} DEP32 paths outside SM103_PATHS: {sorted(DEP32_PATHS - SM103_PATHS)}")
+
+#: The DEP32 compositions (``dispatch.TargetPaths.ep_size`` 32, on ``dispatch.EIGHT_TRAYS_OF_4``), keyed like
+#: ``TARGET_PATHS``.
+TARGET_PATHS_DEP32 = {
+    (103, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
+        served=DEP32_PATHS,
+        topology=_dispatch.EIGHT_TRAYS_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+        ep_size=32,
+    ),
+    (103, DFLASH7): _dispatch.TargetPaths(
+        served=DEP32_PATHS,
+        topology=_dispatch.EIGHT_TRAYS_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+        ep_size=32,
+    ),
+}
+
+
 def compositions_for(mapping: Any) -> dict:
     """The composition table of the deployment's attention-DP size: ``TARGET_PATHS_DEP4`` at four ranks,
     ``TARGET_PATHS_DEP16`` at sixteen, else ``TARGET_PATHS`` (DEP8, and every layout no table serves:
@@ -605,6 +633,8 @@ def compositions_for(mapping: Any) -> dict:
         return TARGET_PATHS_DEP4
     if size == 16:
         return TARGET_PATHS_DEP16
+    if size == 32:
+        return TARGET_PATHS_DEP32
     return TARGET_PATHS
 
 

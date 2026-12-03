@@ -315,6 +315,8 @@ PLACEMENT_FILES: Dict[int, Path] = {
     8: PLACEMENT_FILE,
     4: PLACEMENT_FILE.parent / "ep4_pooled_nogen.json",
     16: PLACEMENT_FILE.parent / "ep16_pooled_nogen.json",
+    # DEP32 bring-up: halved from the EP16 file, not refitted (its source line says so).
+    32: PLACEMENT_FILE.parent / "ep32_halved16_nogen.json",
 }
 #: Names a placement file of ``GEN_PLACEMENTS`` on a generation server; the context server always loads
 #: ``PLACEMENT_FILES[ep_size]``.
@@ -349,6 +351,8 @@ GEN_PLACEMENTS: Dict[str, str] = {
     "ep8_corpusrefit_gen.json": "2fa4d36e6a87261be838c3bdd6791193773984ba43f9121c05fa43cffe2fe5d9",
     "ep4_corpusrefit_gen.json": "578d1e5c6f50be4db042509b1e6973bc232344998987a6ca49a0272467508946",
     "ep16_corpusrefit_gen.json": "85b7f39a8caa752dfc3ba863aad51450091081c88607e64362a1ef8f2352b587",
+    # DEP32 bring-up: ep16_corpusrefit_gen.json halved per rank, not refitted at EP32.
+    "ep32_halved16_gen.json": "848424d8fcca9141037d8993a55fe7de6b5969d21fa147ac89d2c72c34545f96",
 }
 
 

@@ -405,12 +405,14 @@ ONE_TRAY_OF_4 = Topology("one node of 4 in one NVLink domain", 1)
 TWO_TRAYS_OF_4 = Topology("two nodes of 4 in one NVLink domain", 2)
 #: The TP group over four nodes of four GPUs in one NVLink domain (DEP16; GLM's VR generation layout).
 FOUR_TRAYS_OF_4 = Topology("four nodes of 4 in one NVLink domain", 4)
+#: The TP group over eight nodes of four GPUs in one NVLink domain (DEP32).
+EIGHT_TRAYS_OF_4 = Topology("eight nodes of 4 in one NVLink domain", 8)
 
 #: The attention-DP sizes this target serves (``dep_size``): eight ranks (DEP8, two nodes of four), four ranks
 #: (DEP4, one node of four) and sixteen ranks (DEP16, four nodes of four). Each size has its own compositions
 #: (``modeling.TARGET_PATHS`` / ``modeling.TARGET_PATHS_DEP4`` / ``modeling.TARGET_PATHS_DEP16``); a composition
 #: states its size (``TargetPaths.ep_size``).
-DEP_SIZES = (8, 4, 16)
+DEP_SIZES = (8, 4, 16, 32)
 
 
 def dep_size(mapping: Any) -> Optional[int]:
@@ -515,7 +517,7 @@ class TargetPaths:
     served: FrozenSet[str]
     topology: Topology
     preconditions: Tuple["Precondition", ...] = ()
-    #: The attention-DP size the composition serves (``dep_size``): 8 (DEP8), 4 (DEP4) or 16 (DEP16).
+    #: The attention-DP size the composition serves (``dep_size``): 8 (DEP8), 4 (DEP4), 16 (DEP16) or 32 (DEP32).
     ep_size: int = 8
 
     def __post_init__(self) -> None:
