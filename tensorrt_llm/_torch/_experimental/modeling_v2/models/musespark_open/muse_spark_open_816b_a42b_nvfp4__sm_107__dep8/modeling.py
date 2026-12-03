@@ -600,8 +600,8 @@ TARGET_PATHS_DEP16 = {
 #: EP32: 8 per rank). An ALLOW-LIST like ``DEP16_PATHS`` and the same fourteen paths, each EP-size independent by the fact
 #: noted at ``DEP4_PATHS`` (rank-local attention; rows-only routing; flat_moe / finalize over ep_size x tokens per rank;
 #: a2a_decode and a2a_context_combine up to EP 64; the placement file of the deployment's EP size). sm103 only. The
-#: a2a_stack protocol (gen lever sm103_expert_stack and the levers on it) refuses EP above 16 (its token-grid
-#: instantiations stop at <16, 16>), so a DEP32 generation server runs the v2 one-hop a2a_decode protocol.
+#: a2a_stack protocol (gen lever sm103_expert_stack and the levers on it) runs EP 17..32 on its <32, 8> token-grid
+#: instantiation (at most 8 local experts).
 DEP32_PATHS: frozenset = frozenset(DEP16_PATHS)
 if not DEP32_PATHS <= SM103_PATHS:
     raise ValueError(f"{_dispatch.TAG} DEP32 paths outside SM103_PATHS: {sorted(DEP32_PATHS - SM103_PATHS)}")
@@ -626,7 +626,8 @@ TARGET_PATHS_DEP32 = {
 
 def compositions_for(mapping: Any) -> dict:
     """The composition table of the deployment's attention-DP size: ``TARGET_PATHS_DEP4`` at four ranks,
-    ``TARGET_PATHS_DEP16`` at sixteen, else ``TARGET_PATHS`` (DEP8, and every layout no table serves:
+    ``TARGET_PATHS_DEP16`` at sixteen, ``TARGET_PATHS_DEP32`` at thirty-two, else ``TARGET_PATHS`` (DEP8, and every
+    layout no table serves:
     ``dispatch.composition`` finds none there)."""
     size = _dispatch.dep_size(mapping)
     if size == 4:
