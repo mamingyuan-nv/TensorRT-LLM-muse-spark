@@ -11,11 +11,14 @@ followed by its arrival flag), for the designs of gen_tep8 README section 5.10.
 
 One multicast buffer over the whole group (``_make_mnnvl_mcast_buffer``, the allocation the transport kernels
 use: POSIX handles on one node, fabric handles across nodes), with every rank's unicast view and the multicast
-view. A pair (ping, pong) runs ``iters`` round trips; per round trip and CTA the ping side records when it started
-sending and when the pong's flag arrived, so one way is half the round trip (max over CTAs). Per CTA a chunk of the
-payload is written with 16-byte stores, the CTA's threads synchronize, thread 0 fences at system scope and stores
-the chunk's flag (the round's sequence number) with release semantics; the receiver's thread 0 polls its own copy
-of the flag with acquire loads. Modes:
+view. A pair (ping, pong) runs ``iters`` round trips; the ping CTAs meet at a grid barrier before each round, each
+records when it started sending and when its chunk's reply arrived, and one way is half of (last end - first start).
+Per CTA a chunk of the payload is written with 16-byte stores. Protocols: ``flag_sc`` -- the CTA's threads
+synchronize, thread 0 fences at system scope (``fence.sc.sys``) and stores the chunk's flag (the round's sequence
+number) with ``st.release.sys``, the receiver's thread 0 polls its copy with ``ld.acquire.sys``; ``flag_rel`` -- the
+same without the fence; ``lamport`` -- the payload is the flag (every word of every vector holds the sequence
+number; each receiving thread polls its own vectors with ``ld.relaxed.sys`` until all four words hold it), the
+transport kernels' protocol. Modes:
 
 * ``uc``: payload and flag stored to the peer's buffer through its unicast mapping;
 * ``mc``: payload and flag stored to the multicast address with plain stores (the fabric writes every member);
@@ -23,7 +26,7 @@ of the flag with acquire loads. Modes:
 * ``cta``: on one GPU, CTA 0 and CTA 1 hand a flag (and a payload) back and forth through global memory at GPU scope.
 
 Pairs: same tray = ranks 0 and 1; across trays = rank 0 and rank 4 (two-node runs). Payloads: 8 B (1 CTA),
-128 KiB (16 CTAs), 2 MiB (64 and 128 CTAs). Output: rank 0 prints ``RESULT {json}`` lines and writes
+128 KiB (16 and 64 CTAs), 2 MiB (64 and 128 CTAs). Output: rank 0 prints ``RESULT {json}`` lines and writes
 ``pingpong.json`` (p50 / p99 / mean one-way microseconds and GB/s per row).
 """
 
@@ -76,41 +79,84 @@ __device__ __forceinline__ void multimem_st_v4(void* p, uint32_t a, uint32_t b, 
                     "f"(__uint_as_float(d)) : "memory");
 }
 
+__device__ __forceinline__ void ld_relaxed_sys_v4(const void* p, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+    asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(p) : "memory");
+}
+__device__ __forceinline__ void ld_relaxed_sys_v2(const void* p, uint32_t& a, uint32_t& b) {
+    asm volatile("ld.relaxed.sys.global.v2.u32 {%0, %1}, [%2];" : "=r"(a), "=r"(b) : "l"(p) : "memory");
+}
+__device__ __forceinline__ uint32_t ld_volatile_u32(const uint32_t* p) {
+    uint32_t v; asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+}
+
 // mode: 0 uc (dst = peer unicast base), 1 mc (dst = multicast base, plain stores), 2 multimem (dst = multicast base)
-// role: 0 ping, 1 pong. Area 0 carries ping -> pong, area 1 pong -> ping.
-extern "C" __global__ void pingpong_kernel(uint32_t* mine, uint32_t* dst, int mode, int role, int bytes, int iters,
-                                           uint32_t seq0, unsigned long long* start, unsigned long long* end) {
+// proto: 0 flag_sc (payload, CTA barrier, thread 0 fence.sc.sys + st.release.sys flag; receiver ld.acquire.sys),
+//        1 flag_rel (the same without the fence: the release store alone), 2 lamport (every 16-byte vector carries
+//        the round's sequence number in all four words; each receiving thread polls its own vectors with
+//        ld.relaxed.sys until all four words hold it; no flag, no fence: the transport kernels' protocol).
+// role: 0 ping, 1 pong. Area 0 carries ping -> pong, area 1 pong -> ping. The ping CTAs meet at a grid barrier
+// (bar, zeroed per launch) before each round, so a round's CTAs send together; one way = (last CTA's end - first
+// CTA's start) / 2.
+extern "C" __global__ void pingpong_kernel(uint32_t* mine, uint32_t* dst, int mode, int proto, int role, int bytes,
+                                           int iters, uint32_t seq0, unsigned long long* start,
+                                           unsigned long long* end, uint32_t* bar) {
     const int c = blockIdx.x, G = gridDim.x, tid = threadIdx.x, T = blockDim.x;
     const int chunk = (bytes + G - 1) / G;                 // bytes per CTA
     const int lo = c * chunk, hi = min(bytes, lo + chunk);
     for (int it = 0; it < iters; ++it) {
         const uint32_t seq = seq0 + (uint32_t)it + 1u;
+        if (role == 0 && G > 1) {
+            if (tid == 0) {
+                atomicAdd(bar, 1u);
+                while (ld_volatile_u32(bar) < (uint32_t)(G * (it + 1))) {}
+            }
+            __syncthreads();
+        }
         for (int phase = 0; phase < 2; ++phase) {
             const int area = phase;                         // phase 0: ping sends, phase 1: pong sends
             const bool sending = (phase == role);
             uint32_t* flag_mine = mine + area * 2048 + c;
+            uint8_t* local = reinterpret_cast<uint8_t*>(mine + 4096 + area * (4 << 20) / 4);
             if (sending) {
                 if (role == 0 && tid == 0) start[(size_t)it * G + c] = gtimer();
                 uint8_t* base = reinterpret_cast<uint8_t*>(dst + 4096 + area * (4 << 20) / 4);
+                const uint32_t w1 = proto == 2 ? seq : (uint32_t)c, w2 = proto == 2 ? seq : (uint32_t)it;
                 for (int off = lo + tid * 16; off + 16 <= hi; off += T * 16) {
-                    if (mode == 2) multimem_st_v4(base + off, seq, off, c, it);
-                    else st_v4(base + off, seq, off, c, it);
+                    const uint32_t w0 = seq, w3 = proto == 2 ? seq : (uint32_t)off;
+                    if (mode == 2) multimem_st_v4(base + off, w0, w1, w2, w3);
+                    else st_v4(base + off, w0, w1, w2, w3);
                 }
                 if (hi - lo < 16 && hi > lo && tid == 0) {  // the 8-byte payload
                     uint32_t* w = reinterpret_cast<uint32_t*>(base + lo);
-                    asm volatile("st.global.v2.b32 [%0], {%1, %2};" :: "l"(w), "r"(seq), "r"((uint32_t)it) : "memory");
+                    asm volatile("st.global.v2.b32 [%0], {%1, %2};" :: "l"(w), "r"(seq), "r"(proto == 2 ? seq : (uint32_t)it) : "memory");
                 }
-                __syncthreads();
-                if (tid == 0) {
-                    __threadfence_system();
-                    st_release_sys(dst + area * 2048 + c, seq);
+                if (proto != 2) {
+                    __syncthreads();
+                    if (tid == 0) {
+                        if (proto == 0) __threadfence_system();
+                        st_release_sys(dst + area * 2048 + c, seq);
+                    }
                 }
             } else {
-                if (tid == 0) {
-                    while (ld_acquire_sys(flag_mine) != seq) {}
-                    if (role == 0) end[(size_t)it * G + c] = gtimer();
+                if (proto == 2) {
+                    for (int off = lo + tid * 16; off + 16 <= hi; off += T * 16) {
+                        uint32_t a, b, x, y;
+                        do { ld_relaxed_sys_v4(local + off, a, b, x, y); } while (a != seq || b != seq || x != seq || y != seq);
+                    }
+                    if (hi - lo < 16 && hi > lo && tid == 0) {
+                        uint32_t a, b;
+                        do { ld_relaxed_sys_v2(local + lo, a, b); } while (a != seq || b != seq);
+                    }
+                    __syncthreads();
+                    if (role == 0 && tid == 0) end[(size_t)it * G + c] = gtimer();
+                } else {
+                    if (tid == 0) {
+                        while (ld_acquire_sys(flag_mine) != seq) {}
+                        if (role == 0) end[(size_t)it * G + c] = gtimer();
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
         }
     }
@@ -141,11 +187,12 @@ extern "C" __global__ void cta_kernel(uint32_t* buf, int bytes, int iters, uint3
     }
 }
 
-void launch_pingpong(int64_t mine, int64_t dst, int64_t mode, int64_t role, int64_t bytes, int64_t iters,
-                     int64_t seq0, int64_t start, int64_t end, int64_t ctas, int64_t threads, int64_t stream) {
+void launch_pingpong(int64_t mine, int64_t dst, int64_t mode, int64_t proto, int64_t role, int64_t bytes,
+                     int64_t iters, int64_t seq0, int64_t start, int64_t end, int64_t bar, int64_t ctas,
+                     int64_t threads, int64_t stream) {
     pingpong_kernel<<<(unsigned)ctas, (unsigned)threads, 0, (cudaStream_t)stream>>>(
-        (uint32_t*)mine, (uint32_t*)dst, (int)mode, (int)role, (int)bytes, (int)iters, (uint32_t)seq0,
-        (unsigned long long*)start, (unsigned long long*)end);
+        (uint32_t*)mine, (uint32_t*)dst, (int)mode, (int)proto, (int)role, (int)bytes, (int)iters, (uint32_t)seq0,
+        (unsigned long long*)start, (unsigned long long*)end, (uint32_t*)bar);
 }
 
 void launch_cta(int64_t buf, int64_t bytes, int64_t iters, int64_t seq0, int64_t start, int64_t end,
@@ -159,7 +206,7 @@ void launch_cta(int64_t buf, int64_t bytes, int64_t iters, int64_t seq0, int64_t
 CPP_SRC = r"""
 #include <cstdint>
 void launch_pingpong(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                     int64_t, int64_t);
+                     int64_t, int64_t, int64_t, int64_t);
 void launch_cta(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 """
 
@@ -169,7 +216,7 @@ def build():
 
     major, minor = torch.cuda.get_device_capability()
     return load_inline(
-        name=f"g8s_pingpong_sm{major}{minor}a",
+        name=f"g8s_pingpong2_sm{major}{minor}a",
         cpp_sources=CPP_SRC,
         cuda_sources=CUDA_SRC,
         functions=["launch_pingpong", "launch_cta"],
@@ -179,7 +226,8 @@ def build():
 
 
 MODES = {"uc": 0, "mc": 1, "multimem": 2}
-SIZES = [(8, 1), (128 << 10, 16), (2 << 20, 64), (2 << 20, 128)]
+PROTOS = {"flag_sc": 0, "flag_rel": 1, "lamport": 2}
+SIZES = [(8, 1), (128 << 10, 16), (128 << 10, 64), (2 << 20, 64), (2 << 20, 128)]
 
 
 def stats(start, end, nbytes):
@@ -236,11 +284,12 @@ def main():
     results = []
     seq = [0]
 
-    def run_pair(label, a, b, mode, nbytes, ctas):
+    def run_pair(label, a, b, mode, proto, nbytes, ctas):
         n = args.warmup + args.iters
         role = 0 if RANK == a else 1 if RANK == b else -1
         start = torch.zeros(n * ctas, dtype=torch.int64, device="cuda")
         end = torch.zeros(n * ctas, dtype=torch.int64, device="cuda")
+        bar = torch.zeros(4, dtype=torch.int32, device="cuda")
         COMM.Barrier()
         if role >= 0:
             peer = b if role == 0 else a
@@ -249,12 +298,14 @@ def main():
                 uc[RANK].data_ptr(),
                 dst,
                 MODES[mode],
+                PROTOS[proto],
                 role,
                 nbytes,
                 n,
                 seq[0],
                 start.data_ptr(),
                 end.data_ptr(),
+                bar.data_ptr(),
                 ctas,
                 args.threads,
                 stream,
@@ -264,18 +315,21 @@ def main():
         COMM.Barrier()
         if RANK == a:
             st = stats(start.view(n, ctas)[args.warmup :], end.view(n, ctas)[args.warmup :], nbytes)
-            row = dict(pair=label, ranks=[a, b], mode=mode, bytes=nbytes, ctas=ctas, **st)
+            row = dict(
+                pair=label, ranks=[a, b], mode=mode, proto=proto, bytes=nbytes, ctas=ctas, **st
+            )
             print(f"RESULT {json.dumps(row)}", flush=True)
             return row
         return None
 
     for label, a, b in pairs:
-        for mode in MODES:
-            for nbytes, ctas in SIZES:
-                row = run_pair(label, a, b, mode, nbytes, ctas)
-                rows = COMM.gather(row, root=0)
-                if RANK == 0:
-                    results.extend(r for r in rows if r)
+        for proto in PROTOS:
+            for mode in MODES:
+                for nbytes, ctas in SIZES:
+                    row = run_pair(label, a, b, mode, proto, nbytes, ctas)
+                    rows = COMM.gather(row, root=0)
+                    if RANK == 0:
+                        results.extend(r for r in rows if r)
     # one GPU: CTA hand-off
     if RANK == 0:
         for nbytes in (8, 128 << 10):

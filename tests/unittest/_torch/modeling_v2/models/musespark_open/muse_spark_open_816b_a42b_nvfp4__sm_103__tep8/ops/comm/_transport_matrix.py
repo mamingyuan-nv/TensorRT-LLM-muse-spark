@@ -24,7 +24,7 @@ holds alike in the model (the residual, norm weights, routing weights) are gener
   slot first, here by ``publish_copy``). Outputs: FP32 residual, BF16 normalized.
 * ``hop_wide``: the post-attention hop, 9..1024 rows. Reference: ``WideHopWorkspace`` as served (one-shot below
   32 rows, two-shot from 32; the 1024-row capacity above 512). Counterpart: ``WideDirectWorkspace`` as F11 builds
-  it (direct hop, ``HOP_DIRECT128``: 9..128 rows here, served at 33..128), the partial stored by its
+  it (direct hop, ``HOP_DIRECT128``: 9..128 rows here, served at 33..128; TP8 only), the partial stored by its
   ``scatter_copy``.
 * ``unpool``: the post-FFN boundary, 1..32 rows. Reference: ``unpool_gather_boundary`` on a ``ProjectionInbox``
   (8 rows, or the 32-row wide inbox). Counterpart: ``unpool_direct_boundary`` (``unpool_into_boundary``, and
@@ -420,8 +420,11 @@ def wide_direct(h):
 class HopWideDirect(Hop8):
     @staticmethod
     def takes(h, rows):
+        # TP8 only: the producer addresses the group's unicast mappings as one evenly strided window, which the
+        # fabric allocation over two trays gives and the single-tray IPC one does not (the workspace refuses).
         wide = f11("ops.allreduce.post_attn_hop_wide")
-        return wide.MIN_ROWS <= rows <= (wide.DIRECT128_MAX_ROWS if wide.DIRECT128 else 64)
+        top = wide.DIRECT128_MAX_ROWS if wide.DIRECT128 else 64
+        return h.world == 8 and wide.MIN_ROWS <= rows <= top
 
     def __init__(self, h, rows, inputs=None):
         Segment.__init__(self, h, rows, inputs)
