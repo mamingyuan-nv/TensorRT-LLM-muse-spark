@@ -89,12 +89,20 @@ def _call(fn, s, pool, sl=slice(None), reqs_sl=slice(None)):
     )
 
 
+#: The F11 scored configuration of the TEP8 CL8 gate (MUSESPARK_OPEN_TEP8_SWA_CL8=1, ..._CL8_2CTA=1,
+#: ..._CL8_MIN_REQUESTS=2, ONE2 on): 2..8-request steps on CL8, the two-CTA build where the one-CTA build's clusters do
+#: not all fit one wave (8 requests), the one-CTA build below. The bits the precision gate passed.
+SCORED = dict(_TEP8_SWA_CL8="1", _SWA_ONE2=True, _CL8_2CTA=True, _CL8_TEP8_MIN_REQUESTS=2)
+#: Each wide step and the scored-configuration calls its requests are compared with (every group of 2..8 requests:
+#: a 1-request step is not CL8's).
+SPLITS = {9: (5, 4), 10: (8, 2), 12: (8, 4), 13: (8, 5), 15: (8, 7), 16: (8, 8)}
+
+
 @pytest.fixture
 def wide(monkeypatch):
     sb = _sb()
-    monkeypatch.setattr(sb, "_TEP8_SWA_CL8", "1")
-    monkeypatch.setattr(sb, "_SWA_ONE2", True)
-    monkeypatch.setattr(sb, "_CL8_TEP8_MIN_REQUESTS", 5)
+    for name, value in SCORED.items():
+        monkeypatch.setattr(sb, name, value)
     monkeypatch.setattr(sb, "_CL8_TEP8_MAX_REQUESTS", 16)
     return sb
 
@@ -103,15 +111,32 @@ def wide(monkeypatch):
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="CL8 is built for sm_103",
 )
-@pytest.mark.parametrize("reqs", [9, 12, 16])
-def test_cl8_wide_request_independent_and_banded(wide, reqs):
+@pytest.mark.parametrize("reqs", sorted(SPLITS))
+def test_cl8_wide_equals_the_scored_configuration(wide, monkeypatch, reqs):
+    """Every request's output and every K/V byte of a ``reqs``-request step with the knob at 16 equal the scored
+    configuration's calls on groups of at most 8 of the same requests (the knob unset: cap 8); the K/V bytes equal
+    the op's reference, and the output is within CL8's band against it."""
     sb = wide
     assert sb.multi_max_requests(2) == 16
     op = sb.swa_block_multi_attention
     s = _step(reqs, seed=reqs)
-    pool_all, pool_8, pool_ref = s["pool"].clone(), s["pool"].clone(), s["pool"].clone()
-    out = _call(op, s, pool_all)
-    out8 = _call(op, s, pool_8, sl=slice(0, 8 * M), reqs_sl=slice(0, 8))
+    pool_wide, pool_scored, pool_ref = s["pool"].clone(), s["pool"].clone(), s["pool"].clone()
+    out = _call(op, s, pool_wide)
+    monkeypatch.setattr(sb, "_CL8_TEP8_MAX_REQUESTS", 8)
+    assert sb.multi_max_requests(2) == 8
+    parts, first = [], 0
+    for size in SPLITS[reqs]:
+        parts.append(
+            _call(
+                op,
+                s,
+                pool_scored,
+                sl=slice(first * M, (first + size) * M),
+                reqs_sl=slice(first, first + size),
+            )
+        )
+        first += size
+    scored = torch.cat(parts)
     pda = importlib.import_module(f"{TARGET}.ops.attention.paged_decode_attention")
     ref = op.reference(
         s["qkv"],
@@ -134,14 +159,12 @@ def test_cl8_wide_request_independent_and_banded(wide, reqs):
         gate_eps=1e-6,
     )
     torch.cuda.synchronize()
-    pages = s["table"].shape[2]
-    # each request's bits are its 8-request step's
-    assert torch.equal(out[: 8 * M].view(torch.int16), out8.view(torch.int16))
-    assert torch.equal(
-        pool_all[: 8 * 2 * pages].view(torch.uint8), pool_8[: 8 * 2 * pages].view(torch.uint8)
+    differ = (out.view(torch.int16) != scored.view(torch.int16)).nonzero()
+    assert differ.numel() == 0, (
+        f"{differ.shape[0]} output elements differ, first at row {differ[0, 0].item()}"
     )
-    # K/V bytes are the reference's; the output within CL8's band at 5..8 requests
-    assert torch.equal(pool_all.view(torch.uint8), pool_ref.view(torch.uint8))
+    assert torch.equal(pool_wide.view(torch.uint8), pool_scored.view(torch.uint8))
+    assert torch.equal(pool_wide.view(torch.uint8), pool_ref.view(torch.uint8))
     err = (out.float() - ref.float()).abs()
     assert float(err.max()) <= 0.0625 and float(err.mean()) <= 5e-4, (
         float(err.max()),
