@@ -127,10 +127,20 @@ def main():
                         pool(l, keep)
                     route(l, keep)
                     main.wait_stream(side)
+                elif mode == "concurrent_rf":
+                    # the same two branches, the route captured (and so launched) first: the pool forks from an
+                    # event recorded before the route, so the branches stay independent
+                    ev = torch.cuda.Event()
+                    ev.record(main)
+                    route(l, keep)
+                    side.wait_event(ev)
+                    with torch.cuda.stream(side):
+                        pool(l, keep)
+                    main.wait_stream(side)
             return keep
 
         us = {}
-        for mode in ("serial", "concurrent", "pool_first", "route", "pool"):
+        for mode in ("serial", "concurrent", "concurrent_rf", "pool_first", "route", "pool"):
             try:
                 keep = run(mode)  # eager (builds what it needs)
                 torch.cuda.synchronize()
@@ -174,7 +184,7 @@ def main():
 
         emit(dict(info, us_per_layer_by_rank=us,
                   us_per_layer_max={k: (max(v) if isinstance(v, list) else v) for k, v in us.items()},
-                  bits_equal_serial={m: same(m) for m in ("concurrent", "pool_first")}))
+                  bits_equal_serial={m: same(m) for m in ("concurrent", "concurrent_rf", "pool_first")}))
     if h.rank == 0:
         with open(os.path.join(a.out, "route_side.jsonl"), "w") as f:
             for r in results:
