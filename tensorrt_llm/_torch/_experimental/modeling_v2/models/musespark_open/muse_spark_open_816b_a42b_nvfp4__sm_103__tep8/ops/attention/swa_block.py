@@ -150,7 +150,18 @@ _TEP8_SWA_CL8 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8", "0")
 _CL8_TEP8_MIN_REQUESTS = min(
     5, max(2, int(_sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS", "5") or 5))
 )
-_CL8_TEP8_MAX_REQUESTS = 8
+#: MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS (default 8 = unchanged; 8..31): the largest TEP8 multi-request step CL8 takes.
+#: Above 8 requests (more (request, KV head) clusters than the one-CTA build keeps co-resident) every call runs the
+#: two-CTA build, also where its clusters take more than one wave: lab-measured faster than the one-CTA build at 16, 24
+#: and 31 requests, and near one wave up to 16 requests (GB300: about 30 co-resident 8-CTA clusters). Each (request,
+#: KV head) is its own cluster, so a request's output and K/V bytes are the ones it gets in a 5..8-request step (the
+#: range the TEP8 CL8 gate serves without this knob). ``swa_block_multi_attention`` and ``wide_swa_block`` then take
+#: steps of up to this many requests on 2-KV-head layers; a step of more than 8 requests that CL8 cannot serve raises.
+_CL8_TEP8_MAX_REQUESTS = min(
+    31, max(8, int(_sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS", "8") or 8))
+)
+#: The requests a TEP8 step had to stay within before the knob above: CL8's and ONE2's range.
+_CL8_TEP8_BASE_MAX_REQUESTS = 8
 #: MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA=1 (default off): a TEP8 CL8 step whose (request, KV head) clusters do not
 #: all fit one wave at one CTA per SM (GB300: at most 15 8-CTA clusters co-resident, so 8 requests x 2 KV heads = 16
 #: run in two waves) launches a second build of the same source with ``__launch_bounds__(320, 2)`` (ptxas caps it at
@@ -864,6 +875,11 @@ def _cl8_tep8_function(device: torch.device, pos64: bool, hkv: int, reqs: int):
     two-CTA build when the step's ``reqs * hkv`` clusters exceed what the one-CTA build keeps co-resident (and the
     two-CTA build is compiled: inside a capture before that, the one-CTA build, same bits)."""
     fn = _cl8_function(device, pos64, hkv)
+    if reqs > _CL8_TEP8_BASE_MAX_REQUESTS:
+        # MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS: the two-CTA build at every count above 8 (one-CTA inside a capture
+        # before it is compiled: the same bits).
+        fn2 = _cl8_function(device, pos64, hkv, 2)
+        return fn2 if fn2 is not None else fn
     if fn is None or not _CL8_2CTA or reqs * hkv <= fn[3]:
         return fn
     fn2 = _cl8_function(device, pos64, hkv, 2)
@@ -2988,6 +3004,18 @@ swa_block_attention = SwaBlockAttention()
 MULTI_MAX_REQUESTS = 4
 
 
+def multi_max_requests(num_kv_heads: int) -> int:
+    """The most sequences ``swa_block_multi_attention`` takes on a layer of ``num_kv_heads`` KV heads per rank:
+    ``MULTI_MAX_REQUESTS``; at 2 KV heads (TEP8) ONE2's 8, and ``MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS`` above it."""
+    top = MULTI_MAX_REQUESTS
+    if num_kv_heads == 2:
+        if _SWA_ONE2:
+            top = max(top, _ONE2_MAX_REQUESTS)
+        if _TEP8_SWA_CL8 == "1" and _CL8_TEP8_MAX_REQUESTS > _CL8_TEP8_BASE_MAX_REQUESTS:
+            top = max(top, _CL8_TEP8_MAX_REQUESTS)
+    return top
+
+
 class SwaBlockMultiAttention(OpWrapper):
     """``swa_block_attention`` of a decode step of several sequences, in the same two launches.
 
@@ -3057,11 +3085,9 @@ class SwaBlockMultiAttention(OpWrapper):
         if not fused_prep:
             width += num_kv_heads * HEAD_DIM
         if (
-            # ONE2 lifts the cap to 8 at TEP8 (2 KV heads), as kernels/swa_block/attention.py's caller does;
-            # 4 KV heads keep 2..4.
-            not 2
-            <= reqs
-            <= (_ONE2_MAX_REQUESTS if _SWA_ONE2 and num_kv_heads == 2 else MULTI_MAX_REQUESTS)
+            # ONE2 lifts the cap to 8 at TEP8 (2 KV heads), as kernels/swa_block/attention.py's caller does, and
+            # MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS above it; 4 KV heads keep 2..4.
+            not 2 <= reqs <= multi_max_requests(num_kv_heads)
             or rows * reqs != total
             or not 1 <= rows <= MAX_ROWS
             or qkv.dtype != torch.bfloat16
@@ -3240,6 +3266,13 @@ class SwaBlockMultiAttention(OpWrapper):
                     enable_pdl and _CL8_PDL,
                     rope,
                 )
+        if num_kv_heads == 2 and reqs > _CL8_TEP8_BASE_MAX_REQUESTS:
+            # MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS: only CL8 serves TEP8 steps of more than 8 requests (the kernels below
+            # are certified up to 8); loud rather than another kernel outside its range.
+            raise RuntimeError(
+                f"swa_block_multi: a {reqs}-request TEP8 step was not taken by CL8 (MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS="
+                f"{_CL8_TEP8_MAX_REQUESTS}; the one-cluster kernel is unavailable or the call does not fit it)"
+            )
         out = torch.empty((total, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device)
         group_rows = rows * Q_PER_KV
         sms = None

@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS: the TEP8 one-cluster sliding-window block on steps of 9..N requests.
+
+Unset, nothing changes (the caps are the image's). Set (here: the module attributes it sets, on a TEP8 rank's shapes),
+a step of up to N requests runs CL8's two-CTA build, every request's output and K/V bytes are the ones it gets in an
+8-request step (each (request, KV head) is its own cluster), the K/V bytes equal the reference's, and the output is
+within the band CL8 holds against the float reference at 5..8 requests; a step CL8 cannot take raises.
+"""
+
+import importlib
+import os
+
+import pytest
+import torch
+
+TARGET = (
+    "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open."
+    "muse_spark_open_816b_a42b_nvfp4__sm_103__tep8"
+)
+HQ, HKV, D, PAGE, WINDOW, M = 16, 2, 64, 32, 2048, 8
+CONTEXT = 2048 + 40
+
+
+def _sb():
+    return importlib.import_module(f"{TARGET}.ops.attention.swa_block")
+
+
+def test_default_caps_unchanged():
+    if os.environ.get("MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS") is not None:
+        pytest.skip("the knob is set in this environment")
+    sb = _sb()
+    assert sb._CL8_TEP8_MAX_REQUESTS == 8
+    assert sb.multi_max_requests(4) == sb.MULTI_MAX_REQUESTS
+    assert sb.multi_max_requests(2) == (8 if sb._SWA_ONE2 else sb.MULTI_MAX_REQUESTS)
+
+
+def _step(reqs: int, seed: int):
+    dev = torch.device("cuda", torch.cuda.current_device())
+    g = torch.Generator(device=dev).manual_seed(seed)
+    pages = -(-(CONTEXT + M) // PAGE)
+    pool = (torch.randn(reqs * 2 * pages, HKV, PAGE, D, generator=g, device=dev) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    table = (
+        torch.arange(reqs * 2 * pages, dtype=torch.int32, device=dev)
+        .view(reqs, 2, pages)
+        .contiguous()
+    )
+    lens = (
+        torch.randint(CONTEXT - 300, CONTEXT, (reqs,), generator=g, device=dev).to(torch.int32) + M
+    )
+    positions = (
+        (lens.view(reqs, 1) - M + torch.arange(M, device=dev, dtype=torch.int32))
+        .reshape(-1)
+        .contiguous()
+    )
+    qkv = torch.randn(reqs * M, 2 * (HQ + HKV) * D, generator=g, device=dev).to(torch.bfloat16)
+    gate = torch.randn(reqs * M, HQ * D, generator=g, device=dev).to(torch.bfloat16)
+    angles = torch.rand(CONTEXT + 64, D // 2, generator=g, device=dev) * 6.28
+    cos_sin = torch.stack([angles.cos(), angles.sin()], dim=1).contiguous()
+    return dict(
+        pool=pool, table=table, lens=lens, positions=positions, qkv=qkv, gate=gate, cos_sin=cos_sin
+    )
+
+
+def _call(fn, s, pool, sl=slice(None), reqs_sl=slice(None)):
+    pda = importlib.import_module(f"{TARGET}.ops.attention.paged_decode_attention")
+    return fn(
+        s["qkv"][sl].contiguous(),
+        pool,
+        s["table"][reqs_sl].contiguous(),
+        s["lens"][reqs_sl].contiguous(),
+        torch.ones(1, dtype=torch.float32, device=pool.device),
+        HQ,
+        HKV,
+        WINDOW,
+        pda.window_splits(WINDOW),
+        True,
+        fused_prep=True,
+        cos_sin=s["cos_sin"],
+        position_ids=s["positions"][sl].contiguous(),
+        prep_eps=1e-6,
+        q_scale=0.125,
+        qkv_permuted=False,
+        gate=s["gate"][sl].contiguous(),
+        gate_eps=1e-6,
+        enable_pdl=True,
+    )
+
+
+@pytest.fixture
+def wide(monkeypatch):
+    sb = _sb()
+    monkeypatch.setattr(sb, "_TEP8_SWA_CL8", "1")
+    monkeypatch.setattr(sb, "_SWA_ONE2", True)
+    monkeypatch.setattr(sb, "_CL8_TEP8_MIN_REQUESTS", 5)
+    monkeypatch.setattr(sb, "_CL8_TEP8_MAX_REQUESTS", 16)
+    return sb
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="CL8 is built for sm_103",
+)
+@pytest.mark.parametrize("reqs", [9, 12, 16])
+def test_cl8_wide_request_independent_and_banded(wide, reqs):
+    sb = wide
+    assert sb.multi_max_requests(2) == 16
+    op = sb.swa_block_multi_attention
+    s = _step(reqs, seed=reqs)
+    pool_all, pool_8, pool_ref = s["pool"].clone(), s["pool"].clone(), s["pool"].clone()
+    out = _call(op, s, pool_all)
+    out8 = _call(op, s, pool_8, sl=slice(0, 8 * M), reqs_sl=slice(0, 8))
+    pda = importlib.import_module(f"{TARGET}.ops.attention.paged_decode_attention")
+    ref = op.reference(
+        s["qkv"],
+        pool_ref,
+        s["table"],
+        s["lens"],
+        torch.ones(1, dtype=torch.float32, device=pool_ref.device),
+        HQ,
+        HKV,
+        WINDOW,
+        pda.window_splits(WINDOW),
+        True,
+        fused_prep=True,
+        cos_sin=s["cos_sin"],
+        position_ids=s["positions"],
+        prep_eps=1e-6,
+        q_scale=0.125,
+        qkv_permuted=False,
+        gate=s["gate"],
+        gate_eps=1e-6,
+    )
+    torch.cuda.synchronize()
+    pages = s["table"].shape[2]
+    # each request's bits are its 8-request step's
+    assert torch.equal(out[: 8 * M].view(torch.int16), out8.view(torch.int16))
+    assert torch.equal(
+        pool_all[: 8 * 2 * pages].view(torch.uint8), pool_8[: 8 * 2 * pages].view(torch.uint8)
+    )
+    # K/V bytes are the reference's; the output within CL8's band at 5..8 requests
+    assert torch.equal(pool_all.view(torch.uint8), pool_ref.view(torch.uint8))
+    err = (out.float() - ref.float()).abs()
+    assert float(err.max()) <= 0.0625 and float(err.mean()) <= 5e-4, (
+        float(err.max()),
+        float(err.mean()),
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="CL8 is built for sm_103",
+)
+def test_cl8_wide_refuses_loudly(wide, monkeypatch):
+    """A step of more than 8 requests that CL8 does not take raises instead of running a kernel outside its range."""
+    sb = wide
+    monkeypatch.setattr(sb, "_cl8_tep8_function", lambda *args, **kwargs: None)
+    s = _step(9, seed=3)
+    with pytest.raises(RuntimeError, match="not taken by CL8"):
+        _call(sb.swa_block_multi_attention, s, s["pool"].clone())

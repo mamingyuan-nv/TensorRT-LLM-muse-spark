@@ -74,10 +74,9 @@ from ...dispatch import LAUNCH_PDL
 from ...ops.attention.paged_decode_attention import window_splits
 from ...ops.attention.preattn_prep import HEAD_DIM, preattn_prep
 from ...ops.attention.swa_block import (
-    _ONE2_MAX_REQUESTS,
-    _SWA_ONE2,
     MAX_ROWS,
     MULTI_MAX_REQUESTS,
+    multi_max_requests,
     max_blocks,
     swa_block_attention,
     swa_block_multi_attention,
@@ -313,12 +312,9 @@ class _SwaBlock:
         n = md.num_seqs
         rows = md.num_tokens
         seq_lens = getattr(md, "seq_lens", None)
-        # MUSESPARK_OPEN_SWA_ONE2: TEP8 layers (2 KV heads) take up to 8 sequences (ops/attention/swa_block).
-        cap = (
-            _ONE2_MAX_REQUESTS
-            if _SWA_ONE2 and self.num_key_value_heads == 2
-            else MULTI_MAX_REQUESTS
-        )
+        # MUSESPARK_OPEN_SWA_ONE2: TEP8 layers (2 KV heads) take up to 8 sequences, MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS
+        # up to its value (ops/attention/swa_block).
+        cap = multi_max_requests(self.num_key_value_heads)
         if (
             not 2 <= n <= cap
             or md.num_generations != n
@@ -474,14 +470,15 @@ def install_multi(model) -> int:
             )
         attention._swa_multi = True
         if (
-            _SWA_ONE2
+            multi_max_requests(attention.num_key_value_heads) > MULTI_MAX_REQUESTS
             and attention.num_key_value_heads == 2
             and hasattr(attention, "_mr_append_min_seqs")
         ):
-            # MUSESPARK_OPEN_SWA_ONE2: the one-launch block of 5..8 sequences does its own prep and K/V append on
-            # these layers, so multi_request_prep_append (installed before this) folds only larger steps here.
+            # MUSESPARK_OPEN_SWA_ONE2 (and MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS): the one-launch block of 5..8 (..N)
+            # sequences does its own prep and K/V append on these layers, so multi_request_prep_append (installed
+            # before this) folds only larger steps here.
             attention._mr_append_min_seqs = max(
-                attention._mr_append_min_seqs, _ONE2_MAX_REQUESTS + 1
+                attention._mr_append_min_seqs, multi_max_requests(2) + 1
             )
             one2 += 1
         count += 1
@@ -489,7 +486,7 @@ def install_multi(model) -> int:
         f"[musespark_open] wide_swa_block: swa_block on decode steps of 2..{MULTI_MAX_REQUESTS} "
         f"requests of up to {MAX_ROWS} rows each on {count} sliding-window layers"
         + (
-            f"; MUSESPARK_OPEN_SWA_ONE2: also 5..{_ONE2_MAX_REQUESTS} requests on {one2} TEP8 layers (one launch; "
+            f"; MUSESPARK_OPEN_SWA_ONE2: also 5..{multi_max_requests(2)} requests on {one2} TEP8 layers (one launch; "
             "multi_request_prep_append stands down for them)"
             if one2
             else ""
