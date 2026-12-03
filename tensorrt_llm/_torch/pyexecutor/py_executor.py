@@ -934,14 +934,6 @@ class PyExecutor:
         self._head_split_step = 0
         self._head_split_logged = 0
         self._head_split_stats = Counter()
-        # TRTLLM_TWIN_LOCKSTEP=1 (twin_lockstep): this instance forwards its decode steps together with a second instance
-        # of the same deployment, rank by rank (None: off, the executor is unchanged).
-        self._twin = None
-        if _twin_lockstep.enabled():
-            if self.enable_attention_dp or self.dist.has_pp or self.dist.cp_size > 1:
-                raise ValueError(f"{_twin_lockstep.ENABLE_ENV}=1 pairs two TP instances: attention DP, pipeline and "
-                                 "context parallelism are not supported")
-            self._twin = _twin_lockstep.get(self.dist.rank, self.dist.world_size)
         self._head_split_report_t = time.monotonic()
         # The plan's share-count rule (TLLM_HEAD_SPLIT_PLANNER: greedy = today's, search = K3's planner v2); it travels in the
         # gathered row, so ranks that read different settings get no plan instead of different plans.
@@ -956,6 +948,14 @@ class PyExecutor:
                         f"{', several shares per helper' if self._head_split_planner & 2 else ''} "
                         "(TLLM_HEAD_SPLIT_PLANNER, TLLM_HEAD_SPLIT_MULTI)")
         self.dist = dist
+        # TRTLLM_TWIN_LOCKSTEP=1 (twin_lockstep): this instance forwards its decode steps together with a second instance
+        # of the same deployment, rank by rank (None: off, the executor is unchanged).
+        self._twin = None
+        if _twin_lockstep.enabled():
+            if self.enable_attention_dp or self.dist.has_pp or self.dist.cp_size > 1:
+                raise ValueError(f"{_twin_lockstep.ENABLE_ENV}=1 pairs two TP instances: attention DP, pipeline and "
+                                 "context parallelism are not supported")
+            self._twin = _twin_lockstep.get(self.dist.rank, self.dist.world_size)
         self.sampler = sampler
         # Opt-in in-graph sampling: let the engine sample inside its forward CUDA
         # graph. The sampler resolves each batch to a tier and stages the
@@ -6159,6 +6159,8 @@ class PyExecutor:
 
     def _executor_loop(self):
         torch.cuda.set_device(self.device_id)
+        if getattr(self, "_twin", None) is not None:
+            self._twin.begin_loop()
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         with self._profiler() as profile_step, self.hang_detector:
@@ -7072,6 +7074,8 @@ class PyExecutor:
 
     def _executor_loop_overlap(self):
         torch.cuda.set_device(self.device_id)
+        if getattr(self, "_twin", None) is not None:
+            self._twin.begin_loop()
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         self._kv_defer_close_armed = (

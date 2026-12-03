@@ -292,8 +292,18 @@ class Twin:
             self.report()
         return step
 
+    def begin_loop(self) -> None:
+        """An executor loop starts (the KV-estimation run's, then the serving one's): both instances start it together,
+        from a clean pairing (each loop's farewell ends it)."""
+        set_step(None)
+        self.barrier("loop")
+        self.gone = False
+        self.seq = 0
+        self.iterations = 0
+
     def leave(self) -> None:
         """Tell the other instance this one stops iterating (its executor loop ends): it goes on alone."""
+        set_step(None)
         if self.gone:
             return
         self.gone = True
