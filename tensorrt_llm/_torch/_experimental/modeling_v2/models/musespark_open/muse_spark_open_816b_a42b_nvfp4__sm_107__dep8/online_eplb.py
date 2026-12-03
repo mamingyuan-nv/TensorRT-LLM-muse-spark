@@ -285,6 +285,7 @@ class Controller:
         self.window = np.zeros((n, NUM_EXPERTS), dtype=np.float64)
         # NCCL point-to-point for the moves: created now, collectively, before the KV cache is sized.
         self.nccl = torch.classes.trtllm.NcclCommunicatorOp(int(mapping.world_size), int(mapping.rank))
+        self._connect()
         for li, moe in enumerate(self.moes):
             moe._d8_eplb = LayerEplb(self.layers[li], self.table[li], self.counts[li])
         self.tensors: List[List[Tuple[str, torch.Tensor]]] = []
@@ -301,6 +302,23 @@ class Controller:
             f"{_dispatch.TAG} dep8 online_eplb ({role}): {n} NVFP4 MoE layers ({self.layers[0]}..{self.layers[-1]}), "
             f"EP {self.ranks} x {self.local} experts, start = the built-in order (nothing read from disk); {conf}; "
             f"self-check {'on' if check else 'off'}")
+
+    def _connect(self) -> None:
+        """Open every point-to-point connection now: NCCL opens one lazily at its first send / receive, which would
+        stall the first update (~1 s, GPU unit test) and allocate its buffers after the KV cache was sized."""
+        start = time.perf_counter()
+        tiny = torch.zeros(256, dtype=torch.uint8, device=self.device)
+        for lo in range(self.ranks):
+            for hi in range(lo + 1, self.ranks):
+                if self.rank == lo:
+                    self.nccl.send(tiny, hi)
+                    self.nccl.recv(tiny, hi)
+                elif self.rank == hi:
+                    self.nccl.recv(tiny, lo)
+                    self.nccl.send(tiny, lo)
+        torch.cuda.synchronize(self.device)
+        logger.info(f"{_dispatch.TAG} dep8 online_eplb: {self.ranks * (self.ranks - 1) // 2} point-to-point pairs "
+                    f"connected in {time.perf_counter() - start:.2f} s")
 
     def _bind(self) -> bool:
         """Find every layer's per-expert tensors (at the first serving forward, when the load and every post-load
