@@ -35,7 +35,8 @@ take stages 1 to 5 too under fast path ``draft_head_sampled``
 (``install_sampled``), and in place of stage 6 ``draft_path_sample``: the
 built-in sampled walk (``dflash2_sample_candidate_paths`` with the worker's
 ``sample_step``), its draft tokens and its slot-indexed ``draft_probs`` rows,
-in one launch, bit for bit on the lattice the merge built. The candidates are
+in one launch, bit for bit on the lattice the merge built (the built-in zeroing of
+those rows first, as contiguous row stores: ``draft_probs_zero``). The candidates are
 ``torch.topk``'s over the full vocabulary, as on a single rank; the built-in
 sampled path of a sharded head tops each shard first (``_dflash2_global_top_k``),
 which differs only in the order of exactly tied logits. Without the fast path
@@ -95,6 +96,7 @@ from tensorrt_llm.logger import logger
 
 from ...ops.spec import head_sampler
 from ...ops.spec.draft_path_sample import DraftPathSample
+from ...ops.spec.draft_probs_zero import DraftProbsZero
 from ...ops.spec.draft_path_walk import DraftPathWalk
 from ...ops.spec.draft_shard_topk import CHUNK, FINITE_KEYS, NUM_WARPS, DraftShardTopK
 from ...ops.spec.draft_topk_merge import SORT_SLOTS, DraftTopKMerge
@@ -105,6 +107,7 @@ draft_shard_topk = DraftShardTopK()
 draft_topk_merge = DraftTopKMerge()
 draft_path_walk = DraftPathWalk()
 draft_path_sample = DraftPathSample()
+draft_probs_zero = DraftProbsZero()
 
 #: Attribute of the zero-copy block-logits stand-in that carries the draft tokens.
 TOKENS_ATTR = "_draft_head_tokens"
@@ -663,8 +666,13 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
         slots = None
         if draft_probs is not None:
             slots = spec_metadata.batch_slot_ids[gen]
-            # The built-in zeroing of the rows the walk writes, as the built-in method runs it.
-            draft_probs[slots, : unary.shape[1], :full_vocab] = draft_probs.new_zeros(())
+            if draft_probs.dtype == torch.float32 and draft_probs.stride(-1) == 1:
+                # The built-in zeroing of the rows the walk writes: the same +0.0 to the same
+                # elements, as contiguous row stores instead of an advanced-indexing index_put.
+                draft_probs_zero(draft_probs, slots, slots.shape[0], unary.shape[1], full_vocab)
+            else:
+                # The built-in zeroing of the rows the walk writes, as the built-in method runs it.
+                draft_probs[slots, : unary.shape[1], :full_vocab] = draft_probs.new_zeros(())
             spec_metadata.draft_probs_last_dim = full_vocab
         tokens, _ = draft_path_sample(
             edges,
