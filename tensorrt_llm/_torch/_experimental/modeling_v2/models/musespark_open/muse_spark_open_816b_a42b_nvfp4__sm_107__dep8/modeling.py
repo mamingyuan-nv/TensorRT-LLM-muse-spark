@@ -456,6 +456,10 @@ SM103_EXCLUDED_PATHS = {
     "swa_persist": "not ported: outside the served DFlash composition",
     "fused_softcap": "not ported: outside the served DFlash composition",
     "vocab_parallel_head": "not ported: outside the served DFlash composition",
+    "static_expert_placement": (
+        "a placement fitted offline and frozen is static EPLB, which the SemiAnalysis AgentX rules ban for every "
+        "counted run (DSB docs/agentx/rules/no-static-eplb.md); the built-in expert order serves"
+    ),
 }
 #: The fast paths served at sm103, with or without DFlash (the DFlash exclusions are among the above).
 SM103_PATHS: frozenset = DEP8_PATHS - frozenset(SM103_EXCLUDED_PATHS)
@@ -521,7 +525,6 @@ DEP4_PATHS: frozenset = frozenset(
         "preexpert_quant",  # per-token norm + quant (rows only)
         "router_pool_overlap",  # stream placement of per-token ops (rows only)
         "finalize_in_workspace",  # finalize over the top-8 slots of this rank's tokens (rows = ep_size x tokens)
-        "static_expert_placement",  # PLACEMENT_FILES / GEN_PLACEMENTS per EP size; refuses a file of another size
         "a2a_decode",  # v2 protocol, EP <= 64 (refuses above; kernels/a2a_decode)
         "a2a_context_combine",  # ctx combine, EP <= 64 (refuses above; kernels/a2a_context_combine)
     }
@@ -549,9 +552,9 @@ TARGET_PATHS_DEP4 = {
 
 #: DEP16 (attention data-parallel over sixteen ranks on four nodes of four GPUs in one NVLink domain, the experts EP16:
 #: 16 per rank; user ruling 11-13 evening: DEP16 generation first-class, GLM's VR layout DEP4 ctx + DEP16 gen). An
-#: ALLOW-LIST like ``DEP4_PATHS`` and, today, the same fourteen paths, each EP-size independent by the fact noted there
+#: ALLOW-LIST like ``DEP4_PATHS`` and, today, the same thirteen paths, each EP-size independent by the fact noted there
 #: (rank-local attention; rows-only routing; flat_moe / finalize over ep_size x tokens per rank; a2a_decode and
-#: a2a_context_combine up to EP 64; the placement file of the deployment's EP size). Its own set, so a path joins or
+#: a2a_context_combine up to EP 64; no static expert placement: SM103_EXCLUDED_PATHS). Its own set, so a path joins or
 #: leaves DEP16 in its own commit with its EP16 gate (bring-up: the DEP16 smoke's engagement lines on 16 / 16 ranks and
 #: the accuracy census). sm103 only, as DEP4.
 DEP16_PATHS: frozenset = frozenset(
@@ -567,7 +570,6 @@ DEP16_PATHS: frozenset = frozenset(
         "preexpert_quant",
         "router_pool_overlap",
         "finalize_in_workspace",
-        "static_expert_placement",
         "a2a_decode",
         "a2a_context_combine",
     }
