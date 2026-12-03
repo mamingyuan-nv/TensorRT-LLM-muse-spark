@@ -44,15 +44,26 @@ class TwoShotFinalize:
     def __init__(self, h, rows, ref):
         self.h, self.rows, self.inputs = h, rows, ref.inputs
         self.ws = _workspace(h)
+        #: Lab: ``G8A_FIN_MODE=mcast`` runs the multicast-gather variant (``two_shot_mcast``).
+        self.mc = None
+        if os.environ.get("G8A_FIN_MODE", "two_shot") == "mcast":
+            self.mc = importlib.import_module(
+                "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open."
+                "muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.team.two_shot_mcast"
+            )
 
     def set_inputs(self, variant):
         pass
 
     def __call__(self):
         i = self.inputs
+        if self.mc is not None:
+            return dict(out=self.mc.launch(self.ws, i["gemm2"], i["indices"], i["routing"], i["norm"], EPS, self.rows))
         return dict(out=self.ws.launch(i["gemm2"], i["indices"], i["routing"], i["norm"], EPS, self.rows))
 
     def clean(self):
+        if self.mc is not None:
+            return {}  # the owners' own gather slots hold their multicast copies (never read)
         return dict(two_shot=_clean(self.ws))
 
     def describe(self):
