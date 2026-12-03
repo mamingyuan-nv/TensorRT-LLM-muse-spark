@@ -131,11 +131,38 @@ def _s2_class():
     return TwoShotS2
 
 
+class TwoShotThenGemm(TwoShotFinalize):
+    """Lab: the two-shot finalize then the unpool split-K GEMM of a tactic (``G8A_GEMM_TACTIC``, default the F11
+    publish-wide unpool tactic ``splitk:64,64,4,5``) into a plain tensor, both PDL launches: the GEMM's exposed time
+    after the finalize is this segment's time minus the finalize segment's."""
+
+    def __init__(self, h, rows, ref):
+        super().__init__(h, rows, ref)
+        self.dg = importlib.import_module(
+            "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open."
+            "muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.gemm.dense_gemm"
+        )
+        self.kernel = os.environ.get("G8A_GEMM_TACTIC", "splitk:64,64,4,5")
+        g = h.generator("fingemm|w", 0, 0)
+        self.weight = (torch.randn(1024, 4096, generator=g, device=h.device) * 4096**-0.5).to(torch.bfloat16)
+        self.out = torch.empty(rows, 1024, dtype=torch.bfloat16, device=h.device)
+
+    def __call__(self):
+        x = super().__call__()["out"]
+        self.dg.dense_gemm(x, self.weight, self.kernel, True, self.out)
+        return dict(out=x)
+
+    def describe(self):
+        return f"FinalizeTwoShot -> dense_gemm({self.kernel})"
+
+
 def harness_build(h, segment, rows, ref):
     if h.world not in _two.RANK_COUNTS or rows < _two.MIN_ROWS_BY_RANKS[h.world]:
         return None
     if segment == "finalize" and os.environ.get("G8A_FIN_MODE", "two_shot") == "served":
         return ServedWideFinalize(h, rows, ref) if rows > 128 else None
+    if segment == "finalize" and os.environ.get("G8A_FIN_MODE", "two_shot") == "gemm":
+        return TwoShotThenGemm(h, rows, ref)
     if segment == "finalize" and rows <= int(os.environ.get("G8A_TWO_SHOT_MAX_ROWS", str(_two.MAX_ROWS))):
         return TwoShotFinalize(h, rows, ref)
     if segment == "s2" and rows <= 32:
