@@ -273,6 +273,7 @@ def _compiled_kernel(
     ablate_p_in_o: bool = False,
     ablate_rescale: bool = False,
     rescale_cols: int = 16,
+    p_smem: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -298,6 +299,7 @@ def _compiled_kernel(
         ablate_p_in_o=ablate_p_in_o,
         ablate_rescale=ablate_rescale,
         rescale_cols=rescale_cols,
+        p_smem=p_smem,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -459,6 +461,7 @@ def paged_context_fmha_multi_instance(
     ablate_p_in_o: bool = False,
     ablate_rescale: bool = False,
     rescale_cols: int = 16,
+    p_smem: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -472,7 +475,8 @@ def paged_context_fmha_multi_instance(
     TRACE_FIELDS + TRACE_STEP_WORDS`` words (``multi_instance_context_kernel``) selects the trace build.
     ``s_stages`` 2 (with ``plan.tile_n`` 32) double-buffers S per instance; ``p_sep``,
     ``rescale_tau``, ``ex2_emu_every``, ``rescale_cols`` and the ``ablate_*`` diagnostics select
-    the kernel build (``multi_instance_context_kernel.MultiInstancePagedContextFmha``). No host
+    the kernel build (``multi_instance_context_kernel.MultiInstancePagedContextFmha``); ``p_smem``
+    None follows ``PIPE_ENV`` (bitwise the same output either way). No host
     synchronisation: every input is read on the device, in stream order.
     """
     import cuda.bindings.driver as cuda
@@ -480,6 +484,8 @@ def paged_context_fmha_multi_instance(
     heads, kv_heads = q.shape[1], kv_pool.shape[1]
     dev = q.device
     assert stats is None or trace is None
+    if p_smem is None:
+        p_smem = pipe_requested() and plan.tile_n == 64 and int(s_stages) == 1 and not p_sep
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -497,6 +503,7 @@ def paged_context_fmha_multi_instance(
         bool(ablate_p_in_o),
         bool(ablate_rescale),
         int(rescale_cols),
+        bool(p_smem),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -578,6 +585,16 @@ def _env_flag(name: str) -> bool:
 def requested() -> bool:
     """Whether ``ENV`` asks for this path (read once per process)."""
     return _env_flag(ENV)
+
+
+#: ``1``: the served build keeps P in shared memory and issues QK_j(t + 1) under softmax j's work
+#: on S_j(t) (``MultiInstancePagedContextFmha(p_smem=True)``); bitwise the same output. Default off.
+PIPE_ENV = "MUSESPARK_OPEN_MI_FMHA_PIPE"
+
+
+@functools.lru_cache(maxsize=1)
+def pipe_requested() -> bool:
+    return _env_flag(PIPE_ENV)
 
 
 @functools.lru_cache(maxsize=1)

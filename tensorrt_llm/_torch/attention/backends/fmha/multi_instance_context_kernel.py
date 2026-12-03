@@ -239,6 +239,12 @@ class MultiInstancePagedContextFmha:
     :param p_sep: P gets its own TMEM columns after O (``tile_n + 64 + tile_n / 4`` columns per
         instance, rounded up to 32, times ``num_inst`` must fit 512), so QK_j(t + 1) is issued
         as soon as softmax ``j`` has read S_j(t), before P.V_j(t); one S buffer.
+    :param p_smem: P goes to shared memory (``num_inst`` x 128 x ``tile_n`` E4M3, the K-major
+        SW64 A-operand layout) instead of over its S buffer, and P.V reads its A operand from
+        there; S and O keep ``tile_n + 64`` TMEM columns per instance, so QK_j(t + 1) is issued as
+        soon as softmax ``j`` has read S_j(t), before P.V_j(t) (as ``p_sep``, at no TMEM cost). The
+        P values, every MMA and every softmax operation are those of the default build; only
+        where P lives and when QK_j(t + 1) is issued change. One S buffer.
     :param rescale_tau: the running maximum of a row is raised only when the tile's maximum
         exceeds it by more than ``rescale_tau`` (log2 units of the scaled score); P then stays
         below 2^(8 + tau) <= 448 (E4M3), so ``rescale_tau`` <= 0.8. 0 raises on every increase.
@@ -283,6 +289,7 @@ class MultiInstancePagedContextFmha:
         ablate_p_in_o: bool = False,
         ablate_rescale: bool = False,
         rescale_cols: int = 16,
+        p_smem: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -292,6 +299,8 @@ class MultiInstancePagedContextFmha:
         assert s_stages == 1 or not (p_sep or ablate_p_in_o)
         assert 0.0 <= rescale_tau <= 0.8 and ex2_emu_every >= 0
         assert rescale_cols in (16, 32, 64)
+        assert not p_smem or (s_stages == 1 and not p_sep and not ablate_p_in_o and tile_n == 64)
+        self.p_smem = p_smem
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.h_r = num_heads // num_kv_heads
@@ -315,7 +324,11 @@ class MultiInstancePagedContextFmha:
         self.pv_mma_tiler = (M_TILE, D, tile_n)
         # TMEM columns of an instance: S buffers from 0, O from o_off, P from p_off (P over the
         # start of its S buffer unless p_sep).
-        if p_sep:
+        if p_smem:
+            self.o_off = tile_n
+            self.p_off = 0
+            self.inst_cols = tile_n + D
+        elif p_sep:
             self.o_off = tile_n
             self.p_off = tile_n + D
             self.inst_cols = -(-(tile_n + D + tile_n // 4) // 32) * 32
@@ -328,7 +341,7 @@ class MultiInstancePagedContextFmha:
             self.p_off = 0
             self.inst_cols = s_stages * tile_n + D
         #: QK_j(t + 1) is issued before P.V_j(t).
-        self.p_early = p_sep or ablate_p_in_o
+        self.p_early = p_sep or ablate_p_in_o or p_smem
         assert num_inst * self.inst_cols <= 512, "TMEM columns"
 
         self.mma_warp_id = 4 * num_inst
@@ -419,6 +432,10 @@ class MultiInstancePagedContextFmha:
         v_smem_layout_staged = sm100_utils.make_smem_layout_b(
             pv_tiled_mma, self.pv_mma_tiler, F8, self.kv_stage
         )
+        # p_smem: P_j as the shared-memory A operand of P.V, one stage per instance.
+        p_smem_layout_staged = sm100_utils.make_smem_layout_a(
+            self.fresh_pv_ss_mma(), self.pv_mma_tiler, F8, self.ni if self.p_smem else 1
+        )
         box_shape = cute.dice((M_TILE, PAGE, D), (None, 1, 1))
         box_shape = qk_box_mma.partition_shape_B(box_shape)
         box_atom = sm100_utils.make_smem_layout_atom(sm100_utils.SmemLayoutAtomKind.K_SW64, F8)
@@ -462,7 +479,32 @@ class MultiInstancePagedContextFmha:
                 self.buffer_align_bytes,
             ]
 
-        self.shared_storage = SharedStorage
+        @cute.struct
+        class SharedStorageP:
+            q_full: cute.struct.MemRange[Int64, self.q_stage]
+            q_empty: cute.struct.MemRange[Int64, self.q_stage]
+            kv_full: cute.struct.MemRange[Int64, self.kv_stage]
+            kv_empty: cute.struct.MemRange[Int64, self.kv_stage]
+            s_full: cute.struct.MemRange[Int64, ni * self.s_stages]
+            s_empty: cute.struct.MemRange[Int64, ni * self.s_stages]
+            p_full: cute.struct.MemRange[Int64, ni]
+            p_empty: cute.struct.MemRange[Int64, ni]
+            tmem_holding_buf: Int32
+            sQ: cute.struct.Align[
+                cute.struct.MemRange[F8, cute.cosize(q_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sK: cute.struct.Align[
+                cute.struct.MemRange[F8, cute.cosize(k_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sP: cute.struct.Align[
+                cute.struct.MemRange[F8, cute.cosize(p_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+
+        # (p_smem adds the P buffer after K / V; the default build's storage is unchanged)
+        self.shared_storage = (SharedStorageP, SharedStorage)[int(not self.p_smem)]
 
         self.kernel(
             qk_tiled_mma,
@@ -490,6 +532,7 @@ class MultiInstancePagedContextFmha:
             p_tmem_layout_staged,
             v_smem_layout_staged,
             box_smem_layout_staged,
+            p_smem_layout_staged,
         ).launch(
             grid=(num_ctas, 1, 1),
             block=[self.threads_per_cta, 1, 1],
@@ -527,6 +570,7 @@ class MultiInstancePagedContextFmha:
         p_tmem_layout_staged: cute.ComposedLayout,
         v_smem_layout_staged: cute.ComposedLayout,
         box_smem_layout_staged: cute.ComposedLayout,
+        p_smem_layout_staged: cute.ComposedLayout,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -580,6 +624,13 @@ class MultiInstancePagedContextFmha:
             cute.recast_ptr(storage.sK.data_ptr(), dtype=Int32),
             cute.make_layout(self.kv_stage * self.slot_words),
         )
+        sP = None
+        p_words = None
+        if cutlass.const_expr(self.p_smem):
+            sP = storage.sP.get_tensor(
+                p_smem_layout_staged.outer, swizzle=p_smem_layout_staged.inner
+            )
+            p_words = cute.recast_ptr(storage.sP.data_ptr(), dtype=Int32)
 
         qk_thr_mma = qk_tiled_mma.get_slice(0)
         pv_thr_mma = pv_tiled_mma.get_slice(0)
@@ -693,6 +744,9 @@ class MultiInstancePagedContextFmha:
             tStS, tOtO, tOrP = self.make_tmem_tensors(
                 qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
             )
+            if cutlass.const_expr(self.p_smem):
+                tOrPs = self.fresh_pv_ss_mma().get_slice(0).make_fragment_A(sP)
+                tOrP = [[tOrPs[None, None, None, j]] for j in range(ni)]
             lane = cute.arch.lane_idx()
             q_base = Int32(0)
             q_ph = Int32(0)
@@ -825,6 +879,7 @@ class MultiInstancePagedContextFmha:
                 (units, u_begin, u_end, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr, stats_ptr),
                 (scale_qk, scale_o),
                 (trace, step_base, bidx),
+                p_words,
             )
             self.tmem_dealloc_barrier.arrive()
         return
@@ -967,6 +1022,13 @@ class MultiInstancePagedContextFmha:
             self.qk_mma_tiler[:2],
         )  # fmt: skip
 
+    def fresh_pv_ss_mma(self):
+        """P.V with P from shared memory (``p_smem``)."""
+        return sm100_utils.make_trivial_tiled_mma(
+            F8, F8, OperandMajorMode.K, OperandMajorMode.MN, Float32, tcgen05.CtaGroup.ONE,
+            self.pv_mma_tiler[:2],
+        )  # fmt: skip
+
     def fresh_pv_mma(self):
         return sm100_utils.make_trivial_tiled_mma(
             F8, F8, OperandMajorMode.K, OperandMajorMode.MN, Float32, tcgen05.CtaGroup.ONE,
@@ -983,6 +1045,8 @@ class MultiInstancePagedContextFmha:
     @cute.jit
     def gemm_pv(self, tiled_mma, tOtO, tOrP, tOrV, accumulate):
         tiled_mma = self.fresh_pv_mma()
+        if cutlass.const_expr(self.p_smem):
+            tiled_mma = self.fresh_pv_ss_mma()
         for k in cutlass.range_constexpr(cute.size(tOrP, mode=[2])):
             tiled_mma.set(tcgen05.Field.ACCUMULATE, accumulate if k == 0 else True)
             cute.gemm(tiled_mma, tOtO, tOrP[None, None, k], tOrV[None, None, k], tOtO)
@@ -995,7 +1059,9 @@ class MultiInstancePagedContextFmha:
 
     # ------------------------------------------------------------------ softmax
     @cute.jit
-    def softmax(self, inst, row, tmem_ptr, qk_thr_mma, pv_thr_mma, bars, work, scales, tr):
+    def softmax(
+        self, inst, row, tmem_ptr, qk_thr_mma, pv_thr_mma, bars, work, scales, tr, p_words
+    ):
         """Softmax warpgroup of instance ``inst``; thread ``row`` owns TMEM lane / query row
         ``row`` of every unit."""
         s_full, s_empty, p_full, p_empty = bars
@@ -1082,6 +1148,7 @@ class MultiInstancePagedContextFmha:
                     (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                      tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row),
                     (trace, step_base, rec, t - t0, inst),
+                    p_words,
                 )  # fmt: skip
             if cutlass.const_expr(self.trace):
                 if row == 0:
@@ -1093,6 +1160,7 @@ class MultiInstancePagedContextFmha:
                     (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
                      tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row),
                     (trace, step_base, rec, t - t0, inst),
+                    p_words,
                 )  # fmt: skip
             if cutlass.const_expr(self.trace):
                 if row == 0:
@@ -1143,6 +1211,7 @@ class MultiInstancePagedContextFmha:
         bars,
         atoms,
         tr,
+        p_words,
     ):
         s_full_j, s_empty_j, p_full_j, p_empty_j = bars
         trace, step_base, rec, step, inst = tr
@@ -1208,9 +1277,25 @@ class MultiInstancePagedContextFmha:
             if cutlass.const_expr(not self.ablate_rescale):
                 if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
                     self.rescale_o(pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row)
-        tP = cute.make_tensor(tTMEM_STOREtP.iterator + sb * n, tTMEM_STOREtP.layout)
-        cute.copy(tiled_tmem_store, rP, tP)
-        cute.arch.fence_view_async_tmem_store()
+        if cutlass.const_expr(self.p_smem):
+            # Row ``row`` of P_inst: 64 B = four 16 B chunks (words 4c .. 4c + 3), chunk c at
+            # c ^ ((row >> 1) & 3) (the SW64 swizzle of the A operand), rows 64 B apart, 8 KiB
+            # per instance; then make the generic-proxy stores visible to the tensor core.
+            w_row = inst * (M_TILE * n // 4) + row * (n // 4)
+            sw = (row >> 1) & 3
+            for c in cutlass.range_constexpr(n // 16):
+                r4 = cute.make_rmem_tensor(cute.make_layout(4), Int32)
+                for k in cutlass.range_constexpr(4):
+                    r4[k] = rP_i32[c * 4 + k]
+                dst = cute.make_tensor(
+                    (p_words + w_row + (sw ^ c) * 4).align(16), cute.make_layout(4)
+                )
+                cute.autovec_copy(r4, dst)
+            cute.arch.fence_proxy("async.shared", space="cta")
+        else:
+            tP = cute.make_tensor(tTMEM_STOREtP.iterator + sb * n, tTMEM_STOREtP.layout)
+            cute.copy(tiled_tmem_store, rP, tP)
+            cute.arch.fence_view_async_tmem_store()
         cute.arch.mbarrier_arrive(p_full_j)
         if cutlass.const_expr(self.trace):
             if rec & (step < TRACE_STEPS):
