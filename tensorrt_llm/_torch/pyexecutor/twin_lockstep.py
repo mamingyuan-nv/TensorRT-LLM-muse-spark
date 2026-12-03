@@ -178,6 +178,7 @@ class Twin:
         # Every process of both instances is here: the first barrier of the pair (and of the store).
         self.barrier("join")
         self.exchange_us: List[float] = []
+        self.gone = False
         self.seq = 0
         self.iterations = 0
         self.lockstep_steps = 0
@@ -256,11 +257,19 @@ class Twin:
     def decide(self, batch: int, context: int, can_pad: bool) -> Step:
         """Exchange this iteration's batch with the counterpart and return the common verdict (``Step``)."""
         lo, hi = self.band
+        if self.gone:
+            # The other instance left (shut down): this one runs alone from here on.
+            eager = batch > 0 and context == 0 and lo <= batch <= hi
+            return Step(False, batch, False, eager, self.seq)
         t0 = time.perf_counter()
         peer = self._swap([batch, context, self.seq, self.iterations, int(can_pad), 0, 0, 0])
         self.exchange_us.append((time.perf_counter() - t0) * 1e6)
         self.iterations += 1
         pb, pc, pseq, _, pcan, *_ = peer
+        if pb < 0:
+            self.gone = True
+            logger.info(f"[twin] instance {self.instance} rank {self.local_rank}: the other instance left; alone now")
+            return self.decide(batch, context, can_pad)
         if pseq != self.seq:
             raise RuntimeError(f"twin lockstep: lockstep forwards diverged (this side {self.seq}, the other {pseq})")
         big = max(batch, pb)
@@ -282,6 +291,17 @@ class Twin:
         if self._report_every and self.iterations % self._report_every == 0:
             self.report()
         return step
+
+    def leave(self) -> None:
+        """Tell the other instance this one stops iterating (its executor loop ends): it goes on alone."""
+        if self.gone:
+            return
+        self.gone = True
+        try:
+            self._swap([-1, 0, self.seq, self.iterations, 0, 0, 0, 0])
+        except Exception as exc:  # noqa: BLE001  (the other side may be gone already)
+            logger.warning(f"[twin] leave: {exc!r}")
+        self.report()
 
     def report(self) -> None:
         if self._trace:

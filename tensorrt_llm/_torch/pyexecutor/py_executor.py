@@ -5123,6 +5123,8 @@ class PyExecutor:
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
         if self._stop_processing_together():
+            if getattr(self, "_twin", None) is not None:
+                self._twin.leave()
             return None, None
 
         self._handle_control_request()
