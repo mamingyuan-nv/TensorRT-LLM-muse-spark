@@ -59,6 +59,56 @@ class TwoShotFinalize:
         return f"FinalizeTwoShotWorkspace.launch (owner per row, layout {self.ws.max_rows})"
 
 
+_SERVED = {}
+
+
+def _served_allreduce(h):
+    """F11's MoE all-reduce of 129..1024-row decode steps (``kernels/wide_moe_allreduce``): the MNNVL two-shot."""
+    if "ar" not in _SERVED:
+        from tensorrt_llm._torch.distributed.ops import (
+            MNNVLAllReduce,
+            get_or_scale_allreduce_mnnvl_workspace,
+        )
+
+        get_or_scale_allreduce_mnnvl_workspace(
+            h.mapping,
+            torch.bfloat16,
+            buffer_size_bytes=MNNVLAllReduce.get_required_workspace_size(1024, 4096, h.mapping.tp_size, torch.bfloat16),
+        )
+        _SERVED["ar"] = MNNVLAllReduce(h.mapping, torch.bfloat16)
+    return _SERVED["ar"]
+
+
+class ServedWideFinalize:
+    """F11 as served at 129..256 rows: ``post_expert_norm_combine`` (sparse slots from 160 tokens, BF16 out:
+    ``MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE`` + ``MUSESPARK_OPEN_FINALIZE_BF16_OUT``) then the MNNVL two-shot."""
+
+    def __init__(self, h, rows, ref):
+        from tensorrt_llm._torch.models import modeling_musespark_open as _m
+
+        self.h, self.rows, self.inputs = h, rows, ref.inputs
+        self.m = _m
+        self.ar = _served_allreduce(h)
+
+    def set_inputs(self, variant):
+        pass
+
+    def __call__(self):
+        from tensorrt_llm._torch.distributed.ops import AllReduceParams
+
+        i = self.inputs
+        combined = self.m.post_expert_norm_combine(
+            i["gemm2"], i["indices"], i["routing"], i["norm"], EPS, num_tokens=self.rows, top_k=8, hidden_size=4096,
+            num_warps=self.m._FINALIZE_NUM_WARPS, sparse_slots=self.rows >= self.m._SPARSE_FINALIZE_MIN_TOKENS,
+            out_dtype=torch.bfloat16,
+        )
+        out = self.ar(combined, AllReduceParams())
+        return dict(out=out)
+
+    def describe(self):
+        return ("served: post_expert_norm_combine(sparse>=160, bf16) + MNNVLAllReduce two-shot")
+
+
 def _s2_class():
     import _transport_matrix as tm  # the matrix's own module (its directory is on sys.path)
 
@@ -84,6 +134,8 @@ def _s2_class():
 def harness_build(h, segment, rows, ref):
     if h.world not in _two.RANK_COUNTS or rows < _two.MIN_ROWS_BY_RANKS[h.world]:
         return None
+    if segment == "finalize" and os.environ.get("G8A_FIN_MODE", "two_shot") == "served":
+        return ServedWideFinalize(h, rows, ref) if rows > 128 else None
     if segment == "finalize" and rows <= int(os.environ.get("G8A_TWO_SHOT_MAX_ROWS", str(_two.MAX_ROWS))):
         return TwoShotFinalize(h, rows, ref)
     if segment == "s2" and rows <= 32:

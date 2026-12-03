@@ -104,6 +104,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import Optional, Sequence
 
 import torch
@@ -152,6 +153,13 @@ assert GRID_STEP >= MAX_ROWS
 #: per SM in one wave instead of starting a second wave.
 MIN_BLOCKS = 1
 WIDE_MIN_BLOCKS = 2
+#: Opt-in (default off): ``TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_PAIRS=1`` runs a call of more tokens than SMs and at
+#: most two per SM, of an even count, on the paired build (``kernel_pairs``: one 512-thread CTA per SM, each CTA
+#: two tokens, the single-token statements per token) instead of the two-per-SM build, whose 64-register bound
+#: costs about 4.7 us at 160 tokens on GB300 (``g8a/README.md``). Every token's bits are the same either way.
+#: Read at import.
+PAIRS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_PAIRS"
+PAIRS = os.environ.get(PAIRS_ENV, "0").strip() == "1"
 #: Control words: 2 holds the free-running arrival counter (0, 1 and 3 unused).
 CONTROL_WORDS = 4
 COUNTER_WORD = 2
@@ -221,9 +229,21 @@ if HAS_CUTE_DSL:
         vector of all eight slots. ``timeout_ns`` (0 = unbounded) bounds every poll.
         """
 
-        def __init__(self, ranks: int, pdl: bool, timeout_ns: int, max_rows: int, min_blocks: int):
+        def __init__(
+            self,
+            ranks: int,
+            pdl: bool,
+            timeout_ns: int,
+            max_rows: int,
+            min_blocks: int,
+            pairs: bool = False,
+        ):
             if ranks not in RANK_COUNTS:
                 raise ValueError(f"the two-shot finalize serves {RANK_COUNTS} ranks, got {ranks}")
+            #: ``PAIRS_ENV``: CTA ``b`` handles tokens ``b`` and ``b + grid`` (an even call of up to two tokens per
+            #: SM in one wave of one 512-thread CTA per SM); every token's statements are the single-token
+            #: kernel's (``kernel_pairs``).
+            self.pairs = bool(pairs)
             self.ranks = ranks
             self.pdl = pdl
             self.timeout_ns = int(timeout_ns)
@@ -258,36 +278,68 @@ if HAS_CUTE_DSL:
             dry: Int32,
             stream: cuda.CUstream,
         ):
-            self.kernel(
-                gemm,
-                indices,
-                weights,
-                norm,
-                out,
-                control,
-                receive,
-                peer0,
-                peer1,
-                peer2,
-                peer3,
-                peer4,
-                peer5,
-                peer6,
-                peer7,
-                rows,
-                row_stride,
-                tokens,
-                rank,
-                eps,
-                dry,
-            ).launch(
-                grid=[tokens, 1, 1],
-                block=[THREADS, 1, 1],
-                smem=1024,
-                stream=stream,
-                use_pdl=self.pdl,
-                min_blocks_per_mp=self.min_blocks,
-            )
+            if cutlass.const_expr(self.pairs):
+                self.kernel_pairs(
+                    gemm,
+                    indices,
+                    weights,
+                    norm,
+                    out,
+                    control,
+                    receive,
+                    peer0,
+                    peer1,
+                    peer2,
+                    peer3,
+                    peer4,
+                    peer5,
+                    peer6,
+                    peer7,
+                    rows,
+                    row_stride,
+                    tokens,
+                    rank,
+                    eps,
+                    dry,
+                ).launch(
+                    grid=[tokens // 2, 1, 1],
+                    block=[THREADS, 1, 1],
+                    smem=2048,
+                    stream=stream,
+                    use_pdl=self.pdl,
+                    min_blocks_per_mp=self.min_blocks,
+                )
+            else:
+                self.kernel(
+                    gemm,
+                    indices,
+                    weights,
+                    norm,
+                    out,
+                    control,
+                    receive,
+                    peer0,
+                    peer1,
+                    peer2,
+                    peer3,
+                    peer4,
+                    peer5,
+                    peer6,
+                    peer7,
+                    rows,
+                    row_stride,
+                    tokens,
+                    rank,
+                    eps,
+                    dry,
+                ).launch(
+                    grid=[tokens, 1, 1],
+                    block=[THREADS, 1, 1],
+                    smem=1024,
+                    stream=stream,
+                    use_pdl=self.pdl,
+                    min_blocks_per_mp=self.min_blocks,
+                )
 
         @cute.jit
         def wait_slots(
@@ -551,6 +603,240 @@ if HAS_CUTE_DSL:
                     reduced[3],
                 )
 
+        @cute.kernel
+        def kernel_pairs(
+            self,
+            gemm: cute.Pointer,
+            indices: cute.Pointer,
+            weights: cute.Pointer,
+            norm: cute.Pointer,
+            out: cute.Pointer,
+            control: cute.Pointer,
+            receive: cute.Pointer,
+            peer0: cute.Pointer,
+            peer1: cute.Pointer,
+            peer2: cute.Pointer,
+            peer3: cute.Pointer,
+            peer4: cute.Pointer,
+            peer5: cute.Pointer,
+            peer6: cute.Pointer,
+            peer7: cute.Pointer,
+            rows: Int32,
+            row_stride: Int32,
+            tokens: Int32,
+            rank: Int32,
+            eps: Float32,
+            dry: Int32,
+        ):
+            """``kernel`` for two tokens per CTA: CTA ``b`` handles tokens ``b`` and ``b + grid`` (an even call).
+
+            Every token's values come from ``kernel``'s statements on the same thread map (thread ``t`` owns
+            columns ``8t .. 8t + 7`` of all eight slots of that token); only the order in which one CTA works
+            through its two tokens is new: both tokens' loads, both partials, both scatters, then the owner's
+            reductions and gathers, then the non-owner's waits. Ownership, slots, parity and progress are
+            ``kernel``'s per token (a token's slots are written and read only by the CTAs of that token on
+            every rank -- CTA ``token % grid`` everywhere -- and every scatter precedes every wait).
+            """
+            peers = (peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7)
+            tid = cute.arch.thread_idx()[0]
+            block = cute.arch.block_idx()[0]
+            blocks = cute.arch.grid_dim()[0]
+            column = tid * VECTOR
+            lane = tid % 32
+            warp = tid // 32
+
+            smem = cutlass_utils.SmemAllocator()
+            snapshot = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
+            warp_sums = smem.allocate_tensor(
+                Float32, cute.make_layout((2 * WARPS * TOP_K,)), byte_alignment=16
+            )
+            sums = smem.allocate_tensor(Float32, cute.make_layout((2 * TOP_K,)), byte_alignment=16)
+
+            if dry == 0:
+                if cutlass.const_expr(self.pdl):
+                    cute.arch.griddepcontrol_wait()
+
+                gemm_address = gemm.toint()
+                token_of = []
+                row_index = []
+                row_weight = []
+                row_words = []
+                for i in cutlass.range_constexpr(2):
+                    token = block + i * blocks
+                    token_of.append(token)
+                    selection = Int64(token) * TOP_K
+                    t_index = []
+                    t_weight = []
+                    t_words = []
+                    for k in cutlass.range_constexpr(TOP_K):
+                        index = _load_s32(indices.toint() + (selection + k) * 4)
+                        t_index.append(index)
+                        t_weight.append(_load_f32(weights.toint() + (selection + k) * 4))
+                        valid = Uint32(_expert_rows.routed_row_valid(index, rows))
+                        offset = _expert_rows.routed_row_offset(
+                            Int64(index), Int64(row_stride), Int64(column)
+                        )
+                        t_words.append(_load_row_x4(gemm_address + offset * 2, valid))
+                    row_index.append(t_index)
+                    row_weight.append(t_weight)
+                    row_words.append(t_words)
+                norm_words = _load_input_x4(norm.toint() + Int64(column) * 2, Uint32(1))
+
+                # This call's buffer, then this CTA's arrival (``kernel``'s counter protocol).
+                counter_address = control.toint() + COUNTER_WORD * 4
+                if tid == 0:
+                    counter = _load_control(counter_address)
+                    snapshot[0] = Int32((counter >> Uint32(GRID_SHIFT)) & Uint32(1))
+                    amount = Uint32(1)
+                    if block == 0:
+                        amount = Uint32(GRID_STEP + 1) - Uint32(blocks)
+                    _red_add(counter_address, amount)
+
+                gains = []
+                for w in cutlass.range_constexpr(4):
+                    low, high = _unpack_bf16x2(norm_words[w])
+                    gains.append(low + Float32(1.0))
+                    gains.append(high + Float32(1.0))
+
+                for i in cutlass.range_constexpr(2):
+                    partials = []
+                    for k in cutlass.range_constexpr(TOP_K):
+                        square_sum = Float32(0.0)
+                        for w in cutlass.range_constexpr(4):
+                            low, high = _unpack_bf16x2(row_words[i][k][w])
+                            scaled_low = low * gains[2 * w]
+                            scaled_high = high * gains[2 * w + 1]
+                            square_sum = (
+                                square_sum + scaled_low * scaled_low + scaled_high * scaled_high
+                            )
+                        partials.append(cute.arch.warp_reduction_sum(square_sum))
+                    if lane == 0:
+                        for k in cutlass.range_constexpr(TOP_K):
+                            warp_sums[(i * WARPS + warp) * TOP_K + k] = partials[k]
+                cute.arch.barrier()
+                if tid < 2 * TOP_K:
+                    i = tid // TOP_K
+                    k = tid % TOP_K
+                    total = Float32(0.0)
+                    for w in cutlass.range_constexpr(WARPS):
+                        total = total + warp_sums[(i * WARPS + w) * TOP_K + k]
+                    sums[tid] = total
+                cute.arch.barrier()
+
+                own = cute.make_rmem_tensor(cute.make_layout((2, 4)), Uint32)
+                for i in cutlass.range_constexpr(2):
+                    result = [Float32(0.0)] * VECTOR
+                    for k in cutlass.range_constexpr(TOP_K):
+                        valid = Uint32(_expert_rows.routed_row_valid(row_index[i][k], rows))
+                        scale = row_weight[i][k] * cute.math.rsqrt(
+                            sums[i * TOP_K + k] / Float32(HIDDEN) + eps
+                        )
+                        scale = _zero_unless(scale, valid)
+                        for w in cutlass.range_constexpr(4):
+                            low, high = _unpack_bf16x2(row_words[i][k][w])
+                            result[2 * w] = result[2 * w] + scale * (low * gains[2 * w])
+                            result[2 * w + 1] = result[2 * w + 1] + scale * (high * gains[2 * w + 1])
+                    for w in cutlass.range_constexpr(4):
+                        own[i, w] = _pack_publishable_bf16x2(result[2 * w], result[2 * w + 1])
+
+                buffer = Int64(snapshot[0])
+                vector = Int64(column) * 2
+                receive_address = receive.toint()
+                owners = []
+                scatters = []
+                gathers = []
+                for i in cutlass.range_constexpr(2):
+                    token = token_of[i]
+                    owners.append(token % self.ranks)
+                    scatters.append(
+                        buffer * (self.ranks * self.source_bytes)
+                        + Int64(token // self.ranks) * ROW_BYTES
+                        + vector
+                    )
+                    gathers.append(
+                        Int64(self.gather_base)
+                        + buffer * (self.max_rows * ROW_BYTES)
+                        + Int64(token) * ROW_BYTES
+                        + vector
+                    )
+                # Both tokens' scatters before any wait.
+                for i in cutlass.range_constexpr(2):
+                    if owners[i] != rank:
+                        for p in cutlass.range_constexpr(self.ranks):
+                            _store_peer_x4_if(
+                                peers[p].toint() + scatters[i] + Int64(rank) * self.source_bytes,
+                                Uint32(owners[i] == p),
+                                own[i, 0],
+                                own[i, 1],
+                                own[i, 2],
+                                own[i, 3],
+                            )
+                values = cute.make_rmem_tensor(cute.make_layout((self.ranks, 4)), Uint32)
+                reduced = cute.make_rmem_tensor(cute.make_layout((2, 4)), Uint32)
+                # The owner's reductions and gathers (they wait only on scatters, all published above).
+                for i in cutlass.range_constexpr(2):
+                    if owners[i] == rank:
+                        stale = Uint32((1 << self.ranks) - 1) & ~(Uint32(1) << Uint32(rank))
+                        self.wait_slots(
+                            values,
+                            own[i, 0],
+                            own[i, 1],
+                            own[i, 2],
+                            own[i, 3],
+                            stale,
+                            receive_address + scatters[i],
+                            Int64(self.source_bytes),
+                        )
+                        for p in cutlass.range_constexpr(self.ranks):
+                            _reset_x4(
+                                receive_address + scatters[i] + Int64(p) * self.source_bytes,
+                                Uint32(rank != p),
+                            )
+                        total_out = [Float32(0.0)] * VECTOR
+                        for p in cutlass.range_constexpr(self.ranks):
+                            for w in cutlass.range_constexpr(4):
+                                low, high = _unpack_bf16x2(values[p, w])
+                                total_out[2 * w] = total_out[2 * w] + low
+                                total_out[2 * w + 1] = total_out[2 * w + 1] + high
+                        for w in cutlass.range_constexpr(4):
+                            reduced[i, w] = _pack_bf16x2(total_out[2 * w], total_out[2 * w + 1])
+                        for p in cutlass.range_constexpr(self.ranks):
+                            _store_peer_x4_if(
+                                peers[p].toint() + gathers[i],
+                                Uint32(rank != p),
+                                reduced[i, 0],
+                                reduced[i, 1],
+                                reduced[i, 2],
+                                reduced[i, 3],
+                            )
+                # The non-owner's waits for the owners' sums.
+                for i in cutlass.range_constexpr(2):
+                    if owners[i] != rank:
+                        self.wait_slots(
+                            values,
+                            own[i, 0],
+                            own[i, 1],
+                            own[i, 2],
+                            own[i, 3],
+                            Uint32(1),
+                            receive_address + gathers[i],
+                            Int64(0),
+                        )
+                        _reset_x4(receive_address + gathers[i], Uint32(1))
+                        for w in cutlass.range_constexpr(4):
+                            reduced[i, w] = values[0, w]
+                if cutlass.const_expr(self.pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
+                for i in cutlass.range_constexpr(2):
+                    _store_x4(
+                        out.toint() + Int64(token_of[i]) * ROW_BYTES + vector,
+                        reduced[i, 0],
+                        reduced[i, 1],
+                        reduced[i, 2],
+                        reduced[i, 3],
+                    )
+
+
     _POINTER_DTYPES = (
         BFloat16,  # gemm
         Int32,  # indices
@@ -565,9 +851,15 @@ if HAS_CUTE_DSL:
 
     @functools.lru_cache(maxsize=16)
     def _compiled_kernel(
-        device_index: int, ranks: int, pdl: bool, timeout_ns: int, max_rows: int, min_blocks: int
+        device_index: int,
+        ranks: int,
+        pdl: bool,
+        timeout_ns: int,
+        max_rows: int,
+        min_blocks: int,
+        pairs: bool = False,
     ):
-        kernel = _FinalizeTwoShotKernel(ranks, pdl, timeout_ns, max_rows, min_blocks)
+        kernel = _FinalizeTwoShotKernel(ranks, pdl, timeout_ns, max_rows, min_blocks, pairs)
         with torch.cuda.device(device_index):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             return cute.compile(
@@ -705,10 +997,25 @@ class FinalizeTwoShotWorkspace:
                 )
                 for blocks in (MIN_BLOCKS, WIDE_MIN_BLOCKS)
             }
-            # Dry launches load both modules now, not inside a capture.
+            self._pairs = None
+            if PAIRS:
+                self._pairs = _compiled_kernel(
+                    self.device.index,
+                    self.ranks,
+                    self.pdl,
+                    self.timeout_ns,
+                    self.max_rows,
+                    MIN_BLOCKS,
+                    True,
+                )
+            # Dry launches load the modules now, not inside a capture.
             dummy = self.control.data_ptr()
             self._launch(dummy, dummy, dummy, dummy, dummy, 0, HIDDEN, 1, 1.0, 1)
             self._launch(dummy, dummy, dummy, dummy, dummy, 0, HIDDEN, self.sms + 1, 1.0, 1)
+            if self._pairs is not None:
+                self._launch(
+                    dummy, dummy, dummy, dummy, dummy, 0, HIDDEN, 2 * (self.sms // 2) + 2, 1.0, 1
+                )
             torch.cuda.synchronize(self.device)
         except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
             error = exc
@@ -718,8 +1025,22 @@ class FinalizeTwoShotWorkspace:
                 f"{f' (this rank: {error!r})' if error is not None else ''}"
             ) from error
 
+    def uses_pairs(self, tokens: int) -> bool:
+        """Whether a call of ``tokens`` runs the paired build (``PAIRS_ENV``)."""
+        return (
+            getattr(self, "_pairs", None) is not None
+            and tokens > self.sms
+            and tokens % 2 == 0
+            and tokens // 2 <= self.sms
+        )
+
     def _launch(self, gemm, indices, weights, norm, out, rows, row_stride, tokens, eps, dry=0):
-        self._compiled[WIDE_MIN_BLOCKS if tokens > self.sms else MIN_BLOCKS](
+        compiled = (
+            self._pairs
+            if self.uses_pairs(tokens)
+            else self._compiled[WIDE_MIN_BLOCKS if tokens > self.sms else MIN_BLOCKS]
+        )
+        compiled(
             gemm,
             indices,
             weights,

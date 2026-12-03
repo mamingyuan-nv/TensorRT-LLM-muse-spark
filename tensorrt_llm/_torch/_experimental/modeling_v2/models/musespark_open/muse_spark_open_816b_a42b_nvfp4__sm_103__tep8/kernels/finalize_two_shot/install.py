@@ -89,6 +89,11 @@ TP8_MAX_ROWS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS"
 #: finalize's (the transport's flat build is too). So ``48`` hands the 48..128-row steps (6..16 requests)
 #: to this kernel. Must lie in the TP8 band; read at install, on every rank alike.
 TP8_MIN_ROWS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS"
+#: The TP8 band's last row count under ``finalize_two_shot.PAIRS_ENV`` (32 requests at K = 7): the paired build
+#: keeps every token of such a call in one wave of one CTA per SM. Above 128 rows the served path is the unfused
+#: combine + BF16 cast + MNNVL two-shot all-reduce, whose bits this kernel does not reproduce (it rounds the rank's
+#: partial and the sum once each, in the built-in fused order): arming 129+ rows is a tolerance-class change.
+TP8_PAIRS_MAX_ROWS = 256
 
 
 def band(sm: int, tp_size: int) -> Tuple[int, int]:
@@ -96,6 +101,9 @@ def band(sm: int, tp_size: int) -> Tuple[int, int]:
     lower the last (read at install, on every rank alike). Raises ``ValueError`` on a value
     that is not an integer in the band."""
     first, last = ROWS_BY_SM_TP[(sm, tp_size)]
+    if tp_size == 8 and _two.PAIRS:
+        # The paired build (``finalize_two_shot.PAIRS_ENV``) serves up to two tokens per SM in one wave.
+        last = TP8_PAIRS_MAX_ROWS
     value = os.environ.get(TP8_MAX_ROWS_ENV, "").strip() if tp_size == 8 else ""
     if value:
         if not value.isdigit() or not first <= int(value) <= last:
