@@ -897,6 +897,21 @@ def _large_prepare_overlap_enabled() -> bool:
     )
 
 
+def _prepare_serial_rows() -> tuple:
+    """Rows ``(lo, hi)`` whose router and pool projection run serially on the main stream although the
+    preparation overlap would take them; ``(0, -1)`` (none) unless MUSESPARK_OPEN_PREPARE_SERIAL_ROWS names
+    ``lo:hi``. Opt-in for row bands where the side-stream pool GEMM slows the router on the main stream more
+    than the overlap saves (gen_tep8 README section 8.1). The overlap only places the same kernels on two
+    streams, so serial outputs are bitwise the overlapped ones. Resolved at module construction."""
+    raw = (os.environ.get("MUSESPARK_OPEN_PREPARE_SERIAL_ROWS") or "").strip()
+    if not raw:
+        return (0, -1)
+    lo, hi = (int(x) for x in raw.split(":"))
+    if not 0 < lo <= hi:
+        raise ValueError(f"MUSESPARK_OPEN_PREPARE_SERIAL_ROWS={raw!r}: want lo:hi with 0 < lo <= hi")
+    return (lo, hi)
+
+
 def _fused_pre_expert_quant_enabled() -> bool:
     """Whether the pre-expert RMSNorm may fuse with NVFP4 quantization.
 
@@ -2152,6 +2167,7 @@ class MuseSparkOpenMoE(nn.Module):
             if _large_prepare_overlap_enabled()
             else _PREPARE_OVERLAP_MAX_TOKENS
         )
+        self._prepare_serial_rows = _prepare_serial_rows()
         self._bf16x3_router_enabled = (
             os.getenv("MUSESPARK_OPEN_BF16X3_ROUTER", "0") == "1"
             and torch.cuda.is_available()
@@ -2512,6 +2528,9 @@ class MuseSparkOpenMoE(nn.Module):
             and not torch.compiler.is_compiling()
             and getattr(self.experts, "comm", None) is None
         )
+        serial_lo, serial_hi = getattr(self, "_prepare_serial_rows", (0, -1))
+        if overlap and serial_lo <= hidden_states.shape[0] <= serial_hi:
+            overlap = False
         main_stream = torch.cuda.current_stream() if overlap else None
         if overlap:
             self._prepare_stream.wait_stream(main_stream)
