@@ -64,13 +64,14 @@ class Config:
     decay: float  # the window keeps this share of its counts at each update
     tau: float  # a swap must cut the busier rank's load by this share of the mean rank load
     min_rows: float  # a layer is planned once its window holds this many routed rows
+    objective: str = "rows"  # rows (prefill: grouped GEMMs bound by rows) | tiles (decode: see expert_cost)
 
 
 DEFAULTS: Dict[str, Config] = {
     # A context step is ~0.1-0.3 s: plan every ~2-5 s.
     "ctx": Config(period=16, first=16, swaps=4, cap=240, decay=0.5, tau=0.005, min_rows=2.0e4),
     # A generation step is ~15-30 ms: plan every ~4-8 s.
-    "gen": Config(period=256, first=128, swaps=4, cap=240, decay=0.5, tau=0.005, min_rows=2.0e4),
+    "gen": Config(period=256, first=128, swaps=4, cap=240, decay=0.5, tau=0.005, min_rows=2.0e4, objective="tiles"),
 }
 
 
@@ -91,7 +92,8 @@ def config(environ=os.environ) -> Tuple[str, Config]:
         key = key.strip()
         if key not in fields:
             raise ValueError(f"{_dispatch.TAG} dep8 online_eplb: {CONF_ENV} names {key!r}, not one of {sorted(fields)}")
-        changes[key] = (int if fields[key] in (int, "int") else float)(value)
+        kind = fields[key]
+        changes[key] = value.strip() if kind in (str, "str") else (int if kind in (int, "int") else float)(value)
     return role, dataclasses.replace(base, **changes)
 
 
@@ -209,6 +211,17 @@ def plan_layer(load: np.ndarray, slot_of: np.ndarray, local: int, ranks: int, sw
     return chosen
 
 
+def expert_cost(rows: np.ndarray, steps: float, objective: str) -> np.ndarray:
+    """What a rank pays per expert. ``rows``: the window's routed rows. ``tiles`` (decode): the expected 128-row passes
+    over the expert's weights per step, ~ P(touched) + mean rows / 128 with a Poisson touch count (lambda = mean rows
+    per step). On real DEP16 decode routing (RH1, opt/oeplb/README) it beats the rows objective at low and middle load
+    and ties at high load."""
+    if objective != "tiles" or steps <= 0:
+        return rows
+    lam = rows / steps
+    return (1.0 - np.exp(-lam)) + lam / 128.0
+
+
 def imbalance(load: np.ndarray, slot_of: np.ndarray, local: int, ranks: int) -> float:
     """max / mean of the per-rank load (1.0 = balanced)."""
     rank_load = np.bincount(slot_of // local, weights=load, minlength=ranks)
@@ -283,6 +296,8 @@ class Controller:
         self.counts = torch.zeros((n, NUM_EXPERTS), dtype=torch.int32, device=self.device)
         self.slot_of = np.tile(np.arange(NUM_EXPERTS, dtype=np.int64), (n, 1))
         self.window = np.zeros((n, NUM_EXPERTS), dtype=np.float64)
+        self.window_steps = 0.0
+        self.last_forwards = 0
         # NCCL point-to-point for the moves: created now, collectively, before the KV cache is sized.
         self.nccl = torch.classes.trtllm.NcclCommunicatorOp(int(mapping.world_size), int(mapping.rank))
         self._connect()
@@ -377,12 +392,14 @@ class Controller:
 
         self.comm.Allreduce(local, total, op=MPI.SUM)
         self.window = self.window * self.conf.decay + total
+        self.window_steps = self.window_steps * self.conf.decay + (self.forwards - self.last_forwards)
+        self.last_forwards = self.forwards
         swaps: List[Tuple[int, int, int]] = []
         before, after = [], []
         for li in range(len(self.moes)):
-            load = self.window[li]
-            if load.sum() < self.conf.min_rows:
+            if self.window[li].sum() < self.conf.min_rows:
                 continue
+            load = expert_cost(self.window[li], self.window_steps, self.conf.objective)
             before.append(imbalance(load, self.slot_of[li], self.local, self.ranks))
             room = self.conf.cap - len(swaps)
             if room > 0:
@@ -408,7 +425,7 @@ class Controller:
                 f"{_dispatch.TAG} dep8 online_eplb ({self.role}) update {self.updates} at forward {self.forwards}: "
                 f"{int(total.sum())} routed rows since the last, {len(before)} layers planned, {len(swaps)} swaps "
                 f"({len(swaps) * 2 * self.expert_bytes / 2**30:.2f} GiB moved over all ranks; {self.moved} so far); "
-                f"max/mean rank load mean {b.mean():.3f} -> {a.mean():.3f}, worst {b.max():.3f} -> {a.max():.3f}; "
+                f"max/mean rank {self.conf.objective} mean {b.mean():.3f} -> {a.mean():.3f}, worst {b.max():.3f} -> {a.max():.3f}; "
                 f"plan {1e3 * (planned - start):.1f} ms, total {1e3 * (time.perf_counter() - start):.1f} ms")
 
     def _after(self, li: int, swaps: Sequence[Tuple[int, int, int]]) -> np.ndarray:
