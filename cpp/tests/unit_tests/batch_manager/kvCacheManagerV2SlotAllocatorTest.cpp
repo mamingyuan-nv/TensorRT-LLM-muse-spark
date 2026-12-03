@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -112,6 +114,41 @@ TEST(KvCacheManagerV2SlotAllocatorTest, RejectsSlotIdsOutsideThePool)
     EXPECT_TRUE(allocator.isValidSlotId(SlotId{0}));
     EXPECT_TRUE(allocator.isValidSlotId(SlotId{7}));
     EXPECT_FALSE(allocator.isValidSlotId(SlotId{8}));
+}
+
+// TLLM_KV_CACHE_MANAGER_V2_DETERMINISTIC_SLOTS (read once per process): run this binary with it unset and with
+// it set to 1. Unset, takeFreeSlot() keeps its rule: a recycled slot whose event is done before a never-used id,
+// else a never-used id, else the front of the recycled queue. Set, it never looks at readiness: a never-used id
+// first, then the front of the recycled queue. Either way, once every id is in use the recycled queue is first in,
+// first out. (A slot released without an event is ready at once.)
+TEST(KvCacheManagerV2SlotAllocatorTest, FreeSlotOrderFollowsTheDeterministicSwitch)
+{
+    char const* env = std::getenv("TLLM_KV_CACHE_MANAGER_V2_DETERMINISTIC_SLOTS");
+    bool const deterministic = env != nullptr && std::strcmp(env, "1") == 0;
+    SlotAllocator allocator{SlotCount{6}};
+    auto slots = allocateSlots(allocator, 4);
+    for (std::size_t i = 0; i < slots.size(); ++i)
+    {
+        EXPECT_EQ(toSizeT(slots[i].slotId()), i);
+    }
+    releaseSlots(allocator, slots, 1, 2);
+    Slot next = allocator.allocate();
+    EXPECT_EQ(toSizeT(next.slotId()), deterministic ? std::size_t{4} : std::size_t{1});
+    slots[1].setSlot(next);
+    auto rest = allocateSlots(allocator, 2);  // the remaining ids: 5 and 1 (deterministic) or 4 and 5 (default)
+    EXPECT_EQ(toSizeT(rest[0].slotId()), deterministic ? std::size_t{5} : std::size_t{4});
+    EXPECT_EQ(toSizeT(rest[1].slotId()), deterministic ? std::size_t{1} : std::size_t{5});
+    EXPECT_EQ(allocator.numFreeSlots(), SlotCount{0});
+    // every id in use: releases come back first in, first out in both rules
+    releaseSlots(allocator, slots, 2, 3);
+    releaseSlots(allocator, slots, 0, 1);
+    auto again = allocateSlots(allocator, 2);
+    EXPECT_EQ(toSizeT(again[0].slotId()), std::size_t{2});
+    EXPECT_EQ(toSizeT(again[1].slotId()), std::size_t{0});
+    releaseSlots(allocator, again);
+    releaseSlots(allocator, rest);
+    releaseSlots(allocator, slots, 1, 2);
+    releaseSlots(allocator, slots, 3, 4);
 }
 
 } // namespace
