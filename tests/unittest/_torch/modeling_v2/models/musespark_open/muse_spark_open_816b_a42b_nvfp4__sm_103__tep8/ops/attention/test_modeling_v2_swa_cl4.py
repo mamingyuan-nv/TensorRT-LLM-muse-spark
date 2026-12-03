@@ -395,3 +395,183 @@ def test_cl4_cuda_graph_replays_equal_eager(cl4, reqs):
         torch.cuda.synchronize()
         assert torch.equal(out_static.view(torch.int16), out_eager.view(torch.int16))
         assert torch.equal(static["pool"].view(torch.uint8), pool_eager.view(torch.uint8))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Through the layer: the sliding-window attention's own decision chain, not the op alone.
+#
+# ``_Layer`` is the target's ``_SwaBlock`` mixin (kernels/swa_block/attention.py, unchanged) over a stand-in for the
+# built-in attention that records what reaches it, with the target's own ``_paged_decode_decline`` and
+# ``_fits_preattn_prep`` (attention.py). The calls run the layer's real ``preprocess_qkv`` -> ``_attn_impl``
+# (``_step_requests``, the decline checks, the split-count check, ``_fits_fused_gate``) -> ``_swa_block_call`` -> op ->
+# ``apply_output_gate``; stubbed are only the built-in attention / prep / norm-gate (recorded) and
+# ``thop.build_trtllm_gen_kv_cache_metadata`` (it returns the test's pool and block table: it needs a live KV cache
+# manager). ``forward`` (the QKV projection around this) is not run.
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _layer(s, reqs):
+    from types import SimpleNamespace
+
+    att = _attention_module()
+    tep = importlib.import_module(f"{TARGET}.attention")
+
+    class _Builtin:
+        """The built-in attention under ``_SwaBlock``: records every call the layer hands it."""
+
+        _paged_decode_decline = tep.MuseSparkOpenTepDecodeAttention._paged_decode_decline
+        _fits_preattn_prep = tep.MuseSparkOpenTepAttention._fits_preattn_prep
+
+        def preprocess_qkv(self, qkv, position_ids):
+            self.calls.append("builtin_prep")
+            return qkv, None, None, None
+
+        def _attn_impl(self, q, k, v, md, *args, **kwargs):
+            self.calls.append("builtin_attention")
+            return None, None
+
+        def apply_output_gate(self, attention_output, gate):
+            self.calls.append("builtin_norm_gate")
+            return attention_output
+
+        def _use_quantize_output(self):
+            return False
+
+        def _total_num_blocks_fmha(self):
+            return SimpleNamespace(_get_total_num_blocks=lambda md: 1 << 20)
+
+    class _Layer(att._SwaBlock, _Builtin):
+        is_sliding = True
+        num_heads, num_key_value_heads, head_dim = HQ, HKV, D
+        q_size, kv_size = HQ * D, HKV * D
+        skip_rope = False
+        layer_idx = 0
+        scale_query_by = 0.125
+        _qkv_layout_inverse = None
+        _preattn_prep = object()
+        _mr_append_min_seqs = 2
+
+        def _prep_now(self, qkv, trigger_at_entry=False):
+            self.calls.append("builtin_prep_now")
+            self._swa_raw = False
+            return qkv
+
+    layer = _Layer()
+    layer.calls = []
+    dev = s["qkv"].device
+    layer.attn = SimpleNamespace(
+        is_mla_enable=False,
+        sparse_params=None,
+        q_scaling=1.0,
+        attention_chunk_size=None,
+        has_fp8_kv_cache=True,
+        quant_mode=0,
+        kv_scale_orig_quant=torch.ones(1, dtype=torch.float32, device=dev),
+        get_local_layer_idx=lambda md: 0,
+    )
+    layer.mapping = SimpleNamespace(has_cp_helix=lambda: False)
+    layer.rotary_emb = SimpleNamespace(rotary_cos_sin=s["cos_sin"])
+    layer.q_norm = SimpleNamespace(variance_epsilon=1e-6)
+    layer.o_head_norm = SimpleNamespace(variance_epsilon=1e-6)
+    md = SimpleNamespace(
+        num_tokens=reqs * M,
+        num_seqs=reqs,
+        num_generations=reqs,
+        seq_lens=torch.full((reqs,), M),
+        kv_cache_manager=object(),
+        kv_cache_block_offsets=object(),
+        host_kv_cache_pool_pointers=None,
+        host_kv_cache_pool_mapping=None,
+        is_cross=False,
+        beam_width=1,
+        is_spec_decoding_enabled=False,
+        is_spec_dec_tree=False,
+        spec_decoding_bl_tree_mask=None,
+        tokens_per_block=PAGE,
+        kv_lens_cuda_runtime=s["lens"],
+    )
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=layer, layer_idx=0)])
+    assert att.install_multi(model) == 1
+    return att, tep, layer, md
+
+
+def _layer_step(monkeypatch, s, reqs, pool):
+    """One decode step through the layer: ``preprocess_qkv``, ``_attn_impl``, ``apply_output_gate``."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+
+    att, tep, layer, md = _layer(s, reqs)
+    metadata = []
+
+    def build(*args):
+        metadata.append(args[11])  # the requests the cache view is built for
+        return pool, s["table"], None
+
+    monkeypatch.setattr(att, "thop", SimpleNamespace(build_trtllm_gen_kv_cache_metadata=build))
+    layer._swa_block = att.SwaBlockPlan(fused_prep=True, fused_gate=True)
+    layer._decode_attention = tep.DecodeAttentionPlan(sliding_window=True, q_fp8=True)
+    layer._swa_raw, layer._swa_gate, layer._swa_gated = False, None, False
+    q, _, _, gate = layer.preprocess_qkv(s["qkv"], s["positions"])
+    out, _ = layer._attn_impl(
+        q, None, None, md, PredefinedAttentionMask.CAUSAL, None, None, WINDOW, None
+    )
+    fused = layer._swa_gated
+    if out is not None:
+        out = layer.apply_output_gate(out, gate)
+    return layer, md, q, out, fused, metadata
+
+
+@GPU
+@pytest.mark.parametrize("reqs", [17, 24, 31])
+def test_layer_runs_cl4_on_wide_steps(cl4, monkeypatch, reqs):
+    """Knob at 31 (CL8 cap 8, F11 gates): a 17 / 24 / 31-request step (136 / 192 / 248 rows) goes through the layer
+    to CL4 with the norm-gate fused: the layer takes all ``reqs`` sequences, prep-append stands down below 32, the gate
+    is fused, the cache view is built for ``reqs`` requests, CL4 (4-CTA clusters) runs, nothing reaches the built-in
+    attention or norm-gate, and the output and K/V bytes are the op's on the same inputs."""
+    sb = cl4
+    clusters = []
+    launch = sb._cl8_launch
+
+    def spy(*args, **kwargs):
+        clusters.append(kwargs.get("cluster", 8))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(sb, "_cl8_launch", spy)
+    s = _step(reqs, seed=500 + reqs)
+    pool_layer, pool_op = s["pool"].clone(), s["pool"].clone()
+    layer, md, q, out, fused, metadata = _layer_step(monkeypatch, s, reqs, pool_layer)
+    assert layer._swa_multi and layer._mr_append_min_seqs == 32
+    assert layer._step_requests(md) == reqs
+    assert q.shape[0] == reqs * M and layer._fits_fused_gate(q, reqs)
+    assert fused and metadata == [reqs] and clusters == [4]
+    assert layer.calls == [], layer.calls
+    a, kw = _args(s, pool_op)
+    kw["gate"] = layer._raw_gate(s["qkv"])  # the gate view the layer hands on
+    ref = sb.swa_block_multi_attention(*a, enable_pdl=True, **kw)
+    torch.cuda.synchronize()
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    assert torch.equal(pool_layer.view(torch.uint8), pool_op.view(torch.uint8))
+
+
+@GPU
+@pytest.mark.parametrize("reqs", [17, 24, 31])
+def test_layer_without_the_knobs_is_unchanged(monkeypatch, reqs):
+    """Both request knobs off (F11 gates, CL8 cap 8, CL4 0): the same steps go to the built-in attention as before --
+    the layer takes one sequence, prep-append folds from 9 requests, the gate is not fused above 128 rows, and the
+    built-in prep, attention and norm-gate run."""
+    sb = _sb()
+    for name, value in SCORED.items():
+        monkeypatch.setattr(sb, name, value)
+    monkeypatch.setattr(sb, "_CL8_TEP8_MAX_REQUESTS", 8)
+    monkeypatch.setattr(sb, "_CL4_TEP8_MAX_REQUESTS", 0)
+    s = _step(reqs, seed=600 + reqs)
+    pool = s["pool"].clone()
+    layer, md, q, out, fused, metadata = _layer_step(monkeypatch, s, reqs, pool)
+    assert layer._swa_multi and layer._mr_append_min_seqs == 9
+    assert layer._step_requests(md) == 1
+    assert not layer._fits_fused_gate(q, 1) and not layer._fits_fused_gate(q, reqs)
+    assert not fused and metadata == [] and out is None
+    assert layer.calls == ["builtin_prep_now", "builtin_attention"], layer.calls
+    torch.cuda.synchronize()
+    assert torch.equal(pool.view(torch.uint8), s["pool"].view(torch.uint8))
