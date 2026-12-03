@@ -135,6 +135,13 @@ live in ``levers``):
   21.03 -> 12.64 / 25.27 -> 16.09 us at 1/16 / 2/16 / 3/16 local slots (rmax 160 / 192: 30-40 % faster); in situ
   fin2 is 25.1 us per layer own cost (gen-only bed 2155231, 16 ranks, with the NVLink pushes), the lean kernel not
   measured in situ yet. Needs the a2a_stack protocol (refusal agreed).
+* ``a2a_fin_combine`` (load, after ``a2a_finalize_lean``; gen16 item 1): every a2a_stack protocol runs its finalize
+  push and its combine as one kernel (``fin2c_kernel``, ``ops/moe/finalize_push``'s ``combine``): each CTA of a
+  persistent grid (capped at the co-resident capacity) runs its rows of the lean finalize (the same values, pushes and
+  LX resets as ``fin2_lean_kernel``), then ``shc_combine_kernel``'s polls, production tree and sentinel restores on
+  this rank's tokens, one token quarter per unit -- so the same combine output and region words, without the combine's
+  launch and its PDL hand-off after the finalize's last CTA. Rounds of the chain with ``enable_dummy_allreduce`` keep
+  the two kernels. Needs the a2a_stack protocol (refusal agreed).
 * ``expert_tactic_rows`` (load, after ``expert_tactics``): the dispatched-row spans named by
   ``MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS`` (``<first>-<last>:<tile>,<config>``, ``;``-separated) take that
   tactic instead of their tuning bucket's, on every flat MoE layer (``ExpertTactics.overrides``; the one-hop
@@ -318,7 +325,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "swa_tc_decode", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
-                            "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_finalize_lean",
+                            "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_finalize_lean", "a2a_fin_combine",
                             "expert_tactic_rows", "cute_fc1", "cute_fc1_early_release", "bf16_expert_tactics_gen",
                             "drafter_conv_fused",
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
@@ -1184,6 +1191,39 @@ def install_a2a_finalize_lean(shell: Any) -> bool:
     return changed > 0
 
 
+def install_a2a_fin_combine(shell: Any) -> bool:
+    """``a2a_fin_combine``: every a2a_stack protocol of the model's MoE communication objects runs its finalize push and
+    its combine in one kernel (``StackProtocol.fin_combine``; module docstring). Returns whether this call switched any
+    (False: already on). Collective over the TP group (refusal agreed).
+
+    Raises:
+        ValueError: no MoE communication object carries the a2a_stack protocol (name ``sm103_expert_stack`` first).
+    """
+    from tensorrt_llm.logger import logger
+
+    from .comm import moe_comms
+    from .kernels.a2a_stack import StackProtocol
+
+    comms = [comm for _, comm in moe_comms(shell.llm.model) if comm is not None]
+    stacks = [p for comm in comms for p in getattr(comm, "_d8_protocols", ()) if isinstance(p, StackProtocol)]
+
+    def install():
+        if not stacks:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_fin_combine needs the a2a_stack protocol "
+                             f"(sm103_expert_stack, installed before it)")
+        changed = sum(1 for p in stacks if not p.fin_combine)
+        for p in stacks:
+            p.fin_combine = True
+        return changed
+
+    changed = _dispatch.agreed_install(_weights_mapping(shell), install)
+    if changed:
+        logger.info(f"{_dispatch.TAG} dep8 gen lever a2a_fin_combine: {len(stacks)} a2a_stack protocols run the "
+                    f"finalize push and the combine in one kernel (fin2c_kernel; same values, pushes, resets and "
+                    f"combine output)")
+    return changed > 0
+
+
 def _weights_mapping(shell: Any):
     from .weights import _mapping
 
@@ -1513,6 +1553,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         done.append("a2a_dispatch_lean")
     if "a2a_finalize_lean" in names and install_a2a_finalize_lean(shell):
         done.append("a2a_finalize_lean")
+    if "a2a_fin_combine" in names and install_a2a_fin_combine(shell):
+        done.append("a2a_fin_combine")
     if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
         done.append("expert_tactic_rows")
     if "cute_fc1" in names and install_cute_fc1(shell):

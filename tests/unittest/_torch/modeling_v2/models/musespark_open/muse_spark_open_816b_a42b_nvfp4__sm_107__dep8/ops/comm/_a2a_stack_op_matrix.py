@@ -8,6 +8,8 @@ MPI rank per GPU).
     srun -N4 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP16, 256 experts; stack16)
     srun -N1 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR --fin [--nloc 16]
                                                                      (a2a_finalize_lean; EP4, 128 or 64 experts)
+    srun -N4 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR --fin --fused [--fin-timing]
+                                                (+ a2a_fin_combine, and the three kernels timed; EP16, 256 experts)
 
 Not collected by pytest (leading underscore): an MPI world of one rank per GPU over MNNVL. One real
 ``NVLinkOneSided`` workspace re-classed by the target's own installers (``a2a_decode``, ``a2a_context_combine``) on a
@@ -72,6 +74,16 @@ ranks; a VERDICT line and file at the end):
   each replayed six times with new inputs, loads and value kinds: the lean graph's outputs bitwise the fin2 graph's
   and the eager fin2 rounds'. The stack takes every round of the section (its band's lower edge lowered to 1 token
   per rank). ``--nloc 16`` runs the served DEP16 expert geometry (16 local experts) on 4 ranks.
+* fused (``--fin --fused``; gen lever ``a2a_fin_combine``): every fin cell also runs the round with the finalize and
+  the combine as one kernel (``StackProtocol.fin_combine``: ``fin2c_kernel``), probed on inputs A (after it, every
+  rank synchronised: no LX word but the sentinel, right away and 50 ms later, and this rank's CIN copy of the round's
+  parity all sentinel again -- the fused combine consumed it) and in the served flow on A': both combine outputs
+  bitwise fin2's; every fin graph is also captured with it and replayed bitwise. The section runs at any EP (EP16:
+  the persistent grid's stride, rows > SMs x 4, from 40 tokens per rank).
+* fin timing (``--fin-timing``, with ``--fin``): per operating point (8 rows per request x 2, 5, 10, 20 requests per
+  rank; uniform and hot routing), ``rounds`` stack rounds captured per kernel (fin2 + combine, lean + combine, and
+  with ``--fused`` the fused kernel), the graphs replayed in alternating order: microseconds per round per rank
+  (median over replays; max and median over ranks reported, and each kernel's difference to fin2's).
 
 The expert tactic of a round is the device's ``expert_tactics`` table (``EXPERT_TACTICS_BY_SM``: the sm107 table's
 config indices are not sm103's).
@@ -915,6 +927,18 @@ FIN_CIN_WORDS = 1024
 #: Eager cells run so far (the kernel probed first alternates with it); whether the setup ends with a barrier.
 FIN_CELLS_RUN = [0]
 FIN_SETUP_BARRIER = [True]
+#: --fused: the fin cells and graphs also run the fused finalize + combine (gen lever a2a_fin_combine).
+FIN_FUSED = [False]
+#: The finalize kernels of a round: fin2 + combine (served), the lean finalize + combine, the fused kernel.
+FIN_KERNELS = ("fin2", "lean", "fused")
+
+
+def fin_kernel(kernel):
+    """A round's finalize kernel by name (``FIN_KERNELS``); the section's older calls pass ``lean`` as a bool."""
+    if isinstance(kernel, bool):
+        return "lean" if kernel else "fin2"
+    assert kernel in FIN_KERNELS, kernel
+    return kernel
 
 
 def hot_experts():
@@ -1018,7 +1042,9 @@ def fin_setup(env):
 
 def fin_round(env, fs, payloads, art, lean, probe=False):
     """One stack round through the communication object and the protocol's ``experts_and_finalize`` (the flat chain's
-    call) with ``StackProtocol.finalize_lean`` = ``lean``, the finalize pushing. ``probe``: after the finalize, every
+    call) with the finalize kernel ``lean`` (``fin_kernel``: ``StackProtocol.finalize_lean`` / ``fin_combine``), the
+    finalize pushing (with ``fused`` the combine runs inside it: a probe then sees the round done). ``probe``: after
+    the finalize, every
     rank's work done and a barrier (every push into this rank's combine-in buffers landed), the round's stages, cloned:
     the routing index and the FC2 rows of every (row, local slot) -- the finalize's input --, this rank's CIN copy of
     the round's parity, and its LX words still not reset (right away and 50 ms later); a second barrier, then the
@@ -1027,7 +1053,9 @@ def fin_round(env, fs, payloads, art, lean, probe=False):
     comm, stack = env.comm, env.stack
     rmax = max(art)
     rows = EP * rmax
-    stack.finalize_lean = bool(lean)
+    kernel = fin_kernel(lean)
+    stack.finalize_lean = kernel == "lean"
+    stack.fin_combine = kernel == "fused"
     comm._d8_flat_chain_round = True
     try:
         x, sf, ids, sc = comm.dispatch(payloads[0], payloads[1], payloads[2], payloads[3], list(art),
@@ -1152,6 +1180,9 @@ def fin_cell(env, fs, path, rmax, load, values):
     out_lf, _ = fin_round(env, fs, pay2, art, True)
     out_sf, _ = fin_round(env, fs, pay2, art, False)
     out_ref, p_ref = fin_round(env, fs, pay2, art, False, probe=True)
+    if FIN_FUSED[0]:  # gen lever a2a_fin_combine: probed on A (the round already combined), then the served flow on A'
+        out_c, p_c = fin_round(env, fs, pay, art, "fused", probe=True)
+        out_cf, _ = fin_round(env, fs, pay2, art, "fused")
     torch.cuda.synchronize()
     p_s, p_l, out_s, out_l = probes[False], probes[True], outs[False], outs[True]
     first = []
@@ -1179,7 +1210,19 @@ def fin_cell(env, fs, path, rmax, load, values):
             first.append(f)
     res["combine_bitwise"] = all(res[s] for s in ("combine (probed, A)", "combine (served flow, lean, A')",
                                                   "combine (served flow, fin2, A')"))
-    res["path_taken"] = (fs.cute.calls - calls == 5) if takes_cute else (fs.cute is None or fs.cute.calls == calls)
+    fused_keys = ()
+    if FIN_FUSED[0]:
+        for stage, ref, other in (("fused (probed, A)", out_s, out_c), ("fused (served flow, A')", out_ref, out_cf)):
+            f = fin_first_out(ref, other, stage)
+            res[stage] = f is None
+            if f is not None:
+                first.append(f)
+        res["fused_combine_bitwise"] = res["fused (probed, A)"] and res["fused (served flow, A')"]
+        res["fused_lx_reset"] = p_c["lx_left"] == 0 and p_c["lx_left_later"] == 0
+        res["fused_cin_consumed"] = bool((p_c["cin"].view(torch.int64) == -1).all())
+        fused_keys = ("fused_combine_bitwise", "fused_lx_reset", "fused_cin_consumed")
+    rounds = 7 if FIN_FUSED[0] else 5
+    res["path_taken"] = (fs.cute.calls - calls == rounds) if takes_cute else (fs.cute is None or fs.cute.calls == calls)
     res["clean"] = env.state.non_sentinel() == (0, 0)
     firsts = [f for fl in COMM.allgather(first) for f in fl]
     tag = f"fin {path} rmax {rmax} {load} {values} art {art}"
@@ -1187,7 +1230,7 @@ def fin_cell(env, fs, path, rmax, load, values):
                tactic=[tile, config], probed_first="lean" if order[0] else "fin2",
                probe_parity={"fin2": p_s["par"], "lean": p_l["par"], "fin2_ref": p_ref["par"]})
     for key in ("path_taken", "fc2_inputs_equal", "cin_bitwise", "pushed_rows_equal", "lx_reset", "combine_bitwise",
-                "clean"):
+                *fused_keys, "clean"):
         row[key] = check(bool(res[key]), f"{tag}: {key}" + (f" (first: {firsts[0]})" if firsts else ""))
     row["pushed_rows_per_rank"] = COMM.allgather(pushed[0])
     # [fin2, lean, fin2 on A'] x (right after the finalize, 50 ms later)
@@ -1216,12 +1259,13 @@ def fin_graph(env, fs, path, rmax):
     if env.state.rounds % 2:  # capture at an even round boundary (the parity rule)
         fin_round(env, fs, fin_inputs(f"{tag}/align", RANK, rmax, "hot", "normal"), art, False)
     static = [fin_inputs(f"{tag}/static/{i}", RANK, rmax, "hot", "normal") for i in range(2)]
-    for lean in (False, True):
+    kernels = FIN_KERNELS if FIN_FUSED[0] else ("fin2", "lean")
+    for lean in kernels:
         for i in range(2):
             fin_round(env, fs, static[i], art, lean)
     torch.cuda.synchronize()
     graphs = {}
-    for lean in (False, True):
+    for lean in kernels:
         g = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -1241,7 +1285,7 @@ def fin_graph(env, fs, path, rmax):
                 buf.copy_(val)
         fin_scales(fs, values)
         replayed = {}
-        for lean in (False, True):
+        for lean in kernels:
             torch.cuda.synchronize()
             COMM.Barrier()
             graphs[lean][0].replay()
@@ -1249,20 +1293,90 @@ def fin_graph(env, fs, path, rmax):
             replayed[lean] = [o.clone() for o in graphs[lean][1]]
         eager = [fin_round(env, fs, fresh[i], art, False)[0] for i in range(2)]
         torch.cuda.synchronize()
-        d = [(ndiff(replayed[True][i], replayed[False][i]), ndiff(replayed[True][i], eager[i])) for i in range(2)]
+        d = [tuple(v for k in kernels[1:] for v in (ndiff(replayed[k][i], replayed["fin2"][i]),
+                                                     ndiff(replayed[k][i], eager[i]))) for i in range(2)]
         diffs.append(d)
-        if any(v != (0, 0) for v in d) and first is None:
-            i = next(i for i in range(2) if d[i] != (0, 0))
-            first = fin_first_out(replayed[False][i], replayed[True][i], f"graph replay {j} round {i}") or \
-                fin_first_out(eager[i], replayed[True][i], f"graph replay {j} round {i} vs eager")
-        ok &= all(v == (0, 0) for v in d)
+        if any(any(d[i]) for i in range(2)) and first is None:
+            i = next(i for i in range(2) if any(d[i]))
+            for k in kernels[1:]:
+                first = first or fin_first_out(replayed["fin2"][i], replayed[k][i], f"graph {k} replay {j} round {i}") \
+                    or fin_first_out(eager[i], replayed[k][i], f"graph {k} replay {j} round {i} vs eager")
+        ok &= not any(any(d[i]) for i in range(2))
     del graphs
     firsts = [f for f in COMM.allgather(first) if f is not None]
     emit(what="fin_graph", path=path, cute_fc1=takes_cute, rmax=rmax, rounds_per_graph=2, replays=plan,
+         kernels=list(kernels),
          diffs_per_rank=COMM.allgather(diffs),
          lean_graph_eq_fin2_graph_eq_eager=check(ok, f"{tag}: replay" + (f" (first: {firsts[0]})" if firsts else "")),
          clean=check(env.state.non_sentinel() == (0, 0), f"{tag}: regions"),
          **({"first_mismatch": firsts[0]} if firsts else {}))
+
+
+#: --fin-timing: the three finalize kernels' rounds timed (graphs); --fin-only-timing: only that, no cells.
+FIN_TIMING = [False]
+FIN_ONLY_TIMING = [False]
+#: Requests per rank of the timed operating points (8 rows each) and the routings.
+FIN_TIMING_REQUESTS = (2, 5, 10, 20)
+FIN_TIMING_LOADS = ("uniform", "hot")
+
+
+def fin_timing(env, fs, rounds=8, replays=12):
+    """``--fin-timing``: per operating point and kernel, ``rounds`` stack rounds (the served dispatch, the TRTLLM-Gen
+    experts) captured in one CUDA graph at an even round boundary; the graphs replayed ``replays`` times each in
+    alternating kernel order, every rank entering each replay together (barrier). Per rank the median over replays of
+    the microseconds per round; reported per kernel the max and median over ranks and the difference to fin2's."""
+    stack = env.stack
+    stack.token_grid, stack.lean, stack.cute_fc1 = True, True, None
+    kernels = FIN_KERNELS if FIN_FUSED[0] else ("fin2", "lean")
+    fin_scales(fs, "normal")
+    for req in FIN_TIMING_REQUESTS:
+        rmax = req * FIN_ROWS_PER_REQUEST
+        art = [rmax] * EP
+        for load in FIN_TIMING_LOADS:
+            tag = f"fin/timing/{rmax}/{load}"
+            if env.state.rounds % 2:
+                fin_round(env, fs, fin_inputs(f"{tag}/align", RANK, rmax, load, "normal"), art, "fin2")
+            static = [fin_inputs(f"{tag}/static/{i}", RANK, rmax, load, "normal") for i in range(rounds)]
+            graphs = {}
+            for k in kernels:
+                for i in range(2):
+                    fin_round(env, fs, static[i], art, k)
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                COMM.Barrier()
+                with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
+                    outs = [fin_round(env, fs, static[i], art, k)[0] for i in range(rounds)]
+                torch.cuda.current_stream().wait_stream(stream)
+                torch.cuda.synchronize()
+                graphs[k] = (g, outs)
+            times = {k: [] for k in kernels}
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            for rep in range(replays):
+                for k in (kernels if rep % 2 == 0 else tuple(reversed(kernels))):
+                    torch.cuda.synchronize()
+                    COMM.Barrier()
+                    e0.record()
+                    graphs[k][0].replay()
+                    e1.record()
+                    torch.cuda.synchronize()
+                    times[k].append(e0.elapsed_time(e1) * 1000.0 / rounds)
+            same = all(ndiff(graphs[k][1][i], graphs["fin2"][1][i]) == 0 for k in kernels for i in range(rounds))
+            del graphs
+            med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
+            per_rank = COMM.allgather(med)
+            row = dict(what="fin_timing", rmax=rmax, requests=req, load=load, rounds=rounds, replays=replays,
+                       outputs_equal=check(same, f"{tag}: the kernels' last replay outputs differ"))
+            for k in kernels:
+                v = sorted(r[k] for r in per_rank)
+                row[f"{k}_us_max"], row[f"{k}_us_med"] = round(v[-1], 2), round(v[len(v) // 2], 2)
+                if k != "fin2":
+                    dv = sorted(r[k] - r["fin2"] for r in per_rank)
+                    row[f"{k}_minus_fin2_us_med"] = round(dv[len(dv) // 2], 2)
+                    row[f"{k}_minus_fin2_us_of_max"] = round(row[f"{k}_us_max"] - row["fin2_us_max"], 2)
+            row["us_per_rank"] = {k: [round(r[k], 2) for r in per_rank] for k in kernels}
+            emit(**row)
 
 
 def fin_section(env):
@@ -1270,14 +1384,14 @@ def fin_section(env):
     then (rounds at tile 128) the served CuTe FC1 with early release; per path and operating point every eager cell,
     then the graphs."""
     stack = env.stack
-    saved = (stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean)
+    saved = (stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean, stack.fin_combine)
     stack.min_tokens = 1
     fs = fin_setup(env)
     rmaxes = [req * FIN_ROWS_PER_REQUEST for req in FIN_REQUESTS]
     emit(what="fin_setup", ep=EP, nloc=NLOC, experts=EXPERTS, hot_experts=hot_experts().tolist(),
          tactics={r: list(env.tactic(r)) for r in rmaxes}, cute_fc1=fs.cute is not None,
          cute_fc1_early_release=fs.early_release, cin_bytes_per_parity=fs.half)
-    for path in ("trtllm", "cute_fc1_early_release"):
+    for path in (() if FIN_ONLY_TIMING[0] else ("trtllm", "cute_fc1_early_release")):
         for rmax in rmaxes:
             if path != "trtllm" and (fs.cute is None or not fs.cute.takes(env.tactic(rmax)[0], EP * rmax)):
                 continue
@@ -1285,7 +1399,9 @@ def fin_section(env):
                 for values in FIN_VALUES:
                     fin_cell(env, fs, path, rmax, load, values)
             fin_graph(env, fs, path, rmax)
-    stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean = saved
+    if FIN_TIMING[0]:
+        fin_timing(env, fs)
+    stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean, stack.fin_combine = saved
 
 
 def main():
@@ -1302,6 +1418,10 @@ def main():
                     "pushing, eager and CUDA graph, TRTLLM-Gen and CuTe FC1, only")
     ap.add_argument("--fin-no-barrier", action="store_true", help="--fin without the barrier after its setup (the "
                     "ranks enter the first round as their compiles finish)")
+    ap.add_argument("--fused", action="store_true", help="with --fin: also gen lever a2a_fin_combine (the finalize and "
+                    "the combine as one kernel) in every cell and graph")
+    ap.add_argument("--fin-timing", action="store_true", help="with --fin: time the finalize kernels' rounds (graphs)")
+    ap.add_argument("--fin-only-timing", action="store_true", help="with --fin: the timing only, no cells or graphs")
     ap.add_argument("--nloc", type=int, default=0, help="local experts per rank (default: 32 up to EP8, 16 above; 16 "
                     "at EP4 is the served DEP16 expert geometry)")
     args = ap.parse_args()
@@ -1320,13 +1440,18 @@ def main():
 
     if args.fin:
         FIN_SETUP_BARRIER[0] = not args.fin_no_barrier
+        FIN_FUSED[0] = bool(args.fused)
+        FIN_TIMING[0] = bool(args.fin_timing or args.fin_only_timing)
+        FIN_ONLY_TIMING[0] = bool(args.fin_only_timing)
         fin_section(env)
         verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, nloc=NLOC,
-                       setup_barrier=FIN_SETUP_BARRIER[0], secs=round(time.time() - t0, 1))
+                       setup_barrier=FIN_SETUP_BARRIER[0], fused=FIN_FUSED[0], timing=FIN_TIMING[0],
+                       secs=round(time.time() - t0, 1))
         emit(**verdict)
         if RANK == 0:
             os.makedirs(args.out, exist_ok=True)
-            name = f"VERDICT_fin_ep{EP}_nloc{NLOC}{'' if FIN_SETUP_BARRIER[0] else '_nb'}.json"
+            name = (f"VERDICT_fin_ep{EP}_nloc{NLOC}{'' if FIN_SETUP_BARRIER[0] else '_nb'}"
+                    f"{'_fused' if FIN_FUSED[0] else ''}{'_timing' if FIN_ONLY_TIMING[0] else ''}.json")
             with open(os.path.join(args.out, name), "w") as f:
                 json.dump(verdict, f, indent=1)
         return

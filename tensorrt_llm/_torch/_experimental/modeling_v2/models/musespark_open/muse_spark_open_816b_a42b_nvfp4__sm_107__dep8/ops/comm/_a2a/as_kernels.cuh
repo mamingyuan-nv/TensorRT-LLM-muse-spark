@@ -1473,19 +1473,13 @@ __global__ void __launch_bounds__(128) fin2_kernel(const FinArgs a)
 // ==================================================================================================================
 constexpr int kFinLeanCtasPerSm = 4;
 
+// One CTA's rows of the lean finalize (rows blockIdx.x, + gridDim.x, ... < ep * rmax): fin2_lean_kernel's loop, shared
+// with fin2c_kernel. With PUSH the CTA triggers PDL after its last row's pushes when a.trig_mode is 0.
 template <int PUSH>
-__global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2_lean_kernel(const FinArgs a)
+DEP8_DI void fin_lean_rows(const FinArgs& a, uint4 const (&graw)[4], float (&s_part)[8][4])
 {
-    __shared__ float s_part[8][4];
     int const t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    uint4 graw[4];
-#pragma unroll
-    for (int m = 0; m < 4; ++m)
-        graw[m] = *reinterpret_cast<uint4 const*>(a.nw + 1024 * m + 8 * t); // immutable weights: before the wait
     uint64_t const one2 = pk2(1.0f, 1.0f);
-    cudaGridDependencySynchronize();
-    if (PUSH == 0 && a.trig_mode == 0)
-        cudaTriggerProgrammaticLaunchCompletion();
     int64_t const n = (int64_t) a.ep * a.rmax;
     uint8_t* const base = PUSH ? a.lx0 + (int64_t) a.me * a.lx_stride + (int64_t) a.par * lx_par_bytes(a.ep) : nullptr;
     for (int64_t row = blockIdx.x; row < n; row += gridDim.x)
@@ -1590,10 +1584,64 @@ __global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2_lean_kernel(const
         if (a.meta && c == 0 && t < 4)
             *reinterpret_cast<uint4*>(base + lx_hist_off(n, s, t)) = sv;
     }
+}
+
+template <int PUSH>
+__global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2_lean_kernel(const FinArgs a)
+{
+    __shared__ float s_part[8][4];
+    uint4 graw[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+        graw[m] = *reinterpret_cast<uint4 const*>(a.nw + 1024 * m + 8 * threadIdx.x); // immutable: before the wait
+    cudaGridDependencySynchronize();
+    if (PUSH == 0 && a.trig_mode == 0)
+        cudaTriggerProgrammaticLaunchCompletion();
+    fin_lean_rows<PUSH>(a, graw, s_part);
     if (a.trig_mode == 1)
     {
         __syncthreads();
         cudaTriggerProgrammaticLaunchCompletion();
+    }
+}
+
+// ==================================================================================================================
+// fin2c (gen lever a2a_fin_combine): the lean finalize push and the stack combine in one persistent grid, instead of
+// fin2_lean_kernel followed by shc_combine_kernel. Each CTA first runs its rows of the lean finalize (fin_lean_rows<1>:
+// the same values, pushes and LX resets, triggering PDL after its last row's pushes), then takes combine units (token
+// c, quarter q of its 512 16-B vectors) and runs shc_combine_kernel's per-CTA work on each (hop_reduce: poll the
+// token's <= 8 contributions in CIN[par] until no 64-bit half is the sentinel, the production tree per 16-B vector,
+// one RNE, the sentinel put back), so every combine output and every region word is the two kernels'. The combine's
+// split is 4 (512 vectors / 128 threads: a unit is exactly one CTA's worth, as a shc CTA of COMBINE_SPLIT 4). Units
+// are dealt from the grid's last CTA down (the first CTAs hold one more finalize row when the rows do not divide).
+// The combine epoch word (E_c = E_d + 1) is CTA 0's, before its first poll, as shc's CTA 0.
+//
+// Deadlock freedom: a CTA polls only after every push of its rows, and the launcher caps the grid at the co-resident
+// capacity (SMs x the occupancy of this kernel, at most kFinLeanCtasPerSm), so every push of every rank is issued
+// even while other CTAs poll. The kernel needs nothing from the stream after it, which may launch (PDL) once every CTA
+// has pushed. Grid: min(ep * rmax, SMs x occupancy) x 128.
+// ==================================================================================================================
+__global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2c_kernel(const FinArgs a, const dep8a2a::V2CombineArgs cb)
+{
+    __shared__ float s_part[8][4];
+    __shared__ int s_tg[kV2TopK], s_ix[kV2TopK];
+    uint4 graw[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+        graw[m] = *reinterpret_cast<uint4 const*>(a.nw + 1024 * m + 8 * threadIdx.x); // immutable: before the wait
+    cudaGridDependencySynchronize();
+    fin_lean_rows<1>(a, graw, s_part);
+    uint8_t* const my_ws = cb.ws0 + (int64_t) cb.me * cb.ws_stride;
+    uint8_t* const my_sy = cb.sy0 + (int64_t) cb.me * cb.sy_stride;
+    uint32_t const ed = *reinterpret_cast<uint32_t volatile const*>(my_sy + kHyOffEpochD);
+    int const par = (int) ((ed >> 1) & 1u);
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        *reinterpret_cast<uint32_t volatile*>(my_sy + kHyOffEpochC) = ed + 1u;
+    int const units = cb.L * cb.split;
+    for (int u = (int) gridDim.x - 1 - (int) blockIdx.x; u < units; u += (int) gridDim.x)
+    {
+        hop_reduce<false>(cb, u, par, my_ws, my_sy, s_tg, s_ix, nullptr);
+        __syncthreads(); // every thread's reads of s_tg / s_ix done before the next unit writes them
     }
 }
 

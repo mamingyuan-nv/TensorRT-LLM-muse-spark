@@ -12,8 +12,9 @@ One library per kernel family, each built from the ``.cu`` / ``.cuh`` sources be
   stack's three kernels -- the one-hop dispatch that writes the rows straight into the expert input
   layout with in-band word validity and the experts' routing metadata (``lxm_dispatch_kernel``), the
   finalize that pushes each finalized row into its source's combine-in buffer and resets the
-  consumed dispatch chunks (``fin2_kernel``), and the polling combine (``shc_combine_kernel``) --
-  with the region helpers of their transport (sentinel fill, hygiene count, epoch resync).
+  consumed dispatch chunks (``fin2_kernel``; ``fin2_lean_kernel``, gen lever ``a2a_finalize_lean``), and the
+  polling combine (``shc_combine_kernel``); the last two also as one kernel (``fin2c_kernel``, gen lever
+  ``a2a_fin_combine``) -- with the region helpers of their transport (sentinel fill, hygiene count, epoch resync).
 
 Each is built by ``ops/_jit`` (the target's shared JIT machinery) with
 ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's
@@ -211,6 +212,10 @@ def _bind_a2a_stack(path: str) -> SimpleNamespace:
     lib.dep8_a2a_stack_finalize.argtypes = [ctypes.POINTER(FinalizeArgs), c_i, c_i, c_vp]
     lib.dep8_a2a_stack_finalize_lean.restype = c_i
     lib.dep8_a2a_stack_finalize_lean.argtypes = [ctypes.POINTER(FinalizeArgs), c_i, c_i, c_vp]
+    # gen lever a2a_fin_combine: the lean finalize push and the combine in one kernel (fin2c_kernel)
+    lib.dep8_a2a_stack_finalize_combine.restype = c_i
+    lib.dep8_a2a_stack_finalize_combine.argtypes = [ctypes.POINTER(FinalizeArgs), ctypes.POINTER(CombineArgs), c_i,
+                                                    c_vp]
     lib.dep8_a2a_stack_combine.restype = c_i
     lib.dep8_a2a_stack_combine.argtypes = [ctypes.POINTER(CombineArgs), c_i, c_vp]
     for name in ("dep8_a2a_stack_fill32", "dep8_a2a_stack_garbage"):

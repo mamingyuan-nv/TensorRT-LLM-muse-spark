@@ -16,6 +16,7 @@ row's dispatch chunks in this rank's LX copy to the sentinel; without ``push`` e
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Optional
 
 import torch
@@ -24,6 +25,24 @@ from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, Cell
 
 HIDDEN = 4096
 TOP_K = 8
+#: The combine's CTAs per token in the fused kernel (512 16-B vectors of a row / 128 threads): the stack's
+#: ``transport.COMBINE_SPLIT``.
+FUSED_COMBINE_SPLIT = 4
+
+
+@dataclasses.dataclass(frozen=True)
+class FusedCombine:
+    """The round's combine, run by the finalize's own kernel (gen lever ``a2a_fin_combine``: ``fin2c_kernel``): the
+    arguments of ``ops/comm/a2a_stack_combine`` for this rank's ``local_num_tokens`` tokens into ``out``
+    (``[local_num_tokens, 4096]`` BF16; None without tokens). The same polls, tree and sentinel restores as that
+    combine with split ``FUSED_COMBINE_SPLIT``."""
+
+    workspace: torch.Tensor
+    topk_target_offset: int
+    topk_send_offset: int
+    out: Optional[torch.Tensor]
+    local_num_tokens: int
+    timeout_cycles: int
 
 
 class FinalizePush(OpWrapper):
@@ -63,6 +82,12 @@ class FinalizePush(OpWrapper):
     (``fin2_kernel`` keeps all 8 live: 224 registers, 2 CTAs per SM) and a persistent grid of at most 4 CTAs per SM
     walking the rows (the rows without a local slot no longer cost a CTA each); with ``push`` each CTA triggers after
     its last row's pushes.
+
+    ``combine`` (gen lever ``a2a_fin_combine``, default None): ``fin2c_kernel`` -- the lean finalize's rows (the same
+    values, pushes and resets), then, in the same CTAs, the combine's work on this rank's tokens (``shc_combine``'s
+    polls, production tree and sentinel restores per token quarter), so the round's combine output is written here and
+    the combine kernel is not launched. Needs ``push``; the grid is capped at the co-resident capacity (a CTA polls
+    only after its pushes).
     """
 
     def __call__(
@@ -84,11 +109,14 @@ class FinalizePush(OpWrapper):
         early_trigger: bool = False,
         pdl: bool = True,
         lean: bool = False,
+        combine: Optional[FusedCombine] = None,
     ) -> Optional[torch.Tensor]:
         """``gemm2_output`` rows of 4,096 BF16 at unit stride, ``expanded_idx_to_permuted_idx`` / ``routing_weights``
         dense ``[ep * rmax, 8]``; ``lx`` / ``hop`` the symmetric regions (``push``) or None; ``out`` the
         ``[ep * rmax, 4096]`` BF16 output without ``push``. ``lean`` (gen lever ``a2a_finalize_lean``): the same
-        values, pushes and resets from ``fin2_lean_kernel`` (fewer registers, a persistent grid). Returns ``out``."""
+        values, pushes and resets from ``fin2_lean_kernel`` (fewer registers, a persistent grid). ``combine`` (gen
+        lever ``a2a_fin_combine``): the lean finalize and the round's combine in one kernel, the combine output into
+        ``combine.out``. Returns ``out``."""
         from ..comm._a2a import library
 
         lib = library.a2a_stack()
@@ -102,8 +130,25 @@ class FinalizePush(OpWrapper):
         f.me, f.ep, f.rmax, f.par = int(ep_rank), int(ep_size), int(runtime_max_tokens_per_rank), int(parity)
         f.flags, f.meta = 0, 1
         f.trig_mode = 0 if (push or early_trigger) else 1
+        stream = torch.cuda.current_stream().cuda_stream
+        if combine is not None:
+            c = lib.CombineArgs()
+            c.ws0, c.ws_stride = combine.workspace.data_ptr(), combine.workspace.stride(0)
+            c.sy0, c.sy_stride = f.sy0, f.sy_stride
+            c.comb_off = 0
+            c.off_topk_target, c.off_topk_send = int(combine.topk_target_offset), int(combine.topk_send_offset)
+            tokens = int(combine.local_num_tokens)
+            c.out = combine.out.data_ptr() if (combine.out is not None and tokens > 0) else 0
+            c.ep, c.me, c.L, c.rmax, c.hidden = f.ep, f.me, tokens, f.rmax, HIDDEN
+            c.split, c.sig_fence = FUSED_COMBINE_SPLIT, 0
+            c.timeout, c.stamps = int(combine.timeout_cycles), 0
+            rc = lib.lib.dep8_a2a_stack_finalize_combine(lib.ctypes.byref(f), lib.ctypes.byref(c), 1 if pdl else 0,
+                                                         stream)
+            if rc != 0:
+                raise RuntimeError(f"finalize_push: fused combine launch failed (rc={rc}; < 0: outside the envelope)")
+            return out
         launch = lib.lib.dep8_a2a_stack_finalize_lean if lean else lib.lib.dep8_a2a_stack_finalize
-        rc = launch(lib.ctypes.byref(f), 1 if push else 0, 1 if pdl else 0, torch.cuda.current_stream().cuda_stream)
+        rc = launch(lib.ctypes.byref(f), 1 if push else 0, 1 if pdl else 0, stream)
         if rc != 0:
             raise RuntimeError(f"finalize_push: launch failed (rc={rc}; < 0: outside the kernel's envelope)")
         return out
@@ -127,9 +172,11 @@ class FinalizePush(OpWrapper):
         early_trigger: bool = False,
         pdl: bool = True,
         lean: bool = False,
+        combine: Optional[FusedCombine] = None,
     ) -> torch.Tensor:
         """FP64: each local slot's row scaled by ``1 + gain``, RMS-normalized, weighted, summed; rounded once to
-        BF16 (the rows the kernel writes or pushes; the regions, parity and launch flags are ignored)."""
+        BF16 (the rows the kernel writes or pushes; the regions, parity and launch flags are ignored; with ``combine``
+        the combine's output is ``a2a_stack_combine``'s reference on the pushed rows)."""
         rows = routing_weights.reshape(-1, TOP_K).shape[0]
         index = expanded_idx_to_permuted_idx.reshape(rows, TOP_K).long()
         local = (index >= 0) & (index < int(gemm2_rows))
@@ -157,6 +204,7 @@ class FinalizePush(OpWrapper):
         early_trigger: bool = False,
         pdl: bool = True,
         lean: bool = False,
+        combine: Optional[FusedCombine] = None,
     ) -> None:
         """The kernel reads one row stride, dense ``[rows, 8]`` index / weight buffers, 4,096 BF16 gain values, and
         writes dense BF16 rows; it bounds the index by ``gemm2_rows`` only."""
@@ -176,6 +224,15 @@ class FinalizePush(OpWrapper):
             raise ValueError(f"finalize_push without push writes a dense BF16 [{rows}, {HIDDEN}] output")
         if push and (lx is None or hop is None):
             raise ValueError("finalize_push with push stores into the hop region and resets the LX region")
+        if combine is not None:
+            tokens = int(combine.local_num_tokens)
+            if not push:
+                raise ValueError("finalize_push's fused combine reduces pushed rows: it needs push")
+            if not 0 <= tokens <= int(runtime_max_tokens_per_rank):
+                raise ValueError("the fused combine's tokens lie outside 0 .. runtime_max_tokens_per_rank")
+            if tokens and (combine.out is None or combine.out.dtype != torch.bfloat16
+                           or tuple(combine.out.shape) != (tokens, HIDDEN) or not combine.out.is_contiguous()):
+                raise ValueError(f"the fused combine writes a dense BF16 [{tokens}, {HIDDEN}] output")
 
 
 finalize_push = FinalizePush()

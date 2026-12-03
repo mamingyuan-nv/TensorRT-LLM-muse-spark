@@ -11,7 +11,9 @@
 * ``ops/moe/prerouted_experts``: TRTLLM-Gen FC1 + FC2 on that metadata, one persistent buffer set for all layers;
 * ``ops/moe/finalize_push``: the finalize (the sparse finalize's arithmetic, bitwise) pushing each finalized row
   into its source's combine-in buffer, then resetting the consumed dispatch chunks;
-* ``ops/comm/a2a_stack_combine``: poll + reduce of this rank's tokens' contributions (the stock tree).
+* ``ops/comm/a2a_stack_combine``: poll + reduce of this rank's tokens' contributions (the stock tree); with gen
+  lever ``a2a_fin_combine`` the finalize's own kernel (``fin2c_kernel``) runs it after its pushes, and the protocol's
+  ``combine`` returns that output instead of launching.
 
 The round's choice is the communication object's (``Dep8NVLinkOneSided._d8_round_protocol``), from agreed facts
 only: ``dispatch_refusal`` reads the round's ``runtime_max_tokens_per_rank``, the payload widths (the layer's
@@ -36,6 +38,10 @@ import torch
 from ... import gen_levers as _gen_levers
 from ...dispatch import TAG
 from . import transport
+
+#: The dispatch-state key under which ``experts_and_finalize`` leaves the fused combine's output (gen lever
+#: a2a_fin_combine) for the round's ``combine``.
+FUSED_KEY = "d8_stack_fused_combine"
 
 #: The finalize band the stack's finalize reproduces: the built-in's sparse kernels (``finalize_bf16`` ``sparse`` /
 #: ``hoisted``) serve 160 and more dispatched rows when the module's large-finalize switch is on.
@@ -104,6 +110,10 @@ class StackProtocol:
         #: Task 2 item 3.2 (gen lever a2a_finalize_lean): the finalize push from ``fin2_lean_kernel`` -- the same
         #: values, pushes and resets as ``fin2_kernel`` at 4 CTAs per SM on a persistent grid.
         self.finalize_lean = False
+        #: gen lever a2a_fin_combine: the finalize push (the lean finalize's) and the combine in one kernel
+        #: (``fin2c_kernel``, ``finalize_push``'s ``combine``): the same values, pushes, resets and combine output; the
+        #: round's ``combine`` returns the output the finalize wrote.
+        self.fin_combine = False
         #: gen16w5 (gen lever cute_fc1): this layer's ``cute_fc1.CuteFc1Call``; a round it takes runs the CuTe FC1
         #: + TRTLLM-Gen FC2 on the same metadata. None: the served experts on every round.
         self.cute_fc1 = None
@@ -248,10 +258,22 @@ class StackProtocol:
                 x_fp4, x_sf.reshape(-1), ids, scales, metadata, arguments, tile, config, meta,
                 max(sizes[1], sizes[2]), sizes[2],
             )
+        fused = None
+        if self.fin_combine and not getattr(getattr(moe, "experts", None), "enable_dummy_allreduce", False):
+            # the chain's dummy allreduce would sit between the finalize and the combine: the fused kernel only
+            # without it
+            from ...ops.moe.finalize_push import FusedCombine
+
+            tokens = int(comm._dispatch_state["local_num_tokens"])
+            out = torch.empty((tokens, moe.expert_hidden_size), dtype=torch.bfloat16, device=gemm2.device)
+            fused = FusedCombine(comm.workspace, *_topk_offsets(comm), out, tokens, self.timeout_cycles)
         finalize_push(
             gemm2, sizes[2], meta["e2p"], scales, moe.post_expert_norm_weight, moe.post_expert_norm_eps, None,
             state.lx, state.hy, comm.ep_rank, comm.ep_size, rmax, par, True, pdl=self.pdl, lean=self.finalize_lean,
+            combine=fused,
         )
+        if fused is not None:
+            comm._dispatch_state[FUSED_KEY] = fused.out
         return comm.get_combine_payload_tensor_in_workspace(rmax, moe.expert_hidden_size, torch.bfloat16).view(
             rows, moe.expert_hidden_size
         )
@@ -265,10 +287,17 @@ class StackProtocol:
         combine_payload_offset: int,
     ) -> torch.Tensor:
         """The round's combine: this rank's tokens reduced from its combine-in buffer (the payload argument is the
-        placeholder ``experts_and_finalize`` returned; the rows were pushed)."""
+        placeholder ``experts_and_finalize`` returned; the rows were pushed). With ``fin_combine`` the finalize's
+        kernel already reduced them: its output is returned and nothing is launched."""
         from ...ops.comm.a2a_stack_combine import a2a_stack_combine
 
         hidden = final_hidden_states.shape[-1]
+        fused = comm._dispatch_state.pop(FUSED_KEY, None)
+        if fused is not None:
+            if tuple(fused.shape) != (local_num_tokens, hidden):
+                raise RuntimeError(f"a2a_stack: the fused combine wrote {tuple(fused.shape)}, the round's combine "
+                                   f"expects {(local_num_tokens, hidden)}")
+            return fused
         out = torch.empty((local_num_tokens, hidden), dtype=torch.bfloat16, device=final_hidden_states.device)
         a2a_stack_combine(
             comm.workspace,

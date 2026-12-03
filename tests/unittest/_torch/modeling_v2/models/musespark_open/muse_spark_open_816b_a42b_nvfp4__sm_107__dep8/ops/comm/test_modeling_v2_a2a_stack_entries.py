@@ -19,7 +19,8 @@ The stack's entries are collectives; their multi-rank cells run in ``_a2a_stack_
   the catalog op's (its own routing kernel and order), on every cell; the metadata's count fields equal the
   TRTLLM-Gen routing kernel's;
 * a whole round (dispatch, experts, finalize push, combine) equals the stock combine of ``finalize_bf16``'s rows,
-  bitwise, and leaves both regions all-sentinel; two rounds in a CUDA graph replayed on new inputs equal eager;
+  bitwise, and leaves both regions all-sentinel (also with the lean finalize, and with the finalize and the combine
+  as one kernel, gen lever ``a2a_fin_combine``); two rounds in a CUDA graph replayed on new inputs equal eager;
   the epoch resync after an abandoned dispatch makes the next round's parity the host's;
 * the transport's abandon (``StackState.abandon`` on this rank's regions, no peers) realigns the device epochs and
   the host counter to an even round boundary (wrap-around included), and a graph of two rounds captured before an
@@ -256,6 +257,22 @@ def test_the_launches_refuse_outside_their_envelope():
     assert lib.lib.dep8_a2a_stack_combine(ctypes.byref(c), 1, s) < 0, "hidden"
     c.hidden, c.L = 4096, 2
     assert lib.lib.dep8_a2a_stack_combine(ctypes.byref(c), 1, s) < 0, "rows without out"
+    # the fused finalize + combine (gen lever a2a_fin_combine): both envelopes, pushing, split 4, one round's ranks
+    fused = lib.lib.dep8_a2a_stack_finalize_combine
+    f.ep, f.me, f.rmax, f.par, f.trig_mode, f.out, f.g2_rows = 1, 0, 4, 0, 0, 0, 1
+    f.sy0, f.sy_stride = r.hy.data_ptr(), r.hy.stride(0)
+    c.ep, c.me, c.rmax, c.L, c.hidden, c.split, c.out = 1, 0, 4, 0, 4096, 4, 0
+    c.sy0, c.sy_stride = f.sy0, f.sy_stride
+    for target, field, bad in ((f, "rmax", 257), (f, "par", 2), (f, "trig_mode", 1), (c, "split", 2),
+                               (c, "hidden", 4100), (c, "L", 5), (c, "L", 2), (c, "ep", 2), (c, "me", 1),
+                               (c, "rmax", 8), (c, "sy_stride", 0)):
+        old = getattr(target, field)
+        setattr(target, field, bad)
+        if target is f and field == "rmax":
+            c.rmax = 257
+        assert fused(ctypes.byref(f), ctypes.byref(c), 1, s) < 0, f"fused {field} {bad}"
+        setattr(target, field, old)
+        c.rmax = f.rmax
     torch.cuda.synchronize()
     assert r.non_sentinel() == (0, 0), "a refused launch touched the regions"
 
@@ -511,9 +528,10 @@ def test_prerouted_experts_cells_are_the_catalog_op_bitwise(cell):
 # ----------------------------------------------------------------------------------------------- whole round
 
 
-def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False):
+def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False, fused=False):
     """One stack round on one rank: dispatch, experts on its metadata, finalize push, combine (``combine=False``:
-    the round stops after the finalize push, as an abandoned round does)."""
+    the round stops after the finalize push, as an abandoned round does). ``fused`` (gen lever a2a_fin_combine): the
+    finalize push and the combine as one kernel (``finalize_push``'s ``combine``)."""
     lib = moe_library.library()
     tile, config = tactic_for(rmax)
     ok, default = lib.valid(tile, 0, rmax, 8, HID, INTER, 32, config)
@@ -528,6 +546,15 @@ def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False):
     buffers = r.buffers
     g2 = prerouted_experts(v["x"], v["sf"].reshape(-1), v["ids"], v["sc"], r.meta, wts.arguments, tile, config, buffers,
                            max(sizes[1], sizes[2]), sizes[2])
+    if fused:
+        from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.moe.finalize_push import (  # noqa: E501
+            FusedCombine,
+        )
+
+        out = torch.empty((max(L, 1), HID), dtype=torch.bfloat16, device="cuda")[:L]
+        finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True,
+                      combine=FusedCombine(r.ws, *r.offs, out, L, TIMEOUT))
+        return out, (g2, sizes, (tile, config))
     finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True, lean=lean)
     if not combine:
         return None, (g2, sizes, (tile, config))
@@ -557,37 +584,61 @@ def _reference_round(wts, payloads, L, rmax, nw, tactic, eps=1e-5):
     return a2a_stack_combine.reference([rows.cpu()], tt, ts, 0, rmax)
 
 
-@pytest.mark.parametrize("lean", [False, True], ids=["fin2", "fin2_lean"])
+@pytest.mark.parametrize("kernel", ["fin2", "fin2_lean", "fin2c"])
 @pytest.mark.parametrize("tokens", [20, 32, 64, 128, "uneven"])
-def test_a_whole_round_is_the_served_chain_bitwise_and_leaves_the_regions_clean(tokens, lean):
-    """Also with the lean finalize (gen lever a2a_finalize_lean): the same pushes and the same resets."""
+def test_a_whole_round_is_the_served_chain_bitwise_and_leaves_the_regions_clean(tokens, kernel):
+    """Also with the lean finalize (gen lever a2a_finalize_lean): the same pushes and the same resets; and with the
+    finalize and the combine as one kernel (gen lever a2a_fin_combine): the same output, regions and epoch words."""
     L, rmax = L_of(tokens), rmax_of(tokens)
     r = OneRank()
     wts = Weights(experts=EXPERTS1)
     nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
     payloads = payloads_of(L, "uniform", 5 + L)
-    out, (_g2, _sizes, tactic) = _round(r, wts, payloads, L, rmax, nw, lean=lean)
+    out, (_g2, _sizes, tactic) = _round(r, wts, payloads, L, rmax, nw, lean=kernel == "fin2_lean",
+                                        fused=kernel == "fin2c")
     torch.cuda.synchronize()
     want = _reference_round(wts, payloads, L, rmax, nw, tactic)
     assert ndiff(out.cpu(), want) == 0
     assert r.non_sentinel() == (0, 0), "a completed round left non-sentinel words"
+    assert r.epochs() == (1, 2), "the round's epoch words (E_d after the dispatch, E_c = E_d + 1 after the combine)"
 
 
-def test_two_rounds_in_a_cuda_graph_replay_like_eager():
-    """An even number of rounds per graph (the parity rule): the replay's outputs on new inputs equal eager rounds."""
+@pytest.mark.parametrize("tokens", [1, 2, 20, 128, 256])
+def test_the_fused_round_equals_the_two_kernels_round_bitwise(tokens):
+    """gen lever a2a_fin_combine: on the same inputs, the fused round's output equals fin2 + combine's and the lean
+    finalize + combine's bit for bit, from one token to the envelope's 256; three rounds in a row alternate the parity
+    copies. (One rank's rows never exceed the persistent grid: the multi-rank matrix's ``--fin --fused`` covers the
+    stride.)"""
+    L = rmax = int(tokens)
+    r = OneRank()
+    wts = Weights(experts=EXPERTS1)
+    nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
+    for i in range(3):
+        payloads = payloads_of(L, "uniform", 77 + 10 * L + i)
+        outs = [_round(r, wts, payloads, L, rmax, nw, lean=k == "lean", fused=k == "fused")[0].clone()
+                for k in ("fin2", "lean", "fused", "fin2")]
+        torch.cuda.synchronize()
+        assert ndiff(outs[0], outs[1]) == 0 and ndiff(outs[0], outs[2]) == 0 and ndiff(outs[0], outs[3]) == 0
+        assert r.non_sentinel() == (0, 0)
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["fin2", "fin2c"])
+def test_two_rounds_in_a_cuda_graph_replay_like_eager(fused):
+    """An even number of rounds per graph (the parity rule): the replay's outputs on new inputs equal eager rounds
+    (of fin2 + combine; captured with the fused kernel too, gen lever a2a_fin_combine)."""
     L, rmax = 32, 32
     r = OneRank()
     wts = Weights(experts=EXPERTS1)
     nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
     static = [payloads_of(L, "uniform", 100), payloads_of(L, "uniform", 101)]
-    _round(r, wts, static[0], L, rmax, nw)  # warm: buffers, library, runner
-    _round(r, wts, static[1], L, rmax, nw)
+    _round(r, wts, static[0], L, rmax, nw, fused=fused)  # warm: buffers, library, runner
+    _round(r, wts, static[1], L, rmax, nw, fused=fused)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-        g_out = [_round(r, wts, static[i], L, rmax, nw)[0] for i in range(2)]
+        g_out = [_round(r, wts, static[i], L, rmax, nw, fused=fused)[0] for i in range(2)]
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     for salt in (7, 8, 9):

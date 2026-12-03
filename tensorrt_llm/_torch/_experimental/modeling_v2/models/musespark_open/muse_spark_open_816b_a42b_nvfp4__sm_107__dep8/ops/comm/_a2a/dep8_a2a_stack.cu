@@ -171,6 +171,42 @@ EXPORT int dep8_a2a_stack_finalize_lean(FinArgs const* a, int push, int pdl, cud
                 : launch(fin2_lean_kernel<0>, grid, block, s, pdl, *a);
 }
 
+// The lean finalize and the combine in one kernel (fin2c_kernel, gen lever a2a_fin_combine): the finalize push's values,
+// pushes and resets (as dep8_a2a_stack_finalize_lean with push 1) and the combine's outputs (as dep8_a2a_stack_combine)
+// from one persistent grid of min(ep * rmax, SMs x occupancy) CTAs of 128 -- capped at the co-resident capacity, since
+// a CTA that polls waits for pushes of every rank (fin2c_kernel's comment). Envelope: both launches', the finalize
+// pushing (trig_mode 0), the combine's split 4 (one 128-thread unit per token quarter) and both on the same ranks and
+// round (ep, me, rmax, hop region). Returns 0, a cudaError_t, or < 0 outside the envelope.
+EXPORT int dep8_a2a_stack_finalize_combine(FinArgs const* a, dep8a2a::V2CombineArgs const* c, int pdl, cudaStream_t s)
+{
+    if (a->rmax < 1 || a->rmax > kLXMaxTok || a->ep < 1 || a->ep > 16 || a->g2_rows < 0)
+        return -1;
+    if (a->par < 0 || a->par > 1 || a->trig_mode != 0)
+        return -2;
+    if (c->ep != a->ep || c->me != a->me || c->rmax != a->rmax || c->sy0 != a->sy0 || c->sy_stride != a->sy_stride
+        || c->L < 0 || c->L > c->rmax || (c->L > 0 && c->out == nullptr))
+        return -3;
+    if (c->hidden != kH || c->split != 4)
+        return -4;
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess
+        || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms < 1)
+        return -5;
+    // the kernel's occupancy per device, queried once (a pure function of the build and the device)
+    static int occ_of[64] = {};
+    if (dev < 0 || dev >= 64)
+        return -5;
+    if (occ_of[dev] == 0)
+    {
+        int occ = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fin2c_kernel, 128, 0) != cudaSuccess || occ < 1)
+            return -6;
+        occ_of[dev] = occ < kFinLeanCtasPerSm ? occ : kFinLeanCtasPerSm;
+    }
+    int const rows = a->ep * a->rmax, cap = sms * occ_of[dev];
+    return launch(fin2c_kernel, dim3(rows < cap ? rows : cap), dim3(128), s, pdl, *a, *c);
+}
+
 // The combine (shc_combine_kernel, griddepcontrol.wait at its end): polls this rank's tokens' <= 8 contributions in
 // its combine-in buffer and reduces them with the production tree. grid max(L, 1) * split CTAs.
 EXPORT int dep8_a2a_stack_combine(dep8a2a::V2CombineArgs const* a, int pdl, cudaStream_t s)

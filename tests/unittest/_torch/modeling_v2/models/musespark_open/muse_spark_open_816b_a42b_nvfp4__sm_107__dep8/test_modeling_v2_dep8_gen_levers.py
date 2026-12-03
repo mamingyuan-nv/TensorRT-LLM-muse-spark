@@ -607,6 +607,34 @@ def test_a2a_finalize_lean_switches_every_stack_protocol(monkeypatch):
     assert all(p.finalize_lean and not p.token_grid and not p.lean for p in stacks)
     assert gen_levers.install_a2a_finalize_lean(shell) is False
 
+
+def test_a2a_fin_combine_switches_every_stack_protocol(monkeypatch):
+    """gen16 item 1: the lever sets StackProtocol.fin_combine on every a2a_stack protocol (idempotent), refuses (agreed)
+    when no layer carries the protocol, switches nothing else, and installs at load right after a2a_finalize_lean."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.a2a_stack import (  # noqa: E501
+        StackProtocol,
+    )
+
+    assert gen_levers.LEVERS.index("a2a_fin_combine") == gen_levers.LEVERS.index("a2a_finalize_lean") + 1
+    monkeypatch.setattr(gen_levers, "_weights_mapping", lambda shell: None)
+    monkeypatch.setattr(dispatch, "agreed_refusal", lambda mapping, reason: reason)
+    stacks = [object.__new__(StackProtocol) for _ in range(3)]
+    for p in stacks:
+        p.token_grid, p.lean, p.finalize_lean, p.fin_combine = False, False, False, False
+
+    def shell_with(protocol_lists):
+        layers_ = [SimpleNamespace(feed_forward=SimpleNamespace(experts=SimpleNamespace(
+            comm=None if pl is None else SimpleNamespace(_d8_protocols=pl)))) for pl in protocol_lists]
+        return SimpleNamespace(llm=SimpleNamespace(model=SimpleNamespace(layers=layers_)))
+
+    with pytest.raises(ValueError, match="needs the a2a_stack protocol"):
+        gen_levers.install_a2a_fin_combine(shell_with([None, (object(),)]))
+    shell = shell_with([(stacks[0], object()), None, (stacks[1],), (stacks[2],)])
+    assert gen_levers.load_gen_levers(shell, {ENV: "a2a_fin_combine"}) == ("a2a_fin_combine",)
+    assert all(p.fin_combine and not p.finalize_lean and not p.token_grid and not p.lean for p in stacks)
+    assert gen_levers.install_a2a_fin_combine(shell) is False
+
+
 def test_step_folds_check_at_load_and_install_at_post(monkeypatch):
     """GEN r22g item 3: verify_fold / path_walk_tail refuse a non-dflash7 deployment at either stage, do nothing at
     "load" on dflash7, and at "post" need the worker (and, for path_walk_tail, a DFlash 2 selector), then hand both to
