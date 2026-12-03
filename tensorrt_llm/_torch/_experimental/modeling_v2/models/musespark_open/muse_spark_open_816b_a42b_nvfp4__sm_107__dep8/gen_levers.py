@@ -102,6 +102,14 @@ live in ``levers``):
   previous kernel's PDL successor -- released them (GB300 trace at ~11 requests per rank: router GEMM 23.6 us beside a 16.0
   us pool GEMM, the prologue 33.5 us from the residual's end to the dispatch). Placement only: the same calls on the same
   inputs, bitwise. Needs ``router_pool_overlap`` (refuses a composition without its side stream).
+* ``residual_join_hoist`` (construct, after ``router_first``; gen16 item 4; ``kernels/residual_join``): every decoder
+  layer's two gated residual joins (``MuseSparkOpenGatedResidual``: after attention and after the MoE, each fused with
+  the next prenorm) run, above the cluster boundary's 32 rows, a copy of the built-in Triton kernel with every load
+  issued up front (the residual's DRAM latency overlaps the branch's variance reduction instead of following it) and
+  programmatic dependent launch (the cached ``alpha`` / ``beta`` / gain / next-norm weight read before the dependency
+  wait, dependents triggered after the last store). The arithmetic is the built-in's expression for expression and its
+  layout (16 warps), so the residual and the next-norm input are bitwise the built-in's; calls with a recomputed
+  coefficient or gain, at <= 32 rows, or that the built-in would not fuse keep the built-in code.
 * ``prep_append_fold`` (construct; ``kernels/prep_append_fold``): on a pure decode step of 2..128 requests of up to 8 rows
   each, every layer's ``preattn_prep`` runs as the colleague's TEP ``multi_request_prep_append`` -- the prep plus the K/V
   append, the E4M3 query, the FMHA scale words and the cumulative query lengths in ONE launch -- and the built-in
@@ -337,6 +345,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "swa_tc_decode", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "router_first",
+                            "residual_join_hoist",
                             "sm103_expert_stack",
                             "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_finalize_lean", "a2a_fin_combine",
                             "a2a_fin_prefetch",
@@ -543,6 +552,13 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "router_first" in names:
         install_router_first(text_model)
         installed.append("router_first")
+    if "residual_join_hoist" in names:
+        from .kernels import residual_join as _join
+
+        count = _join.install(text_model)
+        logger.info(f"{_dispatch.TAG} dep8 gen lever residual_join_hoist: {count} gated residual joins run the hoisted "
+                    f"PDL copy of the built-in kernel above {_join.CLUSTER_MAX_ROWS} rows (GEN LEVER, bitwise)")
+        installed.append("residual_join_hoist")
     if "prep_append_fold" in names:
         from .kernels.prep_append_fold import layer as _fold
 

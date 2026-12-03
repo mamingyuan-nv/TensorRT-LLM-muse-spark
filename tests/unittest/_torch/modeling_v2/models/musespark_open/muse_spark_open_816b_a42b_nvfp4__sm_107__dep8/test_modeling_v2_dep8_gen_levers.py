@@ -685,6 +685,21 @@ def test_router_first_switches_every_overlapping_moe_layer(monkeypatch):
         gen_levers.install_router_first(SimpleNamespace(layers=[SimpleNamespace(feed_forward=moes[1])]))
 
 
+def test_residual_join_hoist_installs_after_router_first(monkeypatch):
+    """gen16 item 4: the construct lever hooks the layers' gated residual joins through kernels.residual_join and
+    installs right after router_first."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        residual_join,
+    )
+
+    assert gen_levers.LEVERS.index("residual_join_hoist") == gen_levers.LEVERS.index("router_first") + 1
+    seen = []
+    monkeypatch.setattr(residual_join, "install", lambda model: seen.append(model) or 124)
+    model = SimpleNamespace(layers=[])
+    names = gen_levers.construct_gen_levers(model, _dflash_config(), dispatch.NO_PATHS, {ENV: "residual_join_hoist"})
+    assert "residual_join_hoist" in names and seen == [model]
+
+
 def test_step_folds_check_at_load_and_install_at_post(monkeypatch):
     """GEN r22g item 3: verify_fold / path_walk_tail refuse a non-dflash7 deployment at either stage, do nothing at
     "load" on dflash7, and at "post" need the worker (and, for path_walk_tail, a DFlash 2 selector), then hand both to
