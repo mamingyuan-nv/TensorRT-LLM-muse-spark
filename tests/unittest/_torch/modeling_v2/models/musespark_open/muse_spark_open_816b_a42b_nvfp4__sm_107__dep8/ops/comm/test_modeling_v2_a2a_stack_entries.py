@@ -270,9 +270,15 @@ def test_the_launches_refuse_outside_their_envelope():
         setattr(target, field, bad)
         if target is f and field == "rmax":
             c.rmax = 257
-        assert fused(ctypes.byref(f), ctypes.byref(c), 1, s) < 0, f"fused {field} {bad}"
+        assert fused(ctypes.byref(f), ctypes.byref(c), None, 0, 1, s) < 0, f"fused {field} {bad}"
         setattr(target, field, old)
         c.rmax = f.rmax
+    pf = torch.empty(64, dtype=torch.uint8, device="cuda")
+    for ptr, nbytes, why in ((pf.data_ptr(), 8, "prefetch bytes not a multiple of 16"),
+                             (pf.data_ptr() + 8, 32, "prefetch address not 16-byte aligned"),
+                             (pf.data_ptr(), 0, "a prefetch address without bytes"), (None, 32, "bytes without an address"),
+                             (pf.data_ptr(), -16, "negative bytes")):
+        assert fused(ctypes.byref(f), ctypes.byref(c), ptr, nbytes, 1, s) < 0, why
     torch.cuda.synchronize()
     assert r.non_sentinel() == (0, 0), "a refused launch touched the regions"
 
@@ -528,7 +534,7 @@ def test_prerouted_experts_cells_are_the_catalog_op_bitwise(cell):
 # ----------------------------------------------------------------------------------------------- whole round
 
 
-def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False, fused=False):
+def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False, fused=False, prefetch=None):
     """One stack round on one rank: dispatch, experts on its metadata, finalize push, combine (``combine=False``:
     the round stops after the finalize push, as an abandoned round does). ``fused`` (gen lever a2a_fin_combine): the
     finalize push and the combine as one kernel (``finalize_push``'s ``combine``)."""
@@ -553,7 +559,7 @@ def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False, fu
 
         out = torch.empty((max(L, 1), HID), dtype=torch.bfloat16, device="cuda")[:L]
         finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True,
-                      combine=FusedCombine(r.ws, *r.offs, out, L, TIMEOUT))
+                      combine=FusedCombine(r.ws, *r.offs, out, L, TIMEOUT, prefetch=prefetch))
         return out, (g2, sizes, (tile, config))
     finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True, lean=lean)
     if not combine:
@@ -606,19 +612,22 @@ def test_a_whole_round_is_the_served_chain_bitwise_and_leaves_the_regions_clean(
 @pytest.mark.parametrize("tokens", [1, 2, 20, 128, 256])
 def test_the_fused_round_equals_the_two_kernels_round_bitwise(tokens):
     """gen lever a2a_fin_combine: on the same inputs, the fused round's output equals fin2 + combine's and the lean
-    finalize + combine's bit for bit, from one token to the envelope's 256; three rounds in a row alternate the parity
-    copies. (One rank's rows never exceed the persistent grid: the multi-rank matrix's ``--fin --fused`` covers the
+    finalize + combine's bit for bit, from one token to the envelope's 256, also with the L2 prefetch of an unpooler
+    weight (gen lever a2a_fin_prefetch); three rounds in a row alternate the parity copies. (One rank's rows never exceed the persistent grid: the multi-rank matrix's ``--fin --fused`` covers the
     stride.)"""
     L = rmax = int(tokens)
     r = OneRank()
     wts = Weights(experts=EXPERTS1)
     nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
+    # gen lever a2a_fin_prefetch: the unpooler-shaped weight the fused kernel asks the L2 for (67 MB, not read back)
+    pf = torch.empty((8192, 4096), dtype=torch.bfloat16, device="cuda")
     for i in range(3):
         payloads = payloads_of(L, "uniform", 77 + 10 * L + i)
-        outs = [_round(r, wts, payloads, L, rmax, nw, lean=k == "lean", fused=k == "fused")[0].clone()
-                for k in ("fin2", "lean", "fused", "fin2")]
+        outs = [_round(r, wts, payloads, L, rmax, nw, lean=k == "lean", fused=k in ("fused", "fused_pf"),
+                       prefetch=pf if k == "fused_pf" else None)[0].clone()
+                for k in ("fin2", "lean", "fused", "fused_pf", "fin2")]
         torch.cuda.synchronize()
-        assert ndiff(outs[0], outs[1]) == 0 and ndiff(outs[0], outs[2]) == 0 and ndiff(outs[0], outs[3]) == 0
+        assert all(ndiff(outs[0], o) == 0 for o in outs[1:])
         assert r.non_sentinel() == (0, 0)
 
 

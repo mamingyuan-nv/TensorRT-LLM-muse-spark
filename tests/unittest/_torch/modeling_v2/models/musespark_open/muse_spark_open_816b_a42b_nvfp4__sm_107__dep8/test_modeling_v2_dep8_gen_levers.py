@@ -635,6 +635,36 @@ def test_a2a_fin_combine_switches_every_stack_protocol(monkeypatch):
     assert gen_levers.install_a2a_fin_combine(shell) is False
 
 
+def test_a2a_fin_prefetch_needs_fin_combine_and_switches_every_stack_protocol(monkeypatch):
+    """gen16 item 1b: the lever sets StackProtocol.fin_prefetch on every a2a_stack protocol (idempotent), refuses
+    (agreed) without the protocol or without a2a_fin_combine, and installs at load right after a2a_fin_combine."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.a2a_stack import (  # noqa: E501
+        StackProtocol,
+    )
+
+    assert gen_levers.LEVERS.index("a2a_fin_prefetch") == gen_levers.LEVERS.index("a2a_fin_combine") + 1
+    monkeypatch.setattr(gen_levers, "_weights_mapping", lambda shell: None)
+    monkeypatch.setattr(dispatch, "agreed_refusal", lambda mapping, reason: reason)
+    stacks = [object.__new__(StackProtocol) for _ in range(2)]
+    for p in stacks:
+        p.token_grid, p.lean, p.finalize_lean, p.fin_combine, p.fin_prefetch = False, False, False, False, False
+
+    def shell_with(protocol_lists):
+        layers_ = [SimpleNamespace(feed_forward=SimpleNamespace(experts=SimpleNamespace(
+            comm=None if pl is None else SimpleNamespace(_d8_protocols=pl)))) for pl in protocol_lists]
+        return SimpleNamespace(llm=SimpleNamespace(model=SimpleNamespace(layers=layers_)))
+
+    shell = shell_with([(stacks[0],), (stacks[1],)])
+    with pytest.raises(ValueError, match="needs the a2a_stack protocol"):
+        gen_levers.install_a2a_fin_prefetch(shell_with([None]))
+    with pytest.raises(ValueError, match="needs a2a_fin_combine"):
+        gen_levers.install_a2a_fin_prefetch(shell)
+    assert gen_levers.load_gen_levers(shell, {ENV: "a2a_fin_combine,a2a_fin_prefetch"}) == ("a2a_fin_combine",
+                                                                                              "a2a_fin_prefetch")
+    assert all(p.fin_combine and p.fin_prefetch and not p.finalize_lean for p in stacks)
+    assert gen_levers.install_a2a_fin_prefetch(shell) is False
+
+
 def test_router_first_switches_every_overlapping_moe_layer(monkeypatch):
     """gen16 item 2: the construct lever sets Dep8MoE._d8_router_first on every flat MoE layer with the
     router_pool_overlap side stream (idempotent), leaves the others, refuses a model without any, and installs right

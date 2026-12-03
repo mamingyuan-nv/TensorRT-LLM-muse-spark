@@ -149,6 +149,11 @@ live in ``levers``):
   this rank's tokens, one token quarter per unit -- so the same combine output and region words, without the combine's
   launch and its PDL hand-off after the finalize's last CTA. Rounds of the chain with ``enable_dummy_allreduce`` keep
   the two kernels. Needs the a2a_stack protocol (refusal agreed).
+* ``a2a_fin_prefetch`` (load, after ``a2a_fin_combine``; gen16 item 1b): the fused finalize + combine kernel also asks
+  the L2 for the layer's unpooler weight (67 MB, half the GB300's 135 MB L2) right after its dependency wait -- the
+  finalize pushes and the combine polls leave the HBM idle for ~25 us -- so the unpooler GEMM after the combine reads
+  an L2-resident weight. Rounds of more than 8 local tokens (fewer take the column-sharded unpooler). A prefetch reads
+  nothing back and writes nothing: bitwise. Needs ``a2a_fin_combine`` (refusal agreed).
 * ``expert_tactic_rows`` (load, after ``expert_tactics``): the dispatched-row spans named by
   ``MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS`` (``<first>-<last>:<tile>,<config>``, ``;``-separated) take that
   tactic instead of their tuning bucket's, on every flat MoE layer (``ExpertTactics.overrides``; the one-hop
@@ -334,6 +339,7 @@ LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "swa_tc_decode", "a2a_verif
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "router_first",
                             "sm103_expert_stack",
                             "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_finalize_lean", "a2a_fin_combine",
+                            "a2a_fin_prefetch",
                             "expert_tactic_rows", "cute_fc1", "cute_fc1_early_release", "bf16_expert_tactics_gen",
                             "drafter_conv_fused",
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
@@ -1263,6 +1269,40 @@ def install_a2a_fin_combine(shell: Any) -> bool:
     return changed > 0
 
 
+def install_a2a_fin_prefetch(shell: Any) -> bool:
+    """``a2a_fin_prefetch``: every a2a_stack protocol that runs the fused finalize + combine also asks the L2 for its
+    layer's unpooler weight (``StackProtocol.fin_prefetch``; module docstring). Returns whether this call switched any.
+    Collective over the TP group (refusal agreed).
+
+    Raises:
+        ValueError: no a2a_stack protocol, or one without ``a2a_fin_combine`` (installed before it).
+    """
+    from tensorrt_llm.logger import logger
+
+    from .comm import moe_comms
+    from .kernels.a2a_stack import StackProtocol
+
+    comms = [comm for _, comm in moe_comms(shell.llm.model) if comm is not None]
+    stacks = [p for comm in comms for p in getattr(comm, "_d8_protocols", ()) if isinstance(p, StackProtocol)]
+
+    def install():
+        if not stacks:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_fin_prefetch needs the a2a_stack protocol "
+                             f"(sm103_expert_stack, installed before it)")
+        if not all(p.fin_combine for p in stacks):
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_fin_prefetch needs a2a_fin_combine")
+        changed = sum(1 for p in stacks if not p.fin_prefetch)
+        for p in stacks:
+            p.fin_prefetch = True
+        return changed
+
+    changed = _dispatch.agreed_install(_weights_mapping(shell), install)
+    if changed:
+        logger.info(f"{_dispatch.TAG} dep8 gen lever a2a_fin_prefetch: {len(stacks)} a2a_stack protocols ask the L2 for "
+                    f"the unpooler weight in the fused finalize + combine (no value changes)")
+    return changed > 0
+
+
 def _weights_mapping(shell: Any):
     from .weights import _mapping
 
@@ -1594,6 +1634,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         done.append("a2a_finalize_lean")
     if "a2a_fin_combine" in names and install_a2a_fin_combine(shell):
         done.append("a2a_fin_combine")
+    if "a2a_fin_prefetch" in names and install_a2a_fin_prefetch(shell):
+        done.append("a2a_fin_prefetch")
     if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
         done.append("expert_tactic_rows")
     if "cute_fc1" in names and install_cute_fc1(shell):

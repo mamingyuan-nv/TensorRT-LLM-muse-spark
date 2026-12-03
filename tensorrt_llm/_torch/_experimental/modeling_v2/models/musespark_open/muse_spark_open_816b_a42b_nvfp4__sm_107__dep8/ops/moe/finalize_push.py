@@ -35,7 +35,9 @@ class FusedCombine:
     """The round's combine, run by the finalize's own kernel (gen lever ``a2a_fin_combine``: ``fin2c_kernel``): the
     arguments of ``ops/comm/a2a_stack_combine`` for this rank's ``local_num_tokens`` tokens into ``out``
     (``[local_num_tokens, 4096]`` BF16; None without tokens). The same polls, tree and sentinel restores as that
-    combine with split ``FUSED_COMBINE_SPLIT``."""
+    combine with split ``FUSED_COMBINE_SPLIT``. ``prefetch`` (gen lever ``a2a_fin_prefetch``, default None): a contiguous
+    tensor whose bytes the kernel asks the L2 for right after its dependency wait -- the weight of the projection
+    after the combine; nothing is read back, no value changes."""
 
     workspace: torch.Tensor
     topk_target_offset: int
@@ -43,6 +45,7 @@ class FusedCombine:
     out: Optional[torch.Tensor]
     local_num_tokens: int
     timeout_cycles: int
+    prefetch: Optional[torch.Tensor] = None
 
 
 class FinalizePush(OpWrapper):
@@ -142,8 +145,10 @@ class FinalizePush(OpWrapper):
             c.ep, c.me, c.L, c.rmax, c.hidden = f.ep, f.me, tokens, f.rmax, HIDDEN
             c.split, c.sig_fence = FUSED_COMBINE_SPLIT, 0
             c.timeout, c.stamps = int(combine.timeout_cycles), 0
-            rc = lib.lib.dep8_a2a_stack_finalize_combine(lib.ctypes.byref(f), lib.ctypes.byref(c), 1 if pdl else 0,
-                                                         stream)
+            pf = combine.prefetch
+            pf_ptr, pf_bytes = (pf.data_ptr(), pf.numel() * pf.element_size() // 16 * 16) if pf is not None else (0, 0)
+            rc = lib.lib.dep8_a2a_stack_finalize_combine(lib.ctypes.byref(f), lib.ctypes.byref(c), pf_ptr,
+                                                         pf_bytes if pf_ptr else 0, 1 if pdl else 0, stream)
             if rc != 0:
                 raise RuntimeError(f"finalize_push: fused combine launch failed (rc={rc}; < 0: outside the envelope)")
             return out
@@ -233,6 +238,8 @@ class FinalizePush(OpWrapper):
             if tokens and (combine.out is None or combine.out.dtype != torch.bfloat16
                            or tuple(combine.out.shape) != (tokens, HIDDEN) or not combine.out.is_contiguous()):
                 raise ValueError(f"the fused combine writes a dense BF16 [{tokens}, {HIDDEN}] output")
+            if combine.prefetch is not None and (not combine.prefetch.is_contiguous() or combine.prefetch.data_ptr() % 16):
+                raise ValueError("the fused combine's L2 prefetch takes a contiguous, 16-byte aligned tensor")
 
 
 finalize_push = FinalizePush()

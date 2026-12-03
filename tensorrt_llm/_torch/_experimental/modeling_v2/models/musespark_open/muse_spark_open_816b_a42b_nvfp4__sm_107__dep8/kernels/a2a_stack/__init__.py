@@ -43,6 +43,19 @@ from . import transport
 #: a2a_fin_combine) for the round's ``combine``.
 FUSED_KEY = "d8_stack_fused_combine"
 
+#: gen lever a2a_fin_prefetch: rounds of at most this many local tokens skip the prefetch (the unpooler then runs its
+#: column-sharded small-row path, ``MuseSparkOpenMoE._replicated_projection``, on a 1 / tp slice of the weight).
+PREFETCH_MIN_TOKENS = 8
+
+
+def _unpool_weight(moe: Any) -> Optional[torch.Tensor]:
+    """The layer's unpooler weight when it is one contiguous CUDA tensor, else None (no prefetch)."""
+    weight = getattr(getattr(moe, "unpooler", None), "weight", None)
+    if not isinstance(weight, torch.Tensor) or not weight.is_cuda or not weight.is_contiguous():
+        return None
+    return weight
+
+
 #: The finalize band the stack's finalize reproduces: the built-in's sparse kernels (``finalize_bf16`` ``sparse`` /
 #: ``hoisted``) serve 160 and more dispatched rows when the module's large-finalize switch is on.
 SPARSE_MIN_ROWS = 160
@@ -114,6 +127,10 @@ class StackProtocol:
         #: (``fin2c_kernel``, ``finalize_push``'s ``combine``): the same values, pushes, resets and combine output; the
         #: round's ``combine`` returns the output the finalize wrote.
         self.fin_combine = False
+        #: gen lever a2a_fin_prefetch (with fin_combine): the fused kernel asks the L2 for the layer's unpooler weight
+        #: after its dependency wait (the finalize and combine leave the HBM idle); rounds of more than
+        #: ``PREFETCH_MIN_TOKENS`` local tokens only (fewer take the sharded unpooler). No value changes.
+        self.fin_prefetch = False
         #: gen16w5 (gen lever cute_fc1): this layer's ``cute_fc1.CuteFc1Call``; a round it takes runs the CuTe FC1
         #: + TRTLLM-Gen FC2 on the same metadata. None: the served experts on every round.
         self.cute_fc1 = None
@@ -266,7 +283,9 @@ class StackProtocol:
 
             tokens = int(comm._dispatch_state["local_num_tokens"])
             out = torch.empty((tokens, moe.expert_hidden_size), dtype=torch.bfloat16, device=gemm2.device)
-            fused = FusedCombine(comm.workspace, *_topk_offsets(comm), out, tokens, self.timeout_cycles)
+            fused = FusedCombine(comm.workspace, *_topk_offsets(comm), out, tokens, self.timeout_cycles,
+                                 prefetch=_unpool_weight(moe) if self.fin_prefetch and tokens > PREFETCH_MIN_TOKENS
+                                 else None)
         finalize_push(
             gemm2, sizes[2], meta["e2p"], scales, moe.post_expert_norm_weight, moe.post_expert_norm_eps, None,
             state.lx, state.hy, comm.ep_rank, comm.ep_size, rmax, par, True, pdl=self.pdl, lean=self.finalize_lean,

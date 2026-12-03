@@ -214,8 +214,8 @@ def _bind_a2a_stack(path: str) -> SimpleNamespace:
     lib.dep8_a2a_stack_finalize_lean.argtypes = [ctypes.POINTER(FinalizeArgs), c_i, c_i, c_vp]
     # gen lever a2a_fin_combine: the lean finalize push and the combine in one kernel (fin2c_kernel)
     lib.dep8_a2a_stack_finalize_combine.restype = c_i
-    lib.dep8_a2a_stack_finalize_combine.argtypes = [ctypes.POINTER(FinalizeArgs), ctypes.POINTER(CombineArgs), c_i,
-                                                    c_vp]
+    lib.dep8_a2a_stack_finalize_combine.argtypes = [ctypes.POINTER(FinalizeArgs), ctypes.POINTER(CombineArgs), c_vp,
+                                                    c_i64, c_i, c_vp]
     lib.dep8_a2a_stack_combine.restype = c_i
     lib.dep8_a2a_stack_combine.argtypes = [ctypes.POINTER(CombineArgs), c_i, c_vp]
     for name in ("dep8_a2a_stack_fill32", "dep8_a2a_stack_garbage"):

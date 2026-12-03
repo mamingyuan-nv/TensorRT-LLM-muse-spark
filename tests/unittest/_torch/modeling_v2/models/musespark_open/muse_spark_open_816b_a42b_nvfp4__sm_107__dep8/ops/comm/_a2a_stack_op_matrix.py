@@ -79,7 +79,8 @@ ranks; a VERDICT line and file at the end):
   rank synchronised: no LX word but the sentinel, right away and 50 ms later, and this rank's CIN copy of the round's
   parity all sentinel again -- the fused combine consumed it) and in the served flow on A': both combine outputs
   bitwise fin2's; every fin graph is also captured with it and replayed bitwise. The section runs at any EP (EP16:
-  the persistent grid's stride, rows > SMs x 4, from 40 tokens per rank).
+  the persistent grid's stride, rows > SMs x 4, from 40 tokens per rank). ``--fin-prefetch``: the fused rounds also
+  ask the L2 for an unpooler-shaped weight (gen lever ``a2a_fin_prefetch``; rounds of more than 8 tokens per rank).
 * fin timing (``--fin-timing``, with ``--fin``): per operating point (8 rows per request x 2, 5, 10, 20 requests per
   rank; uniform and hot routing), ``rounds`` stack rounds captured per kernel (fin2 + combine, lean + combine, and
   with ``--fused`` the fused kernel), the graphs replayed in alternating order: microseconds per round per rank
@@ -929,6 +930,8 @@ FIN_CELLS_RUN = [0]
 FIN_SETUP_BARRIER = [True]
 #: --fused: the fin cells and graphs also run the fused finalize + combine (gen lever a2a_fin_combine).
 FIN_FUSED = [False]
+#: --fin-prefetch: the fused rounds also ask the L2 for an unpooler-shaped weight (gen lever a2a_fin_prefetch).
+FIN_PREFETCH = [False]
 #: The finalize kernels of a round: fin2 + combine (served), the lean finalize + combine, the fused kernel.
 FIN_KERNELS = ("fin2", "lean", "fused")
 
@@ -1013,7 +1016,10 @@ def fin_setup(env):
         assert same, f"fin: the stand-in leaf's {k} is not the harness's"
     moe = types.SimpleNamespace(_d8_tactics=env.tactics, experts=types.SimpleNamespace(backend=backend),
                                 post_expert_norm_weight=nw, post_expert_norm_eps=EPS, expert_hidden_size=HIDDEN,
-                                top_k=TOPK)
+                                top_k=TOPK,
+                                # the unpooler's weight shape (gen lever a2a_fin_prefetch asks the L2 for it)
+                                unpooler=types.SimpleNamespace(weight=torch.empty((8192, HIDDEN), dtype=torch.bfloat16,
+                                                                                  device="cuda")))
     op = m.ops_moe_cute_fc1_prerouted
     pads = []
     for req in FIN_REQUESTS:
@@ -1056,6 +1062,7 @@ def fin_round(env, fs, payloads, art, lean, probe=False):
     kernel = fin_kernel(lean)
     stack.finalize_lean = kernel == "lean"
     stack.fin_combine = kernel == "fused"
+    stack.fin_prefetch = kernel == "fused" and FIN_PREFETCH[0]
     comm._d8_flat_chain_round = True
     try:
         x, sf, ids, sc = comm.dispatch(payloads[0], payloads[1], payloads[2], payloads[3], list(art),
@@ -1384,7 +1391,8 @@ def fin_section(env):
     then (rounds at tile 128) the served CuTe FC1 with early release; per path and operating point every eager cell,
     then the graphs."""
     stack = env.stack
-    saved = (stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean, stack.fin_combine)
+    saved = (stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean, stack.fin_combine,
+             stack.fin_prefetch)
     stack.min_tokens = 1
     fs = fin_setup(env)
     rmaxes = [req * FIN_ROWS_PER_REQUEST for req in FIN_REQUESTS]
@@ -1401,7 +1409,8 @@ def fin_section(env):
             fin_graph(env, fs, path, rmax)
     if FIN_TIMING[0]:
         fin_timing(env, fs)
-    stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean, stack.fin_combine = saved
+    (stack.min_tokens, stack.token_grid, stack.lean, stack.cute_fc1, stack.finalize_lean, stack.fin_combine,
+     stack.fin_prefetch) = saved
 
 
 def main():
@@ -1421,6 +1430,8 @@ def main():
     ap.add_argument("--fused", action="store_true", help="with --fin: also gen lever a2a_fin_combine (the finalize and "
                     "the combine as one kernel) in every cell and graph")
     ap.add_argument("--fin-timing", action="store_true", help="with --fin: time the finalize kernels' rounds (graphs)")
+    ap.add_argument("--fin-prefetch", action="store_true", help="with --fin --fused: the fused rounds also prefetch an "
+                    "unpooler-shaped weight into L2 (gen lever a2a_fin_prefetch)")
     ap.add_argument("--fin-only-timing", action="store_true", help="with --fin: the timing only, no cells or graphs")
     ap.add_argument("--nloc", type=int, default=0, help="local experts per rank (default: 32 up to EP8, 16 above; 16 "
                     "at EP4 is the served DEP16 expert geometry)")
@@ -1441,17 +1452,20 @@ def main():
     if args.fin:
         FIN_SETUP_BARRIER[0] = not args.fin_no_barrier
         FIN_FUSED[0] = bool(args.fused)
+        FIN_PREFETCH[0] = bool(args.fin_prefetch)
         FIN_TIMING[0] = bool(args.fin_timing or args.fin_only_timing)
         FIN_ONLY_TIMING[0] = bool(args.fin_only_timing)
         fin_section(env)
         verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, nloc=NLOC,
-                       setup_barrier=FIN_SETUP_BARRIER[0], fused=FIN_FUSED[0], timing=FIN_TIMING[0],
+                       setup_barrier=FIN_SETUP_BARRIER[0], fused=FIN_FUSED[0], prefetch=FIN_PREFETCH[0],
+                       timing=FIN_TIMING[0],
                        secs=round(time.time() - t0, 1))
         emit(**verdict)
         if RANK == 0:
             os.makedirs(args.out, exist_ok=True)
             name = (f"VERDICT_fin_ep{EP}_nloc{NLOC}{'' if FIN_SETUP_BARRIER[0] else '_nb'}"
-                    f"{'_fused' if FIN_FUSED[0] else ''}{'_timing' if FIN_ONLY_TIMING[0] else ''}.json")
+                    f"{'_fused' if FIN_FUSED[0] else ''}{'_pf' if FIN_PREFETCH[0] else ''}"
+                    f"{'_timing' if FIN_ONLY_TIMING[0] else ''}.json")
             with open(os.path.join(args.out, name), "w") as f:
                 json.dump(verdict, f, indent=1)
         return

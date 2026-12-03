@@ -1620,8 +1620,22 @@ __global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2_lean_kernel(const
 // capacity (SMs x the occupancy of this kernel, at most kFinLeanCtasPerSm), so every push of every rank is issued
 // even while other CTAs poll. The kernel needs nothing from the stream after it, which may launch (PDL) once every CTA
 // has pushed. Grid: min(ep * rmax, SMs x occupancy) x 128.
+//
+// L2 prefetch (gen lever a2a_fin_prefetch; pf null: none): right after the dependency wait (the experts done, so the
+// HBM is free: the finalize and the combine are NVLink and latency bound) each CTA asks the L2 for its 1 / gridDim
+// slice of pf_bytes at pf -- the weight of the projection that follows the combine (the unpooler) -- as bulk prefetches
+// of at most kFinPfChunk bytes, one per thread at a time. A prefetch reads nothing back and writes nothing: no value
+// changes.
 // ==================================================================================================================
-__global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2c_kernel(const FinArgs a, const dep8a2a::V2CombineArgs cb)
+constexpr int64_t kFinPfChunk = 32768;
+
+DEP8_DI void prefetch_l2_bulk(void const* p, uint32_t bytes)
+{
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
+}
+
+__global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2c_kernel(
+    const FinArgs a, const dep8a2a::V2CombineArgs cb, uint8_t const* pf, int64_t pf_bytes)
 {
     __shared__ float s_part[8][4];
     __shared__ int s_tg[kV2TopK], s_ix[kV2TopK];
@@ -1630,6 +1644,14 @@ __global__ void __launch_bounds__(128, kFinLeanCtasPerSm) fin2c_kernel(const Fin
     for (int m = 0; m < 4; ++m)
         graw[m] = *reinterpret_cast<uint4 const*>(a.nw + 1024 * m + 8 * threadIdx.x); // immutable: before the wait
     cudaGridDependencySynchronize();
+    if (pf != nullptr)
+    {
+        int64_t const per = ((pf_bytes + gridDim.x - 1) / gridDim.x + 15) / 16 * 16;
+        int64_t const lo = (int64_t) blockIdx.x * per;
+        int64_t const hi = lo + per < pf_bytes ? lo + per : pf_bytes;
+        for (int64_t o = lo + (int64_t) threadIdx.x * kFinPfChunk; o < hi; o += (int64_t) blockDim.x * kFinPfChunk)
+            prefetch_l2_bulk(pf + o, (uint32_t) (hi - o < kFinPfChunk ? hi - o : kFinPfChunk));
+    }
     fin_lean_rows<1>(a, graw, s_part);
     uint8_t* const my_ws = cb.ws0 + (int64_t) cb.me * cb.ws_stride;
     uint8_t* const my_sy = cb.sy0 + (int64_t) cb.me * cb.sy_stride;
