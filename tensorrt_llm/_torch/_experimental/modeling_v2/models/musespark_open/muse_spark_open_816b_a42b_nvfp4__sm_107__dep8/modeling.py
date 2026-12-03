@@ -171,6 +171,7 @@ from . import dispatch as _dispatch
 from . import ctx_levers as _ctx_levers
 from . import gen_levers as _gen_levers
 from . import layers as _layers
+from . import online_eplb as _online_eplb
 from . import weights as _weights
 
 
@@ -720,6 +721,7 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
         result = _weights.load(self, weights, weight_mapper, self._plan)
         _weights.install_loaded_features(self, self._plan)
         _gen_levers.load_gen_levers(self)
+        _online_eplb.install(self)
         return result
 
     def post_load_weights(self) -> None:
@@ -730,8 +732,10 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
         """
         _weights.install_loaded_features(self, self._plan)
         _gen_levers.load_gen_levers(self, stage="post")
+        _online_eplb.install(self)
 
     def cache_derived_state(self) -> None:
         """``post_load_weights`` for the loader paths whose walk calls only this stage."""
         _weights.install_loaded_features(self, self._plan)
         _gen_levers.load_gen_levers(self, stage="post")
+        _online_eplb.install(self)
