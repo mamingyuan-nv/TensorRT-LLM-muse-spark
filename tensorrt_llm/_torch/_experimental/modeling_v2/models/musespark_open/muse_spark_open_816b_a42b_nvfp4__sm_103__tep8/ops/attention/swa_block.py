@@ -189,9 +189,13 @@ _CL4_TEP8_MAX_REQUESTS = (
 #: MUSESPARK_OPEN_TEP8_SWA_CL4_VFP8=1 (A/B only): CL4 keeps the window's V as its FP8 bytes in SMEM (74 KB) and
 #: widens them to f16 (exactly, the same values) at every P.V MMA instead of once on load.
 _CL4_VFP8 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_VFP8", "0") == "1"
-#: MUSESPARK_OPEN_TEP8_SWA_CL4_QK16=1 (A/B only): CL4's S = Q K^T as four chained f16 k16 MMAs per tile (the FP8 MMA's
-#: widened operands, without its separate f32 add of each k32 product).
-_CL4_QK16 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_QK16", "0") == "1"
+#: CL4's S = Q K^T: four chained f16 k16 MMAs per tile on the FP8 operands widened exactly (-DCL4_QK16=1, the default:
+#: how sm_103 runs the FP8 MMA, without its separate f32 add of each k32 product into S; lab-measured ~1 us/layer faster
+#: at 16..31 requests, the same error statistics). MUSESPARK_OPEN_TEP8_SWA_CL4_QK16=0 (A/B only): CL8's FP8 MMA.
+_CL4_QK16 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_QK16", "1") != "0"
+#: MUSESPARK_OPEN_TEP8_SWA_CL4_ONLINE=1 (A/B only, -DCL4_ONLINE=1): one pass over the warp's keys with running row
+#: maxima (O and l rescaled when one grows) instead of the two passes (maxima, then P / P.V / P.1).
+_CL4_ONLINE = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_ONLINE", "0") == "1"
 #: CL4's dynamic SMEM: the layout's end (SMEM_END in the source), V in f16 / in FP8.
 _CL4_SMEM = {False: 110_736, True: 75_920}
 #: CL8 debug knobs (engine failure): MUSESPARK_OPEN_SWA_CL8_PDL=0 launches CL8 without PDL;
@@ -363,6 +367,9 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
 // lane's ldmatrix address of dims 32kk.. in the chunk (swz8 of a row 16c + r is swz8 of row r + 1024c bytes)
 #ifndef CL4_QK16
 #define CL4_QK16 0
+#endif
+#ifndef CL4_ONLINE
+#define CL4_ONLINE 0
 #endif
 #if CL4_QK16
 // CL4_QK16: the FP8 MMA as sm_103 runs it (both operands widened to f16 exactly, two k16 MMAs per k32), with the four
@@ -947,6 +954,11 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
 #pragma unroll
   for (int kk = 0; kk < 2; ++kk)
     ka[kk] = sm32(smem + SK_OFF) + swz8(kh * HK + 8 * (mi >> 1) + rin, 2 * kk + (mi & 1));  // codespell:ignore
+#if CL4_ONLINE
+  // CL4_ONLINE: one pass. The row maxima run along the chunks (scaled, from CL8's floor -1e30); when one grows, the O
+  // and l gathered so far are scaled by 2^(old - new) before the chunk's P = 2^(s * scale - m) (<= 1) is added.
+  float ms_lo = -1.0e30f, ms_hi = -1.0e30f;
+#else
   float m_lo = NEG_INF, m_hi = NEG_INF;
 #pragma unroll 1
   for (int c = c_first; c <= c_last; ++c) {
@@ -963,6 +975,7 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
   m_lo = fmaxf(m_lo, __shfl_xor_sync(0xffffffffu, m_lo, 1)); m_lo = fmaxf(m_lo, __shfl_xor_sync(0xffffffffu, m_lo, 2));
   m_hi = fmaxf(m_hi, __shfl_xor_sync(0xffffffffu, m_hi, 1)); m_hi = fmaxf(m_hi, __shfl_xor_sync(0xffffffffu, m_hi, 2));
   const float ms_lo = fmaxf(m_lo * qk_scale, -1.0e30f), ms_hi = fmaxf(m_hi * qk_scale, -1.0e30f);
+#endif
   float oa[8][4], la[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
   for (int n = 0; n < 8; ++n) oa[n][0] = oa[n][1] = oa[n][2] = oa[n][3] = 0.f;
@@ -977,6 +990,21 @@ swa_cl8(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, co
       cl4_mask(s0, kbase + 16 * c, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
       cl4_mask(s1, kbase + 16 * c + 8, c4, jlo_lo, jhi_lo, jlo_hi, jhi_hi);
     }
+#if CL4_ONLINE
+    {
+      float cm_lo = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1])), cm_hi = fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3]));
+      cm_lo = fmaxf(cm_lo, __shfl_xor_sync(0xffffffffu, cm_lo, 1)); cm_lo = fmaxf(cm_lo, __shfl_xor_sync(0xffffffffu, cm_lo, 2));
+      cm_hi = fmaxf(cm_hi, __shfl_xor_sync(0xffffffffu, cm_hi, 1)); cm_hi = fmaxf(cm_hi, __shfl_xor_sync(0xffffffffu, cm_hi, 2));
+      const float nm_lo = fmaxf(ms_lo, cm_lo * qk_scale), nm_hi = fmaxf(ms_hi, cm_hi * qk_scale);
+      if (__any_sync(0xffffffffu, nm_lo > ms_lo || nm_hi > ms_hi)) {
+        const float al = f_ex2(ms_lo - nm_lo), ah = f_ex2(ms_hi - nm_hi);  // 1 for a row whose maximum stays
+#pragma unroll
+        for (int n = 0; n < 8; ++n) { oa[n][0] *= al; oa[n][1] *= al; oa[n][2] *= ah; oa[n][3] *= ah; }
+        la[0] *= al; la[1] *= al; la[2] *= ah; la[3] *= ah;
+        ms_lo = nm_lo; ms_hi = nm_hi;
+      }
+    }
+#endif
     const u32 a0 = ex2h2(f16x2(fmaf(s0[0], qk_scale, -ms_lo), fmaf(s0[1], qk_scale, -ms_lo)));
     const u32 a1 = ex2h2(f16x2(fmaf(s0[2], qk_scale, -ms_hi), fmaf(s0[3], qk_scale, -ms_hi)));
     const u32 a2 = ex2h2(f16x2(fmaf(s1[0], qk_scale, -ms_lo), fmaf(s1[1], qk_scale, -ms_lo)));
@@ -1322,7 +1350,7 @@ def _cl4_function(device: torch.device, pos64: bool, vfp8: Optional[bool] = None
     a capture is running."""
     vfp8 = _CL4_VFP8 if vfp8 is None else bool(vfp8)
     index = device.index if device.index is not None else torch.cuda.current_device()
-    key = (index, bool(pos64), vfp8, _CL4_QK16)
+    key = (index, bool(pos64), vfp8, _CL4_QK16, _CL4_ONLINE)
     fn = _CL4_FN.get(key)
     if fn is not None:
         return fn
@@ -1354,6 +1382,8 @@ def _cl4_function(device: torch.device, pos64: bool, vfp8: Optional[bool] = None
         opts.append(b"-DV_FP8=1")
     if _CL4_QK16:
         opts.append(b"-DCL4_QK16=1")
+    if _CL4_ONLINE:
+        opts.append(b"-DCL4_ONLINE=1")
     if pos64:
         opts.append(b"-DCL8_POS64")
     if _CL8_TRIGGER_END:
@@ -1395,7 +1425,9 @@ def _cl4_function(device: torch.device, pos64: bool, vfp8: Optional[bool] = None
         f"[musespark_open] swa_block CL4 (TEP8): MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS={_CL4_TEP8_MAX_REQUESTS} "
         f"compiled for sm_{major}{minor} on device {index} (regs {regs}, local {lmem} B, smem {smem} B, 2 CTA/SM "
         f"build, {clusters} co-resident 4-CTA clusters, cluster 4, 320 threads, 544 keys per CTA, V in SMEM as "
-        f"{'FP8' if vfp8 else 'f16'}, {'int64' if pos64 else 'int32'} positions, PDL {'on' if _CL8_PDL else 'off'})"
+        f"{'FP8' if vfp8 else 'f16'}, S {'chained f16' if _CL4_QK16 else 'FP8'} MMAs, "
+        f"{'one pass (running maxima)' if _CL4_ONLINE else 'two passes'}, {'int64' if pos64 else 'int32'} positions, "
+        f"PDL {'on' if _CL8_PDL else 'off'})"
     )
     return _CL4_FN[key]
 
