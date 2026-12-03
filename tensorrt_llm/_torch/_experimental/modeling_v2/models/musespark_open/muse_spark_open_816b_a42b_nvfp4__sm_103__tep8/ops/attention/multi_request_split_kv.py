@@ -114,14 +114,15 @@ if _sm107_env("MUSESPARK_OPEN_MR_STAGES"):
 #: sm103's ring depths.
 RING_STAGES = RING_STAGES_BY_SM[103]
 #: sm103 port (t48port-survey): KF651's ring depth on sm103 (VR runs 24 pages in sm107's larger shared memory;
-#: the ring depth changes no arithmetic or order): default 16, MUSESPARK_OPEN_DX_MR_KF651_STAGES=<n> overrides.
+#: the ring depth changes no arithmetic or order): default 20 (GB300 op bench 4005169: 16 loses, 20 wins);
+#: MUSESPARK_OPEN_DX_MR_KF651_STAGES=<n> overrides.
 
 #: dieexp KF651 (knob ``MUSESPARK_OPEN_DX_MR_KF651=1``, default off): the served build (full layers, E4M3 Q, device
 #: scales, 2 KV heads per rank, the 64-request build) runs the Kernel Factory fa-block-vr2 candidate 651fa0ca's split
 #: kernel (``multi_request_split_kv_kernel_kf651``, ring KF651_STAGES) and its combine (``_kf_post_kernel``: the
 #: kernel's tile-aligned partition, read from the slot map CTA 0 publishes). Order-only vs the served pair.
 KF651 = __import__("os").environ.get("MUSESPARK_OPEN_DX_MR_KF651", "") == "1"
-KF651_STAGES = int(__import__("os").environ.get("MUSESPARK_OPEN_DX_MR_KF651_STAGES", "") or 16)
+KF651_STAGES = int(__import__("os").environ.get("MUSESPARK_OPEN_DX_MR_KF651_STAGES", "") or 20)
 if KF651_STAGES <= 0 or KF651_STAGES % 4:
     raise ValueError(f"MUSESPARK_OPEN_DX_MR_KF651_STAGES={KF651_STAGES}: a positive multiple of 4")
 KF651_REGS_SOFTMAX = 208
