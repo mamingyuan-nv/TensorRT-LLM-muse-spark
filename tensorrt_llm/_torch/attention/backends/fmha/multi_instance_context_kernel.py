@@ -290,6 +290,7 @@ class MultiInstancePagedContextFmha:
         ablate_rescale: bool = False,
         rescale_cols: int = 16,
         p_smem: bool = False,
+        p_smem_late: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -341,7 +342,8 @@ class MultiInstancePagedContextFmha:
             self.p_off = 0
             self.inst_cols = s_stages * tile_n + D
         #: QK_j(t + 1) is issued before P.V_j(t).
-        self.p_early = p_sep or ablate_p_in_o or p_smem
+        #: p_smem_late (diagnostic, same values): P in shared memory with the default issue order.
+        self.p_early = p_sep or ablate_p_in_o or (p_smem and not p_smem_late)
         assert num_inst * self.inst_cols <= 512, "TMEM columns"
 
         self.mma_warp_id = 4 * num_inst

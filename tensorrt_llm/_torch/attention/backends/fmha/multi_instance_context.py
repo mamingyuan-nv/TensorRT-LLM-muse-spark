@@ -274,6 +274,7 @@ def _compiled_kernel(
     ablate_rescale: bool = False,
     rescale_cols: int = 16,
     p_smem: bool = False,
+    p_smem_late: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -300,6 +301,7 @@ def _compiled_kernel(
         ablate_rescale=ablate_rescale,
         rescale_cols=rescale_cols,
         p_smem=p_smem,
+        p_smem_late=p_smem_late,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -462,6 +464,7 @@ def paged_context_fmha_multi_instance(
     ablate_rescale: bool = False,
     rescale_cols: int = 16,
     p_smem: Optional[bool] = None,
+    p_smem_late: bool = False,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -504,6 +507,7 @@ def paged_context_fmha_multi_instance(
         bool(ablate_rescale),
         int(rescale_cols),
         bool(p_smem),
+        bool(p_smem_late),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
