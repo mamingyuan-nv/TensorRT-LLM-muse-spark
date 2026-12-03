@@ -278,17 +278,26 @@ def test_cl4_requests_independent(cl4, monkeypatch, reqs):
 BAND_MAX_ABS, BAND_MEAN_ABS = 0.0625, 5e-4
 
 
+#: The CL4 variants: the default (S as chained f16 k16 MMAs, two passes), CL8's FP8 MMA for S (A/B), one pass (A/B).
+VARIANTS = {"default": (True, False), "fp8_mma": (False, False), "one_pass": (True, True)}
+
+
 @GPU
+@pytest.mark.parametrize("variant", sorted(VARIANTS))
 @pytest.mark.parametrize("reqs", [17, 24, 31])
 @pytest.mark.parametrize("seed", [1, 2])
-def test_cl4_band_against_reference_and_cl8(cl4, reqs, seed):
-    """CL4 on a ``reqs``-request step: K/V bytes equal the op's reference (and CL8's), output within the band; CL8's
-    two-CTA build on the same inputs is the comparison (both printed as one JSON line)."""
+def test_cl4_band_against_reference_and_cl8(cl4, monkeypatch, reqs, seed, variant):
+    """CL4 (each variant) on a ``reqs``-request step: K/V bytes equal the op's reference (and CL8's), output within the
+    band; CL8's two-CTA build on the same inputs is the comparison (both printed as one JSON line, with the share of
+    outputs that differ from CL8 and from the default variant)."""
     sb = cl4
     op = sb.swa_block_multi_attention
     s = _step(reqs, seed=1000 * seed + reqs)
-    pool4, pool8, poolr = s["pool"].clone(), s["pool"].clone(), s["pool"].clone()
+    pool4, pool8, poolr, poold = (s["pool"].clone() for _ in range(4))
     assert sb._cl4_serves(2, reqs)
+    out_default = _call(op, s, poold)
+    monkeypatch.setattr(sb, "_CL4_QK16", VARIANTS[variant][0])
+    monkeypatch.setattr(sb, "_CL4_ONLINE", VARIANTS[variant][1])
     out4 = _call(op, s, pool4)
     out8 = _cl8_two_cta(sb, s, pool8)
     ref = _reference(op, s, poolr)
@@ -296,8 +305,13 @@ def test_cl4_band_against_reference_and_cl8(cl4, reqs, seed):
     assert torch.equal(pool4.view(torch.uint8), poolr.view(torch.uint8))
     assert torch.equal(pool4.view(torch.uint8), pool8.view(torch.uint8))
     e4, e8 = _errors(out4, ref), _errors(out8, ref)
-    differ = float((out4.view(torch.int16) != out8.view(torch.int16)).float().mean())
-    print("CL4_BAND " + json.dumps(dict(reqs=reqs, seed=seed, cl4=e4, cl8=e8, cl4_ne_cl8=differ)))
+
+    def ne(a, b):
+        return float((a.view(torch.int16) != b.view(torch.int16)).float().mean())
+
+    row = dict(reqs=reqs, seed=seed, variant=variant, cl4=e4, cl8=e8, cl4_ne_cl8=ne(out4, out8))
+    row["cl4_ne_default"] = ne(out4, out_default)
+    print("CL4_BAND " + json.dumps(row))
     assert e4["max_abs"] <= BAND_MAX_ABS and e4["mean_abs"] <= BAND_MEAN_ABS, e4
     assert e4["mean_abs"] <= 1.1 * e8["mean_abs"], (e4, e8)
     assert e4["ulp_le2"] >= e8["ulp_le2"] - 0.005, (e4, e8)
