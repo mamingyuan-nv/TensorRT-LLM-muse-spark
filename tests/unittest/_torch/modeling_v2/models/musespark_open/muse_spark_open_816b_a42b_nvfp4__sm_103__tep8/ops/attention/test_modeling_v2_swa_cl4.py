@@ -286,7 +286,7 @@ VARIANTS = {"default": (True, False), "fp8_mma": (False, False), "one_pass": (Tr
 @pytest.mark.parametrize("variant", sorted(VARIANTS))
 @pytest.mark.parametrize("reqs", [17, 24, 31])
 @pytest.mark.parametrize("seed", [1, 2])
-def test_cl4_band_against_reference_and_cl8(cl4, monkeypatch, reqs, seed, variant):
+def test_cl4_band_against_reference_and_cl8(cl4, monkeypatch, record_property, reqs, seed, variant):
     """CL4 (each variant) on a ``reqs``-request step: K/V bytes equal the op's reference (and CL8's), output within the
     band; CL8's two-CTA build on the same inputs is the comparison (both printed as one JSON line, with the share of
     outputs that differ from CL8 and from the default variant)."""
@@ -312,6 +312,7 @@ def test_cl4_band_against_reference_and_cl8(cl4, monkeypatch, reqs, seed, varian
     row = dict(reqs=reqs, seed=seed, variant=variant, cl4=e4, cl8=e8, cl4_ne_cl8=ne(out4, out8))
     row["cl4_ne_default"] = ne(out4, out_default)
     print("CL4_BAND " + json.dumps(row))
+    record_property("cl4_band", json.dumps(row))
     assert e4["max_abs"] <= BAND_MAX_ABS and e4["mean_abs"] <= BAND_MEAN_ABS, e4
     assert e4["mean_abs"] <= 1.1 * e8["mean_abs"], (e4, e8)
     assert e4["ulp_le2"] >= e8["ulp_le2"] - 0.005, (e4, e8)
@@ -356,14 +357,13 @@ def test_cl4_v_fp8_same_bits(cl4, reqs):
 
 @GPU
 @pytest.mark.parametrize("vfp8", [False, True])
-def test_cl4_build_fits_one_wave(cl4, vfp8):
+def test_cl4_build_fits_one_wave(cl4, record_property, vfp8):
     """Both CL4 builds keep the 62 clusters of a 31-request step co-resident (two CTAs per SM)."""
     sb = cl4
     fn = sb._cl4_function(torch.device("cuda", torch.cuda.current_device()), False, vfp8)
-    print(
-        "CL4_BUILD "
-        + json.dumps(dict(vfp8=vfp8, smem=fn[2], clusters=fn[3], regs=fn[4], local=fn[5]))
-    )
+    row = dict(vfp8=vfp8, smem=fn[2], clusters=fn[3], regs=fn[4], local=fn[5])
+    print("CL4_BUILD " + json.dumps(row))
+    record_property("cl4_build", json.dumps(row))
     assert fn[3] >= 31 * HKV and fn[4] <= 96
 
 
