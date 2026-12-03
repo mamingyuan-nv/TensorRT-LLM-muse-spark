@@ -275,6 +275,7 @@ def _compiled_kernel(
     rescale_cols: int = 16,
     p_smem: bool = False,
     p_smem_late: bool = False,
+    dyn_issue: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -302,6 +303,7 @@ def _compiled_kernel(
         rescale_cols=rescale_cols,
         p_smem=p_smem,
         p_smem_late=p_smem_late,
+        dyn_issue=dyn_issue,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -465,6 +467,7 @@ def paged_context_fmha_multi_instance(
     rescale_cols: int = 16,
     p_smem: Optional[bool] = None,
     p_smem_late: bool = False,
+    dyn_issue: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -489,6 +492,9 @@ def paged_context_fmha_multi_instance(
     assert stats is None or trace is None
     if p_smem is None:
         p_smem = pipe_requested() and plan.tile_n == 64 and int(s_stages) == 1 and not p_sep
+    if dyn_issue is None:
+        dyn_issue = (dyn_requested() and int(s_stages) == 1 and not (p_sep or p_smem or ablate_p_in_o)
+                     and trace is None)
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -508,6 +514,7 @@ def paged_context_fmha_multi_instance(
         int(rescale_cols),
         bool(p_smem),
         bool(p_smem_late),
+        bool(dyn_issue),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -599,6 +606,16 @@ PIPE_ENV = "MUSESPARK_OPEN_MI_FMHA_PIPE"
 @functools.lru_cache(maxsize=1)
 def pipe_requested() -> bool:
     return _env_flag(PIPE_ENV)
+
+
+#: ``1``: the MMA warp issues each key tile's P.V / next QK per instance in P-arrival order instead of instance
+#: order (``MultiInstancePagedContextFmha(dyn_issue=True)``); bitwise the same output. Default off.
+DYN_ENV = "MUSESPARK_OPEN_MI_FMHA_DYN"
+
+
+@functools.lru_cache(maxsize=1)
+def dyn_requested() -> bool:
+    return _env_flag(DYN_ENV)
 
 
 @functools.lru_cache(maxsize=1)

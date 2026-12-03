@@ -291,6 +291,7 @@ class MultiInstancePagedContextFmha:
         rescale_cols: int = 16,
         p_smem: bool = False,
         p_smem_late: bool = False,
+        dyn_issue: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -302,6 +303,10 @@ class MultiInstancePagedContextFmha:
         assert rescale_cols in (16, 32, 64)
         assert not p_smem or (s_stages == 1 and not p_sep and not ablate_p_in_o and tile_n == 64)
         self.p_smem = p_smem
+        #: dyn_issue: per key tile the MMA warp issues P.V_j / QK_j(t + 1) of whichever instance's P arrived first
+        #: (polls p_full of the pending instances) instead of instance order 0..ni-1; same MMAs, bitwise.
+        assert not dyn_issue or (s_stages == 1 and not (p_sep or ablate_p_in_o or p_smem) and not trace)
+        self.dyn_issue = dyn_issue
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.h_r = num_heads // num_kv_heads
@@ -820,33 +825,51 @@ class MultiInstancePagedContextFmha:
                                               tSrQ[None, None, None, q_base + j],
                                               tSrK[None, None, None, k_slot],
                                               s_full, s_empty, j, n + 1)  # fmt: skip
-                    for j in cutlass.range_constexpr(ni):
-                        if cutlass.const_expr(self.s_stages == 2):
-                            if has_next:
-                                self.issue_qk(qk_tiled_mma, tStS[j],
-                                              tSrQ[None, None, None, q_base + j],
-                                              tSrK[None, None, None, k_slot],
-                                              s_full, s_empty, j, n + 1)  # fmt: skip
-                        cute.arch.mbarrier_wait(p_full + j, p_ph)
-                        if cutlass.const_expr(self.trace):
-                            if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
-                                trace[step_base + (8 + j) * TRACE_STEPS + t - t0] = (
-                                    cute.arch.clock64()
-                                )
-                        self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
-                                      tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
-                        self.commit(p_empty + j)
-                        if cutlass.const_expr(self.s_stages == 1 and not self.p_early):
-                            if has_next:
-                                self.issue_qk(qk_tiled_mma, tStS[j],
-                                              tSrQ[None, None, None, q_base + j],
-                                              tSrK[None, None, None, k_slot],
-                                              s_full, s_empty, j, n + 1)  # fmt: skip
-                        if cutlass.const_expr(self.trace):
-                            if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
-                                trace[step_base + (12 + j) * TRACE_STEPS + t - t0] = (
-                                    cute.arch.clock64()
-                                )
+                    if cutlass.const_expr(self.dyn_issue):
+                        # Issue each instance as soon as its P arrived (warp-uniform: all lanes saw the phase).
+                        pending = Int32((1 << ni) - 1)
+                        while pending != 0:
+                            for j in cutlass.range_constexpr(ni):
+                                if (pending >> j) & 1 != 0:
+                                    ok = cute.arch.mbarrier_try_wait(p_full + j, p_ph)
+                                    if cute.arch.vote_ballot_sync(ok) == Int32(-1):
+                                        self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
+                                                      tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
+                                        self.commit(p_empty + j)
+                                        if has_next:
+                                            self.issue_qk(qk_tiled_mma, tStS[j],
+                                                          tSrQ[None, None, None, q_base + j],
+                                                          tSrK[None, None, None, k_slot],
+                                                          s_full, s_empty, j, n + 1)  # fmt: skip
+                                        pending = pending & Int32(~(1 << j))
+                    else:
+                        for j in cutlass.range_constexpr(ni):
+                            if cutlass.const_expr(self.s_stages == 2):
+                                if has_next:
+                                    self.issue_qk(qk_tiled_mma, tStS[j],
+                                                  tSrQ[None, None, None, q_base + j],
+                                                  tSrK[None, None, None, k_slot],
+                                                  s_full, s_empty, j, n + 1)  # fmt: skip
+                            cute.arch.mbarrier_wait(p_full + j, p_ph)
+                            if cutlass.const_expr(self.trace):
+                                if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                                    trace[step_base + (8 + j) * TRACE_STEPS + t - t0] = (
+                                        cute.arch.clock64()
+                                    )
+                            self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
+                                          tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
+                            self.commit(p_empty + j)
+                            if cutlass.const_expr(self.s_stages == 1 and not self.p_early):
+                                if has_next:
+                                    self.issue_qk(qk_tiled_mma, tStS[j],
+                                                  tSrQ[None, None, None, q_base + j],
+                                                  tSrK[None, None, None, k_slot],
+                                                  s_full, s_empty, j, n + 1)  # fmt: skip
+                            if cutlass.const_expr(self.trace):
+                                if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                                    trace[step_base + (12 + j) * TRACE_STEPS + t - t0] = (
+                                        cute.arch.clock64()
+                                    )
                     p_ph ^= 1
                     self.commit(kv_empty + v_slot)
                     if has_next:
