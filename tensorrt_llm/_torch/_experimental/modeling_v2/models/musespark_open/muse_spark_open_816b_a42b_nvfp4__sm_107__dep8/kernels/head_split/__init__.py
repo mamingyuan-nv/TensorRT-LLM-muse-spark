@@ -42,7 +42,7 @@ def call_fuse_ratio(route: Any, q_lens: tuple, kv_lens: tuple) -> float:
 def call_kept_ratio(route: Any, q_lens: tuple, kv_lens: tuple) -> tuple:
     """The sink's kept ratio of a rank's whole call: with ``mi_head_split`` (A+) armed, a split owner whose kept KV-head
     count K is in ``context_mi_fmha.OWNER_KEPT`` runs MI's kept-head plan where MI takes the call unsplit and it is in MI's
-    domain (``decide_owner``'s own conditions, the same cached decision): ratio 1.0 for those K (bit K // 2 of the mask);
+    domain (``decide_owner``'s own conditions, the same cached decision): ratio 1.0 for those K (bit K of the mask);
     every other K (and any call A+ does not take) runs FUSE, charged ``call_fuse_ratio``. (1.0, 0) otherwise."""
     from ..context_fuse_fmha import route as _fuse_route
 

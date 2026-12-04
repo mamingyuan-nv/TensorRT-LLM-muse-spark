@@ -333,8 +333,8 @@ HELPER_KV_HEADS = 2
 
 
 def owner_kept_mask() -> int:
-    """``OWNER_KEPT`` as the plan's kept-count mask (bit K // 2; head_split_plan.owner_ratio)."""
-    return sum(1 << (k // 2) for k in OWNER_KEPT)
+    """``OWNER_KEPT`` as the plan's kept-count mask (bit K; head_split_plan.owner_ratio)."""
+    return sum(1 << k for k in OWNER_KEPT)
 #: Seconds between A+ engagement lines.
 APLUS_REPORT_S = 60.0
 

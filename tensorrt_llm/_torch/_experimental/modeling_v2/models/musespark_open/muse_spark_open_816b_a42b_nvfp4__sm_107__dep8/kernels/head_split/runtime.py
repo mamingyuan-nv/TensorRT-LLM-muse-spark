@@ -263,7 +263,9 @@ class HeadSplitRuntime:
         n, kv = call.new_len, call.kv_len
         pages = -(-kv // _sink.PAGE)
         nsub = 2 * pages
-        share_kv = nsub * _sink.SHARE_SUB_BYTES
+        w = int(role.share_heads)                           # KV heads a share (1 or 2)
+        share_kv = nsub * w * _sink.PAGE * _sink.HEAD_BYTES
+        qb = w * _sink.Q_PER_KV * _sink.HEAD_BYTES          # a share's e4m3 query bytes per token
         k = len(role.outgoing)
         if k * share_kv > self.sink.stg_cap:
             raise RuntimeError(f"{TAG} dep8 ctx_head_split: owner staging {k * share_kv} > {self.sink.stg_cap} bytes (the sink "
@@ -288,7 +290,7 @@ class HeadSplitRuntime:
             self.pk.wait_stream(cur)
             self.pk.wait_stream(self.ce)                    # the staging's previous push is done
             self.lib.call("dep8_hs_gather", self.staging.data_ptr(), share_kv, kv_pool.data_ptr(), sub.data_ptr(),
-                          heads.data_ptr(), nsub, k, ctas, self.pk.cuda_stream)
+                          heads.data_ptr(), nsub, k, ctas, self.pk.cuda_stream, w)
             sub.record_stream(self.pk)
             self.ce.wait_stream(self.pk)
             self.ce.wait_stream(cur)                        # q / scales folded; this owner's O staging of g - 2 consumed
@@ -300,14 +302,14 @@ class HeadSplitRuntime:
             base = self.rx[o.helper].data_ptr() + par * self.sink.rx_cap + o.rx_offset
             if direct:   # share j's 2 heads (heads[j]) straight into the slot: the staged layout, SM stores to the peer
                 self.lib.call("dep8_hs_gather", base, share_kv, kv_pool.data_ptr(), sub.data_ptr(), heads.data_ptr() + 4 * j,
-                              nsub, 1, ctas, self.ce.cuda_stream)
+                              nsub, 1, ctas, self.ce.cuda_stream, w)
             else:
                 self.lib.call("dep8_hs_copy2d", base, share_kv, self.staging.data_ptr() + j * share_kv, share_kv, share_kv, 1,
                               self.ce.cuda_stream)
             qdst = base + share_kv
-            self.lib.call("dep8_hs_copy2d", qdst, 16 * 64, q_rows.data_ptr() + 8 * o.first_kv_head * 64,
-                          q_rows.stride(0), 16 * 64, n, self.ce.cuda_stream)
-            sdst = qdst + n * 16 * 64
+            self.lib.call("dep8_hs_copy2d", qdst, qb, q_rows.data_ptr() + 8 * o.first_kv_head * 64,
+                          q_rows.stride(0), qb, n, self.ce.cuda_stream)
+            sdst = qdst + n * qb
             self.lib.call("dep8_hs_copy2d", sdst, 8, bmm1.data_ptr(), 8, 8, 1, self.ce.cuda_stream)
             self.lib.call("dep8_hs_copy2d", sdst + 8, 4, bmm2.data_ptr(), 4, 4, 1, self.ce.cuda_stream)
             # one data flag per (owner, helper), after the helper's last share: every earlier store of that helper's shares (copy
@@ -330,7 +332,7 @@ class HeadSplitRuntime:
             census_layers.append((ev0, ev1))
         cur.wait_stream(self.ce)                            # every data flag written before the kept FUSE takes the SMs
         self.counters["split_layers_owner"] += 1
-        self.counters["pushed_bytes"] += k * (share_kv + n * 1024)
+        self.counters["pushed_bytes"] += k * (share_kv + n * qb)
         pairs = sum(1 for o in role.outgoing if o.last_to_helper)
         if pairs != k:   # several shares to one helper: counted, and the first one proves the path ran (served-log engagement)
             self.counters["multi_layers_owner"] = self.counters.get("multi_layers_owner", 0) + 1
@@ -374,34 +376,37 @@ class HeadSplitRuntime:
         """On the compute stream after the kept-heads FUSE: wait every helper's done flag, copy the returned O columns in."""
         cur = torch.cuda.current_stream()
         tok, par, n = self.token(role.step, call.gidx), call.gidx & 1, call.new_len
+        w = int(role.share_heads)
         for o in role.outgoing:
             if o.last_to_helper:   # one done flag per helper, written after its last share
                 self._wait(cur, DONE_W + 2 * o.helper + par, tok)
-        for o in role.outgoing:
-            src = self.ox[self.rank, par * self.sink.o_cap + o.o_offset: par * self.sink.o_cap + o.o_offset + n * 2048]
-            cols = slice(8 * o.first_kv_head * 64, 8 * (o.first_kv_head + 2) * 64)
-            rows[call.row0:call.row0 + n, cols].copy_(src.view(torch.bfloat16).view(n, 1024))
+        for o in role.outgoing:   # a share's O: n rows x (8 x w) query heads x 64 BF16
+            src = self.ox[self.rank, par * self.sink.o_cap + o.o_offset: par * self.sink.o_cap + o.o_offset + n * w * 1024]
+            cols = slice(8 * o.first_kv_head * 64, 8 * (o.first_kv_head + w) * 64)
+            rows[call.row0:call.row0 + n, cols].copy_(src.view(torch.bfloat16).view(n, w * 512))
 
     # -- helper --------------------------------------------------------------------------------------------------
     def helper_run(self, role: "_sink.Role", gidx: int) -> None:
         """After this layer's own attention, on the compute stream: every received share of this layer."""
         cur = torch.cuda.current_stream()
         tok, par = self.token(role.step, gidx), gidx & 1
+        w = int(role.share_heads)           # KV heads a share (1 or 2); its queries are 8 x w heads
+        qb = w * _sink.Q_PER_KV * _sink.HEAD_BYTES
         for inc in role.incoming:
             n, d = inc.new_len, inc.prefix_len
             pages = -(-(d + n) // _sink.PAGE)
-            share_kv = 2 * pages * _sink.SHARE_SUB_BYTES
+            share_kv = 2 * pages * w * _sink.PAGE * _sink.HEAD_BYTES
             off = par * self.sink.rx_cap + inc.rx_offset
-            slot = self.rx[self.rank, off:off + share_kv + n * 1024 + _sink.SCALE_PAD]
-            pool = slot[:share_kv].view(torch.float8_e4m3fn).view(2 * pages, 2, _sink.PAGE, 64)
-            q = slot[share_kv:share_kv + n * 1024].view(torch.float8_e4m3fn).view(n, 16, 64)
-            words = slot[share_kv + n * 1024:share_kv + n * 1024 + 12].view(torch.float32)
-            out = self.ox[inc.owner, par * self.sink.o_cap + inc.o_offset: par * self.sink.o_cap + inc.o_offset + n * 2048]
+            slot = self.rx[self.rank, off:off + share_kv + n * qb + _sink.SCALE_PAD]
+            pool = slot[:share_kv].view(torch.float8_e4m3fn).view(2 * pages, w, _sink.PAGE, 64)
+            q = slot[share_kv:share_kv + n * qb].view(torch.float8_e4m3fn).view(n, 8 * w, 64)
+            words = slot[share_kv + n * qb:share_kv + n * qb + 12].view(torch.float32)
+            out = self.ox[inc.owner, par * self.sink.o_cap + inc.o_offset: par * self.sink.o_cap + inc.o_offset + n * w * 1024]
             if inc.first_of_owner:   # one data flag per (owner, helper): it covers every share of this owner on this rank
                 self._wait(cur, DATA_W + 2 * inc.owner + par, tok)
-            rows = out.view(torch.bfloat16).view(n, 1024)
+            rows = out.view(torch.bfloat16).view(n, w * 512)
             if self.mi_helper is None or not self.mi_helper(q, pool, n, d, words, rows):   # A+ (mi_head_split), else FUSE
-                bt, reqs, units = self._helper_tables(n, d)
+                bt, reqs, units = self._helper_tables(n, d, w)
                 self.fuse_op(q=q, kv_pool=pool, block_tables=bt, reqs=reqs, units=units, bmm1=words[:2], bmm2=words[2:3],
                              out=rows, mma_k=self.mma_k or self.mma_k_of())
             if inc.last_of_owner:    # one done flag per (helper, owner), after the owner's last share on this rank
@@ -430,15 +435,15 @@ class HeadSplitRuntime:
             self._cache_put(key, dev)
         return dev
 
-    def _helper_tables(self, n: int, d: int):
-        key = ("helper", n, d)
+    def _helper_tables(self, n: int, d: int, w: int = 2):
+        key = ("helper", n, d, w)
         got = self._cache.get(key)
         if got is None:
             from ...ops.attention.context_fuse_fmha import tables
 
             pages = -(-(d + n) // _sink.PAGE)
             reqs, units = tables([n], [d + n])
-            units = units[units[:, 1] < 2].contiguous()      # KV heads 0 / 1 of the compact pool
+            units = units[units[:, 1] < w].contiguous()      # the share's KV heads 0 .. w - 1 of the compact pool
             bt = torch.zeros(1, 2, pages, dtype=torch.int32)
             k = torch.arange(0, 2 * pages, 2, dtype=torch.int32)
             bt[0, 0], bt[0, 1] = k, k + 1

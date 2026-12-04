@@ -20,7 +20,7 @@ import torch
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
 SOURCE = "head_split.cu"
 LIBRARY_NAME = "dep8_head_split"
-ABI = 1
+ABI = 2
 NVCC_FLAGS = ("-O3", "-std=c++17")
 _LOCK = threading.Lock()
 _LOADED: Optional[SimpleNamespace] = None
@@ -60,7 +60,7 @@ def _bind(path: str) -> SimpleNamespace:
     lib = ctypes.CDLL(path)
     lib.dep8_hs_abi.restype = i
     lib.dep8_hs_last_error.restype = ctypes.c_char_p
-    for fn, args in (("dep8_hs_gather", [vp, ll, vp, vp, vp, i, i, i, vp]),
+    for fn, args in (("dep8_hs_gather", [vp, ll, vp, vp, vp, i, i, i, vp, i]),
                      ("dep8_hs_copy2d", [vp, sz, vp, sz, sz, sz, vp]),
                      ("dep8_hs_flag_write", [vp, u, vp]),
                      ("dep8_hs_flag_wait", [vp, u, i, vp]),

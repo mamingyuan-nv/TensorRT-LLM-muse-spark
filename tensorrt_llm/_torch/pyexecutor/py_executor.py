@@ -941,7 +941,7 @@ class PyExecutor:
         self._head_split_rows_every = int(os.environ.get("TLLM_HEAD_SPLIT_ROWS_LOG", "0") or 0)
         if self._head_split is not None:
             logger.info("context head split on: the model takes a per-step plan (deep chunks above the step's mean "
-                        "global-attention work ship 2-KV-head shares to ranks below it), built on every attention-DP "
+                        "global-attention work ship shares of 2 KV heads (1 with TLLM_HEAD_SPLIT_SHARE_HEADS=1) to ranks below it), built on every attention-DP "
                         "rank from the rows gathered with the forward's batch sizes; share-count planner "
                         f"{'search' if self._head_split_planner & 1 else 'greedy'}"
                         f"{', several shares per helper' if self._head_split_planner & 2 else ''} "
@@ -10635,8 +10635,8 @@ class PyExecutor:
                 st["multi_shares"] += len(plan.shares) - len(pairs)
             heads = int(rows[0][6])
             for c in plan.chunks:
-                sent = sum(1 for s_ in plan.shares if s_.owner_rank == c.owner_rank and s_.req_id == c.req_id)
-                ratio = head_split_owner_ratio(rows[c.owner_rank], heads - 2 * sent)
+                sent = sum(int(s_.num_kv_heads) for s_ in plan.shares if s_.owner_rank == c.owner_rank and s_.req_id == c.req_id)
+                ratio = head_split_owner_ratio(rows[c.owner_rank], heads - sent)
                 if ratio > 1.0:
                     st["charged"] += 1
                     st["charged_ratio"] += ratio
