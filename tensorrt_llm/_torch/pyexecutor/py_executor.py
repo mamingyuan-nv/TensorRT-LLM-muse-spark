@@ -141,8 +141,9 @@ from .scheduler.adp_router import (CTX_LATE_BIND_ENV, GEN_FIT_BIND_ENV,
                                    ctx_late_bind_park, ctx_late_bind_slots,
                                    gen_fit_bind,
                                    gen_fit_bind_max_rounds,
-                                   gen_fit_room_of_gate, late_bind_room,
-                                   predict_bind_ranks, unplaced_requests)
+                                   gen_fit_room_of_gate, is_parked_context,
+                                   late_bind_room, predict_bind_ranks,
+                                   unplaced_requests)
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -1237,6 +1238,7 @@ class PyExecutor:
         )
         self._init_ctx_late_bind()
         self._init_gen_fit_bind()
+        self._init_ctx_land_wait()
 
         self.previous_batch: Optional[BatchState] = None
         # F3: consecutive forward-vetoed iterations, and the streak after which
@@ -5022,6 +5024,109 @@ class PyExecutor:
         any_rank_terminal_no_fit = any(status[1] for status in all_rank_status)
         return all_ranks_fetched and any_rank_terminal_no_fit
 
+    #: TRTLLM_SCHED_CTX_LAND_WAIT_MS=<W> (default 0 = off; read once, the same on every rank).
+    CTX_LAND_WAIT_ENV = "TRTLLM_SCHED_CTX_LAND_WAIT_MS"
+    #: Seconds between two ctx land-wait INFO lines per rank.
+    CTX_LAND_WAIT_LOG_S = 60.0
+    #: Poll period of the wait, seconds (sleeping releases the GIL to the KV pool's threads that land the prefixes).
+    CTX_LAND_WAIT_POLL_S = 0.0005
+
+    def _init_ctx_land_wait(self) -> None:
+        """Schedule a context server's parked first chunks into the pass whose forward they can make
+        (TRTLLM_SCHED_CTX_LAND_WAIT_MS=<W>, default 0 = off).
+
+        Under the overlap loop a pass is scheduled right after the request fetch, while the previous forward has only
+        just started on the GPU, and that pass's forward runs only after it. A context request bound at this fetch (or
+        one whose prefix lookup or landing on an external KV pool is still in flight: adp_router.is_parked_context) is
+        kept out of the pass by the pool's gate, so it waits a whole step even when its prefix lands long before the
+        forward it could have joined starts; on an attention-DP context server its rank pads that step if it has
+        nothing else (opt README 17.1: the bind-to-start step, ~16 % of a DEP4 context server's device time).
+
+        With W > 0, before the scheduler runs, the executor waits while a parked first chunk on this rank is still
+        parked, the GPU still runs what was queued before the wait (an event recorded at the wait's start: the step
+        in flight), and that request has been parked for less than W ms since this wait first saw it. So a prefix
+        that lands while the GPU is busy anyway joins this pass; the wait never outlives the step in flight (at worst
+        the GPU then waits for this pass's host preparation), and a load stuck longer than W stops being waited for.
+        Causal: only the present state (parked flags, the GPU event, elapsed time). No request's tokens, placement or
+        numerics change; ranks need not wait alike (the scheduler's collectives line them up). Off: nothing changes.
+        """
+        raw = (os.environ.get(self.CTX_LAND_WAIT_ENV, "0") or "0").strip()
+        try:
+            ms = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{self.CTX_LAND_WAIT_ENV} must be a number of milliseconds, got {raw!r}") from exc
+        if ms < 0:
+            raise ValueError(f"{self.CTX_LAND_WAIT_ENV} must be >= 0, got {raw!r}")
+        self._ctx_land_wait_s = ms / 1e3
+        self._ctx_land_wait_seen: Dict[int, float] = {}  # parked request id -> when a wait first saw it parked
+        self._ctx_land_wait_stats: Counter = Counter()
+        self._ctx_land_wait_t_log = None
+        if self._ctx_land_wait_s > 0:
+            logger.info(f"{self.CTX_LAND_WAIT_ENV}={ms:g}: a pass waits for its rank's parked first chunks while the "
+                        f"step in flight runs (each request at most {ms:g} ms after first seen parked)")
+
+    def _ctx_land_wait(self) -> None:
+        """TRTLLM_SCHED_CTX_LAND_WAIT_MS (see _init_ctx_land_wait): wait before the schedule; no-op when off."""
+        cap = getattr(self, "_ctx_land_wait_s", 0.0)
+        if cap <= 0 or self.is_warmup:
+            return
+        now = time.monotonic()
+        seen = self._ctx_land_wait_seen
+        parked = {}
+        for req in self.active_requests:
+            try:
+                if is_parked_context(req):
+                    parked[req.py_request_id] = req
+            except Exception:  # noqa: BLE001 - a request without a state is not waited for
+                continue
+        # First-seen times of the requests parked now (the others are dropped: they started, finished or left).
+        self._ctx_land_wait_seen = seen = {rid: seen.get(rid, now) for rid in parked}
+        due = {rid: seen[rid] + cap for rid in parked if seen[rid] + cap > now}
+        stats = self._ctx_land_wait_stats
+        stats["passes"] += 1
+        if due:
+            event = torch.cuda.Event()
+            event.record()  # behind the step in flight: done when the GPU has drained what is queued so far
+            start = now
+            why = "deadline"
+            while True:
+                if event.query():
+                    why = "drain"
+                    break
+                left = [rid for rid, end in due.items() if end > now and is_parked_context(parked[rid])]
+                if not left:
+                    why = "ready" if all(not is_parked_context(parked[rid]) for rid in due) else "deadline"
+                    break
+                time.sleep(self.CTX_LAND_WAIT_POLL_S)
+                now = time.monotonic()
+            waited_us = int((now - start) * 1e6)
+            ready = sum(1 for rid in due if not is_parked_context(parked[rid]))
+            stats["waits"] += 1
+            stats["wait_us"] += waited_us
+            stats["wait_max_us"] = max(stats["wait_max_us"], waited_us)
+            stats["by_" + why] += 1
+            stats["requests"] += len(due)
+            stats["readied"] += ready
+        self._ctx_land_wait_log(now)
+
+    def _ctx_land_wait_log(self, now: float) -> None:
+        """One INFO line per CTX_LAND_WAIT_LOG_S on each rank (decision-neutral)."""
+        if self._ctx_land_wait_t_log is None:
+            self._ctx_land_wait_t_log = now
+            return
+        if now - self._ctx_land_wait_t_log < self.CTX_LAND_WAIT_LOG_S:
+            return
+        st = self._ctx_land_wait_stats
+        waits = max(1, st["waits"])
+        logger.info(
+            f"[ctx land wait] over {now - self._ctx_land_wait_t_log:.0f} s: {st['passes']} passes, {st['waits']} "
+            f"waited ({st['by_ready']} until every waited request was ready, {st['by_drain']} until the GPU drained, "
+            f"{st['by_deadline']} at the per-request limit), wait {st['wait_us'] / 1e3:.0f} ms in all, mean "
+            f"{st['wait_us'] / 1e3 / waits:.1f} ms, max {st['wait_max_us'] / 1e3:.1f} ms; {st['requests']} parked first "
+            f"chunks waited for, {st['readied']} ready for this pass")
+        st.clear()
+        self._ctx_land_wait_t_log = now
+
     def _l1_scheduling_gate(self, hold: bool) -> None:
         """TRTLLM_KV_L1_GLOBAL: no cross-worker pin is taken from the capacity
         scheduler's plan through prepare_resources (it would take pages the
@@ -5123,6 +5228,7 @@ class PyExecutor:
                     request.py_draft_tokens = [0] * self.max_total_draft_tokens
                 request.draft_tokens = [0] * self.max_total_draft_tokens
 
+        self._ctx_land_wait()
         self._l1_scheduling_gate(True)
         scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
         )
