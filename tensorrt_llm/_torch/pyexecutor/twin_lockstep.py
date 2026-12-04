@@ -23,8 +23,11 @@ same sequence number on both sides (checked at every exchange).
 
 Rendezvous: ``TRTLLM_TWIN_RENDEZVOUS`` is a directory both instances see (a fresh one per launch);
 ``TRTLLM_TWIN_INSTANCE`` is 0, 1, or ``auto`` (the first instance to claim the
-rendezvous is 0: one environment for both servers of a pair). Instance 0's rank 0 opens a TCP store and writes its address to
-``<dir>/twin.addr`` (the address first, then the store: the clients wait for the file); every process joins it.
+rendezvous is 0: one environment for both servers of a pair), or ``auto_pairs`` (any even number of instances share
+one rendezvous directory and pair up in arrival order: the k-th claimant is instance ``k % 2`` of pair ``k // 2``, whose
+rendezvous is ``<dir>/pair<k // 2>``; one environment for every server of a deployment with several pairs).
+Instance 0's rank 0 opens a TCP store and writes its address to ``<dir>/twin.addr`` (the address first, then the
+store: the clients wait for the file); every process joins it.
 The per-iteration exchange runs on a TCP socket per rank pair (``TRTLLM_TWIN_CHANNEL=socket``, the default) or a
 two-process gloo group (``gloo``). ``group16()`` is the 16-process gloo process group a model builds its
 cross-instance fabric buffers over (``McastGPUBuffer``'s ``process_group`` path).
@@ -156,6 +159,29 @@ def _claim_instance(rdv: str, local_rank: int) -> int:
     return int(mpi_comm().bcast(inst, root=0))
 
 
+def _claim_pair_slot(rdv: str, local_rank: int) -> tuple:
+    """``TRTLLM_TWIN_INSTANCE=auto_pairs``: rank 0 takes the lowest free ``<rdv>/slot<k>.claim`` (exclusive creates,
+    atomic on a shared file system) and tells its own instance's ranks (MPI broadcast). Returns (instance ``k % 2``, pair
+    ``k // 2``). The directory must be fresh for every launch, and the number of claimants even: the last of an odd
+    number waits for a partner until the store timeout."""
+    from tensorrt_llm._utils import mpi_comm
+
+    slot = None
+    if local_rank == 0:
+        k = 0
+        while slot is None:
+            try:
+                fd = os.open(os.path.join(rdv, f"slot{k}.claim"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                k += 1
+                continue
+            os.write(fd, f"{socket.gethostname()} {os.getpid()}\n".encode())
+            os.close(fd)
+            slot = k
+    slot = int(mpi_comm().bcast(slot, root=0))
+    return slot % 2, slot // 2
+
+
 class Twin:
     """The pairing of this process with its counterpart in the other instance (one per process, ``get``)."""
 
@@ -167,9 +193,16 @@ class Twin:
             raise ValueError(f"{RENDEZVOUS_ENV} (a directory both instances see) is required under {ENABLE_ENV}=1")
         os.makedirs(rdv, exist_ok=True)
         raw = os.environ.get(INSTANCE_ENV, "").strip().lower()
-        self.instance = _claim_instance(rdv, local_rank) if raw == "auto" else int(raw or "-1")
+        #: The pair index under ``auto_pairs`` (its rendezvous is ``<dir>/pair<k>``), else None.
+        self.pair = None
+        if raw == "auto_pairs":
+            self.instance, self.pair = _claim_pair_slot(rdv, local_rank)
+            rdv = os.path.join(rdv, f"pair{self.pair}")
+            os.makedirs(rdv, exist_ok=True)
+        else:
+            self.instance = _claim_instance(rdv, local_rank) if raw == "auto" else int(raw or "-1")
         if self.instance not in (0, 1):
-            raise ValueError(f"{INSTANCE_ENV} must be 0, 1 or auto under {ENABLE_ENV}=1, got {raw!r}")
+            raise ValueError(f"{INSTANCE_ENV} must be 0, 1, auto or auto_pairs under {ENABLE_ENV}=1, got {raw!r}")
         self.local_rank, self.local_size = local_rank, local_size
         self.world = 2 * local_size
         self.rank16 = self.instance * local_size + local_rank
@@ -229,7 +262,8 @@ class Twin:
         self._trace = [] if os.environ.get(TRACE_ENV, "0") == "1" and local_rank == 0 else None
         self._trace_path = os.path.join(rdv, f"trace_{self.instance}.txt")
         atexit.register(self.report)
-        logger.info(f"[twin] instance {self.instance} rank {local_rank}/{local_size} (rank16 {self.rank16}) joined "
+        logger.info(f"[twin] instance {self.instance}{'' if self.pair is None else f' of pair {self.pair}'} rank "
+                    f"{local_rank}/{local_size} (rank16 {self.rank16}) joined "
                     f"over {self.channel} in {time.time() - t0:.2f} s; lockstep band b{self.band[0]}..b{self.band[1]}")
 
     # ---- channels
