@@ -352,6 +352,74 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
 CONTROL_WORDS = 1024
 WPC = 1
 
+#: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL=...,cta256``: the same kernel with NT (256) threads per row's CTA instead of 512.
+#: Phase 1 runs the 512-slot program of the sum (slot ts = t + NT j, j < 512 / NT; the same lanes pair at xor 16),
+#: phase 2 takes logits t, t + NT, ...; from the warp-0 part on the kernel is ``SRC``'s text. Same arithmetic, same
+#: bits; a CTA of 256 threads at 64 registers (16 K) fits beside a pool slice GEMM CTA that requests only the shared
+#: memory it uses (``projection_publish.POOL_GEMM_EXACT_SMEM``), where a 512-thread CTA (32 K) does not (README 11.9
+#: M6).
+_PRELUDE = SRC[: SRC.index('extern "C"')]
+_WARP0 = SRC[SRC.index("  STAMP(1);\n  if (t >= 32) return;") :]
+SRC_NT = (
+    _PRELUDE
+    + r"""
+extern "C" __global__ void __launch_bounds__(NT, MINB)
+route_tail_wide_nt(const float* __restrict__ partials, int splits, float scale, const float* __restrict__ bias,
+                   float eps, float* logits, int* sel, float* wts, int* local_ids, unsigned short* wbf, int* stats,
+                   int* e2p, int* p2t, int* c2b, int* c2m, int* nnc, int* tnp, int* ctl, int rows, int rank, int tile,
+                   int torch_order, const int* __restrict__ table, int* counts_acc, int window TPARAM) {
+  __shared__ __align__(16) float red[4][E];
+  __shared__ __align__(16) float scores[E];
+  __shared__ __align__(16) float ranks_s[E];
+  __shared__ __align__(16) u32 ords[E];
+  __shared__ int lcnt[64];
+  const int t = threadIdx.x, lane = t & 31;
+  const int row = blockIdx.x;
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  STAMP(0);
+  {
+    const long long size = (long long)rows * E;
+#pragma unroll
+    for (int j = 0; j < 512 / NT; ++j) {
+      const int ts = t + NT * j;
+      const int blk = ts >> 7, w = (ts >> 5) & 3, y = lane >> 4, o = blk * 64 + (lane & 15) * 4;
+      const float* base = partials + (long long)row * E + o;
+      float4 v[8];
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int s = 8 * r + 2 * w + y;
+        v[r] = s < splits ? __ldcg(reinterpret_cast<const float4*>(base + (long long)s * size))
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+      float c[4];
+#define TREE8(F) __fadd_rn(__fadd_rn(__fadd_rn(v[0].F, v[1].F), __fadd_rn(v[2].F, v[3].F)), \
+                           __fadd_rn(__fadd_rn(v[4].F, v[5].F), __fadd_rn(v[6].F, v[7].F)))
+      c[0] = TREE8(x); c[1] = TREE8(y); c[2] = TREE8(z); c[3] = TREE8(w);
+#undef TREE8
+#pragma unroll
+      for (int i = 0; i < 4; ++i) c[i] = __fadd_rn(c[i], __shfl_xor_sync(0xffffffffu, c[i], 16));
+      if (y == 0) *reinterpret_cast<float4*>(&red[w][o]) = make_float4(c[0], c[1], c[2], c[3]);
+    }
+  }
+  __syncthreads();
+  for (int u = t; u < E; u += NT) {
+    const float lg = __fmul_rn(__fadd_rn(__fadd_rn(red[0][u], red[2][u]), __fadd_rn(red[1][u], red[3][u])), scale);
+    logits[(long long)row * E + u] = lg;
+    const float sc = sig_tri(lg);
+    scores[u] = sc;
+    float r = __fadd_rn(sc, bias[u]);
+    r = r == 0.0f ? 0.0f : r;  // signed zeros equal before the id tie-break
+    ranks_s[u] = r;
+    const u32 b = __float_as_uint(r);
+    ords[u] = (b >> 31) ? ~b : (b ^ 0x80000000u);
+  }
+  __syncthreads();
+"""
+    + _WARP0
+)
+#: CTA sizes ``wide`` builds: 512 (``SRC``, the default) and 256 (``SRC_NT``).
+THREADS = (512, 256)
+
 
 def _chk(r):
     if int(r[0]) != 0:
@@ -360,17 +428,21 @@ def _chk(r):
 
 
 class _Kernel:
-    def __init__(self, device_index: int, timing: bool = False, mode: str = "ring", headers=()):
+    def __init__(self, device_index: int, timing: bool = False, mode: str = "ring", headers=(), threads: int = 512):
         from cuda.bindings import driver as cu
         from cuda.bindings import nvrtc
 
         self.cu = cu
+        self.threads = threads
         major, minor = torch.cuda.get_device_capability(device_index)
         names = [n.encode() for n, _ in headers]
         bodies = [b.encode() for _, b in headers]
-        prog = _chk(nvrtc.nvrtcCreateProgram(SRC.encode(), b"route_tail_wide.cu", len(headers), bodies, names))
+        src, fname = (SRC, b"route_tail_wide") if threads == 512 else (SRC_NT, b"route_tail_wide_nt")
+        prog = _chk(nvrtc.nvrtcCreateProgram(src.encode(), fname + b".cu", len(headers), bodies, names))
         opts = [f"--gpu-architecture=sm_{major}{minor}".encode(), b"-std=c++17", b"-default-device",
                 f"-DTIMING={int(bool(timing))}".encode(), f"-DPLACE_MODE={PLACE_MODES[mode]}".encode()]
+        if threads != 512:
+            opts += [f"-DNT={threads}".encode(), f"-DMINB={65536 // (64 * threads)}".encode()]
         r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
         if int(r[0]) != 0:
             n = _chk(nvrtc.nvrtcGetProgramLogSize(prog))
@@ -382,7 +454,7 @@ class _Kernel:
         _chk(nvrtc.nvrtcGetCUBIN(prog, cubin))
         with torch.cuda.device(device_index):
             self.module = _chk(cu.cuModuleLoadData(cubin))
-            self.fn = _chk(cu.cuModuleGetFunction(self.module, b"route_tail_wide"))
+            self.fn = _chk(cu.cuModuleGetFunction(self.module, fname))
             attr = cu.CUfunction_attribute
             self.regs = int(_chk(cu.cuFuncGetAttribute(attr.CU_FUNC_ATTRIBUTE_NUM_REGS, self.fn)))
 
@@ -390,7 +462,7 @@ class _Kernel:
         cu = self.cu
         cfg = cu.CUlaunchConfig()
         cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = grid, 1, 1
-        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 512, 1, 1
+        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = self.threads, 1, 1
         cfg.sharedMemBytes = 0
         cfg.hStream = cu.CUstream(stream)
         a = cu.CUlaunchAttribute()
@@ -426,7 +498,7 @@ def control(device: torch.device, slot: int) -> torch.Tensor:
 
 
 def wide(partials: torch.Tensor, splits: int, scale: float, bias: torch.Tensor, eps: float, torch_order: bool,
-         rank: int, tile: int, slot: int, timing=None, placement=None):
+         rank: int, tile: int, slot: int, timing=None, placement=None, threads: int = 512):
     """The route tail of a call whose router GEMM wrote ``partials`` ([splits, rows, 256] FP32): ``(logits,
     selected, weights, local_ids, weights_bf16, stats, meta)``. ``placement``: a ``route_tail.Placement`` (its
     ``kind``, ``window`` and ``cuda_args()``); None is the ring buddy (window 64)."""
@@ -436,10 +508,11 @@ def wide(partials: torch.Tensor, splits: int, scale: float, bias: torch.Tensor, 
     window = 2 * BLOCK if placement is None else int(placement.window)
     table, counts_acc, headers = (0, 0, ()) if placement is None else placement.cuda_args()
     assert 0 < window <= 2 * BLOCK, window
-    key = (device.index, timing is not None, mode)
+    assert threads in THREADS, threads
+    key = (device.index, timing is not None, mode) + (() if threads == 512 else (threads,))
     k = _KERNELS.get(key)
     if k is None:
-        k = _KERNELS[key] = _Kernel(device.index, timing is not None, mode, headers)
+        k = _KERNELS[key] = _Kernel(device.index, timing is not None, mode, headers, threads)
     logits = torch.empty((rows, EXPERTS), device=device, dtype=torch.float32)
     sel = torch.empty((rows, TOP_K), device=device, dtype=torch.int32)
     wts = torch.empty_like(sel, dtype=torch.float32)

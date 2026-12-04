@@ -57,6 +57,7 @@ from tensorrt_llm.logger import logger
 
 from ... import dispatch as _tp_agreement
 from ...ops.comm import pool_publish_fp4quant as _pool
+from ...ops.comm import pool_publish_fp4quant_fast as _pool_fast
 from ...ops.comm import projection_publish as _publish
 from ...sm107_defaults import env as _sm107_env
 from ..projection_gathers.gathers import MuseSparkOpenTepGatedResidual, MuseSparkOpenTepGatherMoE
@@ -551,9 +552,15 @@ class PublishedProjections:
                 "published but its pre-expert quantization no longer fits"
             )
         gain, global_scale = args
-        fp4, scale = _pool.pool_publish_rmsnorm_fp4quant(
-            self.pool, buffer, self._rows, gain, global_scale, moe.pre_expert_norm.variance_epsilon
-        )
+        if _pool_fast.ENABLED and self.pool.world == 8:
+            # MUSESPARK_OPEN_TEP8_POOL_QUANT_FAST=1: the same consumer four threads wide per row (same bits)
+            fp4, scale = _pool_fast.pool_publish_rmsnorm_fp4quant_fast(
+                self.pool, buffer, self._rows, gain, global_scale, moe.pre_expert_norm.variance_epsilon
+            )
+        else:
+            fp4, scale = _pool.pool_publish_rmsnorm_fp4quant(
+                self.pool, buffer, self._rows, gain, global_scale, moe.pre_expert_norm.variance_epsilon
+            )
         self._unconsumed -= 1
         return Fp4QuantizedTensor(fp4, scale, is_sf_swizzled=False)
 

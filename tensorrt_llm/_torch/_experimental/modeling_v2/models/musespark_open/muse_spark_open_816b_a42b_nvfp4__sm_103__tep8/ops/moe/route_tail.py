@@ -30,6 +30,10 @@ nothing here is imported and every call is today's):
 * ``wide_cuda`` (implies ``wide``): the 129..256-row calls' split-K sum, routing, placement and tables in one CUDA
   kernel after the router GEMM (``ops/moe/route_tail_cuda``; warp-level routing and placement, the served reduction
   orders), instead of the sum, routing and placement kernels.
+* ``cta256`` (implies ``wide_cuda``): that kernel with 256 threads per row's CTA instead of 512 (``route_tail_cuda.
+  SRC_NT``; same arithmetic). Its CTAs fit beside the pool slice GEMM when that GEMM requests only the shared memory it
+  uses (``projection_publish.POOL_GEMM_EXACT_SMEM``); with both, the 248-row route tail no longer waits for the pool
+  GEMM's SMs (README 11.9 M6).
 
 Why not one kernel: a one-kernel version (one program per row: split-K sum, routing, then the last program to arrive
 placing every slot) gave the same bits but was not faster -- the per-row routing (1.9 us; 4.2 with ``TORCH_ORDER``)
@@ -79,10 +83,12 @@ def _modes(value: Optional[str]) -> frozenset:
     if value in ("1", "on"):
         return frozenset({"narrow", "wide"})
     modes = frozenset(v.strip() for v in value.split(",") if v.strip())
-    if not modes <= {"narrow", "wide", "wide_cuda", "push128", "pool_fork", "pad"}:
+    if not modes <= {"narrow", "wide", "wide_cuda", "push128", "pool_fork", "pad", "cta256"}:
         raise ValueError(
-            f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, wide_cuda, push128, pool_fork, pad"
+            f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, wide_cuda, push128, pool_fork, pad, cta256"
         )
+    if "cta256" in modes:
+        modes = modes | {"wide_cuda"}
     if "wide_cuda" in modes:
         modes = modes | {"wide"}
     return modes
@@ -467,7 +473,17 @@ def wide_logits(
 
         partials, split_count = gemm_partials(hidden_states, weight)
         logits, selected, weights, local_ids, weights_bf16, stats, meta = _cuda.wide(
-            partials, split_count, scale, bias, eps, torch_order, placement.rank, tile, slot, placement=placement
+            partials,
+            split_count,
+            scale,
+            bias,
+            eps,
+            torch_order,
+            placement.rank,
+            tile,
+            slot,
+            placement=placement,
+            threads=256 if "cta256" in _MODES else 512,
         )
     else:
         from . import router_gemm as _rg
