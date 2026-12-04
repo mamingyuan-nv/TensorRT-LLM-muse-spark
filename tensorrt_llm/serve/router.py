@@ -805,6 +805,11 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
     falls back to the least-loaded server. Without the cap, placement is
     immediate.
 
+    With ``hold_rank_tokens`` (and ``use_tokens``), a held placement goes to
+    the server with the fewest outstanding prompt tokens, then the one whose
+    oldest in-flight request started last, then the fewest requests, so a
+    server still prefilling a giant prompt is skipped while others have room.
+
     The held path never awaits while it changes routing state, so it does not
     take ``self._lock``: each of its state changes is atomic with respect to
     the event loop.
@@ -818,6 +823,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                  use_tokens: bool = False,
                  max_inflight_per_server: Optional[int] = None,
                  hold_timeout_s: float = PLACEMENT_HOLD_TIMEOUT_DEFAULT_S,
+                 hold_rank_tokens: bool = False,
                  **kwargs):
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
@@ -837,6 +843,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                 f"hold_timeout_s must be positive, got {hold_timeout_s}")
         self._max_inflight_per_server = max_inflight_per_server
         self._hold_timeout_s = hold_timeout_s
+        self._hold_rank_tokens = bool(hold_rank_tokens) and use_tokens
         # Held requests in arrival order, keyed like _req_routing_table.
         self._held: OrderedDict[int, _HeldPlacement] = OrderedDict()
         # Token weight and start time of each placement made under the cap.
@@ -854,7 +861,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             logger.info(
                 f"LoadBalancingRouter[{server_role}]: holding requests while "
                 f"every server has >= {max_inflight_per_server} in flight "
-                f"(hold_timeout_s={hold_timeout_s})")
+                f"(hold_timeout_s={hold_timeout_s}, "
+                f"hold_rank_tokens={self._hold_rank_tokens})")
 
     @property
     def placement_hold_timeout_s(self) -> Optional[float]:
@@ -897,12 +905,20 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             if server is not None and started < oldest_start.get(
                     server, math.inf):
                 oldest_start[server] = started
-        ranks = {
-            server:
-            (self._server_state[server]._num_active_requests,
-             -oldest_start.get(server, math.inf), self._get_server_load(server))
-            for server in eligible
-        }
+        if self._hold_rank_tokens:
+            ranks = {
+                server: (self._get_server_load(server),
+                         -oldest_start.get(server, math.inf),
+                         self._server_state[server]._num_active_requests)
+                for server in eligible
+            }
+        else:
+            ranks = {
+                server: (self._server_state[server]._num_active_requests,
+                         -oldest_start.get(server, math.inf),
+                         self._get_server_load(server))
+                for server in eligible
+            }
         best = min(ranks.values())
         tied = [server for server in eligible if ranks[server] == best]
         server = tied[self._rr_counter % len(tied)]
