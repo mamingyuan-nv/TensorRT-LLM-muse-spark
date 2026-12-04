@@ -86,9 +86,11 @@ class Ep16Switch:
 _NOTED = set()
 _PREROUTED = os.environ.get(_ep16.PREROUTED_ENV, "0") == "1"
 #: ``TRTLLM_TWIN_EP16_PREROUTED_CHECK=1`` (diagnostic, default off; with the prerouted call): every eager prerouted call
-#: (warmup, an eager step) also runs the stock call on the same inputs and compares each local slot's FC2 row bytes.
+#: (warmup, an eager step) also runs the stock call on the same inputs and compares each local slot's FC2 row bytes;
+#: at each layer's first, also on synthetic rows of every row count of the band (``_check_prerouted``).
 _PREROUTED_CHECK = _PREROUTED and os.environ.get("TRTLLM_TWIN_EP16_PREROUTED_CHECK", "0") == "1"
 _CHECKED = {}
+_SWEPT = set()
 #: (device, rows) -> the expert op's per-slot index scratch of the prerouted call
 _DUMMY = {}
 
@@ -152,20 +154,66 @@ def _prerouted_call(moe, stacks, x2, local, wbf16, meta, tactic):
         tactic[0], tactic[1], _rb._act_type(backend), False)
 
 
-def _check_prerouted(outputs, stock, local, meta) -> None:
-    """Byte comparison of the prerouted call's FC2 rows with the stock call's, slot by slot (each looked up through its
-    call's expanded-to-permuted index); one INFO line per row count with the running totals."""
-    rows = local.shape[0]
+def _differ(outputs, stock, local, meta):
+    """(local slots, slots whose FC2 row differs in any byte): each slot's row looked up through its call's
+    expanded-to-permuted index (the prerouted call's e2p table; the stock triple's third tensor)."""
+    if not isinstance(stock, (list, tuple)) or len(stock) != 3:
+        raise RuntimeError("tep8x2_ep16 prerouted check: the stock call did not return the unfinalized triple")
     here = (local.reshape(-1) < 64).nonzero().flatten()
     a = outputs[0].index_select(0, meta["e2p"].reshape(-1).index_select(0, here).long())
-    b = stock[0].index_select(0, stock[1].reshape(-1).index_select(0, here).long())
-    diff = int((a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)).any(dim=1).sum())
-    calls, slots, bad = _CHECKED.get(rows, (0, 0, 0))
-    _CHECKED[rows] = (calls + 1, slots + int(here.numel()), bad + diff)
+    b = stock[0].index_select(0, stock[2].reshape(-1).index_select(0, here).long())
+    return int(here.numel()), int((a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)).any(dim=1).sum())
+
+
+def _synthetic(x2, rows, seed):
+    """``rows`` random rows shaped as ``x2``'s: FP4 bytes, block scales 0.125..0.94 (E4M3 0x20..0x37), uniform top-8
+    over the 256 experts and their weights."""
+    dev = x2.fp4_tensor.device
+    g = torch.Generator(device=dev)
+    g.manual_seed(seed)
+    fp4 = torch.randint(0, 256, (rows,) + tuple(x2.fp4_tensor.shape[1:]), generator=g, device=dev,
+                        dtype=torch.int32).to(torch.uint8)
+    per = x2.scaling_factor.numel() // x2.fp4_tensor.shape[0]
+    shape = (rows * per,) if x2.scaling_factor.dim() == 1 else (rows,) + tuple(x2.scaling_factor.shape[1:])
+    sf = torch.randint(0x20, 0x38, shape, generator=g, device=dev, dtype=torch.int32).to(torch.uint8)
+    xs = Fp4QuantizedTensor(fp4.view(x2.fp4_tensor.dtype), sf.view(x2.scaling_factor.dtype), is_sf_swizzled=False)
+    ids = torch.rand((rows, 256), generator=g, device=dev).argsort(dim=1)[:, :8].to(torch.int32).contiguous()
+    w = torch.rand((rows, 8), generator=g, device=dev).float().contiguous()
+    return xs, ids, w
+
+
+def _check_prerouted(moe, stacks, ws, switch, x2, local, wbf16, meta, outputs, stacked_call) -> None:
+    """Byte comparison of the prerouted call's FC2 rows with the stock call's on the same inputs, slot by slot.
+
+    Every eager prerouted call: its own rows. Once per layer, at its first: synthetic calls (``_synthetic``, this rank's
+    placement of them) of every row count of the band, 2R = 2 lo .. 2 hi in steps of 16, so every tactic, every local
+    expert and distinct rows are covered (warmup's rows are all alike). INFO lines with the running totals."""
     from tensorrt_llm.logger import logger
 
-    logger.info(f"[musespark_open] tep8x2_ep16: prerouted check, {rows} rows: {calls + 1} calls, "
-                f"{slots + int(here.numel())} local slots, {bad + diff} differ in any byte of their FC2 row")
+    rows = local.shape[0]
+    n, d = _differ(outputs, stacked_call(stacks, x2, local, wbf16), local, meta)
+    calls, slots, bad = _CHECKED.get(rows, (0, 0, 0))
+    _CHECKED[rows] = (calls + 1, slots + n, bad + d)
+    logger.info(f"[musespark_open] tep8x2_ep16: prerouted check, {rows} rows: {calls + 1} calls, {slots + n} local "
+                f"slots, {bad + d} differ in any byte of their FC2 row")
+    if id(moe) in _SWEPT:
+        return
+    _SWEPT.add(id(moe))
+    sweep = []
+    for rows2 in range(2 * switch.lo, 2 * switch.hi + 1, 16):
+        xs, ids, w = _synthetic(x2, rows2, 1000003 * rows2 + len(_SWEPT))
+        tactic = _prerouted_tactic(moe, stacks, xs)
+        if tactic is None:
+            sweep.append(f"{rows2}: no tactic")
+            continue
+        l2, b2, _, meta2 = ws.place(ids, w, None, tactic[0])
+        syn = _prerouted_call(moe, stacks, xs, l2, b2, meta2, tactic)
+        n, d = _differ(syn, stacked_call(stacks, xs, l2, b2), l2, meta2)
+        total = _CHECKED.get(("synthetic", rows2), (0, 0))
+        _CHECKED[("synthetic", rows2)] = (total[0] + n, total[1] + d)
+        sweep.append(f"{rows2}: {n}/{d}")
+    logger.info(f"[musespark_open] tep8x2_ep16: prerouted check, synthetic sweep, layer #{len(_SWEPT)} (2R: local slots / "
+                f"differ) " + ", ".join(sweep))
 
 
 def _note(message: str) -> None:
@@ -214,7 +262,7 @@ def _wrap_experts(moe, switch: Ep16Switch, stacks, stacked_call) -> None:
         if meta is not None:
             outputs = _prerouted_call(moe, stacks, x2, local, wbf16, meta, tactic)
             if _PREROUTED_CHECK and outputs is not None and not torch.cuda.is_current_stream_capturing():
-                _check_prerouted(outputs, stacked_call(stacks, x2, local, wbf16), local, meta)
+                _check_prerouted(moe, stacks, ws, switch, x2, local, wbf16, meta, outputs, stacked_call)
         if outputs is None:
             outputs = stacked_call(stacks, x2, local, wbf16)
         if outputs is None:
