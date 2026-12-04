@@ -213,6 +213,36 @@ if _sm103_tep8_f11():
             }
         )
 
+#: Opt-in (lane t48sol, default off): ``MUSESPARK_OPEN_SM103_TEP8_DRAFTER_TILES`` (JSON, site -> {rows: "mma_m,mma_n,
+#: stages"}) replaces the sm103 TP8 drafter tiles at those row counts with GB300-measured ones (the wide entries above are
+#: sm107 tiles with only the stages cut). Sites: conv_coef, qkv, o_proj, down, gate_up, fc. The split_k stays the 8-row
+#: cell's (same K slices, same order: every row keeps its bits); stages / tile widths change no bits.
+SM103_TEP8_DRAFTER_TILES_ENV = "MUSESPARK_OPEN_SM103_TEP8_DRAFTER_TILES"
+_DRAFTER_TILE_SITES = {**_TP8_DRAFTER_WIDE_SHAPES, "fc": (40960, 1024)}
+
+
+def _drafter_tile_overrides(value: str) -> dict[tuple[int, int, int], tuple[int, int, int, int]]:
+    import json
+
+    out = {}
+    for site, cells in json.loads(value).items():
+        if site not in _DRAFTER_TILE_SITES:
+            raise ValueError(f"[musespark_open] {SM103_TEP8_DRAFTER_TILES_ENV}: unknown site {site!r}")
+        shape = _DRAFTER_TILE_SITES[site]
+        split_k = SPLITK_TACTICS[(8, *shape)][2]
+        for rows, tile in cells.items():
+            rows = int(rows)
+            if rows % 8 or not 8 <= rows <= (64 if TEP8_WIDE64 else 32):
+                raise ValueError(f"[musespark_open] {SM103_TEP8_DRAFTER_TILES_ENV}: {site} rows {rows}")
+            mma_m, mma_n, stages = (int(v) for v in str(tile).split(","))
+            out[(rows, *shape)] = (mma_m, mma_n, split_k, stages)
+    return out
+
+
+_DRAFTER_TILES = _sm107_env(SM103_TEP8_DRAFTER_TILES_ENV, "").strip()
+if _DRAFTER_TILES and _sm103_tep8_f11():
+    SPLITK_TACTICS.update(_drafter_tile_overrides(_DRAFTER_TILES))
+
 #: The same for a tep4 drafter (one tray) on sm103: every TP-sharded projection is
 #: twice the tep8 one along its sharded dimension; the replicated convolution
 #: coefficient projection is the tep8 one. The fastest split-K tactic of each shape in
