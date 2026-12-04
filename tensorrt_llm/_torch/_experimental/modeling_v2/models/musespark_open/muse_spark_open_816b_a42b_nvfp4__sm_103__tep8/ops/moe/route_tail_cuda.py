@@ -57,6 +57,23 @@ typedef unsigned long long u64;
 #endif
 #define E 256
 #define WPC 1
+// S4, the placement, by mode: PLACE_RING (ring_buddy_assign's balanced count rule; window 64) or PLACE_ONLINE (the
+// online replicas' min-max assignment over the layer's replica table; window 32 + R), each a warp-level function of the
+// step's census. PLACE_ONLINE includes place_online.cuh (the online-replica side's port of assignKernel's steps 2-5):
+//   __device__ void place_online(const int cnt[8], const int* table, int rank, int window, int loc[8],
+//                                int* st_load, int* st_after);
+// run by one full warp; lane l holds experts l + 32 q (q = 0..7): cnt = the step's slots per expert (> 0: present),
+// loc = the expert's local id (own e - 32 rank, replica 32 + slot, < window when this rank runs it; anything else an
+// id in [window, 256)), st_* = lanes 0..7's rank loads before / after (the stats words 0..15). A pure integer function
+// of (cnt > 0, table, rank): every rank derives the same partition.
+#define PLACE_RING 0
+#define PLACE_ONLINE 1
+#ifndef PLACE_MODE
+#define PLACE_MODE PLACE_RING
+#endif
+#if PLACE_MODE == PLACE_ONLINE
+#include "place_online.cuh"
+#endif
 #define C_COUNTS 0
 #define C_LOCAL 256
 #define C_POS 512
@@ -87,13 +104,14 @@ extern "C" __global__ void __launch_bounds__(512, 2)
 route_tail_wide(const float* __restrict__ partials, int splits, float scale, const float* __restrict__ bias,
                 float eps, float* logits, int* sel, float* wts, int* local_ids, unsigned short* wbf, int* stats,
                 int* e2p, int* p2t, int* c2b, int* c2m, int* nnc, int* tnp, int* ctl, int rows, int rank, int tile,
-                int torch_order TPARAM) {
+                int torch_order, const int* __restrict__ table, int* counts_acc, int window TPARAM) {
   // one CTA (16 warps) per row: warps 4b..4b+3 reduce logits [64 b, 64 b + 64) as the sum kernel's program does;
   // threads 0..255 then take one logit each (sigmoid, ranked, key); warp 0 selects, places, writes the row's slots
   __shared__ __align__(16) float red[4][E];
   __shared__ __align__(16) float scores[E];
   __shared__ __align__(16) float ranks_s[E];
   __shared__ __align__(16) u32 ords[E];
+  __shared__ int lcnt[64];  // S5: the step's rows per local expert (window <= 64)
   const int t = threadIdx.x, lane = t & 31;
   const int row = blockIdx.x;
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -195,52 +213,73 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   STAMP(3);
   if (last) {
     __threadfence();
-    // the balanced count rule on the census: expert e = 32 q + lane (block q, local index lane)
+    // S3 -> S4: the census, expert e = 32 q + lane (block q, local index lane)
     int cnt[8];
-    unsigned word[8];
-    int load[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) cnt[q] = ld_cg_i(ctl + C_COUNTS + lane + 32 * q);
+    int loc[8];
+    int st_load = 0, st_after = 0;
+#if PLACE_MODE == PLACE_RING
+    {
+      unsigned word[8];
+      int load[8];
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        word[q] = __ballot_sync(0xffffffffu, cnt[q] > 0);
+        load[q] = __popc(word[q]);
+      }
+      // lane r < 8: the arcs ending at block r; T = the largest need over every arc; x[r] = the smallest flow
+      int arcs[8];
+      int need = 0;
+#pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        int v = 0;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) v += ((lane - q + 8) & 7) <= n ? load[q] : 0;
+        arcs[n] = v;
+        const int span = n + 1;
+        const int nd = span == 8 ? (v + 7) / 8 : (v + span) / (span + 1);
+        need = nd > need ? nd : need;
+      }
+      const int tmax = (int)__reduce_max_sync(0xffffffffu, lane < 8 ? (unsigned)need : 0u);
+      int xr = 0;
+#pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        const int v = arcs[n] - (n + 1) * tmax;
+        xr = v > xr ? v : xr;
+      }
+      int x[8];
+#pragma unroll
+      for (int q = 0; q < 8; ++q) x[q] = __shfl_sync(0xffffffffu, xr, q);
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        const int above = __popc((word[q] >> lane) >> 1);
+        const int er = (q + (above < x[q] ? 1 : 0)) & 7;
+        const int e = 32 * q + lane;
+        loc[q] = er == rank ? (q == rank ? lane : 32 + lane) : 64 + e % 192;
+      }
+      st_load = load[0];
+#pragma unroll
+      for (int q = 1; q < 8; ++q) if (q == lane) st_load = load[q];
+      st_after = st_load - xr + __shfl_sync(0xffffffffu, xr, (lane + 7) & 7);
+    }
+#else
+    place_online(cnt, table, rank, window, loc, &st_load, &st_after);
+#endif
+    // S5 (every mode): the local ids, each local expert's rows (a local id names one expert), the census cleared
+    lcnt[lane] = 0;
+    lcnt[32 + lane] = 0;
+    __syncwarp();
 #pragma unroll
     for (int q = 0; q < 8; ++q) {
-      cnt[q] = ld_cg_i(ctl + C_COUNTS + lane + 32 * q);
-      word[q] = __ballot_sync(0xffffffffu, cnt[q] > 0);
-      load[q] = __popc(word[q]);
-    }
-    // lane r < 8: the arcs ending at block r; T = the largest need over every arc; x[r] = the smallest flow
-    int arcs[8];
-    int need = 0;
-#pragma unroll
-    for (int n = 0; n < 8; ++n) {
-      int v = 0;
-#pragma unroll
-      for (int q = 0; q < 8; ++q) v += ((lane - q + 8) & 7) <= n ? load[q] : 0;
-      arcs[n] = v;
-      const int span = n + 1;
-      const int nd = span == 8 ? (v + 7) / 8 : (v + span) / (span + 1);
-      need = nd > need ? nd : need;
-    }
-    const int tmax = (int)__reduce_max_sync(0xffffffffu, lane < 8 ? (unsigned)need : 0u);
-    int xr = 0;
-#pragma unroll
-    for (int n = 0; n < 8; ++n) {
-      const int v = arcs[n] - (n + 1) * tmax;
-      xr = v > xr ? v : xr;
-    }
-    int x[8];
-#pragma unroll
-    for (int q = 0; q < 8; ++q) x[q] = __shfl_sync(0xffffffffu, xr, q);
-    const int pred = (rank + 7) & 7;
-    int own_cnt = 0, pred_cnt = 0;
-#pragma unroll
-    for (int q = 0; q < 8; ++q) {
-      const int above = __popc((word[q] >> lane) >> 1);
-      const int er = (q + (above < x[q] ? 1 : 0)) & 7;
       const int e = 32 * q + lane;
-      const int loc = er == rank ? (q == rank ? lane : 32 + lane) : 64 + e % 192;
-      ctl[C_LOCAL + e] = loc;
-      if (q == rank && loc == lane) own_cnt = cnt[q];
-      if (q == pred && loc == 32 + lane) pred_cnt = cnt[q];
+      ctl[C_LOCAL + e] = loc[q];
+      if (loc[q] < window) lcnt[loc[q]] = cnt[q];
+      if (counts_acc != nullptr && cnt[q] > 0) atomicAdd(counts_acc + e, 1);
       ctl[C_COUNTS + e] = 0;
     }
+    __syncwarp();
+    const int own_cnt = lcnt[lane], pred_cnt = 32 + lane < window ? lcnt[32 + lane] : 0;
     const int own_t = (own_cnt + tile - 1) / tile, pred_t = (pred_cnt + tile - 1) / tile;
     int inc_o = own_t, inc_p = pred_t;
 #pragma unroll
@@ -255,10 +294,6 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
     ctl[C_OFF + 32 + lane] = off_p;
     ctl[C_POS + lane] = 0;
     ctl[C_POS + 32 + lane] = 0;
-    int st_load = load[0];
-#pragma unroll
-    for (int q = 1; q < 8; ++q) if (q == lane) st_load = load[q];
-    const int st_after = st_load - xr + __shfl_sync(0xffffffffu, xr, (lane + 7) & 7);
     __threadfence();
     __syncwarp();
     if (lane == 0) atomicExch(ctl + C_FLAG, 1);
@@ -286,7 +321,7 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   STAMP(5);
   if (lane < 8) {
     const int loc = ld_cg_i(ctl + C_LOCAL + myid);
-    const bool valid = loc < 64;
+    const bool valid = loc < window;
     int entry = -1;
     if (valid) {
       const int pos = atomicAdd(ctl + C_POS + loc, 1);
@@ -321,15 +356,17 @@ def _chk(r):
 
 
 class _Kernel:
-    def __init__(self, device_index: int, timing: bool = False):
+    def __init__(self, device_index: int, timing: bool = False, mode: str = "ring", headers=()):
         from cuda.bindings import driver as cu
         from cuda.bindings import nvrtc
 
         self.cu = cu
         major, minor = torch.cuda.get_device_capability(device_index)
-        prog = _chk(nvrtc.nvrtcCreateProgram(SRC.encode(), b"route_tail_wide.cu", 0, [], []))
+        names = [n.encode() for n, _ in headers]
+        bodies = [b.encode() for _, b in headers]
+        prog = _chk(nvrtc.nvrtcCreateProgram(SRC.encode(), b"route_tail_wide.cu", len(headers), bodies, names))
         opts = [f"--gpu-architecture=sm_{major}{minor}".encode(), b"-std=c++17", b"-default-device",
-                f"-DTIMING={int(bool(timing))}".encode()]
+                f"-DTIMING={int(bool(timing))}".encode(), f"-DPLACE_MODE={PLACE_MODES[mode]}".encode()]
         r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
         if int(r[0]) != 0:
             n = _chk(nvrtc.nvrtcGetProgramLogSize(prog))
@@ -360,6 +397,8 @@ class _Kernel:
         _chk((cu.cuLaunchKernelEx(cfg, self.fn, args, 0)[0], None))
 
 
+#: The placement modes the kernel builds (``PLACE_MODE``).
+PLACE_MODES = {"ring": 0, "online": 1}
 _KERNELS: Dict[tuple, _Kernel] = {}
 _CONTROL: Dict[int, torch.Tensor] = {}
 
@@ -376,22 +415,27 @@ def control(device: torch.device, slot: int) -> torch.Tensor:
 
 
 def wide(partials: torch.Tensor, splits: int, scale: float, bias: torch.Tensor, eps: float, torch_order: bool,
-         rank: int, tile: int, slot: int, timing=None):
+         rank: int, tile: int, slot: int, timing=None, placement=None):
     """The route tail of a call whose router GEMM wrote ``partials`` ([splits, rows, 256] FP32): ``(logits,
-    selected, weights, local_ids, weights_bf16, stats, meta)``."""
+    selected, weights, local_ids, weights_bf16, stats, meta)``. ``placement``: a ``route_tail.Placement`` (its
+    ``kind``, ``window`` and ``cuda_args()``); None is the ring buddy (window 64)."""
     rows = partials.shape[1]
     device = partials.device
-    key = (device.index, timing is not None)
+    mode = "ring" if placement is None else placement.kind
+    window = 2 * BLOCK if placement is None else int(placement.window)
+    table, counts_acc, headers = (0, 0, ()) if placement is None else placement.cuda_args()
+    assert 0 < window <= 2 * BLOCK, window
+    key = (device.index, timing is not None, mode)
     k = _KERNELS.get(key)
     if k is None:
-        k = _KERNELS[key] = _Kernel(device.index, timing is not None)
+        k = _KERNELS[key] = _Kernel(device.index, timing is not None, mode, headers)
     logits = torch.empty((rows, EXPERTS), device=device, dtype=torch.float32)
     sel = torch.empty((rows, TOP_K), device=device, dtype=torch.int32)
     wts = torch.empty_like(sel, dtype=torch.float32)
     loc = torch.empty_like(sel)
     wbf = torch.empty(sel.shape, dtype=torch.bfloat16, device=device)
     stats = torch.empty(2 * RANKS, dtype=torch.int32, device=device)
-    sizes = meta_sizes(rows, 2 * BLOCK, tile)
+    sizes = meta_sizes(rows, window, tile)
     meta = {name: torch.empty(count, dtype=torch.int32, device=device) for name, count in sizes.items()}
     meta["e2p"] = meta["e2p"].view(rows, TOP_K)
     ctl = control(device, slot)
@@ -399,8 +443,8 @@ def wide(partials: torch.Tensor, splits: int, scale: float, bias: torch.Tensor, 
     vals = (partials.data_ptr(), int(splits), float(scale), bias.data_ptr(), float(eps), logits.data_ptr(),
             sel.data_ptr(), wts.data_ptr(), loc.data_ptr(), wbf.data_ptr(), stats.data_ptr(),
             *(meta[n].data_ptr() for n in META_FIELDS), ctl.data_ptr(), int(rows), int(rank), int(tile),
-            int(bool(torch_order)))
-    types = (vp, ii, fl, vp, fl, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ii, ii, ii, ii)
+            int(bool(torch_order)), int(table), int(counts_acc), int(window))
+    types = (vp, ii, fl, vp, fl, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ii, ii, ii, ii, vp, vp, ii)
     if timing is not None:
         vals += (timing.data_ptr(),)
         types += (vp,)

@@ -21,6 +21,9 @@ nothing here is imported and every call is today's):
   body launched as a PDL dependent of the logits' producer, releasing the (PDL) placement kernel at once;
 * ``push128`` (``ops/moe/router_push``): the router push routes the 113..128-row TP8 calls itself (step A) in a
   per-row-only build whose shared memory, hence residency, is the plain build's.
+* ``pool_fork`` (``kernels/projection_publish``): the 65..248-row pool GEMM (one split-K launch) forks from the
+  post-attention hop as a programmatic dependent, as the 33..64-row one does; the side branch FC1 also waits for then
+  starts with the hop instead of a launch latency after it.
 * ``wide_cuda`` (implies ``wide``): the 129..256-row calls' split-K sum, routing, placement and tables in one CUDA
   kernel after the router GEMM (``ops/moe/route_tail_cuda``; warp-level routing and placement, the served reduction
   orders), instead of the sum, routing and placement kernels.
@@ -73,8 +76,10 @@ def _modes(value: Optional[str]) -> frozenset:
     if value in ("1", "on"):
         return frozenset({"narrow", "wide"})
     modes = frozenset(v.strip() for v in value.split(",") if v.strip())
-    if not modes <= {"narrow", "wide", "wide_cuda", "push128"}:
-        raise ValueError(f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, wide_cuda, push128")
+    if not modes <= {"narrow", "wide", "wide_cuda", "push128", "pool_fork"}:
+        raise ValueError(
+            f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, wide_cuda, push128, pool_fork"
+        )
     if "wide_cuda" in modes:
         modes = modes | {"wide"}
     return modes
@@ -367,3 +372,101 @@ def place_wide(selected: torch.Tensor, weights: torch.Tensor, rank: int, tile: i
     meta["rows"] = rows
     meta["tile"] = tile
     return local_ids, weights_bf16, stats, meta
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The placement (S4) as a plug-in: the route tail's stages S1 logits, S2 routing, S3 census, S5 tables at the mode's
+# window, S6 per-row slots are the same for every mode; only the placement and its window differ.
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class Placement:
+    """How a layer's decode steps place their selected experts on the ranks' expert stacks (one object per layer).
+
+    ``online`` (the online replicas: the layer's replica table, window 32 + R, owner or holder per expert, min-max) is
+    the final form; ``ring`` (the ring buddy: owner or successor, window 64) is today's. A mode provides:
+
+    * ``kind`` / ``window`` / ``rank``: the CUDA build (``route_tail_cuda.PLACE_MODES``), the local experts the
+      stacked call runs (local ids ``< window`` are this rank's) and this rank;
+    * ``tile(rows)``: the token tile of the prerouted tables = the tile of the tactic the stock expert call runs for
+      ``rows`` rows over ``window`` experts (the autotuner's cached choice, else the op's fallback), None while tuning;
+      a call whose tactic has another tile than its tables keeps the stock call (README 10.10);
+    * ``place(selected, weights, tile)``: the placement as its own kernel after the routing -- ``(local_ids,
+      weights_bf16, stats, meta)`` (ring: ``place_wide``; online: ``online_replica_assign(meta_tile=tile)``);
+    * ``cuda_args()``: ``(table pointer, counts pointer, headers)`` for ``route_tail_cuda`` (ring: no table; online:
+      the layer's ``[256]`` table and counts, and ``place_online.cuh``, the warp-level port of its assignment);
+    * ``commit(logits, version, local_ids, weights_bf16, stats, meta)``: hand the step's placement to the layer's
+      expert call.
+
+    Every mode's placement is an integer function of the step's selected experts (and the table), so every rank derives
+    the same partition; an expert's rows may sit in any order inside its tiles.
+    """
+
+    kind = "ring"
+    window = 2 * BLOCK
+    rank = 0
+
+    def tile(self, rows: int) -> Optional[int]:
+        raise NotImplementedError
+
+    def place(self, selected: torch.Tensor, weights: torch.Tensor, tile: int):
+        raise NotImplementedError
+
+    def cuda_args(self):
+        return 0, 0, ()
+
+    def commit(self, logits, version, local_ids, weights_bf16, stats, meta) -> None:
+        raise NotImplementedError
+
+
+def routing_eligible(routing, rows: int) -> bool:
+    """Whether ``routing.apply`` on a ``[rows, 256]`` FP32 contiguous logits tensor runs ``_full_routing_kernel`` and
+    memoizes its result (``MuseSparkOpenRoutingMethod.apply``'s conditions)."""
+    bias = getattr(routing, "e_score_correction_bias", None)
+    return (
+        bool(getattr(routing, "_memo_enabled", False))
+        and hasattr(routing, "_routing_memo")
+        and 0 < rows < 512
+        and (rows <= 128 or bool(getattr(routing, "_full_routing_all_batches", False)))
+        and getattr(routing, "top_k", None) == TOP_K
+        and getattr(routing, "output_dtype", None) == torch.float32
+        and bias is not None
+        and bias.is_cuda
+        and bias.dtype == torch.float32
+        and tuple(bias.shape) == (EXPERTS,)
+        and bias.is_contiguous()
+        and isinstance(getattr(routing, "renorm_eps", None), (int, float))
+    )
+
+
+def wide_logits(
+    routing, placement: Placement, hidden_states: torch.Tensor, weight: torch.Tensor, scale: float, slot: int
+) -> Optional[torch.Tensor]:
+    """The wide band (129..256 rows) through ``placement``: the FP32 router logits, with the routing memo filled and the
+    step's placement committed; None when the band, the routing method or the tile declines (the caller's router)."""
+    rows = hidden_states.shape[0]
+    if not wide_takes(rows) or torch.compiler.is_compiling() or not routing_eligible(routing, rows):
+        return None
+    tile = placement.tile(rows)
+    if tile is None:
+        return None
+    torch_order = bool(getattr(routing, "_full_routing_torch_order", False)) and rows > 128
+    bias = routing.e_score_correction_bias
+    eps = float(routing.renorm_eps)
+    if wide_cuda():
+        from . import route_tail_cuda as _cuda
+
+        partials, split_count = gemm_partials(hidden_states, weight)
+        logits, selected, weights, local_ids, weights_bf16, stats, meta = _cuda.wide(
+            partials, split_count, scale, bias, eps, torch_order, placement.rank, tile, slot, placement=placement
+        )
+    else:
+        from . import router_gemm as _rg
+
+        logits = _rg.router_gemm(hidden_states, weight, scale)
+        selected, weights = route(logits, bias, eps, torch_order, pdl=False)
+        local_ids, weights_bf16, stats, meta = placement.place(selected, weights, tile)
+    version = None if logits.is_inference() else logits._version
+    routing._routing_memo = (logits, version, selected, weights)
+    placement.commit(logits, version, local_ids, weights_bf16, stats, meta)
+    return logits
