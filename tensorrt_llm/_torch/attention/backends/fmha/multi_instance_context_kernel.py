@@ -392,8 +392,11 @@ class MultiInstancePagedContextFmha:
             128 * num_inst
         )
         self.num_regs_softmax = min(248, softmax_regs // 8 * 8)
+        # lean_sync (with KF 3e68a50905a6): every warp of the CTA takes part in the TMEM-alloc rendezvous before the
+        # role dispatch (compute-sanitizer synccheck flags the 17-warp barrier inside divergent role branches).
         self.tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=1, num_threads=32 * (4 * num_inst + 1)
+            barrier_id=1,
+            num_threads=self.threads_per_cta if lean_sync else 32 * (4 * num_inst + 1),
         )
         self.tmem_dealloc_barrier = pipeline.NamedBarrier(
             barrier_id=2, num_threads=32 * (4 * num_inst + 1)
@@ -711,6 +714,12 @@ class MultiInstancePagedContextFmha:
                 cute.make_layout(step_base + TRACE_STEP_WORDS),
             )
 
+        if cutlass.const_expr(self.lean_sync):
+            # Full-CTA TMEM-alloc rendezvous (only the allocator warp executes the allocation).
+            tmem.allocate(512)
+            tmem.wait_for_alloc()
+            tmem_ptr_cta = tmem.retrieve_ptr(Float32)
+
         # //////////////////////////////////////////////////////////////// IDLE
         if warp_idx >= self.load_warp_id + 1:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
@@ -787,9 +796,12 @@ class MultiInstancePagedContextFmha:
         # //////////////////////////////////////////////////////////////// MMA
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-            tmem.allocate(512)
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(Float32)
+            if cutlass.const_expr(self.lean_sync):
+                tmem_ptr = tmem_ptr_cta
+            else:
+                tmem.allocate(512)
+                tmem.wait_for_alloc()
+                tmem_ptr = tmem.retrieve_ptr(Float32)
             tStS, tOtO, tOrP = self.make_tmem_tensors(
                 qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
             )
@@ -956,8 +968,11 @@ class MultiInstancePagedContextFmha:
         # //////////////////////////////////////////////////////////////// SOFTMAX
         if warp_idx < self.mma_warp_id:
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(Float32)
+            if cutlass.const_expr(self.lean_sync):
+                tmem_ptr = tmem_ptr_cta
+            else:
+                tmem.wait_for_alloc()
+                tmem_ptr = tmem.retrieve_ptr(Float32)
             self.softmax(
                 warp_idx // 4,
                 tidx % 128,
