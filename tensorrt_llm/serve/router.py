@@ -14,6 +14,7 @@
 
 import asyncio
 import math
+import os
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -58,6 +59,34 @@ ROUTE_AFFINITY_TOKEN_PREFIX = 256
 # Held placement (LoadBalancingRouter ``max_inflight_per_server``): default
 # longest wait before a held request falls back to the least-loaded server.
 PLACEMENT_HOLD_TIMEOUT_DEFAULT_S = 300.0
+#: Opt-in, load-balancing router with ``max_inflight_per_server`` (the generation router): balance the servers' KV
+#: load, not only their request counts. The value W is the tokens one request counts as; a server's load is then
+#: W x requests in flight + the context tokens of those requests (a generation request's
+#: ``disaggregated_params.ctx_usage.prompt_tokens``, known once its context phase is done). A placement goes to the
+#: eligible server of least load, and when servers free slots for held requests, the request placed on a freed
+#: server is, among the KV_BALANCE_WINDOW oldest held, the one that brings that server closest to the servers' mean
+#: load -- unless the oldest has waited KV_BALANCE_MAX_WAIT_S, which then goes first (bounded reordering). Unset: the
+#: placement is unchanged (fewest requests in flight, oldest held first).
+KV_BALANCE_ENV = "TRTLLM_GEN_ROUTER_KV_BALANCE"
+KV_BALANCE_WINDOW_ENV = "TRTLLM_GEN_ROUTER_KV_BALANCE_WINDOW"
+KV_BALANCE_MAX_WAIT_ENV = "TRTLLM_GEN_ROUTER_KV_BALANCE_MAX_WAIT_S"
+
+
+def _kv_balance_weight() -> Optional[int]:
+    raw = os.environ.get(KV_BALANCE_ENV, "").strip()
+    if not raw or raw in ("0", "off"):
+        return None
+    weight = int(float(raw))
+    if weight <= 0:
+        raise ValueError(f"{KV_BALANCE_ENV}={raw!r}: the tokens one request counts as, > 0")
+    return weight
+
+
+def _ctx_prompt_tokens(request) -> int:
+    """The context length of a generation request (its context phase's prompt tokens), else 0."""
+    params = getattr(request, "disaggregated_params", None)
+    usage = getattr(params, "ctx_usage", None) if params is not None else None
+    return int(getattr(usage, "prompt_tokens", 0) or 0)
 # Request IDs released before their placement arrived are remembered this long
 # (and at most this many) so the late placement is refused instead of leaking.
 PLACEMENT_EARLY_RELEASE_TTL_S = 600.0
@@ -837,6 +866,21 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                 f"hold_timeout_s must be positive, got {hold_timeout_s}")
         self._max_inflight_per_server = max_inflight_per_server
         self._hold_timeout_s = hold_timeout_s
+        #: KV_BALANCE_ENV: weigh requests by their context (routing keys and loads; any role, so a worker-side copy
+        #: of the router computes the keys the coordinator places with) ...
+        self._kv_tokens = _kv_balance_weight() is not None
+        #: ... and, under the cap, place by KV load (None: off): the tokens one request counts as.
+        self._kv_weight = (_kv_balance_weight()
+                           if max_inflight_per_server is not None else None)
+        self._kv_window = int(os.environ.get(KV_BALANCE_WINDOW_ENV, "4"))
+        self._kv_max_wait_s = float(
+            os.environ.get(KV_BALANCE_MAX_WAIT_ENV, "0.5"))
+        if self._kv_weight is not None:
+            logger.info(
+                f"LoadBalancingRouter[{server_role}]: KV-balanced placement "
+                f"(a request counts {self._kv_weight} tokens + its context; "
+                f"window {self._kv_window}, oldest first after "
+                f"{self._kv_max_wait_s} s)")
         # Held requests in arrival order, keyed like _req_routing_table.
         self._held: OrderedDict[int, _HeldPlacement] = OrderedDict()
         # Token weight and start time of each placement made under the cap.
@@ -891,6 +935,13 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         ]
         if not eligible:
             return None
+        if self._kv_weight is not None:
+            loads = {server: self._kv_load(server) for server in eligible}
+            best = min(loads.values())
+            tied = [server for server in eligible if loads[server] == best]
+            server = tied[self._rr_counter % len(tied)]
+            self._rr_counter += 1
+            return server
         oldest_start: dict[str, float] = {}
         for key, started in self._hold_started.items():
             server = self._req_routing_table.get(key)
@@ -908,6 +959,31 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         server = tied[self._rr_counter % len(tied)]
         self._rr_counter += 1
         return server
+
+    def _kv_load(self, server: str) -> int:
+        state = self._server_state[server]
+        return self._kv_weight * state._num_active_requests + state._num_active_tokens
+
+    def _request_tokens(self, request) -> int:
+        """A request's token weight: its context length under KV balancing, else the prompt tokens with use_tokens."""
+        if self._kv_tokens:
+            return _ctx_prompt_tokens(request)
+        return get_request_num_tokens(request) if self._use_tokens else 0
+
+    def _kv_pick_waiter(self, server: str, waiters):
+        """Among the oldest held (``waiters``: (key, waiter) in arrival order), the one to place on ``server``."""
+        key0, w0 = waiters[0]
+        if len(waiters) == 1 or time.monotonic() - w0.enqueued_at >= self._kv_max_wait_s:
+            return key0, w0
+        loads = [self._kv_load(s) for s in self._servers if s in self._server_state]
+        n = max(1, len(loads))
+        total, base = sum(loads), self._kv_load(server) + self._kv_weight
+
+        def gap(kw):  # |the server's load after the placement - the mean load after it|
+            t = kw[1].num_tokens
+            return abs(base + t - (total + self._kv_weight + t) / n)
+
+        return min(waiters, key=gap)
 
     def _hold_commit(self, server: str, key: int, num_tokens: int) -> None:
         if key in self._req_routing_table:
@@ -932,6 +1008,9 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
 
     def _dispatch_held(self) -> None:
         """Place held requests, oldest first, while servers have room."""
+        if self._kv_weight is not None and self._kv_window > 1:
+            self._dispatch_held_kv()
+            return
         for key, waiter in list(self._held.items()):
             if waiter.future.done():
                 del self._held[key]
@@ -939,6 +1018,25 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             server = self._hold_pick_server(waiter.exclude_server)
             if server is None:
                 continue
+            del self._held[key]
+            self._hold_commit(server, key, waiter.num_tokens)
+            waiter.future.set_result(server)
+
+    def _dispatch_held_kv(self) -> None:
+        """KV-balanced dispatch: a freed server takes, among the oldest held, the one that balances it best."""
+        while True:
+            for key in [k for k, w in self._held.items() if w.future.done()]:
+                del self._held[key]
+            if not self._held:
+                return
+            waiters = list(self._held.items())[:self._kv_window]
+            server = self._hold_pick_server(waiters[0][1].exclude_server)
+            if server is None:
+                return
+            usable = [kw for kw in waiters if kw[1].exclude_server != server]
+            key, waiter = self._kv_pick_waiter(server, usable or waiters[:1])
+            if waiter.exclude_server == server:
+                return
             del self._held[key]
             self._hold_commit(server, key, waiter.num_tokens)
             waiter.future.set_result(server)
@@ -1044,8 +1142,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
         if self._max_inflight_per_server is not None:
-            num_tokens = (get_request_num_tokens(request)
-                          if self._use_tokens else 0)
+            num_tokens = self._request_tokens(request)
             server = await self._place_with_hold(id(request), exclude_server,
                                                  num_tokens)
             return server, {"server_info": self._server_info.get(server, {})}
@@ -1077,6 +1174,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
 
     def routing_key(self, request: OpenAIRequest) -> dict[str, int]:
         """Return the request's load weight for coordinator-side placement."""
+        if self._kv_tokens:
+            return {"num_tokens": self._request_tokens(request)}
         return {
             "num_tokens":
             get_request_num_tokens(request) if self._use_tokens else 0,
