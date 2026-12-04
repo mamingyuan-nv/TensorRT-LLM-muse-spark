@@ -330,11 +330,18 @@ def install(attentions: list, sm: int) -> str:
 #: FUSE (counted ``owner_fuse:kept_14``) and the sink charges it the FUSE ratio (``head_split.call_kept_ratio``).
 OWNER_KEPT = (2, 4, 6, 8, 10, 12)
 HELPER_KV_HEADS = 2
+#: One-KV-head head split (TLLM_HEAD_SPLIT_SHARE_HEADS=1, armed at install): an owner keeping an odd K with K + 1 in
+#: ``OWNER_KEPT`` runs the K + 1 kept-head plan without head K's units, and a one-head helper share runs the (8, 1) build on
+#: the (16, 2) helper plan's units of its first KV head; every head's output is bitwise its certified form's (the same units,
+#: cut points, slots and merge order; ``plan_context_fmha``'s ``keep``).
+ODD_KEPT = tuple(k - 1 for k in OWNER_KEPT)
+_ONE_HEAD_FORMS = False
 
 
 def owner_kept_mask() -> int:
-    """``OWNER_KEPT`` as the plan's kept-count mask (bit K; head_split_plan.owner_ratio)."""
-    return sum(1 << k for k in OWNER_KEPT)
+    """The kept counts the owner runs MI on, as the plan's kept-count mask (bit K; head_split_plan.owner_ratio):
+    ``OWNER_KEPT``, and ``ODD_KEPT`` with the one-KV-head forms armed."""
+    return sum(1 << k for k in OWNER_KEPT + (ODD_KEPT if _ONE_HEAD_FORMS else ()))
 #: Seconds between A+ engagement lines.
 APLUS_REPORT_S = 60.0
 
@@ -393,7 +400,7 @@ def decide_owner(kernel: MiKernel, q_lens: Tuple[int, ...], kv_lens: Tuple[int, 
         return None
     if not in_domain(q_lens):
         reason = "chunk_below_min"
-    elif int(kept) not in OWNER_KEPT:
+    elif int(kept) not in OWNER_KEPT and not (getattr(kernel, "one_head", False) and int(kept) in ODD_KEPT):
         reason = f"kept_{int(kept)}"
     elif kernel.decide(q_lens, kv_lens, tokens, route_us) is None:
         reason = "cost_model"
@@ -404,9 +411,12 @@ def decide_owner(kernel: MiKernel, q_lens: Tuple[int, ...], kv_lens: Tuple[int, 
     bound = kernel._kept_cache.get(key)
     if bound is None:
         groups = HEADS // _plan.NUM_INST
-        kept_groups = [2 * int(kept) if i == int(index) else groups for i in range(len(q_lens))]
+        k = int(kept)
+        planned = k + 1 if k in ODD_KEPT else k   # an odd K: the certified K + 1 plan without head K's two head groups
+        kept_groups = [2 * planned if i == int(index) else groups for i in range(len(q_lens))]
+        keep = (lambda b, hg, i=int(index), lim=2 * k: b != i or hg < lim) if planned != k else None
         plan = _plan.plan_context_fmha(q_lens, kv_lens, num_ctas=kernel.sms, num_heads=HEADS, num_kv_heads=KV_HEADS,
-                                       device=kernel.device, kept_groups=kept_groups)
+                                       device=kernel.device, kept_groups=kept_groups, keep=keep)
         batch = len(q_lens)
         host = np.zeros(2 * batch + 1, dtype=np.int32)
         host[1 : batch + 1] = np.cumsum(np.asarray(q_lens, dtype=np.int64))
@@ -421,15 +431,18 @@ def decide_owner(kernel: MiKernel, q_lens: Tuple[int, ...], kv_lens: Tuple[int, 
     return bound
 
 
-def _helper_operands(kernel: MiKernel, n: int, d: int) -> Tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _helper_operands(kernel: MiKernel, n: int, d: int, w: int = HELPER_KV_HEADS
+                     ) -> Tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(plan, page table [1, 2, pages] (K sub-pages even, V odd, as ``helper_run``'s compact pool), cu_q, kv_lens) of a
-    share of ``n`` new tokens on ``d`` cached ones, cached per (n, d)."""
-    key = (int(n), int(d))
+    share of ``n`` new tokens on ``d`` cached ones and ``w`` KV heads, cached per (n, d, w). A one-head share's plan is the
+    (16, 2) helper plan's units of its first KV head (head groups 0 and 1)."""
+    key = (int(n), int(d), int(w))
     got = kernel._helper_cache.get(key)
     if got is None:
         pages = -(-(d + n) // 32)
         plan = _plan.plan_context_fmha([n], [d + n], num_ctas=kernel.sms, num_heads=8 * HELPER_KV_HEADS,
-                                       num_kv_heads=HELPER_KV_HEADS, device=kernel.device)
+                                       num_kv_heads=HELPER_KV_HEADS, device=kernel.device,
+                                       keep=(lambda b, hg: hg < 2) if int(w) == 1 else None)
         bt = torch.zeros(1, 2, pages, dtype=torch.int32)
         k = torch.arange(0, 2 * pages, 2, dtype=torch.int32)
         bt[0, 0], bt[0, 1] = k, k + 1
@@ -453,7 +466,8 @@ def run_helper(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int, d:
         return False
     if n < MIN_CHUNK:
         reason = "chunk_below_min"
-    elif pool.dim() != 4 or pool.shape[1] != HELPER_KV_HEADS or q.shape[1] != 8 * HELPER_KV_HEADS:
+    elif (pool.dim() != 4 or pool.shape[1] not in ((1, HELPER_KV_HEADS) if getattr(kernel, "one_head", False)
+                                                   else (HELPER_KV_HEADS,)) or q.shape[1] != 8 * pool.shape[1]):
         reason = f"width_{pool.shape[1] if pool.dim() == 4 else 'x'}"
     if reason:
         _aplus_note(kernel, "helper", False, reason)
@@ -466,9 +480,10 @@ def run_helper(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int, d:
 def _helper_launch(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int, d: int, words: torch.Tensor,
                    out: torch.Tensor) -> None:
     """The helper-form launch ``run_helper`` and the install warm-up share."""
-    plan, bt, cu_q, kv = _helper_operands(kernel, n, d)
+    w = int(pool.shape[1])
+    plan, bt, cu_q, kv = _helper_operands(kernel, n, d, w)
     _plan.paged_context_fmha_multi_instance(q, pool, bt, cu_q, kv, plan, words[1:2], words[2:3],
-                                            out.view(n, 8 * HELPER_KV_HEADS, HEAD_DIM), kernel.workspace)
+                                            out.view(n, 8 * w, HEAD_DIM), kernel.workspace)
 
 
 #: The warm-up's helper-form calls (new tokens, keys), the first whose plan has stream-K pieces is used: it compiles the
@@ -476,7 +491,7 @@ def _helper_launch(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int
 HELPER_WARM_UP_CALLS = ((128, 4096), (256, 8192), (1024, 65536))
 
 
-def warm_up_helper(kernel: MiKernel) -> dict:
+def warm_up_helper(kernel: MiKernel, w: int = HELPER_KV_HEADS) -> dict:
     """Compile and run the A+ helper form (16 query / 2 KV heads) once, merge included, with the dispatch modes off;
     returns the compile seconds and the device bytes the compile / load took (``torch.cuda.mem_get_info``)."""
     from torch.utils._python_dispatch import _disable_current_modes
@@ -494,10 +509,10 @@ def warm_up_helper(kernel: MiKernel) -> dict:
         else:
             raise RuntimeError(f"{TAG} dep8 mi_head_split: no helper warm-up call plans stream-K pieces on {kernel.sms} CTAs")
         pages = -(-kv // 32)
-        q = torch.zeros(tokens, 8 * HELPER_KV_HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev)
-        pool = torch.zeros(2 * pages, HELPER_KV_HEADS, 32, HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev)
+        q = torch.zeros(tokens, 8 * w, HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev)
+        pool = torch.zeros(2 * pages, w, 32, HEAD_DIM, dtype=torch.float8_e4m3fn, device=dev)
         words = torch.tensor([0.125, 0.125 * 1.4426950408889634, 1.0], dtype=torch.float32, device=dev)
-        out = torch.full((tokens, 8 * HELPER_KV_HEADS * HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=dev)
+        out = torch.full((tokens, 8 * w * HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=dev)
         warm, _plan._MERGE_WARM = _plan._MERGE_WARM, False   # the H = 16 merge key is recorded as a warm-up key, not a served JIT
         try:
             _helper_launch(kernel, q, pool, tokens, kv - tokens, words, out)   # the served launch, not counted as a served call
@@ -515,10 +530,21 @@ def install_head_split(kernel: MiKernel, runtime: Any) -> str:
     """Arm A+ on an installed MI kernel and the ``ctx_head_split`` runtime: warm the helper form, route the helpers'
     shares through ``run_helper`` (``HeadSplitRuntime.mi_helper``) and the owners' calls through ``decide_owner``
     (``LayerContextFmhaFuse.choose``). Returns the installer's description."""
+    global _ONE_HEAD_FORMS
+    from tensorrt_llm._torch.pyexecutor.head_split_plan import share_heads_from_env
+
+    kernel.one_head = share_heads_from_env() == 1
     info = warm_up_helper(kernel)
+    if kernel.one_head:   # the (8, 1) build and its H = 8 merge, at install
+        info1 = warm_up_helper(kernel, 1)
+        info["compile_s"] += info1["compile_s"]
+        info["device_bytes"] += info1["device_bytes"]
+        _ONE_HEAD_FORMS = True
     kernel.aplus = True
     runtime.mi_helper = lambda q, pool, n, d, words, out: run_helper(kernel, q, pool, n, d, words, out)
     return (f"A+ forms: owner = the served (128, 16) build on a kept-head plan, kept K in {list(OWNER_KEPT)} (no compile); "
             f"helper = the ({8 * HELPER_KV_HEADS}, {HELPER_KV_HEADS}) build, compiled and warmed with its merge "
-            f"({info['pieces']} pieces) in {info['compile_s']} s, {info['device_bytes'] >> 20} MiB of device memory; other "
-            f"forms run FUSE (counted with the reason)")
+            f"({info['pieces']} pieces) in {info['compile_s']} s, {info['device_bytes'] >> 20} MiB of device memory"
+            + (f"; one-KV-head forms (TLLM_HEAD_SPLIT_SHARE_HEADS=1): owner odd K in {list(ODD_KEPT)} on the K + 1 plan, "
+               f"helper (8, 1) on the (16, 2) plan's first head" if kernel.one_head else "")
+            + "; other forms run FUSE (counted with the reason)")

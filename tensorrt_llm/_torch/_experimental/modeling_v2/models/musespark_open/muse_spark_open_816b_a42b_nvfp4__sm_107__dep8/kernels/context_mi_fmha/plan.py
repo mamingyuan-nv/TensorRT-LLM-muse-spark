@@ -214,8 +214,13 @@ def plan_context_fmha(
     min_piece: int = 16,
     device: Optional[torch.device] = None,
     kept_groups: Optional[Sequence[int]] = None,
+    keep=None,
 ) -> MultiInstancePlan:
     """The work units of one context call; see the module docstring.
+
+    ``keep(request, head_group) -> bool``: after the split, only the units and merges of the items it keeps stay, each
+    with its cut points, workspace slots and per-CTA place from the whole plan (a kept item's pieces and their merge are
+    the whole plan's, so every kept head's output is bitwise that plan's).
 
     The plan's int32 arrays reach ``device`` in one copy: from pinned host memory without a host wait when ``device``
     is a CUDA device (the copy is ordered on the current stream, so a kernel launched after this call on that stream
@@ -246,6 +251,9 @@ def plan_context_fmha(
             per_cta, loads, pieces, num_slots = sk
     if per_cta is None:
         per_cta, loads, pieces, num_slots = _lpt(items, num_ctas, item_overhead)
+    if keep is not None:
+        per_cta = [[u for u in units if keep(u[0], u[2])] for units in per_cta]
+        pieces = {i: sl for i, sl in pieces.items() if keep(items[i][0], items[i][2])}
     counts = [len(c) for c in per_cta]
     num_listed = sum(counts)
     cta_off = [0] + list(itertools.accumulate(counts))
