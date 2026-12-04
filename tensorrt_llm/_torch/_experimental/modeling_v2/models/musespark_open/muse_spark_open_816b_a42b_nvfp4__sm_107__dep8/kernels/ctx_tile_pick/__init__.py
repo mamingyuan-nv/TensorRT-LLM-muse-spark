@@ -17,6 +17,12 @@ at either tile; the finalize reads rows only through the call's own index.
 
 The round's token count reaches the call through ``Dep8MoE._d8_chain``: the installer wraps each layer's bound method
 so that it records ``sum(all_rank_num_tokens)`` on the layer's pick before running the chain unchanged.
+
+Options (``install``'s arguments, from the ctx lever list):
+* ``fc2_n192`` (with ``ctx_fc2_n192``): the tile-128 call runs FC2 at (128, 192) cluster (1, 1) (``FC2_TACTIC_N192``).
+* ``tiny`` (ctx lever ``ctx_tile_pick_gen``): a round of at most ``TINY_ROWS`` rows per local expert runs TRTLLM-Gen's runner
+  unfinalized at ``TINY_TACTIC`` (routing tile 128, tokens in the MMA's N: ``cute_experts_sm103.reference``) when the runner
+  accepts that config for the call's rows, else the tile-128 call. Every (token, slot) row is the same bits on all three.
 """
 
 from __future__ import annotations
@@ -31,8 +37,14 @@ from ...ops.moe import cute_experts_sm103 as _sm103
 TILE = 128
 FC1_TACTIC = ((128, 256), (1, 1), False)
 FC2_TACTIC = ((128, 256), (1, 1))
+#: FC2's tactic of the tile-128 call with ``fc2_n192``.
+FC2_TACTIC_N192 = ((128, 192), (1, 1))
 #: Rows per local expert at or below which a round runs at tile 128.
 PICK_ROWS = 384
+#: Rows per local expert at or below which a round runs TRTLLM-Gen at ``TINY_TACTIC`` (option ``tiny``).
+TINY_ROWS = 100
+#: TRTLLM-Gen's (routing tile, config) of the tiny call.
+TINY_TACTIC = (128, 4)
 
 _RUNNERS: Dict[tuple, Any] = {}
 
@@ -54,6 +66,8 @@ def _runners(local_experts: int, local_expert_offset: int):
 
 class CuteExpertsSm103Tile128(_sm103.CuteExpertsSm103):
     """``cute_experts_sm103`` at tile 128: the same arguments and outputs (the permuted rows padded to 128)."""
+
+    fc2_tactic = FC2_TACTIC
 
     def __call__(self, x_fp4, x_sf, topk_ids, topk_weights, w1, s1, w2, s2, fc1_alpha, fc2_alpha, local_expert_offset,
                  sf_operand=None):
@@ -80,12 +94,52 @@ class CuteExpertsSm103Tile128(_sm103.CuteExpertsSm103):
         out = fc2.forward(
             [h, w2.view(torch.uint8).view(torch.float4_e2m1fn_x2), h_sf,
              s2.view(torch.uint8).reshape(e, _sm103.HIDDEN, -1), fc2_alpha, t2e, nne],
-            tactic=FC2_TACTIC,
+            tactic=self.fc2_tactic,
         )
         return out, e2p
 
 
+class CuteExpertsSm103Tile128Fc2N192(CuteExpertsSm103Tile128):
+    """The tile-128 call with FC2 at (128, 192)."""
+
+    fc2_tactic = FC2_TACTIC_N192
+
+
+class TrtllmGenTiny(_sm103.CuteExpertsSm103):
+    """TRTLLM-Gen's runner unfinalized at ``TINY_TACTIC`` on the same arguments (``cute_experts_sm103.reference``; its routing
+    weights in BF16, which the unfinalized call sorts with the ids and does not apply)."""
+
+    def __call__(self, x_fp4, x_sf, topk_ids, topk_weights, w1, s1, w2, s2, fc1_alpha, fc2_alpha, local_expert_offset,
+                 sf_operand=None):
+        weights = topk_weights if topk_weights.dtype == torch.bfloat16 else topk_weights.to(torch.bfloat16)
+        return self.reference(x_fp4, x_sf, topk_ids, weights, w1, s1, w2, s2, fc1_alpha, fc2_alpha, local_expert_offset,
+                              tactic=TINY_TACTIC)
+
+
 cute_experts_sm103_tile128 = CuteExpertsSm103Tile128()
+cute_experts_sm103_tile128_fc2_n192 = CuteExpertsSm103Tile128Fc2N192()
+trtllm_gen_tiny = TrtllmGenTiny()
+
+
+class TinyConfigs:
+    """Whether TRTLLM-Gen's runner accepts ``TINY_TACTIC`` for a call's dispatched rows (host query, cached per row count)."""
+
+    def __init__(self, local_experts: int, local_expert_offset: int):
+        from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+        self.runner = FP4BlockScaleMoERunner(_sm103.NUM_EXPERTS, _sm103.TOP_K, None, None, _sm103.INTERMEDIATE,
+                                             int(local_expert_offset), int(local_experts), None, 1, False, 0,
+                                             tune_max_num_tokens=8192, use_dp=True).get_runner()
+        self.local_experts = int(local_experts)
+        self.ok: Dict[int, bool] = {}
+
+    def __call__(self, rows: int) -> bool:
+        hit = self.ok.get(rows)
+        if hit is None:
+            configs = self.runner.get_valid_configs_for_tile(TINY_TACTIC[0], _sm103.TOP_K, _sm103.HIDDEN,
+                                                             _sm103.INTERMEDIATE, self.local_experts, int(rows))
+            hit = self.ok[rows] = TINY_TACTIC[1] in [int(c) for c in configs]
+        return hit
 
 
 def picks_small(tokens: Optional[int]) -> bool:
@@ -93,22 +147,33 @@ def picks_small(tokens: Optional[int]) -> bool:
     return tokens is not None and tokens * _sm103.TOP_K <= PICK_ROWS * _sm103.NUM_EXPERTS
 
 
+def picks_tiny(tokens: Optional[int]) -> bool:
+    """Whether a round of ``tokens`` summed tokens runs the tiny call (option ``tiny``)."""
+    return tokens is not None and tokens * _sm103.TOP_K <= TINY_ROWS * _sm103.NUM_EXPERTS
+
+
 class TilePick:
     """One flat-chain layer's ``_d8_cute``: ``forms`` is the tile-256 call's; a call runs the tile-128 call when the
     round's recorded token count picks it, else the tile-256 call."""
 
-    def __init__(self, big: Any, small: Any):
+    def __init__(self, big: Any, small: Any, tiny: Any = None, tiny_ok: Any = None):
         self.big, self.small = big, small
+        #: The TRTLLM-Gen call of option ``tiny`` and its per-row-count config check, or None.
+        self.tiny, self.tiny_ok = tiny, tiny_ok
         self.entry = big.entry
         #: ``sum(all_rank_num_tokens)`` of the round in flight (set by the wrapped ``_d8_chain``).
         self.round_tokens: Optional[int] = None
         self.small_calls = 0
         self.big_calls = 0
+        self.tiny_calls = 0
 
     def forms(self, rows: int):
         return self.big.forms(rows)
 
     def __call__(self, x_fp4, x_sf, ids, scales, forms):
+        if (self.tiny is not None and picks_tiny(self.round_tokens) and self.tiny_ok(int(x_fp4.shape[0]))):
+            self.tiny_calls += 1
+            return self.tiny(x_fp4, x_sf, ids, scales, forms)
         if picks_small(self.round_tokens):
             self.small_calls += 1
             return self.small(x_fp4, x_sf, ids, scales, forms)
@@ -129,9 +194,10 @@ def _wrap_chain(moe: Any, pick: TilePick) -> None:
     moe._d8_chain = _d8_chain
 
 
-def install(moes: List[Any], mapping: Any, ep_size: int, emit, device: Optional[torch.device] = None) -> int:
+def install(moes: List[Any], mapping: Any, ep_size: int, emit, device: Optional[torch.device] = None,
+            fc2_n192: bool = False, tiny: bool = False) -> int:
     """Give every layer that runs ``ctx_cute_experts`` a ``TilePick`` (the tile-128 kernels compiled here, buffers real);
-    collective (agreed over the TP group). Returns how many layers.
+    collective (agreed over the TP group). Returns how many layers. ``fc2_n192`` / ``tiny``: the options above.
 
     Raises:
         ValueError: on every rank alike when no layer runs the CuTe chain or the tile-128 kernels do not build.
@@ -147,9 +213,13 @@ def install(moes: List[Any], mapping: Any, ep_size: int, emit, device: Optional[
             raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick: no layer runs ctx_cute_experts")
         be0 = layers[0][1].experts.backend
         dev = device if device is not None else torch.device("cuda", torch.cuda.current_device())
+        small_op = cute_experts_sm103_tile128_fc2_n192 if fc2_n192 else cute_experts_sm103_tile128
+        tiny_ok = None
         try:
             with _disable_current_modes():
-                cute_experts_sm103_tile128.prepare(dev, int(be0.expert_size_per_partition), int(be0.slot_start))
+                small_op.prepare(dev, int(be0.expert_size_per_partition), int(be0.slot_start))
+                if tiny:
+                    tiny_ok = TinyConfigs(int(be0.expert_size_per_partition), int(be0.slot_start))
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
         except Exception as error:  # noqa: BLE001 - a build failure must reach the agreement
@@ -157,8 +227,10 @@ def install(moes: List[Any], mapping: Any, ep_size: int, emit, device: Optional[
         picks = []
         for index, moe in layers:
             big = moe._d8_cute
-            small = CtxCuteCall(moe.experts.backend, ep_size, cute_experts_sm103_tile128, index, big.counter, dev, emit)
-            picks.append((moe, TilePick(big, small)))
+            small = CtxCuteCall(moe.experts.backend, ep_size, small_op, index, big.counter, dev, emit)
+            tiny_call = (CtxCuteCall(moe.experts.backend, ep_size, trtllm_gen_tiny, index, big.counter, dev, emit)
+                         if tiny else None)
+            picks.append((moe, TilePick(big, small, tiny_call, tiny_ok)))
         return picks
 
     picks = _dispatch.agreed_install(mapping, build)

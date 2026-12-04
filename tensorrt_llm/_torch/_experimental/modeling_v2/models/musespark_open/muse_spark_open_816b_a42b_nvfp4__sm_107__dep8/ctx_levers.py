@@ -95,13 +95,17 @@ each is gated by a bitwise unit cell before any served run).
 * ``ctx_fc2_n192`` (GB300; needs ``ctx_cute_experts``): the tile-256 CuTe chain runs FC2 at MMA tile (256, 192) cluster
   (2, 1) instead of (256, 256) (``kernels/ctx_fc2_n192``); moe_sort and FC1 are the served call's. Bitwise per (token,
   slot) row: the same K = 64 block-scaled MMA in the same K order and the same ``alpha * acc`` per row. The kernel is
-  compiled at construction; with ``ctx_tile_pick`` the pick's tile-256 call is this one.
+  compiled at construction; with ``ctx_tile_pick`` the pick's tile-256 call is this one, and its tile-128 call runs FC2 at
+  (128, 192) cluster (1, 1).
 * ``ctx_tile_pick`` (GB300; needs ``ctx_cute_experts``): a CuTe-chain round whose rows per local expert (the step's
   summed per-rank token counts x 8 / 256) are at most ``kernels/ctx_tile_pick.PICK_ROWS`` runs the chain at tile 128
   (moe_sort tile 128, FC1 (128, 256) cluster (1, 1), FC2 (128, 256) cluster (1, 1)); every other round keeps tile 256.
   Bitwise per (token, slot) row: the same K = 64 block-scaled MMA in the same K order and the same per-row epilogues.
   The tile-128 kernels are compiled at construction; each layer's ``_d8_chain`` is wrapped to record the round's token
   count on its pick.
+* ``ctx_tile_pick_gen`` (needs ``ctx_tile_pick``): a CuTe-chain round of at most ``kernels/ctx_tile_pick.TINY_ROWS`` rows
+  per local expert runs TRTLLM-Gen's runner unfinalized at ``TINY_TACTIC`` (routing tile 128, tokens in the MMA's N) when
+  the runner accepts that config for the call's rows, else the tile-128 call. Bitwise per (token, slot) row.
 * ``ctx_prep_fold`` (needs ``prep_vec`` and ``prep_gate_inplace``): on a pure context step of more than 1,024 rows,
   every attention module that runs ``preattn_prep_vec`` with the gate in place runs ``kernels/ctx_prep_fold``'s one
   launch instead: the prep's values (bit for bit ``preattn_prep_vec``'s) and the writes the context FMHA reads -- K / V
@@ -159,7 +163,8 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 #: Every ctx lever, in install order.
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
-                           "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_fc2_n192", "ctx_tile_pick", "ctx_prep_fold")
+                           "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_fc2_n192", "ctx_tile_pick", "ctx_tile_pick_gen",
+                           "ctx_prep_fold")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -812,9 +817,10 @@ def install_ctx_fc2_n192(text_model: Any) -> int:
 # ----------------------------------------------------------------------------------------------------- ctx_tile_pick
 
 
-def install_ctx_tile_pick(text_model: Any) -> int:
+def install_ctx_tile_pick(text_model: Any, fc2_n192: bool = False, tiny: bool = False) -> int:
     """``ctx_tile_pick``: every layer that runs ``ctx_cute_experts`` gets a ``kernels.ctx_tile_pick.TilePick`` (its
-    tile-256 call and a tile-128 call). Returns how many layers. The refusal is agreed over the TP group.
+    tile-256 call and a tile-128 call; ``fc2_n192``: the tile-128 call's FC2 at (128, 192); ``tiny``: the TRTLLM-Gen call
+    of ``ctx_tile_pick_gen``). Returns how many layers. The refusal is agreed over the TP group.
 
     Raises:
         ValueError: when no layer runs ``ctx_cute_experts`` (name it with this lever) or the tile-128 kernels do not build.
@@ -827,7 +833,7 @@ def install_ctx_tile_pick(text_model: Any) -> int:
     ep_size = int(getattr(mapping, "moe_ep_size", 8) or 8)
     moes = [(index, layer.feed_forward) for index, layer in enumerate(getattr(text_model, "layers", ()))
             if isinstance(getattr(layer, "feed_forward", None), Dep8MoE)]
-    return _pick.install(moes, mapping, ep_size, logger.info)
+    return _pick.install(moes, mapping, ep_size, logger.info, fc2_n192=fc2_n192, tiny=tiny)
 
 
 # ----------------------------------------------------------------------------------------------------- ctx_prep_fold
@@ -1005,12 +1011,23 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
             raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick needs the ctx lever ctx_cute_experts")
         from .kernels import ctx_tile_pick as _pick
 
-        count = install_ctx_tile_pick(text_model)
+        fc2_n192, tiny = "ctx_fc2_n192" in names, "ctx_tile_pick_gen" in names
+        count = install_ctx_tile_pick(text_model, fc2_n192=fc2_n192, tiny=tiny)
         done.append("ctx_tile_pick")
         logger.info(
             f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick: {count} CuTe-chain layers run tile 128 at <= {_pick.PICK_ROWS} "
             f"rows per local expert, tile 256 above (bitwise per (token, slot) row)"
+            + (f"; the tile-128 call's FC2 at {_pick.FC2_TACTIC_N192} (ctx_fc2_n192)" if fc2_n192 else "")
         )
+        if tiny:
+            done.append("ctx_tile_pick_gen")
+            logger.info(
+                f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick_gen: rounds at <= {_pick.TINY_ROWS} rows per local expert "
+                f"run TRTLLM-Gen unfinalized at {list(_pick.TINY_TACTIC)} where the runner accepts it (bitwise per "
+                f"(token, slot) row)"
+            )
+    elif "ctx_tile_pick_gen" in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick_gen needs the ctx lever ctx_tile_pick")
     if "ctx_prep_fold" in names:
         if not ("prep_vec" in names and "prep_gate_inplace" in names):
             raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_prep_fold needs the ctx levers prep_vec and prep_gate_inplace")
