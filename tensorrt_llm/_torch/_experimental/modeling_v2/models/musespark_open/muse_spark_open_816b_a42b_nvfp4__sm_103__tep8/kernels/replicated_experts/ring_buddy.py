@@ -754,7 +754,9 @@ def _nvfp4_call(
         if persistent_eligible(backend):
             persistent_op = _persistent
             persistent_windows = frozenset(
-                window for window in (stacks or {}) if window in _persistent.WINDOWS
+                window
+                for window in (stacks or {})
+                if window in _persistent.WINDOWS or window in _persistent.EXTRA_WINDOWS
             )
             # One compiled kernel per window the layer's placements address.
             for window in sorted(persistent_windows):

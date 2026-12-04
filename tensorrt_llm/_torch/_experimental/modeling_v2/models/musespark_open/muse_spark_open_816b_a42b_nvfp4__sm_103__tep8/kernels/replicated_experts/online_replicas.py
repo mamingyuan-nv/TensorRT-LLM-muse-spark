@@ -75,9 +75,10 @@ class Config:
     first: int = 128  # serving forwards before the first update
     decay_shift: int = 2  # the window keeps 1 - 2**-decay_shift of its counts at every update
     hyst: int = 4  # a current replica stays while its expert is in its owner's top replicas + hyst
-    min_rows: int = 33  # the band of calls placed over the replicas
+    min_rows: int = 1  # the band of calls placed over the replicas (every decode step by default)
     max_rows: int = 256
     pin_tile: int = 0  # 8: the prerouted calls of at most 64 rows run 8-token tiles (the runner's default config)
+    persistent: int = 1  # with persistent_experts planned: calls the persistent kernel serves (<= 8 / 16 rows) run it
 
 
 def enabled(environ=os.environ) -> bool:
@@ -636,13 +637,35 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
             torch.cuda.empty_cache()
             stacks_all.append(stacks)
             layer = _Layer(index, moe, li)
+            persistent_call = (
+                conf.persistent
+                and plan is not None
+                and plan.enabled("persistent_experts")
+                and _ring_buddy.persistent_eligible(backend)
+            )
             try:
                 layer.tactic_key = (
                     backend.w3_w1_weight.shape[-2] // 2,
                     _ring_buddy._act_type(backend),
                     moe.experts.routing_method.routing_method_type,
                 )
-                layer.call = _ring_buddy._nvfp4_call(backend, moe.experts.routing_method)
+                if persistent_call:
+                    # The persistent kernel on the 32 + R window for the calls it serves (<= 8 rows, <= 16 with
+                    # wide_persistent_experts); larger calls take the prerouted / stock TRTLLM-gen call.
+                    from ...ops.moe import persistent_experts as _persistent
+
+                    _persistent.EXTRA_WINDOWS.add(BLOCK + conf.replicas)
+                    layer.call = _ring_buddy._nvfp4_call(
+                        backend,
+                        moe.experts.routing_method,
+                        persistent=True,
+                        stacks={BLOCK + conf.replicas: stacks},
+                        persistent_rows=(
+                            _persistent.WIDE_MAX_ROWS if plan.enabled("wide_persistent_experts") else _persistent.MAX_ROWS
+                        ),
+                    )
+                else:
+                    layer.call = _ring_buddy._nvfp4_call(backend, moe.experts.routing_method)
             except Exception as error:  # noqa: BLE001 - every failure must reach the agreement
                 failed = f"layer {index}: {error!r}"
             layers.append(layer)
