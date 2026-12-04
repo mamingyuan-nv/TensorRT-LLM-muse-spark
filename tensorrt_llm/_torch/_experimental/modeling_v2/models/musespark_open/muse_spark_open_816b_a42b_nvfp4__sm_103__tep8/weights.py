@@ -82,6 +82,12 @@ def install_loaded_features(
         _install_ring_buddy(text_model, mapping, plan)
     elif plan.enabled("persistent_experts") or plan.enabled("bf16_routed_experts"):
         _install_owner_window(text_model, mapping, plan)
+    if os.environ.get("MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS", "").strip() == "1":
+        # Opt-in: online expert replicas in place of the ring buddy (replicated_experts must be off);
+        # after the owner-window install, whose hooks it wraps and whose stacks it re-points.
+        from .kernels.replicated_experts import online_replicas as _online_replicas
+
+        _online_replicas.install(text_model, mapping, plan)
     if plan.enabled("hot_replicas"):
         from .kernels.replicated_experts import hot_replicas as _hot_replicas
 

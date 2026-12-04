@@ -149,6 +149,9 @@ if _TEP8_PREROUTED_MAX_ROWS not in (64, 128):
         f"MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS={_TEP8_PREROUTED_MAX_ROWS}: 64 or 128"
     )
 _TEP8_PREROUTED_ROWS = range(9, _TEP8_PREROUTED_MAX_ROWS + 1)
+#: Windows other than the two-window stack whose calls also run prerouted: ``online_replicas`` adds its
+#: ``32 + R`` window when it installs (opt-in); empty otherwise.
+_EXTRA_PREROUTED_WINDOWS: set = set()
 
 
 #: ``MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS=<129..256>`` (default unset = off; the wide balance
@@ -278,7 +281,7 @@ def _stock_tactic(
         rows = x.fp4_tensor.shape[0]
         avg = -(-rows * TOP_K // window)
         tile = max(8, 1 << max(avg - 1, 0).bit_length())
-        if tile != _prerouted_tile(rows) and not any_tile:
+        if tile != _prerouted_tile(rows) and not any_tile and window not in _EXTRA_PREROUTED_WINDOWS:
             return None
         hidden = 2 * x.fp4_tensor.shape[1]
         ext = _prerouted_ext("moe3")
@@ -315,8 +318,8 @@ def _tep8_prerouted_call(
     if (
         (rows not in _TEP8_PREROUTED_ROWS and not wide)
         or meta.get("rows") != rows
-        or window != 2 * BLOCK
-        or (meta.get("tile") != _prerouted_tile(rows) and not wide)
+        or (window != 2 * BLOCK and window not in _EXTRA_PREROUTED_WINDOWS)
+        or (window == 2 * BLOCK and meta.get("tile") != _prerouted_tile(rows) and not wide)
     ):
         return None
     if tactic is None:
@@ -932,7 +935,9 @@ def _nvfp4_call(
         if persistent_eligible(backend):
             persistent_op = _persistent
             persistent_windows = frozenset(
-                window for window in (stacks or {}) if window in _persistent.WINDOWS
+                window
+                for window in (stacks or {})
+                if window in _persistent.WINDOWS or window in _persistent.EXTRA_WINDOWS
             )
             # One compiled kernel per window the layer's placements address.
             for window in sorted(persistent_windows):
