@@ -227,9 +227,17 @@ class Ep16FinalizeWorkspace:
     def __init__(self, wrapped, ep16: TwinEp16Workspace) -> None:
         self.wrapped = wrapped
         self.ep16 = ep16
-        self.finalize_chunked = self._chunked if getattr(wrapped, "finalize_chunked", None) is not None else None
-        if self.finalize_chunked is None:
-            self.finalize_chunked = self._ep16_only
+        self._wrapped_chunked = getattr(wrapped, "finalize_chunked", None) is not None
+
+    @property
+    def finalize_chunked(self):
+        """What the built-in MoE forward calls for 129..``_finalize_ar_max_tokens`` tokens: the wrapped workspace's
+        (EP16 calls go to the exchange), or -- when the wrapped workspace has none (no finalize_two_shot) -- the exchange
+        right after an EP16 expert call and None otherwise, so every other such call keeps the unfused finalize it
+        took without tep8x2_ep16 (a context step in warmup, a BF16 layer, a step outside the band)."""
+        if self._wrapped_chunked:
+            return self._chunked
+        return self._ep16_only if self.ep16.pending is not None else None
 
     def __getattr__(self, name):  # the wrapped workspace's other state (active flags, max tokens, ...)
         return getattr(self.wrapped, name)
