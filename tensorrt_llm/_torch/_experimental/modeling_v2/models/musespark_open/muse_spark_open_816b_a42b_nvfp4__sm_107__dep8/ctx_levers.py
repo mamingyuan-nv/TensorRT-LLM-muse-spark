@@ -73,6 +73,15 @@ each is gated by a bitwise unit cell before any served run).
   take unsplit is FUSE's term over MI's (``kernels/head_split.install``), so a split pays for losing MI on the owner
   (otherwise marginal splits would look better than they are). Compiled and warmed at construction, its workspace (about
   40 MiB) reserved there, agreed over the TP group.
+* ``mi_fmha_lean`` / ``mi_fmha_spool`` (need ``context_mi_fmha``; at most one): every MI call of the process (the
+  warm-up, served calls and, with ``mi_head_split``, the owner and helper forms) runs another build of the
+  multi-instance kernel with O bitwise the served build's (``kernels/context_mi_fmha/plan.KERNELS``): ``lean``
+  (``cute_kernel`` with ``lean_sync``: one 64-column S load with its maximum, no ``s_empty`` / ``p_empty``
+  barriers -- the order follows from ``tcgen05.commit`` tracking every earlier MMA of its thread -- and one
+  ``p_full`` arrival per warp) or ``spool`` (``spool_kernel``: Q and P in their own TMEM columns and a two-buffer S
+  pool shared by the four instances, so QK_j(t + 1) is computed while softmax ``j`` works on S_j(t); two QK-issue
+  warps and one P.V warp). The plan, the cost model and so which calls take MI are unchanged. Set before
+  ``context_mi_fmha`` compiles and warms the kernel.
 * ``fuse_regbal``: the K = 64 build of the ``context_fuse_fmha`` library (the 16 global layers' owned FMHA) carries
   the REGBAL register split (``ops/attention/_fuse_fmha/library.py`` ``REGBAL_DEFINES``; ``setmaxnreg`` 224 / 56):
   the same instructions and math, bitwise equal to the served build (s6d_rb RB-B, 78 rows). The library reads the
@@ -92,6 +101,41 @@ each is gated by a bitwise unit cell before any served run).
   attention forward holds it in a local until it returns anyway. GB300 lab OCI 1839895 (r25d P3): 8,192 rows prep 104.5 -> 60.0 us RoPE, 94.7 -> 52.7
   NoPE; norm-gate 63.7 -> 64.1 us; all bitwise. Named without ``prep_vec``, it raises.
 
+* ``ctx_fc2_n192`` (GB300; needs ``ctx_cute_experts``): the tile-256 CuTe chain runs FC2 at MMA tile (256, 192) cluster
+  (2, 1) instead of (256, 256) (``kernels/ctx_fc2_n192``); moe_sort and FC1 are the served call's. Bitwise per (token,
+  slot) row: the same K = 64 block-scaled MMA in the same K order and the same ``alpha * acc`` per row. The kernel is
+  compiled at construction; with ``ctx_tile_pick`` the pick's tile-256 call is this one, and its tile-128 call runs FC2 at
+  (128, 192) cluster (1, 1).
+* ``ctx_tile_pick`` (GB300; needs ``ctx_cute_experts``): a CuTe-chain round whose rows per local expert (the step's
+  summed per-rank token counts x 8 / 256) are at most ``kernels/ctx_tile_pick.PICK_ROWS`` runs the chain at tile 128
+  (moe_sort tile 128, FC1 (128, 256) cluster (1, 1), FC2 (128, 256) cluster (1, 1)); every other round keeps tile 256.
+  Bitwise per (token, slot) row: the same K = 64 block-scaled MMA in the same K order and the same per-row epilogues.
+  The tile-128 kernels are compiled at construction; each layer's ``_d8_chain`` is wrapped to record the round's token
+  count on its pick.
+* ``ctx_tile_pick_gen`` (needs ``ctx_tile_pick``): a CuTe-chain round of at most ``kernels/ctx_tile_pick.TINY_ROWS`` rows
+  per local expert runs TRTLLM-Gen's runner unfinalized at ``TINY_TACTIC`` (routing tile 128, tokens in the MMA's N) when
+  the runner accepts that config for the call's rows, else the tile-128 call. Bitwise per (token, slot) row.
+* ``ctx_prep_fold`` (needs ``prep_vec`` and ``prep_gate_inplace``): on a pure context step of more than 1,024 rows,
+  every attention module that runs ``preattn_prep_vec`` with the gate in place runs ``kernels/ctx_prep_fold``'s one
+  launch instead: the prep's values (bit for bit ``preattn_prep_vec``'s) and the writes the context FMHA reads -- K / V
+  into the paged FP8 cache at the context preprocess's positions, Q in E4M3 into the workspace's query buffer, the scale
+  words and the cumulative query / key lengths, as ``thop.trtllm_gen_context_preprocess`` writes them -- and the
+  attention call runs with that preprocess call replaced by one that checks the call against the fold and returns its
+  outputs built host-side (both routes: the sliding-window layers' built-in context path and the global layers'
+  FUSE / MI routes). A call that does not match runs the prep and the real preprocess. Installed as the modules'
+  ``_d8_fold`` (the hook ``Dep8Attention`` already asks); ``MUSESPARK_OPEN_DEP8_CTX_FOLD_SHADOW=1`` keeps the real
+  preprocess and compares it with the fold on the device.
+* ``dense_lt`` (GB300): the BF16 dense projections of a context step -- qkv+gate (18432 x 8192) and the MoE pooler
+  (4096 x 8192) from 2,048 rows, o_proj (8192 x 8192) from 8,192 (``kernels/dense_lt.DEFAULT_POLICY``;
+  ``TRTLLM_DENSE_LT_POLICY`` overrides it) -- run ``cublasLtMatmul`` on the 256x256 tile of the nvjet family F.linear's
+  heuristic takes at 128x256. These GEMMs run at the 1.4 kW power cap (SM clock ~1.35-1.4 GHz with the node's four GPUs
+  busy), so their time follows joules per GEMM; the wider tile reads fewer operand bytes per FLOP. Measured with all
+  four GPUs at the cap (opt/sol denselt_bench, 8,192 rows): the four projections -1.5 .. -2.2 % time and joules, clock
+  +110-130 MHz; with an MI context FMHA call per five sets -0.6 .. -1.1 %. Bitwise: the same K order and no split-K
+  (every policy shape at 2,048 .. 16,384 rows equal on four GPUs), and in the server the first call of each shape on
+  each rank is compared with the built-in method (a differing shape keeps the built-in method). Construct: the policy
+  modules' ``UnquantizedLinearMethod`` is re-classed as ``kernels/dense_lt.DenseLtMethod`` (agreed over the TP group);
+  every call outside the policy, below its rows, or inside a CUDA-graph capture runs the built-in method.
 * ``router_tail_ctx`` (GB300): where the large router's served split is 4 (rows >= 1,921 at 152 SMs) and the routing is
   the image's Torch-order fused kernel (the gen lever ``route_fused`` on this worker), ``Dep8MoE._d8_route`` takes the
   GEMM's split-K partials (``router_bf16x3_tiles.partials``: the router_tiles arm when that lever is installed, else
@@ -115,7 +159,7 @@ An unknown lever raises; nothing is silently ignored. A process with no ctx leve
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -128,7 +172,10 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 #: Every ctx lever, in install order.
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
-                           "context_mi_fmha", "mi_head_split")
+                           "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_fc2_n192", "ctx_tile_pick", "ctx_tile_pick_gen",
+                           "ctx_prep_fold", "mi_fmha_lean", "mi_fmha_spool")
+#: The MI kernel build each MI build lever selects (``kernels/context_mi_fmha/plan.set_kernel``).
+MI_BUILDS: Dict[str, str] = {"mi_fmha_lean": "lean", "mi_fmha_spool": "spool"}
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -757,6 +804,86 @@ def install_router_tail_ctx(text_model: Any) -> int:
     return _dispatch.agreed_install(_mapping(text_model), install)
 
 
+# ------------------------------------------------------------------------------------------------------ ctx_fc2_n192
+
+
+def install_ctx_fc2_n192(text_model: Any) -> int:
+    """``ctx_fc2_n192``: every layer that runs ``ctx_cute_experts`` runs it on ``kernels.ctx_fc2_n192``'s op (FC2 at
+    (256, 192)). Returns how many layers. The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: when no layer runs ``ctx_cute_experts`` (name it with this lever) or the kernel does not build.
+    """
+    from .kernels import ctx_fc2_n192 as _fc2
+    from .layers import _mapping
+    from .moe import Dep8MoE
+
+    mapping = _mapping(text_model)
+    ep_size = int(getattr(mapping, "moe_ep_size", 8) or 8)
+    moes = [(index, layer.feed_forward) for index, layer in enumerate(getattr(text_model, "layers", ()))
+            if isinstance(getattr(layer, "feed_forward", None), Dep8MoE)]
+    return _fc2.install(moes, mapping, ep_size, logger.info)
+
+
+# ----------------------------------------------------------------------------------------------------- ctx_tile_pick
+
+
+def install_ctx_tile_pick(text_model: Any, fc2_n192: bool = False, tiny: bool = False) -> int:
+    """``ctx_tile_pick``: every layer that runs ``ctx_cute_experts`` gets a ``kernels.ctx_tile_pick.TilePick`` (its
+    tile-256 call and a tile-128 call; ``fc2_n192``: the tile-128 call's FC2 at (128, 192); ``tiny``: the TRTLLM-Gen call
+    of ``ctx_tile_pick_gen``). Returns how many layers. The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: when no layer runs ``ctx_cute_experts`` (name it with this lever) or the tile-128 kernels do not build.
+    """
+    from .kernels import ctx_tile_pick as _pick
+    from .layers import _mapping
+    from .moe import Dep8MoE
+
+    mapping = _mapping(text_model)
+    ep_size = int(getattr(mapping, "moe_ep_size", 8) or 8)
+    moes = [(index, layer.feed_forward) for index, layer in enumerate(getattr(text_model, "layers", ()))
+            if isinstance(getattr(layer, "feed_forward", None), Dep8MoE)]
+    return _pick.install(moes, mapping, ep_size, logger.info, fc2_n192=fc2_n192, tiny=tiny)
+
+
+# ----------------------------------------------------------------------------------------------------- ctx_prep_fold
+
+
+def install_ctx_prep_fold(text_model: Any) -> int:
+    """``ctx_prep_fold``: the model's ``kernels.ctx_prep_fold.CtxPrepFold`` as the ``_d8_fold`` of every attention module
+    whose prep is ``preattn_prep_vec`` with the gate in place. Returns how many. The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: when no module runs ``preattn_prep_vec`` with the gate in place.
+    """
+    from .kernels import ctx_prep_fold as _fold
+    from .layers import _attentions, _mapping
+
+    return _fold.install(list(_attentions(text_model)), _mapping(text_model))
+
+
+# ---------------------------------------------------------------------------------------------------------- dense_lt
+
+
+def install_dense_lt(text_model: Any) -> Tuple[int, List[Tuple[int, int]]]:
+    """``dense_lt``: the policy's BF16 projections on the 256x256 cuBLASLt tile (``kernels/dense_lt``). Returns (how many
+    modules, their (N, K) shapes). The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: off GB300, without a module of the policy's shapes, or without the 256x256 algo for one.
+    """
+    from .kernels import dense_lt as _dense_lt
+    from .layers import _mapping
+
+    sm = _device_sm()
+
+    def install():
+        return _dense_lt.install(text_model, sm)
+
+    return _dispatch.agreed_install(_mapping(text_model), install)
+
+
 # ------------------------------------------------------------------------------------------------------- construct
 
 
@@ -780,6 +907,11 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "finalize_skip" in names:  # refused before any lever installs
         if "finalize_c14" not in names:
             raise ValueError(f"{_dispatch.TAG} dep8 ctx lever finalize_skip needs finalize_c14")
+    mi_builds = [name for name in MI_BUILDS if name in names]
+    if mi_builds and "context_mi_fmha" not in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 ctx levers {mi_builds} select the MI kernel build: they need context_mi_fmha")
+    if len(mi_builds) > 1:
+        raise ValueError(f"{_dispatch.TAG} dep8 ctx levers {mi_builds}: name at most one MI kernel build")
     if "mi_head_split" in names and not ("context_mi_fmha" in names and "ctx_head_split" in names):
         raise ValueError(
             f"{_dispatch.TAG} dep8 ctx lever mi_head_split runs MI on ctx_head_split's owner and helper calls: it needs "
@@ -868,6 +1000,13 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "ctx_head_split" in names:
         install_ctx_head_split(text_model, model_config, plan)
         done.append("ctx_head_split")
+    if mi_builds:
+        from .kernels.context_mi_fmha import plan as _mi_plan
+
+        _mi_plan.set_kernel(MI_BUILDS[mi_builds[0]])
+        done.append(mi_builds[0])
+        logger.info(f"{_dispatch.TAG} dep8 ctx lever {mi_builds[0]}: MI calls run the {_mi_plan.kernel_name()} build "
+                    "(O bitwise the served build's)")
     if "context_mi_fmha" in names:
         described = install_context_mi_fmha(text_model, plan)
         done.append("context_mi_fmha")
@@ -879,6 +1018,60 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         described = install_mi_head_split(text_model)
         done.append("mi_head_split")
         logger.info(f"{_dispatch.TAG} dep8 ctx lever mi_head_split: {described}")
+    if "ctx_fc2_n192" in names:
+        if "ctx_cute_experts" not in names:
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_fc2_n192 needs the ctx lever ctx_cute_experts")
+        from .kernels import ctx_fc2_n192 as _fc2
+
+        count = install_ctx_fc2_n192(text_model)
+        done.append("ctx_fc2_n192")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever ctx_fc2_n192: {count} CuTe-chain layers run FC2 at {_fc2.FC2_TACTIC} "
+            f"(bitwise per (token, slot) row)"
+        )
+    if "ctx_tile_pick" in names:
+        if "ctx_cute_experts" not in names:
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick needs the ctx lever ctx_cute_experts")
+        from .kernels import ctx_tile_pick as _pick
+
+        fc2_n192, tiny = "ctx_fc2_n192" in names, "ctx_tile_pick_gen" in names
+        count = install_ctx_tile_pick(text_model, fc2_n192=fc2_n192, tiny=tiny)
+        done.append("ctx_tile_pick")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick: {count} CuTe-chain layers run tile 128 at <= {_pick.PICK_ROWS} "
+            f"rows per local expert, tile 256 above (bitwise per (token, slot) row)"
+            + (f"; the tile-128 call's FC2 at {_pick.FC2_TACTIC_N192} (ctx_fc2_n192)" if fc2_n192 else "")
+        )
+        if tiny:
+            done.append("ctx_tile_pick_gen")
+            logger.info(
+                f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick_gen: rounds at <= {_pick.TINY_ROWS} rows per local expert "
+                f"run TRTLLM-Gen unfinalized at {list(_pick.TINY_TACTIC)} where the runner accepts it (bitwise per "
+                f"(token, slot) row)"
+            )
+    elif "ctx_tile_pick_gen" in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick_gen needs the ctx lever ctx_tile_pick")
+    if "ctx_prep_fold" in names:
+        if not ("prep_vec" in names and "prep_gate_inplace" in names):
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_prep_fold needs the ctx levers prep_vec and prep_gate_inplace")
+        from .kernels import ctx_prep_fold as _fold
+
+        count = install_ctx_prep_fold(text_model)
+        done.append("ctx_prep_fold")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever ctx_prep_fold: {count} attention modules fold the prep and the context "
+            f"preprocess's writes into one launch on context steps above {_fold.MIN_ROWS - 1} rows"
+            + (" (SHADOW: the real preprocess runs and is compared)" if _fold.shadow_enabled() else "")
+        )
+    if "dense_lt" in names:
+        from .kernels import dense_lt as _dense_lt
+
+        count, shapes = install_dense_lt(text_model)
+        done.append("dense_lt")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever dense_lt: {count} BF16 projections ({shapes}) run the 256x256 cuBLASLt tile "
+            f"at the policy rows {sorted(_dense_lt.DenseLtMethod.policy.items())} (bitwise; first call per shape checked)"
+        )
     logger.info(f"{_dispatch.TAG} dep8 ctx levers ({ENV}): named {list(names)}; installed / checked {done} (CTX LEVER, not a fast path)")
     return tuple(done)
 
