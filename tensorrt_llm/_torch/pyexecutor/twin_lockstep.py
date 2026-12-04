@@ -262,7 +262,15 @@ class Twin:
             eager = batch > 0 and context == 0 and lo <= batch <= hi
             return Step(False, batch, False, eager, self.seq)
         t0 = time.perf_counter()
-        peer = self._swap([batch, context, self.seq, self.iterations, int(can_pad), 0, 0, 0])
+        try:
+            peer = self._swap([batch, context, self.seq, self.iterations, int(can_pad), 0, 0, 0])
+        except (ConnectionError, OSError) as exc:
+            # The other instance's process is gone without a farewell (killed): run alone rather than fail here; a
+            # model exchange armed in the same step would time out on its own.
+            logger.warning(f"[twin] instance {self.instance} rank {self.local_rank}: the pair channel failed ({exc!r}); "
+                           "running alone")
+            self.gone = True
+            return self.decide(batch, context, can_pad)
         self.exchange_us.append((time.perf_counter() - t0) * 1e6)
         self.iterations += 1
         pb, pc, pseq, _, pcan, *_ = peer
