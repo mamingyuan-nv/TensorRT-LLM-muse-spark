@@ -362,6 +362,10 @@ class Sm100BlockScaledContiguousGroupedGemmSwapABKernel:
             else self.cta_tile_shape_mnk[1] * 2 - self.num_sf_tmem_cols
         )
 
+        # debug_no_store skips whole subtiles, which would also skip overlapping_accum's early accumulator release
+        if self.debug_no_store and self.overlapping_accum:
+            raise ValueError("debug_no_store is not supported with overlapping accumulators (MMA N 256)")
+
         # Only when overlapping_accum is enabled, we need to release accumulator buffer early in epilogue
         self.iter_acc_early_release_in_epilogue = self.num_sf_tmem_cols // self.epi_tile_n
 
