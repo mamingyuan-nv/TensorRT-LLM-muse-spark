@@ -77,6 +77,7 @@ class Config:
     hyst: int = 4  # a current replica stays while its expert is in its owner's top replicas + hyst
     min_rows: int = 33  # the band of calls placed over the replicas
     max_rows: int = 256
+    pin_tile: int = 0  # 8: the prerouted calls of at most 64 rows run 8-token tiles (the runner's default config)
 
 
 def enabled(environ=os.environ) -> bool:
@@ -495,6 +496,8 @@ def _patch_experts(layer: _Layer, ctrl: Controller, stacks: Dict[str, torch.Tens
 
     def forward(self, x, router_logits, *args, do_finalize=True, **kwargs):
         if ctrl.takes(x.shape[0]) and not do_finalize and not args:
+            if ctrl.conf.pin_tile and x.shape[0] <= 64 and layer.tactic_key is not None:
+                _pin_tile(layer, ctrl, x)
             routing.apply(router_logits)
             placement = layer.placement
             if (
@@ -508,6 +511,27 @@ def _patch_experts(layer: _Layer, ctrl: Controller, stacks: Dict[str, torch.Tens
         return previous_forward(x, router_logits, *args, do_finalize=do_finalize, **kwargs)
 
     experts.forward = types.MethodType(forward, experts)
+
+
+def _pin_tile(layer: _Layer, ctrl: Controller, x) -> None:
+    """Seed the stock-tactic cache of this call with (pin_tile, the runner's default config at that tile), once per
+    row count, so the prerouted tables and the prerouted call agree on it from the next call on."""
+    from tensorrt_llm._torch.utils import Fp4QuantizedTensor
+
+    if not isinstance(x, Fp4QuantizedTensor):
+        return
+    rows = x.fp4_tensor.shape[0]
+    key = (x.fp4_tensor.device.index, ctrl.window, rows, *layer.tactic_key)
+    if ("tactic", key) in _ring_buddy._prerouted_state:
+        return
+    ext = _ring_buddy._prerouted_ext("moe3")
+    if ext is None:
+        return
+    tile = int(ctrl.conf.pin_tile)
+    hidden = 2 * x.fp4_tensor.shape[1]
+    intermediate, act_type, _ = layer.tactic_key
+    config = int(ext.default_config(tile, _assign.TOP_K, hidden, intermediate, ctrl.window, rows, act_type))
+    _ring_buddy._prerouted_state[("tactic", key)] = (tile, config)
 
 
 # ------------------------------------------------------------------------------------------------

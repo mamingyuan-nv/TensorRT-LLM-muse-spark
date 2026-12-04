@@ -88,6 +88,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __shared__ int warpTwo[kRanks];
     __shared__ int zs[kExperts]; // the subset-sum transform over the 256 holder masks
     __shared__ int warpMine[kRanks];
+    __shared__ int ldS[kRanks];
+    __shared__ short lid[kExperts]; // every selected expert's id in this rank's stack id space
     __shared__ unsigned char runHere[kExperts];
     __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
     __shared__ int fixedLoad[kRanks];
@@ -198,47 +200,42 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         // r-th two-holder expert (id order) goes to its holder when the holder's load at the start of the round is
         // below the owner's, else stays (decisions of one round read the loads before any of them; a rank's load
         // then grows by the experts the round placed on it).
-        int ld = lane < kRanks ? fixedLoad[lane] : 0;
         unsigned bits = 0u;
         if (lane < kRanks)
         {
+            ldS[lane] = fixedLoad[lane];
 #pragma unroll
             for (int h = 0; h < kRanks; ++h)
             {
                 bits |= dmask[lane][h];
             }
         }
+        __syncwarp();
         while (__any_sync(0xffffffffu, bits != 0u))
         {
             int dst = -1;
-            int x = -1;
-            int h = 0;
             if (bits != 0u)
             {
                 int const i = __ffs(bits) - 1;
                 bits &= bits - 1u;
-                x = lane * kBlock + i;
-                h = holderOf[x];
-            }
-            int const lh = __shfl_sync(0xffffffffu, ld, h & 31);
-            if (x >= 0)
-            {
-                bool const move = lh < ld;
+                int const x = lane * kBlock + i;
+                int const h = holderOf[x];
+                bool const move = ldS[h] < ldS[lane];
                 dst = move ? h : lane;
                 toHolder[x] = move ? 1 : 0;
             }
-#pragma unroll
-            for (int g = 0; g < kRanks; ++g)
+            __syncwarp(); // every decision of the round read the loads before any update
+            if (dst >= 0)
             {
-                unsigned const m = __ballot_sync(0xffffffffu, dst == g);
-                ld += lane == g ? __popc(m) : 0;
+                atomicAdd(&ldS[dst], 1);
             }
+            __syncwarp();
         }
         unsigned long long packedStart = 0ull;
 #pragma unroll
         for (int g = 0; g < kRanks; ++g)
         {
-            packedStart |= static_cast<unsigned long long>(__shfl_sync(0xffffffffu, ld, g)) << (8 * g);
+            packedStart |= static_cast<unsigned long long>(ldS[g]) << (8 * g);
         }
         if (lane == 0)
         {
@@ -394,30 +391,21 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             before += w < warp ? warpMine[w] : 0;
         }
         int const k = before + __popc(hereMask & ((1u << lane) - 1u));
-        runHere[e] = placedHere && (split <= 1 || k % split == member) ? 1 : 0;
+        bool const runs = placedHere && (split <= 1 || k % split == member);
+        runHere[e] = runs ? 1 : 0;
+        lid[e] = static_cast<short>(
+            runs ? ((e >> 5) == rank ? (e & 31) : kBlock + slotOf[e]) : window + e % (kExperts - window));
     }
     __syncthreads();
 
     // The step's ids in this rank's stack id space.
-    int const outside = kExperts - window;
     int ls[kMaxPerThread];
 #pragma unroll
     for (int k = 0; k < kMaxPerThread; ++k)
     {
         int const s = tid + k * kThreads;
         int const g = gs[k];
-        int local = window;
-        if (g >= 0 && g < kExperts)
-        {
-            if (runHere[g])
-            {
-                local = (g >> 5) == rank ? (g & 31) : kBlock + slotOf[g];
-            }
-            else
-            {
-                local = window + g % outside;
-            }
-        }
+        int const local = (g >= 0 && g < kExperts) ? lid[g] : window;
         ls[k] = local;
         if (s < numSlots)
         {
