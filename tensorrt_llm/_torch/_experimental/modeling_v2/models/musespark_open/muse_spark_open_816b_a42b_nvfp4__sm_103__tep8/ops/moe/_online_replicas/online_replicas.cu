@@ -241,12 +241,11 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         }
         tStar = t;
         // The start: owner-only experts on their owner, two-holder experts in id order on the less loaded holder
-        // (ties: the owner); the loads stay in registers, every decision adds to the residual flow.
-        int ld[kRanks];
-#pragma unroll
+        // (ties: the owner). Loads packed 8 bits per rank in one register (a rank holds at most 64 experts).
+        unsigned long long packedStart = 0ull;
         for (int g = 0; g < kRanks; ++g)
         {
-            ld[g] = fixedLoad[g];
+            packedStart |= static_cast<unsigned long long>(fixedLoad[g]) << (8 * g);
         }
 #pragma unroll 4
         for (int k = 0; k < nTwo; ++k)
@@ -254,28 +253,11 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             int const x = fillE[k];
             int const h = fillH[k];
             int const o = x >> 5;
-            int lo = 0;
-            int lh = 0;
-#pragma unroll
-            for (int g = 0; g < kRanks; ++g)
-            {
-                lo = g == o ? ld[g] : lo;
-                lh = g == h ? ld[g] : lh;
-            }
+            int const lo = static_cast<int>((packedStart >> (8 * o)) & 0xffull);
+            int const lh = static_cast<int>((packedStart >> (8 * h)) & 0xffull);
             bool const move = lh < lo;
-            int const dst = move ? h : o;
-#pragma unroll
-            for (int g = 0; g < kRanks; ++g)
-            {
-                ld[g] += g == dst ? 1 : 0;
-            }
+            packedStart += 1ull << (8 * (move ? h : o));
             toHolder[x] = move ? 1 : 0;
-        }
-        unsigned long long packedStart = 0ull;
-#pragma unroll
-        for (int g = 0; g < kRanks; ++g)
-        {
-            packedStart |= static_cast<unsigned long long>(ld[g]) << (8 * g);
         }
         loadsPacked = packedStart;
     }
