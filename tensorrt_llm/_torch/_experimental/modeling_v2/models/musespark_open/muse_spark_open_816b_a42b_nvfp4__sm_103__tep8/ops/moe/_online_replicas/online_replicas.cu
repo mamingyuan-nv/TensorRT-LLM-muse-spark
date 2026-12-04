@@ -82,23 +82,16 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __shared__ unsigned char slotOf[kExperts];
     __shared__ int holderOf[kExperts];
     __shared__ short dest[kExperts];
-    __shared__ unsigned char toHolder[kExperts];
-    __shared__ unsigned char fillE[kExperts]; // the two-holder selected experts in id order
-    __shared__ unsigned char fillH[kExperts]; // and their holders
+    __shared__ unsigned movedS[kRanks]; // [owner]: its local experts the start put on their holder
     __shared__ int warpTwo[kRanks];
-    __shared__ int zs[kExperts]; // the subset-sum transform over the 256 holder masks
     __shared__ int warpMine[kRanks];
     __shared__ int ldS[kRanks];
     __shared__ short lid[kExperts]; // every selected expert's id in this rank's stack id space
-    __shared__ unsigned char runHere[kExperts];
     __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
     __shared__ int fixedLoad[kRanks];
-    __shared__ int pairCnt[kRanks * kRanks]; // [g * 8 + h], g < h: two-holder experts with holders {g, h}
     __shared__ __align__(16) int flow[kRanks * kRanks]; // [g * 8 + h]: two-holder experts on g that may run on h
     __shared__ int placed[kRanks];
-    __shared__ int red[kThreads / 32];
     __shared__ int tStar;
-    __shared__ unsigned long long loadsPacked;
     __shared__ int augs;
     __shared__ int lcnt[kMaxWindow + 1];
     __shared__ int ctaOff[kMaxWindow + 1];
@@ -113,14 +106,14 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     int const entry = table[tid];
     cnt[tid] = 0;
     slotOf[tid] = static_cast<unsigned char>(entry & 0xff);
-    if (tid < kRanks * kRanks)
-    {
-        pairCnt[tid] = 0;
-        flow[tid] = 0;
-    }
     if (tid < kRanks)
     {
         placed[tid] = 0;
+    }
+    if (tid <= kMaxWindow)
+    {
+        lcnt[tid] = 0;
+        pos[tid] = 0;
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     cudaGridDependencySynchronize();
@@ -176,24 +169,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         warpTwo[owner] = __popc(twoMask);
     }
     __syncthreads();
-    // The start's order: the two-holder selected experts compacted in id order.
-    int nTwo = 0;
-    int base = 0;
-#pragma unroll
-    for (int w = 0; w < kRanks; ++w)
-    {
-        base += w < warp ? warpTwo[w] : 0;
-        nTwo += warpTwo[w];
-    }
-    if (two)
-    {
-        int const idx = base + __popc(twoMask & ((1u << lane) - 1u));
-        fillE[idx] = static_cast<unsigned char>(e);
-        fillH[idx] = static_cast<unsigned char>(holder);
-    }
 
-    __syncthreads(); // the compacted start order
-
+    // The start, the flow and the repair run in warp 0 (warp barriers only); the block waits once, after the repair.
     if (warp == 0)
     {
         // The start, in rounds (lane g < 8 is owner g): owner-only experts on their owner; in round r every owner's
@@ -201,6 +178,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         // below the owner's, else stays (decisions of one round read the loads before any of them; a rank's load
         // then grows by the experts the round placed on it).
         unsigned bits = 0u;
+        unsigned moved = 0u;
         if (lane < kRanks)
         {
             ldS[lane] = fixedLoad[lane];
@@ -222,7 +200,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
                 int const h = holderOf[x];
                 bool const move = ldS[h] < ldS[lane];
                 dst = move ? h : lane;
-                toHolder[x] = move ? 1 : 0;
+                moved |= static_cast<unsigned>(move) << i;
             }
             __syncwarp(); // every decision of the round read the loads before any update
             if (dst >= 0)
@@ -231,26 +209,33 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             }
             __syncwarp();
         }
-        unsigned long long packedStart = 0ull;
+        if (lane < kRanks)
+        {
+            movedS[lane] = moved;
+        }
+        __syncwarp();
+        // flow[g * 8 + h]: g's experts replicated on h that the start left on g, plus h's experts replicated on g
+        // that it moved to g (lane l writes entries l and l + 32).
+#pragma unroll
+        for (int q = 0; q < 2; ++q)
+        {
+            int const idx = lane + 32 * q;
+            int const g = idx >> 3;
+            int const h = idx & 7;
+            flow[idx] = __popc(dmask[g][h] & ~movedS[g]) + __popc(dmask[h][g] & movedS[h]);
+        }
+        __syncwarp();
+    }
+    if (tid == 0)
+    {
+        unsigned long long packed = 0ull;
+        int nTwo = 0;
 #pragma unroll
         for (int g = 0; g < kRanks; ++g)
         {
-            packedStart |= static_cast<unsigned long long>(ldS[g]) << (8 * g);
+            packed |= static_cast<unsigned long long>(ldS[g]) << (8 * g);
+            nTwo += warpTwo[g];
         }
-        if (lane == 0)
-        {
-            loadsPacked = packedStart;
-        }
-    }
-    __syncthreads();
-    if (two)
-    {
-        bool const move = toHolder[e] != 0;
-        atomicAdd(&flow[move ? holder * kRanks + owner : owner * kRanks + holder], 1);
-    }
-    __syncthreads();
-    if (tid == 0)
-    {
         // T starts at the lower bound ceil(D / 8) and rises by one whenever no augmenting path exists: then the
         // ranks the search reached all hold at least T and some more, so T is infeasible (Hall); the first T
         // the repair reaches is the exact optimum T*.
@@ -261,7 +246,6 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             d += fixedLoad[g];
         }
         int t = (d + kRanks - 1) / kRanks;
-        unsigned long long packed = loadsPacked;
         // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual
         // paths (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier
         // node with an edge to it; the target is the lowest-index rank below T* of the first level that
@@ -392,9 +376,12 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         }
         int const k = before + __popc(hereMask & ((1u << lane) - 1u));
         bool const runs = placedHere && (split <= 1 || k % split == member);
-        runHere[e] = runs ? 1 : 0;
-        lid[e] = static_cast<short>(
-            runs ? ((e >> 5) == rank ? (e & 31) : kBlock + slotOf[e]) : window + e % (kExperts - window));
+        int const here = (e >> 5) == rank ? (e & 31) : kBlock + slotOf[e];
+        lid[e] = static_cast<short>(runs ? here : window + e % (kExperts - window));
+        if (runs && e2p != nullptr)
+        {
+            lcnt[here] = cnt[e];
+        }
     }
     __syncthreads();
 
@@ -416,19 +403,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
 
     if (e2p != nullptr)
     {
-        // The prerouted op's routing tables for the window, tile-token tiles: counts per local expert,
-        // a slot's position within its expert by arrival (atomics), CTA tables by local expert.
-        if (tid <= kMaxWindow)
-        {
-            lcnt[tid] = 0;
-            pos[tid] = 0;
-        }
-        __syncthreads();
-        if (runHere[e])
-        {
-            lcnt[(e >> 5) == rank ? (e & 31) : kBlock + slotOf[e]] = cnt[e];
-        }
-        __syncthreads();
+        // The prerouted op's routing tables for the window, tile-token tiles: counts per local expert (filled
+        // with the ids), a slot's position within its expert by arrival (atomics), CTA tables by local expert.
         int const tileShift = __ffs(tile) - 1;
         if (warp == 0)
         {
