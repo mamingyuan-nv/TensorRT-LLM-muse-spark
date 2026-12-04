@@ -25,7 +25,7 @@ from this run's own routing counts only:
   of a holder split over the other ranks in fixed quotas), the plan is broadcast, the changed slots
   are filled and the new table is written. Two transports:
 
-  - ``transport=1`` (default where every rank has NVLink fabric memory): the stacks live in one fabric
+  - ``transport=1`` (opt-in; needs NVLink fabric memory on every rank): the stacks live in one fabric
     allocation per rank, mapped on every rank, so a holder fills a slot by a copy-engine pull of the
     owner's own row (own rows never change), on a side stream, off the forward stream. The switch is
     two-phase: at the update's forward the table first drops the slots about to change (stream-ordered,
@@ -33,8 +33,9 @@ from this run's own routing counts only:
     ``switch_delay`` forwards later (the same forward on every rank) the forward stream waits for the
     pulls on the device and writes the new table. At most ``max_moves`` occupied slots change per
     update (the largest window-count gains); empty slots always fill.
-  - ``transport=0``: every rank packs the expert it sends, one TP-group all-gather per round, on the
-    forward stream between two forwards, then the new table (one phase).
+  - ``transport=0`` (default): every rank packs the expert it sends, one TP-group all-gather per round, on
+    the forward stream between two forwards, then the new table (one phase). (Transport 1 measured 5-8 %
+    slower at b1 / b2 in gen-only runs for a reason not yet found: gen_tep8 README §10.16.)
 
   No step ever reads a slot that is being written or a half-written table. Before the first update
   the table is empty (every expert on its owner).
@@ -93,7 +94,7 @@ class Config:
     persistent: int = 1  # with persistent_experts planned: calls the persistent kernel serves (<= 8 / 16 rows) run it
     persistent_rows: int = 0  # 17..32: also the calls up to this many rows on the persistent kernel's batch builds
     cost_rows: int = 0  # > 0: prerouted calls of at least this many rows also price experts by tiles (ring's costs)
-    transport: int = 1  # 1: fabric stacks, copy-engine pulls on a side stream, two-phase switch; 0: all-gather rounds
+    transport: int = 0  # 0: all-gather rounds; 1: fabric stacks, copy-engine pulls on a side stream, two-phase switch
     max_moves: int = 128  # occupied replica slots one update may change (largest gains first); 0: no cap
     switch_delay: int = 16  # transport 1: forwards from an update's unmapping to its new table (< period)
     select: int = 0  # 0: each owner's top R in the fixed quota layout; 1: the layer's 8R hottest experts, spread
