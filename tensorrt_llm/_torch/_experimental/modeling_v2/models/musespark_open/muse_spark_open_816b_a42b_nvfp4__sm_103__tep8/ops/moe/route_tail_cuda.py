@@ -35,6 +35,7 @@ be resident at once (one per row, 512 threads; two per SM).
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 from typing import Dict
 
@@ -74,6 +75,21 @@ typedef unsigned long long u64;
 #endif
 #if PLACE_MODE == PLACE_ONLINE
 #include "place_online.cuh"
+#endif
+#ifndef PLACE_FAST
+#define PLACE_FAST 0
+#endif
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+// MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST: place_online_fast.cuh (the same placement, run by warps 0..7 of the last CTA);
+// warp 1 stages the table and its bit planes while warp 0 selects, all in the dead logit sums red[]; the scratch is the
+// dead selection keys ords[] (no shared memory beyond the ring build's)
+#define POF_TIMING TIMING
+#include "place_online_fast.cuh"
+#if TIMING
+#define POF_TB (timing_buf + (unsigned long long)gridDim.x * 8)
+#else
+#define POF_TB nullptr
+#endif
 #endif
 #define C_COUNTS 0
 #define C_LOCAL 256
@@ -151,6 +167,34 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   }
   __syncthreads();
   STAMP(1);
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+  // warps 1..7: warp 1 stages the layer's table and its planes while warp 0 selects; then all wait for warp 0's
+  // arrival (named barrier 2) and, in the last CTA, take blocks 1..7 of the placement
+  int* const pof_tab = reinterpret_cast<int*>(red[0]);
+  unsigned* const pof_pl = reinterpret_cast<unsigned*>(red[1]);
+  unsigned* const pof_info = reinterpret_cast<unsigned*>(red[2]);
+  if (t >= 32 && t < 256) {
+    if (t < 64) pof_stage(table, pof_tab, pof_pl);
+    if (pof_last(false)) {
+      // block q: the census, the placement, the local ids and the census cleared (released by warp 0's flag after
+      // barrier 5), then the planner's counts and the stats
+      const int q = t >> 5, e = 32 * q + lane;
+      const int cntv = ld_cg_i(ctl + C_COUNTS + e);
+      pof_p1(q, cntv, pof_pl, ords, pof_info);
+      asm volatile("bar.sync 3, 256;" ::: "memory");
+      asm volatile("bar.sync 4, 256;" ::: "memory");
+      int loc;
+      const int dq = pof_p3(q, cntv, rank, window, pof_tab, ords, pof_info, lcnt, &loc);
+      ctl[C_LOCAL + e] = loc;
+      ctl[C_COUNTS + e] = 0;
+      asm volatile("bar.arrive 5, 256;" ::: "memory");
+      if (counts_acc != nullptr && cntv > 0) atomicAdd(counts_acc + e, 1);
+      pof_count(q, dq, ords);
+      asm volatile("bar.arrive 6, 256;" ::: "memory");
+    }
+    return;
+  }
+#endif
   if (t >= 32) return;
   // warp 0 from here on
   u32 ord[8];
@@ -212,12 +256,23 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   if (lane == 0) old = atomicAdd(ctl + C_ARRIVE, 1);
   const bool last = __shfl_sync(0xffffffffu, old, 0) == (int)gridDim.x - 1;
   STAMP(3);
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+  // the census fence before warps 1..7 read it too
+  if (last) __threadfence();
+  pof_last(last);
+  if (last) {
+#else
   if (last) {
     __threadfence();
+#endif
     // S3 -> S4: the census, expert e = 32 q + lane (block q, local index lane)
     int cnt[8];
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+    cnt[0] = ld_cg_i(ctl + C_COUNTS + lane);  // (blocks 1..7: warps 1..7)
+#else
 #pragma unroll
     for (int q = 0; q < 8; ++q) cnt[q] = ld_cg_i(ctl + C_COUNTS + lane + 32 * q);
+#endif
     int loc[8];
     int st_load = 0, st_after = 0;
 #if PLACE_MODE == PLACE_RING
@@ -265,9 +320,19 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
       st_after = st_load - xr + __shfl_sync(0xffffffffu, xr, (lane + 7) & 7);
     }
 #else
+#if PLACE_FAST
+    int pof_loc0;
+    const int pof_dq0 = pof_place0(cnt[0], rank, window, pof_tab, pof_pl, ords, pof_info, lcnt, &pof_loc0, POF_TB);
+#else
     place_online(cnt, table, rank, window, loc, &st_load, &st_after);
 #endif
+#endif
     // S5 (every mode): the local ids, each local expert's rows (a local id names one expert), the census cleared
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+    // (blocks 1..7 and lcnt: warps 1..7, before barrier 5)
+    ctl[C_LOCAL + lane] = pof_loc0;
+    ctl[C_COUNTS + lane] = 0;
+#else
     lcnt[lane] = 0;
     lcnt[32 + lane] = 0;
     __syncwarp();
@@ -279,6 +344,7 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
       if (counts_acc != nullptr && cnt[q] > 0) atomicAdd(counts_acc + e, 1);
       ctl[C_COUNTS + e] = 0;
     }
+#endif
     __syncwarp();
     const int own_cnt = lcnt[lane], pred_cnt = 32 + lane < window ? lcnt[32 + lane] : 0;
     const int own_t = (own_cnt + tile - 1) / tile, pred_t = (pred_cnt + tile - 1) / tile;
@@ -299,6 +365,12 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
     __syncwarp();
     if (lane == 0) atomicExch(ctl + C_FLAG, 1);
     STAMP(4);
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+    // block 0's planner counts (read after this kernel, not by FC1) and the stats: after the broadcast
+    if (counts_acc != nullptr && cnt[0] > 0) atomicAdd(counts_acc + lane, 1);
+    st_after = pof_after0(pof_dq0, ords);
+    if (lane < 8) st_load = static_cast<int>(ords[32 + lane] + ords[40 + lane]);
+#endif
     // the CTA tables and stats (read by FC1 only): after the broadcast, before this CTA's release
     for (int k = 0; k < own_t; ++k) {
       const int c = off_o + k;
@@ -359,7 +431,7 @@ WPC = 1
 #: memory it uses (``projection_publish.POOL_GEMM_EXACT_SMEM``), where a 512-thread CTA (32 K) does not (README 11.9
 #: M6).
 _PRELUDE = SRC[: SRC.index('extern "C"')]
-_WARP0 = SRC[SRC.index("  STAMP(1);\n  if (t >= 32) return;") :]
+_WARP0 = SRC[SRC.index("  STAMP(1);\n") :]
 SRC_NT = (
     _PRELUDE
     + r"""
@@ -435,12 +507,17 @@ class _Kernel:
         self.cu = cu
         self.threads = threads
         major, minor = torch.cuda.get_device_capability(device_index)
+        fast = mode == "online" and ONLINE_PLACE_FAST
+        if fast:
+            headers = tuple(headers) + (("place_online_fast.cuh", FAST_HEADER.read_text()),)
         names = [n.encode() for n, _ in headers]
         bodies = [b.encode() for _, b in headers]
         src, fname = (SRC, b"route_tail_wide") if threads == 512 else (SRC_NT, b"route_tail_wide_nt")
         prog = _chk(nvrtc.nvrtcCreateProgram(src.encode(), fname + b".cu", len(headers), bodies, names))
         opts = [f"--gpu-architecture=sm_{major}{minor}".encode(), b"-std=c++17", b"-default-device",
                 f"-DTIMING={int(bool(timing))}".encode(), f"-DPLACE_MODE={PLACE_MODES[mode]}".encode()]
+        if fast:
+            opts.append(b"-DPLACE_FAST=1")
         if threads != 512:
             opts += [f"-DNT={threads}".encode(), f"-DMINB={65536 // (64 * threads)}".encode()]
         r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
@@ -477,6 +554,15 @@ class _Kernel:
 PLACE_MODES = {"ring": 0, "online": 1}
 #: ``online``'s S4 (``place_online``), passed to NVRTC as a header.
 ONLINE_HEADER = Path(__file__).resolve().parent / "_route_tail" / "place_online.cuh"
+#: ``MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST=1`` (default off; read at import, rank-uniform): the online build places with
+#: ``_route_tail/place_online_fast.cuh`` (the same placement as ``place_online``, steps 2-5, every output equal): warp 1
+#: of every CTA stages the layer's table and its holder bit planes in shared memory while warp 0 selects, and in the
+#: last CTA warps 0..7 take one block each for the masks and the final assignment, warp 0 alone the start rounds and
+#: the repair; the planner's counts are added after the flag. Off: every build is unchanged (the fast code is behind
+#: ``PLACE_FAST``; README 11.9 M10).
+ONLINE_PLACE_FAST_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST"
+ONLINE_PLACE_FAST = os.environ.get(ONLINE_PLACE_FAST_ENV, "0").strip() == "1"
+FAST_HEADER = Path(__file__).resolve().parent / "_route_tail" / "place_online_fast.cuh"
 
 
 def online_headers():
@@ -510,6 +596,8 @@ def wide(partials: torch.Tensor, splits: int, scale: float, bias: torch.Tensor, 
     assert 0 < window <= 2 * BLOCK, window
     assert threads in THREADS, threads
     key = (device.index, timing is not None, mode) + (() if threads == 512 else (threads,))
+    if mode == "online" and ONLINE_PLACE_FAST:
+        key += ("fast",)
     k = _KERNELS.get(key)
     if k is None:
         k = _KERNELS[key] = _Kernel(device.index, timing is not None, mode, headers, threads)
