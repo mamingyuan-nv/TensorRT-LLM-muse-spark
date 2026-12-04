@@ -74,6 +74,8 @@ def test_dispatch_tiny():
     p.round_tokens = 2048            # 64 rows per local expert
     assert p(x, None, None, None, "e") == "tiny"
     assert p(torch.empty(32, 1), None, None, None, "e") == "small"   # the runner does not take the config at 32 rows
+    p.round_tokens = 3000            # 94 rows per local expert
+    assert p(x, None, None, None, "e") == "small"
     p.round_tokens = 4096            # 128 rows per local expert
     assert p(x, None, None, None, "e") == "small"
     p.round_tokens = 30000
@@ -123,7 +125,7 @@ def test_tile128_bitwise(tokens_per_rank):
 
 
 @pytest.mark.skipif(not _gb300(), reason="GB300 (sm103) only")
-@pytest.mark.parametrize("tokens_per_rank", [(2048, 0, 0, 0), (3000, 0, 0, 0), (2048, 900, 200, 0), (0, 0, 2200, 1000)])
+@pytest.mark.parametrize("tokens_per_rank", [(2048, 0, 0, 0), (2300, 0, 0, 0), (2048, 200, 50, 0), (0, 0, 2100, 0)])
 def test_tiny_bitwise(tokens_per_rank):
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.moe.cute_experts_sm103 import (
         cute_experts_sm103,

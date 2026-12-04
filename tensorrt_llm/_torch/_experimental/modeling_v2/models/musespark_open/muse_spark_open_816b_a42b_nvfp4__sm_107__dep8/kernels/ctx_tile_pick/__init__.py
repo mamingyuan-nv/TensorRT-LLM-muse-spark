@@ -41,8 +41,10 @@ FC2_TACTIC = ((128, 256), (1, 1))
 FC2_TACTIC_N192 = ((128, 192), (1, 1))
 #: Rows per local expert at or below which a round runs at tile 128.
 PICK_ROWS = 384
-#: Rows per local expert at or below which a round runs TRTLLM-Gen at ``TINY_TACTIC`` (option ``tiny``).
-TINY_ROWS = 100
+#: Rows per local expert at or below which a round runs TRTLLM-Gen at ``TINY_TACTIC`` (option ``tiny``): GB300, the chain's
+#: rounds (busiest rank >= 2,048 tokens): [128, 4] 0.307 ms against 0.323-0.331 ms for the tile-128 call at 64 rows, even at
+#: 78, behind from 94.
+TINY_ROWS = 72
 #: TRTLLM-Gen's (routing tile, config) of the tiny call.
 TINY_TACTIC = (128, 4)
 
