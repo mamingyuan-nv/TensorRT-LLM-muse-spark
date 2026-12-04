@@ -577,6 +577,155 @@ def _ring_buddy_assign_wide_kernel(
     tl.store(stats_ptr + RANKS + ranks, load - x + x_prev)
 
 
+#: [t48dec16] ``MUSESPARK_OPEN_SM103_TEP8_RB_WIDE_META_MIN_ROWS=<R>`` (default 0 = off; R in 33..128): a
+#: table-writing (``meta_tile``) balanced TEP8 call of at least R rows (and more than 256 slots) runs on
+#: ``_ring_buddy_assign_wide_meta_kernel``: the wide program's per-expert census and move decision (count rule, and the
+#: tile rule under ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT``) instead of the ``[SLOTS, RANKS]`` work, plus the narrow
+#: program's own table statements. Every output (local ids, BF16 weights, stats, c2b / c2m / nnc / tnp and each
+#: expert's set of e2p / p2t rows) is the same integer function of ``selected`` and ``rank`` as the narrow program's.
+_WIDE_META_MIN_ROWS = int(_sm107_env("MUSESPARK_OPEN_SM103_TEP8_RB_WIDE_META_MIN_ROWS", "0") or 0)
+if _WIDE_META_MIN_ROWS and not 33 <= _WIDE_META_MIN_ROWS <= 128:
+    raise ValueError(f"MUSESPARK_OPEN_SM103_TEP8_RB_WIDE_META_MIN_ROWS={_WIDE_META_MIN_ROWS}: 0 or 33..128")
+
+
+@triton.jit
+def _ring_buddy_assign_wide_meta_kernel(
+    selected_ptr,
+    weights_ptr,
+    local_ids_ptr,
+    weights_bf16_ptr,
+    stats_ptr,
+    rank,
+    num_slots,
+    e2p_ptr,
+    p2t_ptr,
+    c2b_ptr,
+    c2m_ptr,
+    nnc_ptr,
+    tnp_ptr,
+    scratch_ptr,
+    SLOTS: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    RANKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TILE: tl.constexpr,
+    TRIGGER: tl.constexpr,
+    TILEW: tl.constexpr,
+    COST_A: tl.constexpr,
+    COST_B: tl.constexpr,
+    PDL: tl.constexpr,
+):
+    """[t48dec16] the narrow program's balanced two-window tep8 placement + routing tables (META) with the wide
+    program's per-expert census and moves."""
+    if PDL:
+        gdc_wait()
+    tl.static_assert(BLOCK == 32 and RANKS * BLOCK == EXPERTS, "the tep8 ring of 32-expert blocks")
+    s = tl.arange(0, SLOTS)
+    smask = s < num_slots
+    g = tl.load(selected_ptr + s, mask=smask, other=0)
+    w = tl.load(weights_ptr + s, mask=smask, other=0.0)
+    experts = tl.arange(0, EXPERTS)
+    ranks = tl.arange(0, RANKS)
+    counts = tl.histogram(g, EXPERTS) - tl.where(experts == 0, SLOTS - num_slots, 0)
+    i_e = experts % BLOCK
+    blk_e = experts // BLOCK
+    bit_e = tl.where(
+        counts > 0,
+        tl.full([EXPERTS], 1, tl.uint32) << i_e.to(tl.uint32),
+        tl.zeros([EXPERTS], dtype=tl.uint32),
+    )
+    word = tl.reduce(tl.reshape(bit_e, [RANKS, BLOCK]), 1, _bit_or)  # [RANKS]
+    load = _popc(word, False)
+    span = ranks + 1
+    back = (ranks[:, None] - ranks[None, :] + RANKS) % RANKS
+    inarc = back[:, None, :] < span[None, :, None]
+    arc = tl.sum(tl.where(inarc, load[None, None, :], 0), axis=2)
+    need = tl.where(
+        span[None, :] == RANKS,
+        (arc + RANKS - 1) // RANKS,
+        (arc + span[None, :]) // (span[None, :] + 1),
+    )
+    t = tl.max(tl.max(need, axis=1), axis=0)
+    x = tl.max(tl.maximum(arc - span[None, :] * t, 0), axis=1)  # [RANKS]
+    if TILEW:
+        # The narrow program's tile rule, statement for statement (it is per expert there too).
+        tiles_e = (counts + TILE - 1) // TILE
+        cost_e = tl.where(counts > 0, COST_A + COST_B * (tiles_e - 1), 0)
+        cost_rb = tl.reshape(cost_e, (RANKS, BLOCK))
+        wload = tl.sum(cost_rb, axis=1)
+        warc = tl.sum(tl.where(inarc, wload[None, None, :], 0), axis=2)
+        wneed = tl.where(
+            span[None, :] == RANKS,
+            (warc + RANKS - 1) // RANKS,
+            (warc + span[None, :]) // (span[None, :] + 1),
+        )
+        wt = tl.max(tl.max(wneed, axis=1), axis=0)
+        wx = tl.max(tl.maximum(warc - span[None, :] * wt, 0), axis=1)
+        after_c = tl.cumsum(cost_rb, axis=1, reverse=True)
+        before_c = after_c - cost_rb
+        wxb = wx[:, None]
+        move_t = (cost_rb > 0) & (before_c < wxb) & (2 * wxb >= before_c + after_c)
+        pres = (cost_rb > 0).to(tl.int32)
+        above_n = tl.cumsum(pres, axis=1, reverse=True) - pres
+        move_c = (pres > 0) & (above_n < x[:, None])
+        from_prev_r = ((ranks[:, None] + RANKS - 1) % RANKS) == ranks[None, :]
+        stay_t = tl.sum(tl.where(move_t, 0, cost_rb), axis=1)
+        out_t = tl.sum(tl.where(move_t, cost_rb, 0), axis=1)
+        stay_c = tl.sum(tl.where(move_c, 0, cost_rb), axis=1)
+        out_c = tl.sum(tl.where(move_c, cost_rb, 0), axis=1)
+        max_t = tl.max(stay_t + tl.sum(tl.where(from_prev_r, out_t[None, :], 0), axis=1), axis=0)
+        max_c = tl.max(stay_c + tl.sum(tl.where(from_prev_r, out_c[None, :], 0), axis=1), axis=0)
+        move = tl.where(max_t < max_c, move_t, move_c)
+        er_e = (blk_e + tl.reshape(move.to(tl.int32), (EXPERTS,))) % RANKS
+        x = tl.sum(move.to(tl.int32), axis=1)
+    else:
+        word_e = tl.reshape(tl.broadcast_to(word[:, None], [RANKS, BLOCK]), [EXPERTS])
+        x_e = tl.reshape(tl.broadcast_to(x[:, None], [RANKS, BLOCK]), [EXPERTS])
+        above_e = _popc((word_e >> i_e.to(tl.uint32)) >> 1, False)
+        er_e = (blk_e + (above_e < x_e).to(tl.int32)) % RANKS
+    local_e = tl.where(
+        er_e == rank,
+        tl.where(blk_e == rank, i_e, BLOCK + i_e),
+        2 * BLOCK + experts % (EXPERTS - 2 * BLOCK),
+    )
+    local = tl.gather(local_e, g, 0)
+    tl.store(local_ids_ptr + s, local, mask=smask)
+    tl.store(weights_bf16_ptr + s, w.to(tl.bfloat16), mask=smask)
+    # Routing tables: the narrow program's META statements.
+    WIN: tl.constexpr = 2 * BLOCK
+    BINS: tl.constexpr = 2 * WIN
+    MAXT: tl.constexpr = (SLOTS // 8 + TILE - 1) // TILE
+    valid = smask & (local < WIN)
+    eid = tl.where(valid, local, WIN)
+    ev = tl.arange(0, BINS)
+    cnt = tl.where(ev < WIN, tl.histogram(eid, BINS), 0)
+    tiles = (cnt + TILE - 1) // TILE
+    cta_end = tl.cumsum(tiles, axis=0)
+    cta_off = cta_end - tiles
+    nnc = tl.sum(tiles, axis=0)
+    tl.store(scratch_ptr + ev, tl.zeros([BINS], dtype=tl.int32))
+    tl.debug_barrier()
+    pos = tl.atomic_add(scratch_ptr + eid, 1, mask=valid, sem="relaxed", scope="cta")
+    e2p = tl.where(valid, tl.gather(cta_off, eid, 0) * TILE + pos, -1)
+    tl.store(e2p_ptr + s, e2p, mask=smask)
+    tl.store(p2t_ptr + e2p, s // 8, mask=valid)
+    tt = tl.arange(0, MAXT)
+    cta = cta_off[:, None] + tt[None, :]
+    cmask = tt[None, :] < tiles[:, None]
+    tl.store(c2b_ptr + cta, ev[:, None] + tt[None, :] * 0, mask=cmask)
+    tl.store(c2m_ptr + cta, tl.minimum((cta + 1) * TILE, (cta_off * TILE + cnt)[:, None]), mask=cmask)
+    tl.store(nnc_ptr, nnc)
+    tl.store(tnp_ptr, nnc * TILE)
+    if TRIGGER:
+        tl.debug_barrier()
+        _fence_acq_rel_gpu(nnc)
+        gdc_launch_dependents()
+    from_prev = ((ranks[:, None] + RANKS - 1) % RANKS) == ranks[None, :]
+    x_prev = tl.sum(tl.where(from_prev, x[None, :], 0), axis=1)
+    tl.store(stats_ptr + ranks, load)
+    tl.store(stats_ptr + RANKS + ranks, load - x + x_prev)
+
+
 class RingBuddyAssign(OpWrapper):
     """Place one step's selected experts on owner or successor; rewrite ids for one rank.
 
@@ -682,6 +831,41 @@ class RingBuddyAssign(OpWrapper):
             and selected.shape[0] >= _TILE_MIN_ROWS
         )
         pdl = _RB_PDL and meta is not None and ranks == 8
+        if (
+            _WIDE_META_MIN_ROWS
+            and meta is not None
+            and ranks == 8
+            and balance
+            and not half
+            and static_from == block
+            and selected.shape[0] >= _WIDE_META_MIN_ROWS
+            and slots > 256
+        ):
+            # [t48dec16] the same placement and tables on the per-expert program.
+            _ring_buddy_assign_wide_meta_kernel[(1,)](
+                selected,
+                weights,
+                local_ids,
+                weights_bf16,
+                stats,
+                rank,
+                num_slots,
+                *(meta[name] for name in META_FIELDS),
+                scratch,
+                SLOTS=slots,
+                EXPERTS=EXPERTS,
+                RANKS=ranks,
+                BLOCK=block,
+                TILE=meta_tile,
+                TRIGGER=_META_TRIGGER,
+                TILEW=tilew,
+                COST_A=_TILE_COST[0],
+                COST_B=_TILE_COST[1],
+                PDL=pdl,
+                num_warps=_META_WARPS,
+                launch_pdl=pdl,
+            )
+            return local_ids, weights_bf16, stats, meta
         _ring_buddy_assign_kernel[(1,)](
             selected,
             weights,
