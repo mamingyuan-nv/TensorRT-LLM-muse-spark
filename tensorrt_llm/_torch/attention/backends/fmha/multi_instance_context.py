@@ -276,6 +276,8 @@ def _compiled_kernel(
     p_smem: bool = False,
     p_smem_late: bool = False,
     dyn_issue: bool = False,
+    qk_split: bool = False,
+    alpha_skip: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -304,6 +306,8 @@ def _compiled_kernel(
         p_smem=p_smem,
         p_smem_late=p_smem_late,
         dyn_issue=dyn_issue,
+        qk_split=qk_split,
+        alpha_skip=alpha_skip,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -468,6 +472,8 @@ def paged_context_fmha_multi_instance(
     p_smem: Optional[bool] = None,
     p_smem_late: bool = False,
     dyn_issue: Optional[bool] = None,
+    qk_split: Optional[bool] = None,
+    alpha_skip: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -495,6 +501,11 @@ def paged_context_fmha_multi_instance(
     if dyn_issue is None:
         dyn_issue = (dyn_requested() and int(s_stages) == 1 and not (p_sep or p_smem or ablate_p_in_o)
                      and trace is None)
+    if qk_split is None:
+        qk_split = (qksplit_requested() and plan.tile_n == 64 and int(s_stages) == 1
+                    and not (p_sep or p_smem or ablate_p_in_o or dyn_issue))
+    if alpha_skip is None:
+        alpha_skip = askip_requested()
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -515,6 +526,8 @@ def paged_context_fmha_multi_instance(
         bool(p_smem),
         bool(p_smem_late),
         bool(dyn_issue),
+        bool(qk_split),
+        bool(alpha_skip),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -616,6 +629,23 @@ DYN_ENV = "MUSESPARK_OPEN_MI_FMHA_DYN"
 @functools.lru_cache(maxsize=1)
 def dyn_requested() -> bool:
     return _env_flag(DYN_ENV)
+
+
+#: ``1`` ([t48mi2]): QK_j(t + 1) of the first 48 keys under softmax j's work on S_j(t), P_j over the last 16
+#: S columns (``MultiInstancePagedContextFmha(qk_split=True)``); bitwise the same output. Default off.
+QKSPLIT_ENV = "MUSESPARK_OPEN_MI_FMHA_QKSPLIT"
+#: ``1`` ([t48mi2]): skip the per-step alpha exp2 when no row of the warp raised its max; bitwise. Default off.
+ASKIP_ENV = "MUSESPARK_OPEN_MI_FMHA_ASKIP"
+
+
+@functools.lru_cache(maxsize=1)
+def qksplit_requested() -> bool:
+    return _env_flag(QKSPLIT_ENV)
+
+
+@functools.lru_cache(maxsize=1)
+def askip_requested() -> bool:
+    return _env_flag(ASKIP_ENV)
 
 
 @functools.lru_cache(maxsize=1)

@@ -292,6 +292,8 @@ class MultiInstancePagedContextFmha:
         p_smem: bool = False,
         p_smem_late: bool = False,
         dyn_issue: bool = False,
+        qk_split: bool = False,
+        alpha_skip: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -307,6 +309,15 @@ class MultiInstancePagedContextFmha:
         #: (polls p_full of the pending instances) instead of instance order 0..ni-1; same MMAs, bitwise.
         assert not dyn_issue or (s_stages == 1 and not (p_sep or ablate_p_in_o or p_smem) and not trace)
         self.dyn_issue = dyn_issue
+        #: qk_split ([t48mi2]): P_j over the LAST tile_n / 4 columns of its S buffer; QK_j(t + 1) of key columns
+        #: [0, 3/4 tile_n) (N = 16 sub-MMAs) is issued as soon as softmax j has read S_j(t) (before P.V_j(t)), and
+        #: only the last N = 16 sub-MMA after P.V_j(t). Same S values (the N split does not change any element's
+        #: K reduction), so the output is bitwise the served one; it shortens the per-instance MMA round trip.
+        assert not qk_split or (s_stages == 1 and tile_n == 64 and not (p_sep or ablate_p_in_o or p_smem or dyn_issue))
+        self.qk_split = qk_split
+        #: alpha_skip ([t48mi2]): the per-step alpha = exp2(scale * (old_max - new_max)) MUFU is skipped when no row
+        #: of the warp raised its maximum (alpha = exp2(0) = 1 exactly). Bitwise.
+        self.alpha_skip = alpha_skip
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.h_r = num_heads // num_kv_heads
@@ -341,6 +352,10 @@ class MultiInstancePagedContextFmha:
         elif ablate_p_in_o:
             self.o_off = tile_n
             self.p_off = tile_n
+            self.inst_cols = tile_n + D
+        elif qk_split:
+            self.o_off = tile_n
+            self.p_off = tile_n - tile_n // 4
             self.inst_cols = tile_n + D
         else:
             self.o_off = s_stages * tile_n
@@ -643,6 +658,17 @@ class MultiInstancePagedContextFmha:
         pv_thr_mma = pv_tiled_mma.get_slice(0)
         tSrQ = qk_thr_mma.make_fragment_A(sQ)
         tSrK = qk_thr_mma.make_fragment_B(sK)
+        tSrK16 = None
+        if cutlass.const_expr(self.qk_split):
+            # 16-key sub-tiles of the K ring (sub-tile i of slot s = 4 s + i): same bytes, K_SW64 atoms of 8 rows.
+            qk16_thr = self.fresh_qk16_mma().get_slice(0)
+            sub_shape = qk16_thr.partition_shape_B(cute.dice((M_TILE, 16, D), (None, 1, 1)))
+            sub_atom = sm100_utils.make_smem_layout_atom(sm100_utils.SmemLayoutAtomKind.K_SW64, F8)
+            sub_layout = tcgen05.tile_to_mma_shape(
+                sub_atom, cute.append(sub_shape, (self.tile_n // 16) * self.kv_stage), order=(1, 2, 3)
+            )
+            sK16 = storage.sK.get_tensor(sub_layout.outer, swizzle=sub_layout.inner)
+            tSrK16 = qk16_thr.make_fragment_B(sK16)
         tOrV = pv_thr_mma.make_fragment_B(sV)
         gBox = cute.flat_divide(mKV, (PAGE, D))
         tBsB, tBgB = cpasync.tma_partition(
@@ -850,6 +876,14 @@ class MultiInstancePagedContextFmha:
                                                   tSrQ[None, None, None, q_base + j],
                                                   tSrK[None, None, None, k_slot],
                                                   s_full, s_empty, j, n + 1)  # fmt: skip
+                            if cutlass.const_expr(self.qk_split):
+                                # S_j(t + 1) keys [0, 48) into S columns [0, 48) once softmax j read S_j(t);
+                                # P_j(t) sits in columns [48, 64) until P.V_j(t).
+                                if has_next:
+                                    cute.arch.mbarrier_wait(s_empty + j, ((n + 1) & 1) ^ 1)
+                                    for sub in cutlass.range_constexpr(self.tile_n // 16 - 1):
+                                        self.gemm_qk16(tStS[j], tSrQ[None, None, None, q_base + j],
+                                                       tSrK16, k_slot, sub)  # fmt: skip
                             cute.arch.mbarrier_wait(p_full + j, p_ph)
                             if cutlass.const_expr(self.trace):
                                 if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
@@ -859,7 +893,13 @@ class MultiInstancePagedContextFmha:
                             self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
                                           tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
                             self.commit(p_empty + j)
-                            if cutlass.const_expr(self.s_stages == 1 and not self.p_early):
+                            if cutlass.const_expr(self.qk_split):
+                                # The last 16 keys over P_j(t)'s columns, after P.V_j(t) (issue order).
+                                if has_next:
+                                    self.gemm_qk16(tStS[j], tSrQ[None, None, None, q_base + j], tSrK16,
+                                                   k_slot, self.tile_n // 16 - 1)  # fmt: skip
+                                    self.commit(s_full + j)
+                            if cutlass.const_expr(self.s_stages == 1 and not self.p_early and not self.qk_split):
                                 if has_next:
                                     self.issue_qk(qk_tiled_mma, tStS[j],
                                                   tSrQ[None, None, None, q_base + j],
@@ -1038,6 +1078,24 @@ class MultiInstancePagedContextFmha:
                 ]
             )
         return tStS, tOtO, tOrP
+
+    def fresh_qk16_mma(self):
+        """QK on 16 keys (qk_split sub-MMA)."""
+        return sm100_utils.make_trivial_tiled_mma(
+            F8, F8, OperandMajorMode.K, OperandMajorMode.K, Float32, tcgen05.CtaGroup.ONE, (M_TILE, 16),
+        )  # fmt: skip
+
+    @cute.jit
+    def gemm_qk16(self, tStS_j, tSrQ, tSrK16, k_slot, sub: cutlass.Constexpr):
+        """S_j columns [16 sub, 16 sub + 16) = Q K[16 sub .. 16 sub + 15]^T (keys of ring slot k_slot)."""
+        tiled_mma = self.fresh_qk16_mma()
+        thr = tiled_mma.get_slice(0)
+        c_fake = thr.make_fragment_C(thr.partition_shape_C((M_TILE, 16)))
+        tS = cute.make_tensor(tStS_j.iterator + 16 * sub, c_fake.layout)
+        tB = tSrK16[None, None, None, k_slot * (self.tile_n // 16) + sub]
+        for k in cutlass.range_constexpr(cute.size(tSrQ, mode=[2])):
+            tiled_mma.set(tcgen05.Field.ACCUMULATE, k != 0)
+            cute.gemm(tiled_mma, tS, tSrQ[None, None, k], tB[None, None, k], tS)
 
     def fresh_qk_mma(self):
         """A new QK tiled MMA: its runtime fields (accumulate) start from the atom's value in the
@@ -1276,7 +1334,13 @@ class MultiInstancePagedContextFmha:
                 new_max = old_max
         acc_log2 = scale * (old_max - new_max)
         neg = (Float32(0.0) - new_max) * scale + Float32(P_PRESCALE_LOG2)
-        half = cute.math.exp2(acc_log2, fastmath=True) * Float32(0.5)
+        half = Float32(0.5)
+        if cutlass.const_expr(self.alpha_skip):
+            # exp2(0) = 1: only a warp in which some row raised its maximum needs the MUFU.
+            if cute.arch.vote_ballot_sync(acc_log2 != Float32(0.0)) != 0:
+                half = cute.math.exp2(acc_log2, fastmath=True) * Float32(0.5)
+        else:
+            half = cute.math.exp2(acc_log2, fastmath=True) * Float32(0.5)
         sum2 = (row_sum * half, row_sum * half)
         rP = cute.make_rmem_tensor(tTMEM_STOREcP.shape, Float32)
         rP_i32 = cute.recast_tensor(rP, Int32)
