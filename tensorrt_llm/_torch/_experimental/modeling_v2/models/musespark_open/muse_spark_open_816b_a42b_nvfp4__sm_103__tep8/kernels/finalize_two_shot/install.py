@@ -99,6 +99,11 @@ TP8_MAX_ROWS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS"
 #: finalize's (the transport's flat build is too). So ``48`` hands the 48..128-row steps (6..16 requests)
 #: to this kernel. Must lie in the TP8 band; read at install, on every rank alike.
 TP8_MIN_ROWS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS"
+#: At TP8, row counts inside the band that keep their served path (opt-in, default unset): ``<first>-<last>``. With the
+#: band widened past 152 rows (``TP8_WIDE_ENV``), ``129-152`` keeps this kernel to 112..128 (``TP8_MIN_ROWS_ENV``
+#: ``112``) and 153..256 rows, where it returns the built-in fused finalize's bits; at 129..152 rows it does not on
+#: every input. Read at install, on every rank alike.
+TP8_SKIP_ROWS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_SKIP_ROWS"
 
 
 def band(sm: int, tp_size: int) -> Tuple[int, int]:
@@ -114,6 +119,18 @@ def band(sm: int, tp_size: int) -> Tuple[int, int]:
             )
         last = int(value)
     return first, last
+
+
+def tp8_skip_rows(tp_size: int) -> Optional[Tuple[int, int]]:
+    """``TP8_SKIP_ROWS_ENV`` at TP8 as ``(first, last)`` (None when unset or at another TP size). Raises ``ValueError``
+    on a value that is not ``<first>-<last>`` with ``first <= last``."""
+    value = os.environ.get(TP8_SKIP_ROWS_ENV, "").strip() if tp_size == 8 else ""
+    if not value:
+        return None
+    first, _, last = value.partition("-")
+    if not (first.isdigit() and last.isdigit() and int(first) <= int(last)):
+        raise ValueError(f"{TP8_SKIP_ROWS_ENV} must be <first>-<last>, got {value!r}")
+    return int(first), int(last)
 
 
 def tp8_min_rows(tp_size: int, first: int, last: int) -> Optional[int]:
@@ -136,14 +153,18 @@ class FinalizeTwoShotSwitch:
         moes: List[torch.nn.Module],
         min_rows: int = MIN_ROWS,
         max_rows: int = MAX_ROWS,
+        skip: Optional[Tuple[int, int]] = None,
     ) -> None:
         self.workspace = workspace
         self.moes = moes
         self.min_rows = int(min_rows)
         self.max_rows = int(max_rows)
+        self.skip = skip
 
     def takes(self, rows: int) -> bool:
         """Whether a decode forward of ``rows`` rows is armed."""
+        if self.skip is not None and self.skip[0] <= rows <= self.skip[1]:
+            return False
         return self.min_rows <= rows <= self.max_rows
 
     @contextlib.contextmanager
@@ -254,4 +275,4 @@ def install(model: MuseSparkOpenModel) -> FinalizeTwoShotSwitch:
         min_rows = max(min_rows, int(getattr(wrapped, "max_tokens", 0)) + 1)
     max_rows = min(max_rows, workspace.max_rows)
     _two.log_once_enabled(len(model.layers), max_rows, min_rows)
-    return FinalizeTwoShotSwitch(workspace, moes, min_rows, max_rows)
+    return FinalizeTwoShotSwitch(workspace, moes, min_rows, max_rows, tp8_skip_rows(mapping.tp_size))
