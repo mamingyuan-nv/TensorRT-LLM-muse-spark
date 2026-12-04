@@ -61,8 +61,8 @@ typedef unsigned long long u64;
 // S4, the placement, by mode: PLACE_RING (ring_buddy_assign's balanced count rule; window 64) or PLACE_ONLINE (the
 // online replicas' min-max assignment over the layer's replica table; window 32 + R), each a warp-level function of the
 // step's census. PLACE_ONLINE includes place_online.cuh (the online-replica side's port of assignKernel's steps 2-5):
-//   __device__ void place_online(const int cnt[8], const int* table, int rank, int window, int loc[8],
-//                                int* st_load, int* st_after);
+//   __device__ int place_online(const int cnt[8], const int* table, int rank, int window, int loc[8],
+//                               int* st_load, int* st_after, int split = 1, int member = 0, short* dest = nullptr);
 // run by one full warp; lane l holds experts l + 32 q (q = 0..7): cnt = the step's slots per expert (> 0: present),
 // loc = the expert's local id (own e - 32 rank, replica 32 + slot, < window when this rank runs it; anything else an
 // id in [window, 256)), st_* = lanes 0..7's rank loads before / after (the stats words 0..15). A pure integer function
