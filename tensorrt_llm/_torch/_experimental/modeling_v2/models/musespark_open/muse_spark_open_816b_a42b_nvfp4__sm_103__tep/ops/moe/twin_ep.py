@@ -1,26 +1,27 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The expert exchange of tep4x2_ep8: two TP4 instances (the executor's twin lockstep) run the MoE over 8 ranks.
+"""The expert exchange of tep4x2_ep8 / tep4x4_ep16: two or four TP4 instances (the executor's twin lockstep group,
+``TRTLLM_TWIN_GROUP``) run the MoE over 8 or 16 ranks.
 
 Each instance keeps its attention, its schedule and its TEP4 expert weights (every rank its owner-only window of 64
 experts); on a lockstep decode step (both instances pure generation at one padded batch, ``twin_lockstep.Step``)
 every NVFP4 MoE layer instead
 
-1. ``dispatch``: swaps its group's routed expert input (FP4 rows, block scales, top-8 ids, routing weights) with the
-   same TP rank of the other instance, so both hold the step's 2R rows (instance 0's first);
-2. ``place``: places every selected expert on one of the 8 ranks and writes this rank's slots in its 64-expert
-   window's id space. TP rank p of either instance holds the same block of 64 experts, so an expert of block p runs
-   on rank p of instance 0 or of instance 1 and no weight moves (``Partition``: the block's fixed halves, or the
+1. ``dispatch``: sends its group's routed expert input (FP4 rows, block scales, top-8 ids, routing weights) to the
+   same TP rank of every other instance, so all hold the step's G R rows (instance order);
+2. ``place``: places every selected expert on one of the W = G x 4 ranks and writes this rank's slots in its
+   64-expert window's id space. TP rank p of every instance holds the same block of 64 experts, so an expert of block p
+   runs on rank p of any instance and no weight moves (``Partition``: the block's G fixed parts, or for a pair the
    per-step halves of the experts the step selects in the block);
-3. runs the stacked expert call over the 2R rows (``kernels/replicated_experts``' NVFP4 call on the owner window);
+3. runs the stacked expert call over the G R rows (``kernels/replicated_experts``' NVFP4 call on the owner window);
 4. ``finalize``: the production per-rank partial (per-slot RMSNorm, routing weight, FP32 sum, BF16) fused into the
    combine: only the (row, rank) pairs that hold a slot travel, to the row's owner, which adds them in rank order and
    writes the sum once to its group's multicast address.
 
 Rounding-different from TEP4 (the partials group other slots); expert selection, weights and the per-expert math are
-the same. The kernels are ``_twin_ep/twin_ep.cu`` (built with torch's extension loader at first use); the 8-rank
-fabric memory is allocated over the twin's 8-process gloo group, the group multicast memory over the instance's TP
-group. The kernels are written for groups of 4 or 8 ranks; this target installs them at TP4.
+the same. The kernels are ``_twin_ep/twin_ep.cu`` (built with torch's extension loader at first use); the W-rank
+fabric memory is allocated over the lockstep group's W-process gloo group, the group multicast memory over the
+instance's TP group. The kernels are written for TP groups of 4 or 8 ranks; this target installs them at TP4.
 """
 
 from __future__ import annotations
@@ -127,10 +128,14 @@ class TwinEpWorkspace:
 
         group = int(mapping.tp_size)
         if group not in GROUPS or twin.local_size != group:
-            raise ValueError(f"twin_ep pairs two TP{GROUPS} instances, got TP{mapping.tp_size} "
+            raise ValueError(f"twin_ep groups TP{GROUPS} instances, got TP{mapping.tp_size} "
                              f"(twin local size {twin.local_size})")
         self.group = group
-        self.world = 2 * group
+        #: Instances in the lockstep group (2 or 4).
+        self.size = int(getattr(twin, "size", 2))
+        if part is Partition.PAIR and self.size != 2:
+            raise ValueError(f"twin_ep: the pair placement is for 2 instances, the group has {self.size}")
+        self.world = self.size * group
         self.twin = twin
         self.part = part
         self.instance = twin.instance
@@ -143,7 +148,9 @@ class TwinEpWorkspace:
         self.fin_grid = min(int(os.environ.get(GRID_ENV, "128")), nsm)
         self.ext = _ext()
         rmax = self.max_rows
-        n_p, n_1 = rmax * DV, (rmax // group) * self.world * HV
+        # dispatch inbox: one slot of rmax rows per source instance; finalize inbox: q rows x W sources
+        self.slot = rmax * DV
+        n_p, n_1 = self.size * self.slot, (rmax // group) * self.world * HV
         self._off_p, self._off_1 = 0, NBUF * n_p
         total = NBUF * (n_p + n_1)
         self._handle = McastGPUBuffer(total * 16, self.world, self.rank2, self.device.index, True,
@@ -166,6 +173,8 @@ class TwinEpWorkspace:
             self.ctrl_f = torch.zeros(2, dtype=torch.int32, device=self.device)
             self.in1 = torch.tensor([self._base[p] + self._off_1 * 16 for p in range(self.world)], dtype=torch.int64,
                                     device=self.device)
+            self.dst0 = torch.tensor([self._base[p] + self._off_p * 16 for p in twin.peers16], dtype=torch.int64,
+                                     device=self.device)
             torch.cuda.synchronize(self.device)
         twin.barrier("twin_ep_workspace")
         self.peer2 = twin.peer16
@@ -177,32 +186,33 @@ class TwinEpWorkspace:
         return rows % self.group == 0 and 0 < rows <= self.max_rows
 
     def dispatch(self, x: Fp4QuantizedTensor, ids: torch.Tensor, weights: torch.Tensor):
-        """Both groups' 2R rows (this instance's at rows [instance * R, ...)): (x2, ids2, weights2)."""
+        """All instances' G R rows (this instance's at rows [instance * R, ...)): (x2, ids2, weights2)."""
         rows = x.fp4_tensor.shape[0]
         fp4 = x.fp4_tensor.view(torch.uint8).reshape(rows, HIDDEN // 2)
         sf = x.scaling_factor.view(torch.uint8).reshape(rows, HIDDEN // 16)
         if not (fp4.is_contiguous() and sf.is_contiguous() and ids.is_contiguous() and weights.is_contiguous()):
             raise ValueError("twin_ep dispatch: contiguous expert inputs expected")
-        fp4_2 = torch.empty((2 * rows, HIDDEN // 2), dtype=torch.uint8, device=fp4.device)
-        sf_2 = torch.empty((2 * rows, HIDDEN // 16), dtype=torch.uint8, device=fp4.device)
-        ids_2 = torch.empty((2 * rows, TOP_K), dtype=torch.int32, device=fp4.device)
-        w_2 = torch.empty((2 * rows, TOP_K), dtype=torch.float32, device=fp4.device)
-        self.ext.disp(fp4, sf, ids, weights, self._base[self.peer2] + self._off_p * 16,
-                      self._base[self.rank2] + self._off_p * 16, self.stride_p, fp4_2, sf_2, ids_2, w_2, rows,
-                      self.instance, self.ctrl_d, self.err, 128, int(self.pdl))
+        n = self.size * rows
+        fp4_2 = torch.empty((n, HIDDEN // 2), dtype=torch.uint8, device=fp4.device)
+        sf_2 = torch.empty((n, HIDDEN // 16), dtype=torch.uint8, device=fp4.device)
+        ids_2 = torch.empty((n, TOP_K), dtype=torch.int32, device=fp4.device)
+        w_2 = torch.empty((n, TOP_K), dtype=torch.float32, device=fp4.device)
+        self.ext.disp(fp4, sf, ids, weights, self.dst0, self._base[self.rank2] + self._off_p * 16, self.stride_p,
+                      self.slot, fp4_2, sf_2, ids_2, w_2, rows, self.instance, self.size, self.ctrl_d, self.err, 128,
+                      int(self.pdl))
         x2 = Fp4QuantizedTensor(fp4_2.view(x.fp4_tensor.dtype), sf_2.view(x.scaling_factor.dtype).reshape(-1)
                                 if x.scaling_factor.dim() == 1 else sf_2.view(x.scaling_factor.dtype),
                                 is_sf_swizzled=False)
         return x2, ids_2, w_2
 
     def place(self, ids2: torch.Tensor, w2: torch.Tensor):
-        """This rank's slot ids in its window's id space, the BF16 weights and the row masks of the 2R rows."""
+        """This rank's slot ids in its window's id space, the BF16 weights and the row masks of the G R rows."""
         rows2 = ids2.shape[0]
         local = torch.empty_like(ids2)
         wbf16 = torch.empty(ids2.shape, dtype=torch.bfloat16, device=ids2.device)
         mask = torch.empty(rows2, dtype=torch.int32, device=ids2.device)
-        self.ext.place(ids2, w2, rows2, self.group, self.tp_rank, self.instance, int(self.part is Partition.PAIR),
-                       local, wbf16, mask, int(self.pdl))
+        self.ext.place(ids2, w2, rows2, self.group, self.tp_rank, self.instance, self.size,
+                       int(self.part is Partition.PAIR), local, wbf16, mask, int(self.pdl))
         return local, wbf16, mask
 
     def finalize(self, gemm2_output: torch.Tensor, indices: torch.Tensor, w2: torch.Tensor, norm_weight, eps: float,
@@ -215,7 +225,7 @@ class TwinEpWorkspace:
                                                           device=gemm2_output.device)
         self.ext.fin(gemm, stride_v, nrows, indices.reshape(-1), w2.reshape(-1), norm_weight, mask, self.in1,
                      self.stride_1, self._base[self.rank2] + self._off_1 * 16, self._gmc.data_ptr(),
-                     self._gmine.data_ptr(), self.stride_2, out, rows, self.group, self.rank2, float(eps),
+                     self._gmine.data_ptr(), self.stride_2, out, rows, self.group, self.size, self.rank2, float(eps),
                      self.ctrl_f, self.err, self.fin_grid, int(self.pdl))
         self.calls += 1
         return out
@@ -281,6 +291,6 @@ class TwinEpFinalizeWorkspace:
 
 def log_once(layers: int, part: Partition, band: Tuple[int, int], ws: TwinEpWorkspace) -> None:
     if ws.rank2 == 0:
-        logger.info(f"[musespark_open] tep{ws.group}x2_ep{ws.world}: {layers} NVFP4 MoE layers run their lockstep "
-                    f"decode steps of {band[0]}..{band[1]} rows over {ws.world} ranks ({part.value} placement, "
+        logger.info(f"[musespark_open] tep{ws.group}x{ws.size}_ep{ws.world}: {layers} NVFP4 MoE layers run their "
+                    f"lockstep decode steps of {band[0]}..{band[1]} rows over {ws.world} ranks ({part.value} placement, "
                     f"finalize grid {ws.fin_grid}, PDL {'on' if ws.pdl else 'off'})")

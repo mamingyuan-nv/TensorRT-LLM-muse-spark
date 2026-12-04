@@ -26,6 +26,9 @@ Rendezvous: ``TRTLLM_TWIN_RENDEZVOUS`` is a directory both instances see (a fres
 rendezvous is 0: one environment for both servers of a pair), or ``auto_pairs`` (any even number of instances share
 one rendezvous directory and pair up in arrival order: the k-th claimant is instance ``k % 2`` of pair ``k // 2``, whose
 rendezvous is ``<dir>/pair<k // 2>``; one environment for every server of a deployment with several pairs).
+``TRTLLM_TWIN_GROUP=4`` makes the lockstep group four instances instead of two (instances 0..3, or ``auto_groups``:
+the k-th claimant is instance ``k % 4`` of group ``k // 4``, rendezvous ``<dir>/group<k // 4>``); every rank then
+exchanges its row with the same rank of the three others (a socket each) and the verdict covers all four.
 Instance 0's rank 0 opens a TCP store and writes its address to ``<dir>/twin.addr`` (the address first, then the
 store: the clients wait for the file); every process joins it.
 The per-iteration exchange runs on a TCP socket per rank pair (``TRTLLM_TWIN_CHANNEL=socket``, the default) or a
@@ -59,6 +62,8 @@ IDLE_POLL_ENV = "TRTLLM_TWIN_IDLE_POLL_MS"
 TIMEOUT_ENV = "TRTLLM_TWIN_TIMEOUT_S"
 REPORT_ENV = "TRTLLM_TWIN_REPORT_ITERS"
 TRACE_ENV = "TRTLLM_TWIN_TRACE"
+#: Instances in one lockstep group: 2 (a pair, the default) or 4 (``TRTLLM_TWIN_INSTANCE`` 0..3 or ``auto_groups``).
+GROUP_ENV = "TRTLLM_TWIN_GROUP"
 
 #: The row each side sends: batch size, context requests, lockstep sequence number, iteration, can pad, spare.
 ROW_FIELDS = ("batch", "context", "seq", "iter", "can_pad", "spare0", "spare1", "spare2")
@@ -159,11 +164,11 @@ def _claim_instance(rdv: str, local_rank: int) -> int:
     return int(mpi_comm().bcast(inst, root=0))
 
 
-def _claim_pair_slot(rdv: str, local_rank: int) -> tuple:
-    """``TRTLLM_TWIN_INSTANCE=auto_pairs``: rank 0 takes the lowest free ``<rdv>/slot<k>.claim`` (exclusive creates,
-    atomic on a shared file system) and tells its own instance's ranks (MPI broadcast). Returns (instance ``k % 2``, pair
-    ``k // 2``). The directory must be fresh for every launch, and the number of claimants even: the last of an odd
-    number waits for a partner until the store timeout."""
+def _claim_pair_slot(rdv: str, local_rank: int, size: int = 2) -> tuple:
+    """``TRTLLM_TWIN_INSTANCE=auto_pairs`` / ``auto_groups``: rank 0 takes the lowest free ``<rdv>/slot<k>.claim``
+    (exclusive creates, atomic on a shared file system) and tells its own instance's ranks (MPI broadcast). Returns
+    (instance ``k % size``, group ``k // size``). The directory must be fresh for every launch, and the number of
+    claimants a multiple of ``size``: the members of an incomplete group wait for the others until the store timeout."""
     from tensorrt_llm._utils import mpi_comm
 
     slot = None
@@ -179,7 +184,7 @@ def _claim_pair_slot(rdv: str, local_rank: int) -> tuple:
             os.close(fd)
             slot = k
     slot = int(mpi_comm().bcast(slot, root=0))
-    return slot % 2, slot // 2
+    return slot % size, slot // size
 
 
 class Twin:
@@ -193,18 +198,28 @@ class Twin:
             raise ValueError(f"{RENDEZVOUS_ENV} (a directory both instances see) is required under {ENABLE_ENV}=1")
         os.makedirs(rdv, exist_ok=True)
         raw = os.environ.get(INSTANCE_ENV, "").strip().lower()
-        #: The pair index under ``auto_pairs`` (its rendezvous is ``<dir>/pair<k>``), else None.
+        #: Instances in this lockstep group (``TRTLLM_TWIN_GROUP``): 2 or 4.
+        self.size = int(os.environ.get(GROUP_ENV, "2"))
+        if self.size not in (2, 4):
+            raise ValueError(f"{GROUP_ENV}={self.size}: 2 or 4")
+        #: The pair / group index under ``auto_pairs`` / ``auto_groups`` (rendezvous ``<dir>/pair<k>`` / ``group<k>``).
         self.pair = None
-        if raw == "auto_pairs":
-            self.instance, self.pair = _claim_pair_slot(rdv, local_rank)
-            rdv = os.path.join(rdv, f"pair{self.pair}")
+        if raw in ("auto_pairs", "auto_groups"):
+            if (raw == "auto_pairs") != (self.size == 2):
+                raise ValueError(f"{INSTANCE_ENV}={raw} with {GROUP_ENV}={self.size}: auto_pairs is for 2, auto_groups "
+                                 "for 4")
+            self.instance, self.pair = _claim_pair_slot(rdv, local_rank, self.size)
+            rdv = os.path.join(rdv, f"{'pair' if self.size == 2 else 'group'}{self.pair}")
             os.makedirs(rdv, exist_ok=True)
+        elif raw == "auto" and self.size != 2:
+            raise ValueError(f"{INSTANCE_ENV}=auto pairs two instances; use auto_groups with {GROUP_ENV}={self.size}")
         else:
             self.instance = _claim_instance(rdv, local_rank) if raw == "auto" else int(raw or "-1")
-        if self.instance not in (0, 1):
-            raise ValueError(f"{INSTANCE_ENV} must be 0, 1, auto or auto_pairs under {ENABLE_ENV}=1, got {raw!r}")
+        if not 0 <= self.instance < self.size:
+            raise ValueError(f"{INSTANCE_ENV} must be 0..{self.size - 1}, auto, auto_pairs or auto_groups under "
+                             f"{ENABLE_ENV}=1, got {raw!r}")
         self.local_rank, self.local_size = local_rank, local_size
-        self.world = 2 * local_size
+        self.world = self.size * local_size
         self.rank16 = self.instance * local_size + local_rank
         self.channel = os.environ.get(CHANNEL_ENV, "socket")
         if self.channel not in ("socket", "gloo"):
@@ -236,16 +251,21 @@ class Twin:
             host, port = open(addr_file).read().split(":")
             store = dist.TCPStore(host, int(port), self.world, False, timeout=self.timeout)
         self.store = store
-        self.peer16 = (1 - self.instance) * local_size + local_rank
+        #: The same local rank of the other instances (group rank order); ``peer16`` is the other one of a pair.
+        self.peers16 = [i * local_size + local_rank for i in range(self.size) if i != self.instance]
+        self.peer16 = self.peers16[0]
         self._group16 = None
         self._barrier_calls = {}
         self._pair_pg = None
         self._sock = None
+        self._socks = None
         if self.channel == "gloo":
             self._pair_pg = _gloo_process_group(dist.PrefixStore(f"twin_pair{local_rank}", store),
-                                                self.instance, 2, self.timeout)
-        else:
+                                                self.instance, self.size, self.timeout)
+        elif self.size == 2:
             self._sock = self._connect_pair(store)
+        else:
+            self._socks = self._connect_mesh(store)
         # Every process of both instances is here: the first barrier of the pair (and of the store).
         self.barrier("join")
         self.exchange_us: List[float] = []
@@ -262,7 +282,8 @@ class Twin:
         self._trace = [] if os.environ.get(TRACE_ENV, "0") == "1" and local_rank == 0 else None
         self._trace_path = os.path.join(rdv, f"trace_{self.instance}.txt")
         atexit.register(self.report)
-        logger.info(f"[twin] instance {self.instance}{'' if self.pair is None else f' of pair {self.pair}'} rank "
+        kind = "pair" if self.size == 2 else "group"
+        logger.info(f"[twin] instance {self.instance}{'' if self.pair is None else f' of {kind} {self.pair}'} rank "
                     f"{local_rank}/{local_size} (rank16 {self.rank16}) joined "
                     f"over {self.channel} in {time.time() - t0:.2f} s; lockstep band b{self.band[0]}..b{self.band[1]}")
 
@@ -286,6 +307,61 @@ class Twin:
         conn.settimeout(self.timeout.total_seconds())
         return conn
 
+    def _connect_mesh(self, store) -> dict:
+        """A socket to the same local rank of every other instance of the group (the lower instance listens)."""
+        socks = {}
+        for other in range(self.size):
+            if other == self.instance:
+                continue
+            lo, hi = min(self.instance, other), max(self.instance, other)
+            key = f"twin_sock{self.local_rank}_{lo}_{hi}"
+            if self.instance == lo:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("", 0))
+                srv.listen(1)
+                store.set(key, f"{socket.gethostname()}:{srv.getsockname()[1]}")
+                srv.settimeout(self.timeout.total_seconds())
+                conn, _ = srv.accept()
+                srv.close()
+            else:
+                store.wait([key], self.timeout)
+                host, port = store.get(key).decode().split(":")
+                conn = socket.create_connection((host, int(port)), timeout=self.timeout.total_seconds())
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(self.timeout.total_seconds())
+            socks[other] = conn
+        return socks
+
+    def _swap_all(self, row: List[int]) -> List[List[int]]:
+        """Every instance's row of this iteration, in instance order (this one's included)."""
+        if self.size == 2 and self._pair_pg is None:
+            rows = [None, None]
+            rows[self.instance] = list(row)
+            rows[1 - self.instance] = self._swap(row)
+            return rows
+        if self._socks is not None:
+            data = _ROW.pack(*row)
+            for conn in self._socks.values():
+                conn.sendall(data)
+            rows = [None] * self.size
+            rows[self.instance] = list(row)
+            for other, conn in self._socks.items():
+                buf = b""
+                while len(buf) < _ROW.size:
+                    chunk = conn.recv(_ROW.size - len(buf))
+                    if not chunk:
+                        raise ConnectionError(f"twin lockstep: instance {other} closed its channel")
+                    buf += chunk
+                rows[other] = list(_ROW.unpack(buf))
+            return rows
+        import torch
+
+        mine = torch.tensor(row, dtype=torch.int64)
+        alls = [torch.zeros(len(row), dtype=torch.int64) for _ in range(self.size)]
+        self._pair_pg.allgather([alls], [mine]).wait()
+        return [t.tolist() for t in alls]
+
     def _swap(self, row: List[int]) -> List[int]:
         """Send this side's row, return the counterpart's (both sides call it once per iteration)."""
         if self._sock is not None:
@@ -305,7 +381,8 @@ class Twin:
         return both[1 - self.instance].tolist()
 
     def group16(self):
-        """The 16-process gloo group of both instances (rank16 order), built once on first use (collective)."""
+        """The gloo group of every process of the group's instances (rank16 order: instance x local size + local rank),
+        built once on first use (collective)."""
         if self._group16 is None:
             import torch.distributed as dist
 
@@ -335,7 +412,7 @@ class Twin:
             return Step(False, batch, False, eager, self.seq)
         t0 = time.perf_counter()
         try:
-            peer = self._swap([batch, context, self.seq, self.iterations, int(can_pad), 0, 0, 0])
+            rows = self._swap_all([batch, context, self.seq, self.iterations, int(can_pad), 0, 0, 0])
         except (ConnectionError, OSError) as exc:
             # The other instance's process is gone without a farewell (killed): run alone rather than fail here; a
             # model exchange armed in the same step would time out on its own.
@@ -345,16 +422,18 @@ class Twin:
             return self.decide(batch, context, can_pad)
         self.exchange_us.append((time.perf_counter() - t0) * 1e6)
         self.iterations += 1
-        pb, pc, pseq, _, pcan, *_ = peer
-        if pb < 0:
+        others = [r for i, r in enumerate(rows) if i != self.instance]
+        if any(r[0] < 0 for r in others):
             self.gone = True
-            logger.info(f"[twin] instance {self.instance} rank {self.local_rank}: the other instance left; alone now")
+            logger.info(f"[twin] instance {self.instance} rank {self.local_rank}: an instance of the group left; alone "
+                        "now")
             return self.decide(batch, context, can_pad)
-        if pseq != self.seq:
-            raise RuntimeError(f"twin lockstep: lockstep forwards diverged (this side {self.seq}, the other {pseq})")
-        big = max(batch, pb)
-        pure = context == 0 and pc == 0
-        lockstep = pure and big > 0 and lo <= big <= hi and (batch > 0 or can_pad) and (pb > 0 or pcan)
+        if any(r[2] != self.seq for r in others):
+            raise RuntimeError(f"twin lockstep: lockstep forwards diverged (this side {self.seq}, the others "
+                               f"{[r[2] for r in others]})")
+        big = max(r[0] for r in rows)
+        pure = all(r[1] == 0 for r in rows)
+        lockstep = pure and big > 0 and lo <= big <= hi and all(r[0] > 0 or r[4] for r in rows)
         if lockstep:
             self.seq += 1
             self.lockstep_steps += 1
@@ -362,7 +441,10 @@ class Twin:
             if batch == 0:
                 self.pads += 1
             if self._trace is not None:
-                self._trace.append(f"{self.seq} {self.iterations} {batch} {pb} {big}")
+                if self.size == 2:
+                    self._trace.append(f"{self.seq} {self.iterations} {batch} {others[0][0]} {big}")
+                else:  # the same line on every instance of the group
+                    self._trace.append(f"{self.seq} {self.iterations} {' '.join(str(r[0]) for r in rows)} {big}")
         else:
             eager = _LOCKSTEP_GRAPHS and batch > 0 and context == 0 and lo <= batch <= hi
             self.eager_steps += int(eager)
@@ -388,7 +470,7 @@ class Twin:
             return
         self.gone = True
         try:
-            self._swap([-1, 0, self.seq, self.iterations, 0, 0, 0, 0])
+            self._swap_all([-1, 0, self.seq, self.iterations, 0, 0, 0, 0])
         except Exception as exc:  # noqa: BLE001  (the other side may be gone already)
             logger.warning(f"[twin] leave: {exc!r}")
         self.report()

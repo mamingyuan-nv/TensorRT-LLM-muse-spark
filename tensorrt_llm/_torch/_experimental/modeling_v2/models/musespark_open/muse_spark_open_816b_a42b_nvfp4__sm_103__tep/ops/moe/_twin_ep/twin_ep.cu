@@ -1,22 +1,24 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// twin_ep (ops/moe/twin_ep.py): the expert exchange of two TP_T instances paired by the executor's twin lockstep
-// (T = 4: tep4x2_ep8, two one-tray instances, experts over 8 ranks). Ranks are numbered rank2 = instance * T + tp_rank;
-// group g = instance g holds rows [g * R, (g + 1) * R) of the step's 2R rows. Every exchange is a Lamport protocol on
+// twin_ep (ops/moe/twin_ep.py): the expert exchange of G TP_T instances in one lockstep group of the executor's twin
+// lockstep (T = 4: tep4x2_ep8 with G = 2, two one-tray instances, experts over 8 ranks; tep4x4_ep16 with G = 4).
+// Ranks are numbered rank2 = instance * T + tp_rank (W = G * T ranks); group g = instance g holds rows
+// [g * R, (g + 1) * R) of the step's G R rows. Every exchange is a Lamport protocol on
 // fabric memory (payload as flag, sentinel word 0xFFFFFFFF, three buffers, the reader resets what it read); each kernel
 // reads its buffer index from a device control word {index, arrivals} and the last CTA to finish advances it, so CUDA
 // graphs replay safely in any order.
 //
 // k_disp   the FP4 expert input (2,048 B), its block scales (256 B), the top-8 ids and the routing weights of this
-//          group's R rows go to the same TP rank of the other group; both groups' 2R rows come back in group order.
+//          group's R rows go to the same TP rank of every other group (its inbox slot of this group); all G groups'
+//          G R rows come back in group order.
 //          FP4 bytes are carried with nibble 0xF (-6) as 0x8 and -0 as +0, so no 32-bit word of the payload equals
 //          the sentinel; the receiver maps 0x8 back to 0xF (the only change: a -0 FP4 input element reads +0).
-// k_place  the step's placement over the 2T ranks. Every TP rank p of either instance holds the TEP_T block of
+// k_place  the step's placement over the W ranks. Every TP rank p of every instance holds the TEP_T block of
 //          256 / T experts [p * 256 / T, (p + 1) * 256 / T) (its owner-only window), so the expert e of block p can run
-//          on rank2 p (instance 0) or T + p (instance 1) without moving a weight:
-//          builtin: the block's first half on instance 0, its second half on instance 1 (plain EP over 2T ranks);
-//          pair:    per step, the experts the 2R rows select in block p, in index order, the first ceil(n / 2) on
+//          on rank2 i * T + p of any instance i without moving a weight:
+//          builtin: the block's G consecutive parts on instances 0..G-1 (plain EP over W ranks);
+//          pair (G = 2 only): per step, the experts the 2R rows select in block p, in index order, the first ceil(n / 2) on
 //                   instance 0 and the rest on instance 1 (each rank of the pair runs about half the block's present
 //                   experts; the pair's two copies are the two instances' own TEP_T weights, nothing replicated).
 //          Writes this rank's slot ids in its window's id space (e - p * 256 / T; 255 = not here), the BF16 routing
@@ -155,17 +157,17 @@ constexpr int DV = 148;  // dispatch vectors per row: FP4 128, scales 16, ids 2,
 
 __global__ void __launch_bounds__(256) k_disp(const uint4* __restrict__ fp4, const uint4* __restrict__ sf,
                                               const uint4* __restrict__ ids, const uint4* __restrict__ wts,
-                                              unsigned long long dst0, unsigned long long recv0, long stride,
-                                              uint4* fp4_2, uint4* sf_2, uint4* ids_2, uint4* wts_2, int R, int g,
-                                              int* ctrl, int* err, int pdl) {
+                                              const unsigned long long* __restrict__ dst0, int npeer,
+                                              unsigned long long recv0, long stride, long slot, uint4* fp4_2,
+                                              uint4* sf_2, uint4* ids_2, uint4* wts_2, int R, int g, int G, int* ctrl,
+                                              int* err, int pdl) {
   __shared__ int sidx;
   pdl_wait(pdl);
   const int b = ctrl_begin(ctrl, &sidx);
-  uint4* dst = reinterpret_cast<uint4*>(dst0 + b * stride);
   uint4* recv = reinterpret_cast<uint4*>(recv0 + b * stride);
   const long t = blockIdx.x * (long)blockDim.x + threadIdx.x, n = (long)gridDim.x * blockDim.x;
   const long tot = (long)R * DV;
-  const int own = g * R, other = (1 - g) * R;
+  const int own = g * R;
   for (long i = t; i < tot; i += n) {
     const int r = (int)(i / DV), v = (int)(i % DV);
     uint4 x;
@@ -183,20 +185,25 @@ __global__ void __launch_bounds__(256) k_disp(const uint4* __restrict__ fp4, con
       x = wts[(long)r * 2 + v - 146];
       wts_2[(long)(own + r) * 2 + v - 146] = x;
     }
-    stv(dst + i, x);
+    for (int k = 0; k < npeer; ++k) stv(reinterpret_cast<uint4*>(dst0[k] + b * stride) + (long)g * slot + i, x);
   }
-  for (long i = t; i < tot; i += n) {
-    const int r = (int)(i / DV), v = (int)(i % DV);
-    uint4 x = waitv(recv + i, err);
-    recv[i] = sentv();
-    if (v < 128) {
-      fp4_2[(long)(other + r) * 128 + v] = fp4_dec4(x);
-    } else if (v < 144) {
-      sf_2[(long)(other + r) * 16 + v - 128] = x;
-    } else if (v < 146) {
-      ids_2[(long)(other + r) * 2 + v - 144] = x;
-    } else {
-      wts_2[(long)(other + r) * 2 + v - 146] = x;
+  for (int h = 0; h < G; ++h) {
+    if (h == g) continue;
+    uint4* rh = recv + (long)h * slot;
+    const int other = h * R;
+    for (long i = t; i < tot; i += n) {
+      const int r = (int)(i / DV), v = (int)(i % DV);
+      uint4 x = waitv(rh + i, err);
+      rh[i] = sentv();
+      if (v < 128) {
+        fp4_2[(long)(other + r) * 128 + v] = fp4_dec4(x);
+      } else if (v < 144) {
+        sf_2[(long)(other + r) * 16 + v - 128] = x;
+      } else if (v < 146) {
+        ids_2[(long)(other + r) * 2 + v - 144] = x;
+      } else {
+        wts_2[(long)(other + r) * 2 + v - 146] = x;
+      }
     }
   }
   ctrl_end(ctrl, b);
@@ -205,7 +212,7 @@ __global__ void __launch_bounds__(256) k_disp(const uint4* __restrict__ fp4, con
 // One CTA. mode 0: builtin (block halves); 1: pair (per-step halves of the block's present experts).
 template <int T>
 __global__ void __launch_bounds__(512) k_place(const int* __restrict__ ids, const float* __restrict__ wts, int rows,
-                                               int my_lr, int my_inst, int mode, int* local_ids,
+                                               int my_lr, int my_inst, int G, int mode, int* local_ids,
                                                __nv_bfloat16* wbf16, int* mask, int pdl) {
   constexpr int BS = 256 / T;  // a TP rank's block (its owner-only window)
   constexpr int NW = BS / 32;  // 32-bit words of a block's presence mask
@@ -238,7 +245,7 @@ __global__ void __launch_bounds__(512) k_place(const int* __restrict__ ids, cons
       for (int w = blk * NW; w < (e >> 5); ++w) below += __popc(pres[w]);
       inst = below < (cnt[blk] + 1) / 2 ? 0 : 1;
     } else {
-      inst = i < BS / 2 ? 0 : 1;
+      inst = i / (BS / G);
     }
     local_ids[s] = (blk == my_lr && inst == my_inst) ? i : 255;
     wbf16[s] = __float2bfloat16_rn(wts[s]);
@@ -252,16 +259,16 @@ __global__ void __launch_bounds__(512) k_fin(const uint4* __restrict__ gemm, int
                                              const uint4* __restrict__ norm, const int* __restrict__ mask,
                                              const unsigned long long* __restrict__ in1_0, long stride1,
                                              unsigned long long my1_0, unsigned long long mc2_0,
-                                             unsigned long long my2_0, long stride2, uint4* out, int R, int me,
-                                             float eps, int* ctrl, int* err, int pdl) {
-  constexpr int W = 2 * T;
+                                             unsigned long long my2_0, long stride2, uint4* out, int R, int G,
+                                             int me, float eps, int* ctrl, int* err, int pdl) {
+  const int W = G * T;
   __shared__ float wsum[16][8];
   __shared__ float sums[8];
   __shared__ int sidx;
   pdl_wait(pdl);
   const int b = ctrl_begin(ctrl, &sidx);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int q = R / T, G2 = 2 * R;
+  const int q = R / T, G2 = G * R;
   float g[8];
   unpack8(g, norm[tid]);
 #pragma unroll
@@ -353,23 +360,27 @@ void launch(K kernel, int grid, int block, bool pdl, A... args) {
 
 }  // namespace
 
-void disp(torch::Tensor fp4, torch::Tensor sf, torch::Tensor ids, torch::Tensor wts, int64_t dst0, int64_t recv0,
-          int64_t stride, torch::Tensor fp4_2, torch::Tensor sf_2, torch::Tensor ids_2, torch::Tensor wts_2, int64_t R,
-          int64_t g, torch::Tensor ctrl, torch::Tensor err, int64_t grid, int64_t pdl) {
+void disp(torch::Tensor fp4, torch::Tensor sf, torch::Tensor ids, torch::Tensor wts, torch::Tensor dst0,
+          int64_t recv0, int64_t stride, int64_t slot, torch::Tensor fp4_2, torch::Tensor sf_2, torch::Tensor ids_2,
+          torch::Tensor wts_2, int64_t R, int64_t g, int64_t G, torch::Tensor ctrl, torch::Tensor err, int64_t grid,
+          int64_t pdl) {
   launch(k_disp, (int)grid, 256, pdl != 0, reinterpret_cast<const uint4*>(fp4.data_ptr()),
          reinterpret_cast<const uint4*>(sf.data_ptr()), reinterpret_cast<const uint4*>(ids.data_ptr()),
-         reinterpret_cast<const uint4*>(wts.data_ptr()), (unsigned long long)dst0, (unsigned long long)recv0,
-         (long)stride, reinterpret_cast<uint4*>(fp4_2.data_ptr()), reinterpret_cast<uint4*>(sf_2.data_ptr()),
-         reinterpret_cast<uint4*>(ids_2.data_ptr()), reinterpret_cast<uint4*>(wts_2.data_ptr()), (int)R, (int)g,
+         reinterpret_cast<const uint4*>(wts.data_ptr()), reinterpret_cast<const unsigned long long*>(dst0.data_ptr()),
+         (int)dst0.size(0), (unsigned long long)recv0, (long)stride, (long)slot,
+         reinterpret_cast<uint4*>(fp4_2.data_ptr()), reinterpret_cast<uint4*>(sf_2.data_ptr()),
+         reinterpret_cast<uint4*>(ids_2.data_ptr()), reinterpret_cast<uint4*>(wts_2.data_ptr()), (int)R, (int)g, (int)G,
          ctrl.data_ptr<int>(), err.data_ptr<int>(), (int)pdl);
 }
 
-void place(torch::Tensor ids, torch::Tensor wts, int64_t rows, int64_t T, int64_t my_lr, int64_t my_inst,
+void place(torch::Tensor ids, torch::Tensor wts, int64_t rows, int64_t T, int64_t my_lr, int64_t my_inst, int64_t G,
            int64_t mode, torch::Tensor local_ids, torch::Tensor wbf16, torch::Tensor mask, int64_t pdl) {
+  TORCH_CHECK(G == 2 || G == 4, "twin_ep place: G 2 or 4");
+  TORCH_CHECK(mode == 0 || G == 2, "twin_ep place: the pair placement is for G = 2");
   TORCH_CHECK(T == 4 || T == 8, "twin_ep place: T 4 or 8");
   auto run = [&](auto kernel) {
     launch(kernel, 1, 512, pdl != 0, (const int*)ids.data_ptr<int>(), (const float*)wts.data_ptr<float>(), (int)rows,
-           (int)my_lr, (int)my_inst, (int)mode, local_ids.data_ptr<int>(),
+           (int)my_lr, (int)my_inst, (int)G, (int)mode, local_ids.data_ptr<int>(),
            reinterpret_cast<__nv_bfloat16*>(wbf16.data_ptr()), mask.data_ptr<int>(), (int)pdl);
   };
   if (T == 4) {
@@ -381,8 +392,9 @@ void place(torch::Tensor ids, torch::Tensor wts, int64_t rows, int64_t T, int64_
 
 void fin(torch::Tensor gemm, int64_t row_stride_v, int64_t nrows, torch::Tensor idx, torch::Tensor wts,
          torch::Tensor norm, torch::Tensor mask, torch::Tensor in1_0, int64_t stride1, int64_t my1_0, int64_t mc2_0,
-         int64_t my2_0, int64_t stride2, torch::Tensor out, int64_t R, int64_t T, int64_t me, double eps,
+         int64_t my2_0, int64_t stride2, torch::Tensor out, int64_t R, int64_t T, int64_t G, int64_t me, double eps,
          torch::Tensor ctrl, torch::Tensor err, int64_t grid, int64_t pdl) {
+  TORCH_CHECK(G * T <= 32, "twin_ep fin: at most 32 ranks (the row masks are 32-bit)");
   TORCH_CHECK(T == 4 || T == 8, "twin_ep fin: T 4 or 8");
   auto run = [&](auto kernel) {
     launch(kernel, (int)grid, 512, pdl != 0, reinterpret_cast<const uint4*>(gemm.data_ptr()), (int)row_stride_v,
@@ -390,7 +402,7 @@ void fin(torch::Tensor gemm, int64_t row_stride_v, int64_t nrows, torch::Tensor 
            reinterpret_cast<const uint4*>(norm.data_ptr()), (const int*)mask.data_ptr<int>(),
            reinterpret_cast<const unsigned long long*>(in1_0.data_ptr()), (long)stride1, (unsigned long long)my1_0,
            (unsigned long long)mc2_0, (unsigned long long)my2_0, (long)stride2,
-           reinterpret_cast<uint4*>(out.data_ptr()), (int)R, (int)me, (float)eps, ctrl.data_ptr<int>(),
+           reinterpret_cast<uint4*>(out.data_ptr()), (int)R, (int)G, (int)me, (float)eps, ctrl.data_ptr<int>(),
            err.data_ptr<int>(), (int)pdl);
   };
   if (T == 4) {

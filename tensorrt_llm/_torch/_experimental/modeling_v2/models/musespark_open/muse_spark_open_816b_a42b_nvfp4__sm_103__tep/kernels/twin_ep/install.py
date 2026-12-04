@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``twin_ep``: tep4x2_ep8's expert path (``TRTLLM_TWIN_EP=builtin|pair`` with ``TRTLLM_TWIN_LOCKSTEP=1``, TP4).
+"""``twin_ep``: the expert path of tep4x2_ep8 / tep4x4_ep16 (``TRTLLM_TWIN_EP=builtin|pair`` with
+``TRTLLM_TWIN_LOCKSTEP=1``, TP4; ``TRTLLM_TWIN_GROUP=4`` for four instances).
 
 Installed at weight load (``weights.install_loaded_features``), after the expert paths whose stacks it reads (the
 owner-only window of ``persistent_experts`` / ``bf16_routed_experts``: every NVFP4 layer's ``_replicated_experts``
