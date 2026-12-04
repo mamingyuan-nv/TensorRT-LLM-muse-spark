@@ -28,7 +28,7 @@
 #include <torch/extension.h>
 
 #define SENT 0xFFFFFFFFu
-#define TIMEOUT_NS 4000000000ull
+#define TIMEOUT_NS 60000000000ull  // 60 s: the two instances warm up (eager forwards between graph captures) at their own pace
 
 namespace {
 
