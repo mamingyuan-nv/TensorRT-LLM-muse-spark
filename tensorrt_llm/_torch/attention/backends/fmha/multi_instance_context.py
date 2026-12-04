@@ -283,6 +283,7 @@ def _compiled_kernel(
     pv_lag: int = 0,
     pv_noearly: bool = False,
     raw_mma: bool = False,
+    sm_peel: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -318,6 +319,7 @@ def _compiled_kernel(
         pv_lag=pv_lag,
         pv_noearly=pv_noearly,
         raw_mma=raw_mma,
+        sm_peel=sm_peel,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -489,6 +491,7 @@ def paged_context_fmha_multi_instance(
     pv_lag: int = 0,
     pv_noearly: bool = False,
     raw_mma: Optional[bool] = None,
+    sm_peel: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -528,6 +531,8 @@ def paged_context_fmha_multi_instance(
         pv_split = pvsplit_requested() and lean_sync and plan.tile_n == 64
     if raw_mma is None:
         raw_mma = (rawmma_requested() and lean_sync and not pv_split and plan.tile_n == 64 and trace is None)
+    if sm_peel is None:
+        sm_peel = smpeel_requested() and lean_sync and not pv_split and trace is None
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -555,6 +560,7 @@ def paged_context_fmha_multi_instance(
         int(pv_lag),
         bool(pv_noearly),
         bool(raw_mma),
+        bool(sm_peel),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -693,6 +699,16 @@ RAWMMA_ENV = "MUSESPARK_OPEN_MI_FMHA_RAWMMA"
 @functools.lru_cache(maxsize=1)
 def rawmma_requested() -> bool:
     return _env_flag(RAWMMA_ENV)
+
+
+#: ``1`` ([t48mi2], from KF 7a85c05d88e9; needs LEAN_ENV): softmax first step of a unit peeled (compile-time "first"),
+#: step loops unrolled x2. Bitwise. Default off.
+SMPEEL_ENV = "MUSESPARK_OPEN_MI_FMHA_SMPEEL"
+
+
+@functools.lru_cache(maxsize=1)
+def smpeel_requested() -> bool:
+    return _env_flag(SMPEEL_ENV)
 
 
 @functools.lru_cache(maxsize=1)

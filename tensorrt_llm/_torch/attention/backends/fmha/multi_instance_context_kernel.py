@@ -380,6 +380,7 @@ class MultiInstancePagedContextFmha:
         pv_lag: int = 0,
         pv_noearly: bool = False,
         raw_mma: bool = False,
+        sm_peel: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -429,6 +430,10 @@ class MultiInstancePagedContextFmha:
         #: no per-step CuTe descriptor math), and spin-polls p_full (mbarrier.test_wait.parity, same parity). Bitwise.
         assert not raw_mma or (lean_sync and not pv_split and tile_n == 64 and not trace)
         self.raw_mma = raw_mma
+        #: sm_peel ([t48mi2], from KF 7a85c05d88e9's softmax loops; on lean_sync): each instance's first step of a unit is
+        #: peeled (compile-time "first": no rescale branch in the steady state) and the step loops unroll x2. Bitwise.
+        assert not sm_peel or (lean_sync and not pv_split and not trace)
+        self.sm_peel = sm_peel
         # E4M3 x E4M3 -> F32, M = 128: N / 8 in bits 17-22, M / 16 in bits 24-28, B MN-major bit 16.
         self.idesc_qk = 0x10 | ((tile_n >> 3) << 17) | ((M_TILE >> 4) << 24)
         self.idesc_pv = 0x10 | (1 << 16) | ((D >> 3) << 17) | ((M_TILE >> 4) << 24)
@@ -1428,29 +1433,73 @@ class MultiInstancePagedContextFmha:
             t_mid = cutlass.max(t0, cutlass.min(t1, first_masked))
             row_max = -Float32.inf
             row_sum = Float32(0.0)
-            for t in cutlass.range(t0, t_mid, 1, unroll=1):
-                row_max, row_sum, pe_ph = self.softmax_step(
-                    False, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
-                    (s_full_j, s_empty_j, p_full_j, p_empty_j),
-                    (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
-                     tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
-                     tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
-                    (trace, step_base, rec, t - t0, inst),
-                    p_words,
-                )  # fmt: skip
-            if cutlass.const_expr(self.trace):
-                if row == 0:
-                    trace[u * TRACE_FIELDS + 12 + inst] = cute.arch.globaltimer()
-            for t in cutlass.range(t_mid, t1, 1, unroll=1):
-                row_max, row_sum, pe_ph = self.softmax_step(
-                    True, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
-                    (s_full_j, s_empty_j, p_full_j, p_empty_j),
-                    (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
-                     tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
-                     tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
-                    (trace, step_base, rec, t - t0, inst),
-                    p_words,
-                )  # fmt: skip
+            if cutlass.const_expr(self.sm_peel):
+                masked_begin = t_mid
+                if t0 < t_mid:
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        False, True, t0, key_limit, row_max, row_sum, n0 + t0 - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, 0, inst),
+                        p_words, True,
+                    )  # fmt: skip
+                    for t in cutlass.range(t0 + 1, t_mid, 1, unroll=2):
+                        row_max, row_sum, pe_ph = self.softmax_step(
+                            False, False, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                            (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                            (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                             tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                             tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                            (trace, step_base, rec, t - t0, inst),
+                            p_words, False,
+                        )  # fmt: skip
+                else:
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        True, True, t0, key_limit, row_max, row_sum, n0 + t0 - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, 0, inst),
+                        p_words, True,
+                    )  # fmt: skip
+                    masked_begin = t0 + 1
+                for t in cutlass.range(masked_begin, t1, 1, unroll=2):
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        True, False, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, t - t0, inst),
+                        p_words, False,
+                    )  # fmt: skip
+            else:
+                for t in cutlass.range(t0, t_mid, 1, unroll=1):
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        False, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, t - t0, inst),
+                        p_words,
+                    )  # fmt: skip
+                if cutlass.const_expr(self.trace):
+                    if row == 0:
+                        trace[u * TRACE_FIELDS + 12 + inst] = cute.arch.globaltimer()
+                for t in cutlass.range(t_mid, t1, 1, unroll=1):
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        True, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, t - t0, inst),
+                        p_words,
+                    )  # fmt: skip
             if cutlass.const_expr(self.trace):
                 if row == 0:
                     trace[u * TRACE_FIELDS + 16 + inst] = cute.arch.globaltimer()
@@ -1509,6 +1558,7 @@ class MultiInstancePagedContextFmha:
         atoms,
         tr,
         p_words,
+        first_ce: cutlass.Constexpr = None,
     ):
         s_full_j, s_empty_j, p_full_j, p_empty_j = bars
         trace, step_base, rec, step, inst = tr
@@ -1619,7 +1669,12 @@ class MultiInstancePagedContextFmha:
                 sum2 = cute.arch.add_packed_f32x2(sum2, (e0, e1))
                 sum2 = cute.arch.add_packed_f32x2(sum2, (e2, e3))
                 rP_i32[i // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)
-            if not is_first:
+            if cutlass.const_expr(first_ce is not None):
+                # sm_peel (lean_sync): "first" is known at compile time.
+                if cutlass.const_expr(not first_ce and not self.ablate_rescale):
+                    if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
+                        self.rescale_o(pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row)
+            elif not is_first:
                 # P.V of the previous step has completed: O is stable until this step's P arrives.
                 # (lean_sync: implied by this step's s_full, committed after QK(t), issued after P.V(t - 1).)
                 if cutlass.const_expr(not self.lean_sync):
