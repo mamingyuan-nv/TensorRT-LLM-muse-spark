@@ -74,7 +74,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     float const* __restrict__ weights, int const* __restrict__ table, int* __restrict__ counts,
     int* __restrict__ localIds, __nv_bfloat16* __restrict__ weightsBf16, int* __restrict__ stats,
     int* __restrict__ e2p, int* __restrict__ p2t, int* __restrict__ c2b, int* __restrict__ c2m,
-    int* __restrict__ nnc, int* __restrict__ tnp, int numSlots, int rank, int window, int tile, bool trigger)
+    int* __restrict__ nnc, int* __restrict__ tnp, int numSlots, int rank, int window, int tile, int split, int member,
+    bool trigger)
 {
     __shared__ int cnt[kExperts];
     __shared__ unsigned char slotOf[kExperts];
@@ -84,6 +85,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __shared__ unsigned char fillE[kExperts]; // the two-holder selected experts in id order
     __shared__ unsigned char fillH[kExperts]; // and their holders
     __shared__ int warpTwo[kRanks];
+    __shared__ int warpMine[kRanks];
+    __shared__ unsigned char runHere[kExperts];
     __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
     __shared__ int fixedLoad[kRanks];
     __shared__ int pairCnt[kRanks * kRanks]; // [g * 8 + h], g < h: two-holder experts with holders {g, h}
@@ -371,6 +374,25 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         atomicAdd(&placed[d], 1);
     }
     dest[e] = d;
+    // This rank runs the experts placed on it. With split > 1 (EP16: the split ranks of one TEP8 rank hold the same
+    // stack) the experts placed on rank are dealt in id order: the k-th to member k mod split.
+    bool const placedHere = d == rank;
+    unsigned const hereMask = __ballot_sync(0xffffffffu, placedHere);
+    if (lane == 0)
+    {
+        warpMine[warp] = __popc(hereMask);
+    }
+    __syncthreads();
+    {
+        int before = 0;
+#pragma unroll
+        for (int w = 0; w < kRanks; ++w)
+        {
+            before += w < warp ? warpMine[w] : 0;
+        }
+        int const k = before + __popc(hereMask & ((1u << lane) - 1u));
+        runHere[e] = placedHere && (split <= 1 || k % split == member) ? 1 : 0;
+    }
     __syncthreads();
 
     // The step's ids in this rank's stack id space.
@@ -384,7 +406,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         int local = window;
         if (g >= 0 && g < kExperts)
         {
-            if (dest[g] == rank)
+            if (runHere[g])
             {
                 local = (g >> 5) == rank ? (g & 31) : kBlock + slotOf[g];
             }
@@ -506,7 +528,7 @@ void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor co
     c10::optional<at::Tensor> const& counts, at::Tensor& localIds, at::Tensor& weightsBf16, at::Tensor& stats,
     c10::optional<at::Tensor> const& e2p, c10::optional<at::Tensor> const& p2t, c10::optional<at::Tensor> const& c2b,
     c10::optional<at::Tensor> const& c2m, c10::optional<at::Tensor> const& nnc, c10::optional<at::Tensor> const& tnp,
-    int64_t rank, int64_t window, int64_t tile, bool pdl, bool trigger)
+    int64_t rank, int64_t window, int64_t tile, int64_t split, int64_t member, bool pdl, bool trigger)
 {
     checkInt32(selected, "selected");
     checkInt32(table, "table");
@@ -520,6 +542,7 @@ void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor co
     TORCH_CHECK(stats.numel() >= kStats, "stats needs ", kStats, " words");
     TORCH_CHECK(window > kBlock && window <= kMaxWindow, "the window is 32 own experts plus 1..32 replica slots");
     TORCH_CHECK(rank >= 0 && rank < kRanks, "rank in [0, 8)");
+    TORCH_CHECK(split >= 1 && member >= 0 && member < split, "member in [0, split)");
     int64_t const numSlots = selected.numel();
     TORCH_CHECK(numSlots <= kThreads * kMaxPerThread, "at most ", kThreads * kMaxPerThread, " slots (256 rows)");
     TORCH_CHECK(weights.numel() == numSlots && localIds.numel() == numSlots && weightsBf16.numel() == numSlots,
@@ -565,7 +588,8 @@ void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor co
         table.data_ptr<int>(), countsPtr, localIds.data_ptr<int>(),
         reinterpret_cast<__nv_bfloat16*>(weightsBf16.data_ptr<at::BFloat16>()), stats.data_ptr<int>(), metaPtr[0],
         metaPtr[1], metaPtr[2], metaPtr[3], metaPtr[4], metaPtr[5], static_cast<int>(numSlots),
-        static_cast<int>(rank), static_cast<int>(window), static_cast<int>(tile), trigger && meta));
+        static_cast<int>(rank), static_cast<int>(window), static_cast<int>(tile), static_cast<int>(split),
+        static_cast<int>(member), trigger && meta));
 }
 
 } // namespace
@@ -575,8 +599,8 @@ TORCH_LIBRARY(musespark_open_online_replicas, m)
     m.def(
         "assign(Tensor selected, Tensor weights, Tensor table, Tensor(a!)? counts, Tensor(b!) local_ids, "
         "Tensor(c!) weights_bf16, Tensor(d!) stats, Tensor(e!)? e2p, Tensor(f!)? p2t, Tensor(g!)? c2b, "
-        "Tensor(h!)? c2m, Tensor(i!)? nnc, Tensor(j!)? tnp, int rank, int window, int tile, bool pdl, "
-        "bool trigger) -> ()");
+        "Tensor(h!)? c2m, Tensor(i!)? nnc, Tensor(j!)? tnp, int rank, int window, int tile, int split, int member, "
+        "bool pdl, bool trigger) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(musespark_open_online_replicas, CUDA, m)

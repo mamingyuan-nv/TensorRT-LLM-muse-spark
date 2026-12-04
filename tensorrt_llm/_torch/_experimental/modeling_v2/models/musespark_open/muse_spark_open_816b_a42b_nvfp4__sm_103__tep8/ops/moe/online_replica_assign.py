@@ -117,12 +117,16 @@ def online_replica_assign(
     meta_tile: Optional[int] = None,
     pdl: bool = False,
     trigger: bool = False,
+    split: int = 1,
+    member: int = 0,
 ):
     """``(local_ids, weights_bf16, stats[, meta])`` of one step on ``rank`` (see the module docstring).
 
     ``selected`` / ``weights``: ``[M, 8]`` int32 / float32; ``table`` / ``counts``: the layer's int32
     ``[256]`` views. With ``meta_tile`` the tables of the ``window``-expert prerouted call come back
-    as a dict (``rows`` and ``tile`` included, as ``ring_buddy_assign`` returns them).
+    as a dict (``rows`` and ``tile`` included, as ``ring_buddy_assign`` returns them). ``split`` / ``member``
+    (EP16: ``split`` ranks share one TEP8 rank's stack): the experts placed on ``rank`` are dealt in id order, the
+    k-th to ``member`` k mod ``split``; ``split = 1`` is TEP8.
     """
     load_library()
     device = selected.device
@@ -148,6 +152,8 @@ def online_replica_assign(
         int(rank),
         int(window),
         int(meta_tile or 8),
+        int(split),
+        int(member),
         bool(pdl),
         bool(trigger),
     )
@@ -179,7 +185,9 @@ def hall_bound(present: Sequence[int], holder_of: Sequence[int]) -> int:
     return best
 
 
-def reference(flat: Sequence[int], table: Sequence[int], rank: int, window: int) -> Tuple[List[int], List[int], int, int]:
+def reference(
+    flat: Sequence[int], table: Sequence[int], rank: int, window: int, split: int = 1, member: int = 0
+) -> Tuple[List[int], List[int], int, int]:
     """``(local ids, per-rank placed loads, T*, augmenting paths)`` of the kernel's placement."""
     present = sorted(set(int(e) for e in flat))
     holder_of = []
@@ -256,10 +264,12 @@ def reference(flat: Sequence[int], table: Sequence[int], rank: int, window: int)
             same = [x for x in present if x // BLOCK == o and holder_of[x] == h and x < e]
             dest[e] = o if len(same) < flow[o][h] else h
         placed[dest[e]] += 1
+    here = sorted(e for e in present if dest[e] == rank)
+    runs = set(e for k, e in enumerate(here) if k % split == member)
     local = []
     for e in flat:
         e = int(e)
-        if dest[e] == rank:
+        if e in runs:
             local.append(e % BLOCK if e // BLOCK == rank else BLOCK + (int(table[e]) & 0xFF))
         else:
             local.append(window + e % (EXPERTS - window))
