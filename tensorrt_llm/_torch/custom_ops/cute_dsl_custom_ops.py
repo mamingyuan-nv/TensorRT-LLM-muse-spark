@@ -3286,8 +3286,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 assert t.dtype == torch.int32 and t.numel() >= num_tiles
             assert num_non_exiting_tiles.dtype == torch.int32
 
+            opts = ()
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn = tactic[:2]
+                if len(tactic) > 2:
+                    opts = tuple(tactic[2])
             else:
                 mma_tiler_mn, cluster_shape_mn = (256, 128), (2, 1)
 
@@ -3325,7 +3328,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             cache_key = (self.scaling_vector_size, self.tile_size,
                          tuple(mma_tiler_mn), tuple(cluster_shape_mn),
-                         self.top_k)
+                         self.top_k, opts)
             compiled_gemm = self.__class__.kernel_cache.get(cache_key)
             if compiled_gemm is None:
                 gemm = self.__class__.kernel_class(
@@ -3334,6 +3337,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     cluster_shape_mn=tuple(cluster_shape_mn),
                     topk=self.top_k,
                     group_tile_n=self.tile_size,
+                    **dict(opts),
                 )
                 hardware_info = cutlass.utils.HardwareInfo()
                 max_active_clusters = hardware_info.get_max_active_clusters(

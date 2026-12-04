@@ -64,6 +64,7 @@ class Sm100BlockScaledContiguousGatherGroupedGemmSwapABFC1Kernel:
         cluster_shape_mn: Tuple[int, int],
         topk: int,
         group_tile_n: int = 128,
+        debug_epi: int = 0,
     ):
         assert sf_vec_size == 16
         assert mma_tiler_mn[0] in (128, 256) and mma_tiler_mn[1] == 128, mma_tiler_mn
@@ -72,6 +73,8 @@ class Sm100BlockScaledContiguousGatherGroupedGemmSwapABFC1Kernel:
         self.sf_vec_size = sf_vec_size
         self.topk = topk
         self.group_tile_n = group_tile_n
+        # measurement only: 1 = the epilogue loads the accumulators and writes nothing
+        self.debug_epi = debug_epi
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
@@ -102,8 +105,9 @@ class Sm100BlockScaledContiguousGatherGroupedGemmSwapABFC1Kernel:
         self.sched_sync_barrier = pipeline.NamedBarrier(barrier_id=4, num_threads=self.threads_per_warp)
         self.num_smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
         self.num_tmem_alloc_cols = 512
-        # epilogue transpose scratch: per warp 32 tokens x 33 (padded) fp32
-        self.scratch_row = 33
+        # epilogue transpose scratch: per warp 32 tokens x 32 stored rows fp32, 16-byte chunks XOR-swizzled by token
+        # (conflict-free 4-byte writes per token, conflict-free 16-byte reads per row)
+        self.scratch_row = 32
         self.scratch_elems_per_warp = 32 * self.scratch_row
 
     def _setup_attributes(self):
@@ -899,6 +903,7 @@ class Sm100BlockScaledContiguousGatherGroupedGemmSwapABFC1Kernel:
 
             # this warp's transpose scratch: [token (32)][stored row (32), padded to 33]
             scratch_base = warp_idx * self.scratch_elems_per_warp
+            rRow = cute.make_rmem_tensor(cute.make_layout((32,)), self.acc_dtype)
             rUp = cute.make_rmem_tensor(cute.make_layout((16,)), self.acc_dtype)
             rGate = cute.make_rmem_tensor(cute.make_layout((16,)), self.acc_dtype)
             tCompute = cute.make_rmem_tensor(cute.make_layout((16,)), self.acc_dtype)
@@ -937,20 +942,38 @@ class Sm100BlockScaledContiguousGatherGroupedGemmSwapABFC1Kernel:
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
                 for subtile_idx in cutlass.range(subtile_cnt):
-                    if subtile_idx * self.epi_tile_n < row_limit:
+                    live = subtile_idx * self.epi_tile_n < row_limit
+                    if cutlass.const_expr(self.debug_epi == 1):
+                        if live:
+                            cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc)
+                            live = cutlass.Boolean(False)
+                    if live:
                         cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc)
-                        # transpose: thread (stored row lane) -> scratch[token][lane]
+                        # transpose: thread (stored row lane) -> scratch[token][lane], 16-byte chunk (lane // 4) of token j
+                        # at chunk (lane // 4) ^ (j % 8)
                         cute.arch.sync_warp()
                         for j in cutlass.range_constexpr(self.epi_tile_n):
-                            sScratch[scratch_base + j * self.scratch_row + lane] = tTR_rAcc[j]
+                            sScratch[
+                                scratch_base + j * self.scratch_row + (((lane // 4) ^ (j % 8)) * 4) + (lane % 4)
+                            ] = tTR_rAcc[j]
                         cute.arch.sync_warp()
-                        # thread lane = token: up / gate of the block's 16 outputs (output 2 kk + o: up at stored
-                        # row 16 o + kk, gate 8 rows later)
+                        # thread lane = token: its 32 stored rows (8 x 16-byte reads)
+                        for c in cutlass.range_constexpr(8):
+                            chunk_off = cute.assume(
+                                scratch_base + lane * self.scratch_row + ((c ^ (lane % 8)) * 4), divby=4
+                            )
+                            vchunk = cute.make_tensor(
+                                sScratch.iterator + chunk_off, cute.make_layout((4,))
+                            ).load()
+                            for e in cutlass.range_constexpr(4):
+                                rRow[4 * c + e] = vchunk[e]
+                        # up / gate of the block's 16 outputs (output 2 kk + o: up at stored row 16 o + kk, gate 8
+                        # rows later)
                         for jj in cutlass.range_constexpr(16):
                             kk = jj // 2
                             o = jj % 2
-                            rUp[jj] = sScratch[scratch_base + lane * self.scratch_row + 16 * o + kk]
-                            rGate[jj] = sScratch[scratch_base + lane * self.scratch_row + 16 * o + kk + 8]
+                            rUp[jj] = rRow[16 * o + kk]
+                            rGate[jj] = rRow[16 * o + kk + 8]
                         self._apply_trtllm_gen_swiglu_epilogue(rUp.load(), rGate.load(), scale_gate, tCompute)
 
                         # TRTLLM-gen NVFP4: SF = e4m3((amax * scale_c) * (1/6)); q = (x * rcp(SF)) * scale_c
