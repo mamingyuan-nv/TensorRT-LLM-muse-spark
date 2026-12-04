@@ -54,6 +54,8 @@ GROUP = 8
 WORLD = 16
 NBUF = 3
 HV = HIDDEN // 8  # 16-byte vectors per BF16 row
+#: The 2R rows the placement writes routing tables for (k_place16 keeps 8 slots per thread of 512 in registers).
+PLACE_TABLE_MAX_ROWS = 512
 DV = 148  # dispatch vectors per row: FP4 128, scales 16, ids 2, weights 2
 
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent / "_twin_ep16"
@@ -216,6 +218,9 @@ class TwinEp16Workspace:
         if tile:
             from .ring_buddy_assign import META_FIELDS, meta_sizes
 
+            if rows2 > PLACE_TABLE_MAX_ROWS:
+                raise ValueError(f"tep8x2_ep16: routing tables for {rows2} rows (the placement keeps <= "
+                                 f"{PLACE_TABLE_MAX_ROWS})")
             sizes = meta_sizes(rows2, 64, tile)
             meta = {name: torch.empty(sizes[name], dtype=torch.int32, device=ids2.device) for name in META_FIELDS}
             mptr = [meta[name].data_ptr() for name in META_FIELDS]

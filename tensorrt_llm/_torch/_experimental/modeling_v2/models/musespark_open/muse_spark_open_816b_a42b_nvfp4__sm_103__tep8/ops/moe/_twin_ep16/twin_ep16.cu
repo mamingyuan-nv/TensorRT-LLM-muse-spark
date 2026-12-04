@@ -29,6 +29,7 @@
 
 #define SENT 0xFFFFFFFFu
 #define TIMEOUT_NS 60000000000ull  // 60 s: the two instances warm up (eager forwards between graph captures) at their own pace
+#define PLACE_SLOTS_PER_THREAD 8  // k_place16's table pass: 2R rows * 8 slots <= 8 * 512 (2R <= 512)
 
 namespace {
 
@@ -213,7 +214,7 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
   __shared__ int load[16];
   __shared__ int tmax;
   __shared__ int moved[16];
-  __shared__ int ecnt[64], eoff[64], ecur[64];
+  __shared__ int ecnt[64], eoff[64];
   // With routing tables (tile > 0) the prerouted FC1 reads them in its prologue before its own wait: trigger it only
   // once they are written (below). Without, the dependent waits on this grid first: trigger at once.
   if (tile > 0) pdl_wait_only(pdl); else pdl_wait(pdl);
@@ -221,6 +222,7 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
   const int me_r = 2 * my_lr + my_inst;
   if (tid < 16) pres[tid] = 0u;
   if (tid == 0) tmax = 0;
+  if (tid < 64) ecnt[tid] = 0;
   for (int r = tid; r < rows; r += blockDim.x) mask[r] = 0;
   __syncthreads();
   if (owner != nullptr) ring = 0;
@@ -252,7 +254,12 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
     }
     __syncthreads();
   }
-  for (int s = tid; s < slots; s += blockDim.x) {
+  // A slot's local id and, with tables, its arrival order at its expert stay in registers for the table pass: slot
+  // k * 512 + tid of at most PLACE_SLOTS_PER_THREAD * 512 (the host keeps tables to 2R <= 512 rows).
+  int my_local[PLACE_SLOTS_PER_THREAD], my_order[PLACE_SLOTS_PER_THREAD];
+#pragma unroll
+  for (int k = 0; k < PLACE_SLOTS_PER_THREAD; ++k) my_local[k] = 255;
+  for (int s = tid, k = 0; s < slots; s += blockDim.x, ++k) {
     const int e = ids[s], blk = e >> 4, i = e & 15;
     int exec = blk;
     if (ring) {
@@ -273,22 +280,35 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
     local_ids[s] = local;
     wbf16[s] = __float2bfloat16_rn(wts[s]);
     atomicOr(reinterpret_cast<unsigned int*>(mask) + (s >> 3), 1u << ((exec & 1) * 8 + (exec >> 1)));
+    if (tile > 0 && k < PLACE_SLOTS_PER_THREAD) {
+#pragma unroll
+      for (int kk = 0; kk < PLACE_SLOTS_PER_THREAD; ++kk) {  // static register indexing
+        if (kk == k) {
+          my_local[kk] = local;
+          my_order[kk] = local < 64 ? atomicAdd(&ecnt[local], 1) : 0;
+        }
+      }
+    }
   }
   if (tile <= 0) return;
   // The routing tables of the 64-expert window call (as ring_buddy_assign's META): per local expert its slot count,
   // tiles of `tile` rows laid out expert after expert; a slot's row = its expert's first row + its arrival order.
-  if (tid < 64) { ecnt[tid] = 0; ecur[tid] = 0; }
   __syncthreads();
-  for (int s = tid; s < slots; s += blockDim.x) {
-    const int l = local_ids[s];
-    if (l < 64) atomicAdd(&ecnt[l], 1);
-  }
-  __syncthreads();
-  if (tid == 0) {
-    int run = 0;
-    for (int e = 0; e < 64; ++e) { eoff[e] = run; run += (ecnt[e] + tile - 1) / tile; }
-    *nnc_out = run;
-    *tnp_out = run * tile;
+  if (tid < 32) {  // exclusive scan of the experts' tile counts: lane l holds experts 2l and 2l + 1
+    const int t0 = (ecnt[2 * tid] + tile - 1) / tile, t1 = (ecnt[2 * tid + 1] + tile - 1) / tile;
+    int incl = t0 + t1;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int y = __shfl_up_sync(0xffffffffu, incl, o);
+      if (tid >= o) incl += y;
+    }
+    const int excl = incl - t0 - t1;
+    eoff[2 * tid] = excl;
+    eoff[2 * tid + 1] = excl + t0;
+    if (tid == 31) {
+      *nnc_out = incl;
+      *tnp_out = incl * tile;
+    }
   }
   __syncthreads();
   if (tid < 64) {
@@ -299,14 +319,18 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
       c2m[cta] = min((cta + 1) * tile, eoff[tid] * tile + ecnt[tid]);
     }
   }
-  for (int s = tid; s < slots; s += blockDim.x) {
-    const int l = local_ids[s];
-    if (l < 64) {
-      const int row = eoff[l] * tile + atomicAdd(&ecur[l], 1);
-      e2p[s] = row;
-      p2t[row] = s >> 3;
-    } else {
-      e2p[s] = -1;
+#pragma unroll
+  for (int k = 0; k < PLACE_SLOTS_PER_THREAD; ++k) {
+    const int s = tid + k * blockDim.x;
+    if (s < slots) {
+      const int l = my_local[k];
+      if (l < 64) {
+        const int row = eoff[l] * tile + my_order[k];
+        e2p[s] = row;
+        p2t[row] = s >> 3;
+      } else {
+        e2p[s] = -1;
+      }
     }
   }
   if (pdl) {

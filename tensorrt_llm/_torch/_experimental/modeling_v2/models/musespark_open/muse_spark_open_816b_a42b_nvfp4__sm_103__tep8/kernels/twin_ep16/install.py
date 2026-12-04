@@ -85,6 +85,10 @@ class Ep16Switch:
 
 _NOTED = set()
 _PREROUTED = os.environ.get(_ep16.PREROUTED_ENV, "0") == "1"
+#: ``TRTLLM_TWIN_EP16_PREROUTED_CHECK=1`` (diagnostic, default off; with the prerouted call): every eager prerouted call
+#: (warmup, an eager step) also runs the stock call on the same inputs and compares each local slot's FC2 row bytes.
+_PREROUTED_CHECK = _PREROUTED and os.environ.get("TRTLLM_TWIN_EP16_PREROUTED_CHECK", "0") == "1"
+_CHECKED = {}
 #: (device, rows) -> the expert op's per-slot index scratch of the prerouted call
 _DUMMY = {}
 
@@ -148,6 +152,22 @@ def _prerouted_call(moe, stacks, x2, local, wbf16, meta, tactic):
         tactic[0], tactic[1], _rb._act_type(backend), False)
 
 
+def _check_prerouted(outputs, stock, local, meta) -> None:
+    """Byte comparison of the prerouted call's FC2 rows with the stock call's, slot by slot (each looked up through its
+    call's expanded-to-permuted index); one INFO line per row count with the running totals."""
+    rows = local.shape[0]
+    here = (local.reshape(-1) < 64).nonzero().flatten()
+    a = outputs[0].index_select(0, meta["e2p"].reshape(-1).index_select(0, here).long())
+    b = stock[0].index_select(0, stock[1].reshape(-1).index_select(0, here).long())
+    diff = int((a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)).any(dim=1).sum())
+    calls, slots, bad = _CHECKED.get(rows, (0, 0, 0))
+    _CHECKED[rows] = (calls + 1, slots + int(here.numel()), bad + diff)
+    from tensorrt_llm.logger import logger
+
+    logger.info(f"[musespark_open] tep8x2_ep16: prerouted check, {rows} rows: {calls + 1} calls, "
+                f"{slots + int(here.numel())} local slots, {bad + diff} differ in any byte of their FC2 row")
+
+
 def _note(message: str) -> None:
     """One INFO line per process and message (Python runs at warmup and capture only)."""
     if message not in _NOTED:
@@ -193,6 +213,8 @@ def _wrap_experts(moe, switch: Ep16Switch, stacks, stacked_call) -> None:
         outputs = None
         if meta is not None:
             outputs = _prerouted_call(moe, stacks, x2, local, wbf16, meta, tactic)
+            if _PREROUTED_CHECK and outputs is not None and not torch.cuda.is_current_stream_capturing():
+                _check_prerouted(outputs, stacked_call(stacks, x2, local, wbf16), local, meta)
         if outputs is None:
             outputs = stacked_call(stacks, x2, local, wbf16)
         if outputs is None:
