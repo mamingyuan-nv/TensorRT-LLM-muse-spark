@@ -9,6 +9,7 @@ a plan from ``seq_split_plan.build_plan`` every rank's output and capture buffer
 one owner, two owners, a helper with a dummy row, and an owner whose lent chunk is not its first request.
 """
 
+import contextlib
 import threading
 from types import SimpleNamespace
 
@@ -75,6 +76,8 @@ class _Spec:
 class _Attn:
     """Causal prefix sum per context request over the metadata's rows (the real backend slices q[:num_tokens])."""
 
+    num_heads, head_dim = 1, H
+
     def _attn_impl(self, q, k, v, md, *args, **kwargs):
         q = q[:md.num_tokens]
         out, row = torch.empty_like(q), 0
@@ -134,7 +137,8 @@ def _run(batches, plan, transport="ag"):
             if plan is not None:
                 rt = SimpleNamespace(mapping=None, rank=rank, transport=transport,
                                      send=lambda t, dst, r=rank: p2p.send(r, t, dst),
-                                     recv=lambda t, src, r=rank: p2p.recv(r, t, src))
+                                     recv=lambda t, src, r=rank: p2p.recv(r, t, src),
+                                     on_comm=lambda *t: contextlib.nullcontext(), join_comm=lambda: None)
                 row0 = ss.SeqSplitRuntime._row0(SimpleNamespace(rank=rank), plan, md)
                 step = ss.Step(rt, ss.Layout(plan, rank, W, counts, row0), md)
             out = _forward(rank, md, emb, pos, spec, step)

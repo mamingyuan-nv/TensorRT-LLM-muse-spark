@@ -128,11 +128,13 @@ class Step:
             pieces = _take(gathered, lo.helper_pieces)
             return torch.cat(pieces, dim=0) if pieces else lent[:0]
         out = lent.new_empty((lo.borrowed_rows,) + tuple(lent.shape[1:]))
-        for src, dst, off, row, n in lo.down_xfers:
-            if src == lo.rank:
-                rt.send(lent[off:off + n], dst)
-            elif dst == lo.rank:
-                rt.recv(out[row:row + n], src)
+        with rt.on_comm(lent, out):
+            for src, dst, off, row, n in lo.down_xfers:
+                if src == lo.rank:
+                    rt.send(lent[off:off + n], dst)
+                elif dst == lo.rank:
+                    rt.recv(out[row:row + n], src)
+        rt.join_comm()
         return out
 
     def up(self, borrowed: torch.Tensor) -> torch.Tensor:
@@ -144,11 +146,13 @@ class Step:
             pieces = _take(gathered, lo.owner_pieces)
             return torch.cat(pieces, dim=0) if pieces else borrowed[:0]
         out = borrowed.new_empty((lo.lent,) + tuple(borrowed.shape[1:]))
-        for src, dst, off, row, n in lo.up_xfers:
-            if src == lo.rank:
-                rt.send(borrowed[row:row + n], dst)
-            elif dst == lo.rank:
-                rt.recv(out[off:off + n], src)
+        with rt.on_comm(borrowed, out):
+            for src, dst, off, row, n in lo.up_xfers:
+                if src == lo.rank:
+                    rt.send(borrowed[row:row + n], dst)
+                elif dst == lo.rank:
+                    rt.recv(out[off:off + n], src)
+        rt.join_comm()
         return out
 
     # -- inputs --------------------------------------------------------------------------------------------------
@@ -175,6 +179,8 @@ class Step:
 
     # -- attention -----------------------------------------------------------------------------------------------
     def attention(self, attn: Any, q: torch.Tensor, k: Any, v: Any, md: Any, args: tuple, kwargs: dict):
+        if self.rt.transport == "p2p":
+            return self._attention_p2p(attn, q, k, v, md, args, kwargs)
         lo = self.layout
         lent_q = self.up(q[q.shape[0] - lo.borrowed_rows:] if lo.borrowed_rows else q[:0])
         if lo.lent:
@@ -188,6 +194,46 @@ class Step:
             out = torch.cat([out[:lo.row0], out[lo.row0 + lo.lent:]], dim=0)
         if lo.borrowed_rows:
             out = torch.cat([out, borrowed_out], dim=0)
+        return out, None
+
+    def _attention_p2p(self, attn: Any, q: torch.Tensor, k: Any, v: Any, md: Any, args: tuple, kwargs: dict):
+        """The layer's exchange on the comm stream. A helper sends its borrowed rows' Q/K/V and posts the receive of
+        their attention output before it runs its own rows' attention, and waits for that output only after it; an owner
+        waits for the lent rows' Q/K/V before the attention and leaves the output sends on the comm stream."""
+        lo, rt = self.layout, self.rt
+        B, L = lo.borrowed_rows, lo.lent
+        borrowed_out = None
+        if B:
+            borrowed_q = q[q.shape[0] - B:]
+            borrowed_out = q.new_empty((B, int(attn.num_heads) * int(attn.head_dim)))
+            with rt.on_comm(borrowed_q, borrowed_out):
+                for src, dst, off, row, n in lo.up_xfers:
+                    if src == lo.rank:
+                        rt.send(borrowed_q[row:row + n], dst)
+                for src, dst, off, row, n in lo.down_xfers:
+                    if dst == lo.rank:
+                        rt.recv(borrowed_out[row:row + n], src)
+        if L:
+            lent_q = q.new_empty((L, q.shape[1]))
+            with rt.on_comm(lent_q):
+                for src, dst, off, row, n in lo.up_xfers:
+                    if dst == lo.rank:
+                        rt.recv(lent_q[off:off + n], src)
+            rt.join_comm()
+            q = torch.cat([q[:lo.row0], lent_q, q[lo.row0:]], dim=0)
+        out, out_sf = attn._attn_impl(q, k, v, md, *args, **kwargs)
+        if out_sf is not None:
+            raise RuntimeError(f"{_dispatch.TAG} dep8 ctx_seq_split: a quantized attention output is not lent")
+        if L:
+            lent_out = out[lo.row0:lo.row0 + L]
+            with rt.on_comm(lent_out):
+                for src, dst, off, row, n in lo.down_xfers:
+                    if src == lo.rank:
+                        rt.send(lent_out[off:off + n], dst)
+            out = torch.cat([out[:lo.row0], out[lo.row0 + L:]], dim=0)
+        if B:
+            rt.join_comm()
+            out = torch.cat([out, borrowed_out.to(out.dtype)], dim=0)
         return out, None
 
     # -- DFlash capture ------------------------------------------------------------------------------------------
@@ -263,16 +309,33 @@ class SeqSplitRuntime:
                 raise ValueError(f"{_dispatch.TAG} dep8 ctx_seq_split: p2p needs the attention-DP group to be the "
                                  f"world (world {mapping.world_size}, tp {self.world})")
             self._nccl = torch.classes.trtllm.NcclCommunicatorOp(self.world, self.rank)
+        self._comm = torch.cuda.Stream() if transport == "p2p" else None
+        self._plan = None
+        self.step: Optional[Step] = None
+        self.stats: Counter = Counter()
+        self._t_log = time.monotonic()
+
+    def on_comm(self, *tensors: torch.Tensor):
+        """Context: the ops inside run on the comm stream after the main stream's work so far; ``tensors`` (used there)
+        are kept for the comm stream by the caching allocator."""
+        import contextlib
+
+        main = torch.cuda.current_stream()
+        comm = self._comm
+        comm.wait_stream(main)
+        for t in tensors:
+            t.record_stream(comm)
+        return torch.cuda.stream(comm) if comm is not None else contextlib.nullcontext()
+
+    def join_comm(self) -> None:
+        """The main stream waits for everything queued on the comm stream."""
+        torch.cuda.current_stream().wait_stream(self._comm)
 
     def send(self, t: torch.Tensor, dst: int) -> None:
         self._nccl.send(t.contiguous(), dst)
 
     def recv(self, t: torch.Tensor, src: int) -> None:
         self._nccl.recv(t, src)
-        self._plan = None
-        self.step: Optional[Step] = None
-        self.stats: Counter = Counter()
-        self._t_log = time.monotonic()
 
     # RuntimeHooks.seq_split
     def set_plan(self, plan: Optional[Any]) -> None:
