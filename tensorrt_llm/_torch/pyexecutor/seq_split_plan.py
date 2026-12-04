@@ -38,6 +38,7 @@ from .head_split_plan import ROW_FIELDS
 
 ENV = "TLLM_CTX_SEQ_SPLIT"
 MIN_EXCESS_ENV = "TLLM_CTX_SEQ_SPLIT_MIN_EXCESS"
+MIN_GAIN_ENV = "TLLM_CTX_SEQ_SPLIT_MIN_GAIN_MS"  # (default MIN_GAIN_MS; 0 lends on any positive excess: tests, gates)
 REQ, NEW_LEN, PREFIX_LEN, TOKENS = (ROW_FIELDS.index(k) for k in ("req_id", "new_len", "prefix_len", "tokens"))
 #: Rank-local per-token work of the 62 layers, ms a token (head_split_plan.LOCAL_MS_PER_TOKEN; opt README 20.1 fits 20).
 LOCAL_MS_PER_TOKEN = 20.0e-3
@@ -62,6 +63,15 @@ def min_excess_from_env(environ=None) -> int:
     value = int(raw)
     if value < ALIGN:
         raise ValueError(f"{MIN_EXCESS_ENV} must be >= {ALIGN}, got {raw!r}")
+    return value
+
+
+def min_gain_from_env(environ=None) -> float:
+    environ = os.environ if environ is None else environ
+    raw = (environ.get(MIN_GAIN_ENV) or str(MIN_GAIN_MS)).strip()
+    value = float(raw)
+    if value < 0:
+        raise ValueError(f"{MIN_GAIN_ENV} must be >= 0, got {raw!r}")
     return value
 
 
@@ -110,7 +120,7 @@ def plan_digest(step: int, segments: Sequence[Segment]) -> int:
 
 
 def build_plan(step: int, rows: Sequence[Sequence[int]], min_excess: int = DEFAULT_MIN_EXCESS,
-               align: int = ALIGN) -> Optional[SeqSplitPlan]:
+               align: int = ALIGN, min_gain_ms: float = MIN_GAIN_MS) -> Optional[SeqSplitPlan]:
     """The step's sequence-split plan from the gathered head-split rows (one per rank, rank order), or None."""
     if len(rows) < 2 or any(len(r) <= TOKENS for r in rows):
         return None
@@ -145,7 +155,7 @@ def build_plan(step: int, rows: Sequence[Sequence[int]], min_excess: int = DEFAU
     if lent <= 0:
         return None
     gain = LOCAL_MS_PER_TOKEN * (max(tokens) - max(planned)) - EXCHANGE_MS_PER_TOKEN * lent - EXCHANGE_MS_FIXED
-    if gain < MIN_GAIN_MS:
+    if gain < min_gain_ms or (min_gain_ms <= 0 and max(planned) >= max(tokens)):
         return None
     segments.sort(key=lambda s: (s.owner_rank, s.offset))
     lends.sort(key=lambda x: x.owner_rank)

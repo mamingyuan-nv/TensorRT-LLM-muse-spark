@@ -954,6 +954,7 @@ class PyExecutor:
             else:
                 self._seq_split = sink
                 self._seq_split_min_excess = _seq_split_plan.min_excess_from_env()
+                self._seq_split_min_gain = _seq_split_plan.min_gain_from_env()
                 logger.info(f"context sequence split on ({_seq_split_plan.ENV}=1): a rank at least "
                             f"{self._seq_split_min_excess} tokens above the step's mean lends the leading rows of its "
                             f"deepest chunk to the ranks below it; planned from the head split's gathered rows")
@@ -10727,8 +10728,8 @@ class PyExecutor:
         plan = (build_head_split_plan(self._head_split_step, rows, self._head_split)
                 if described else None)
         if getattr(self, "_seq_split", None) is not None and described:
-            self._seq_split_plan = _seq_split_plan.build_plan(self._head_split_step, rows,
-                                                              self._seq_split_min_excess)
+            self._seq_split_plan = _seq_split_plan.build_plan(self._head_split_step, rows, self._seq_split_min_excess,
+                                                              min_gain_ms=self._seq_split_min_gain)
             self._note_seq_split(self._seq_split_plan)
         self._note_head_split(rows, plan)
         every = getattr(self, "_head_split_rows_every", 0)

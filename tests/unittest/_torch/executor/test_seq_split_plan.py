@@ -54,6 +54,14 @@ def test_balanced_or_small_excess_or_no_gain_gives_no_plan():
     assert ssp.build_plan(1, [_row(8192, -1, 0)] + [_row(0)] * 3) is None  # no chunk on the owner's row
 
 
+def test_min_gain_override():
+    rows = [_row(600, 1, 600, 50)] + [_row(0)] * 3  # mean 150: each helper takes 128 (aligned room), gain < 10 ms
+    assert ssp.build_plan(1, rows, min_excess=64) is None
+    p = ssp.build_plan(1, rows, min_excess=64, min_gain_ms=0.0)
+    assert p is not None and p.lent == 3 * 128 and p.planned_tokens == (216, 128, 128, 128)
+    assert ssp.min_gain_from_env({}) == ssp.MIN_GAIN_MS and ssp.min_gain_from_env({ssp.MIN_GAIN_ENV: "0"}) == 0.0
+
+
 def test_env():
     assert not ssp.enabled({}) and ssp.enabled({ssp.ENV: "1"}) and not ssp.enabled({ssp.ENV: "0"})
     assert ssp.min_excess_from_env({}) == ssp.DEFAULT_MIN_EXCESS
