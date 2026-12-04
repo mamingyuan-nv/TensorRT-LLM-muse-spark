@@ -456,6 +456,14 @@ def _helper_operands(kernel: MiKernel, n: int, d: int, w: int = HELPER_KV_HEADS
     return got
 
 
+def _one_head_on_fuse(n: int) -> bool:
+    """Whether a one-KV-head helper share of an ``n``-token chunk runs FUSE (the plan charges the same kernel:
+    ``head_split_plan.one_head_share_on_fuse``)."""
+    from tensorrt_llm._torch.pyexecutor.head_split_plan import one_head_share_on_fuse
+
+    return one_head_share_on_fuse(n)
+
+
 def run_helper(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int, d: int, words: torch.Tensor,
                out: torch.Tensor) -> bool:
     """A+ helper: MI on one received 2-KV-head share (``q`` e4m3 [n, 16, 64], ``pool`` e4m3 [2 pages, 2, 32, 64],
@@ -469,6 +477,8 @@ def run_helper(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int, d:
     elif (pool.dim() != 4 or pool.shape[1] not in ((1, HELPER_KV_HEADS) if getattr(kernel, "one_head", False)
                                                    else (HELPER_KV_HEADS,)) or q.shape[1] != 8 * pool.shape[1]):
         reason = f"width_{pool.shape[1] if pool.dim() == 4 else 'x'}"
+    elif pool.shape[1] == 1 and _one_head_on_fuse(n):
+        reason = "one_head_fuse"
     if reason:
         _aplus_note(kernel, "helper", False, reason)
         return False

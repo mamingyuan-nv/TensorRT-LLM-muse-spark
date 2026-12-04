@@ -128,3 +128,32 @@ def test_one_head_shares_pay_the_fuse_ratio_where_the_sink_runs_another_kernel()
         chosen[(mask, ratio)] = (tr.get("share_heads"), tr.get("objective"))
     assert chosen[(0, 1000)][0] == 1               # FUSE everywhere: one-head shares win on this full-load step
     assert chosen[(1 << 8, 3000)][0] == 2          # a far faster kernel on the two-head helper form keeps two-head shares
+
+
+def test_one_head_share_ratios_follow_the_mi_units():
+    # MI one-head form over a two-head MI share: 0.59 at 8,192 new tokens (a whole unit caps it), 1.0 at or below 4,864
+    # (the two-head plan's per-CTA piece caps it), 0.5 far above
+    mi, _ = hsp.one_head_share_ratios(8192)
+    assert abs(mi - 0.594) < 0.01
+    assert hsp.one_head_share_ratios(2048)[0] == 1.0 and hsp.one_head_share_ratios(4864)[0] == 1.0
+    assert hsp.one_head_share_ratios(32768)[0] == 0.5
+    # FUSE's 32-row units fill one wave where MI's one-head form is capped by its pieces
+    assert hsp.one_head_share_on_fuse(4096) and not hsp.one_head_share_on_fuse(8192) and not hsp.one_head_share_on_fuse(2048)
+
+
+def test_mi_one_head_forms_price_one_head_shares_without_the_fuse_ratio():
+    # the owner's 12,288-token chunk: MI's one-head form takes half a two-head share, so one-head shares pay off there
+    # unless they are charged the owner's FUSE ratio (no odd bits: the sink would run them on FUSE)
+    pid = hsp.PLANNER_MULTI | hsp.PLANNER_ONE_HEAD
+    shape = [(12288, 300_000), (8192, 60_000), (4096, 10_000), (8192, 60_000)]
+    even = sum(1 << k for k in (2, 4, 6, 8, 10, 12))
+    odd = even | sum(1 << k for k in (1, 3, 5, 7, 9, 11))
+    chosen = {}
+    for mask in (even, odd):
+        rows = [_row(n, d, n, pid, mask=mask, kept=1000, rid=i + 1) for i, (n, d) in enumerate(shape)]
+        for r in rows:
+            r[F["fuse_ratio_milli"]] = 3000
+        tr = {}
+        hsp.build_plan(1, rows, _Policy(), min_gain_ms=0.0, trace=tr)
+        chosen[mask] = tr.get("share_heads")
+    assert chosen[even] == 2 and chosen[odd] == 1

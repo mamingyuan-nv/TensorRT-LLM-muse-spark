@@ -295,6 +295,37 @@ def kernel_efficiency(kv_heads: int, new_len: int) -> float:
     return min(1.0, kv_heads * math.ceil(max(new_len, 1) / 32) / SMS) * 0.98
 
 
+#: The kept-count mask's odd bits: a sink that sets them runs MI's one-KV-head forms (an odd kept count on the K + 1
+#: kept-head plan, a one-head helper share on the (16, 2) helper plan's first KV head, or FUSE per one_head_share_on_fuse).
+ODD_KEPT_BITS = sum(1 << k for k in range(1, 63, 2))
+#: FUSE's time a query row and head over MI's on a filled grid (the sink's whole-call FUSE / MI ratio; spool build).
+ONE_HEAD_FUSE_ROW_RATIO = 1.19
+MI_UNIT_ROWS = 128     # an MI work unit: 128 query rows x one 4-query-head group; a KV head has two groups
+FUSE_UNIT_ROWS = 32    # a FUSE work unit: 32 query rows x one KV head's 8 query heads
+
+
+def one_head_share_ratios(new_len: int) -> tuple:
+    """A one-KV-head helper share's time over a two-head MI share's on the same chunk of ``new_len`` new tokens, as
+    (MI one-head form, FUSE):
+
+    - MI runs the two-head plan's first-head units, packed onto the SMs again: the larger of its units over the SMs and
+      its largest piece, which is a whole unit or the two-head plan's per-CTA work, whichever is less;
+    - FUSE runs ceil(new_len / 32) units in whole waves at ONE_HEAD_FUSE_ROW_RATIO times MI's time a row."""
+    n = max(int(new_len), 1)
+    units = 2 * math.ceil(n / MI_UNIT_ROWS)
+    two = 2 * units / SMS
+    mi = max(units / SMS, min(1.0, two)) / two
+    fuse = (math.ceil(math.ceil(n / FUSE_UNIT_ROWS) / SMS) * FUSE_UNIT_ROWS * 8 * ONE_HEAD_FUSE_ROW_RATIO) / (16 * n / SMS)
+    return mi, fuse
+
+
+def one_head_share_on_fuse(new_len: int) -> bool:
+    """Whether a sink with the MI one-KV-head forms runs a one-head helper share of a ``new_len`` chunk on FUSE (the
+    plan charges the same kernel)."""
+    mi, fuse = one_head_share_ratios(new_len)
+    return fuse < mi
+
+
 def global_layers_ms(fa_pairs: Sequence[float], tokens: Sequence[int]) -> float:
     """The global layers' share of the per-layer lockstep step model, in ms."""
     total = sum(tokens)
@@ -505,7 +536,11 @@ def build_plan(step: int, rows: Sequence[Sequence[int]], policy: HeadSplitPolicy
             if share <= 0:
                 continue
             rel = kernel_efficiency(w, n) / kernel_efficiency(heads, n)
-            if w == 1 and int(rows[o][12]):
+            if w == 1 and int(rows[o][12]) & ODD_KEPT_BITS:
+                # MI one-KV-head forms: a one-head share runs the faster of MI's one-head form and FUSE
+                # (one_head_share_on_fuse), charged its time over a two-head MI share's
+                rel = kernel_efficiency(2, n) / kernel_efficiency(heads, n) * 0.5 / min(one_head_share_ratios(n))
+            elif w == 1 and int(rows[o][12]):
                 # the sink runs another kernel than FUSE on this owner's split calls (kept mask set: mi_head_split), whose
                 # helper form takes two-head shares only: a one-head share runs FUSE there, charged the owner's FUSE ratio
                 rel /= max(1.0, int(rows[o][10]) / RATIO_SCALE)
