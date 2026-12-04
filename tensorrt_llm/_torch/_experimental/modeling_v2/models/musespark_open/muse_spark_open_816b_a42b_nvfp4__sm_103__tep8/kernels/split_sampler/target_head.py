@@ -160,6 +160,49 @@ SHARDED_VERIFY_CHECK_LOG_S = 30.0
 SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS = 128
 
 
+#: The sampling filters' neutral values as ``SpecMetadata`` normalizes them (top-k: 0 or the int32 maximum).
+_TOP_K_OFF = (0, torch.iinfo(torch.int32).max)
+_SV_REFUSALS_LOGGED: set = set()
+
+
+def _sv_filter_refusal(spec_metadata, vocab: int, topk_mode: bool) -> Optional[str]:
+    """Why the sharded verify must leave this step to the built-in rejection branch, or None.
+
+    The full path computes every row's unfiltered softmax and the top-k path a top-k (<= ``MAX_TOP_K``)
+    distribution without top-p / min-p; a request outside its set (a filter the path does not apply, as the
+    kernels' own test ``(0 < k < vocab) || top_p < 1 || min_p > 0`` reads it) would get another target
+    distribution. Host facts only: the per-request ``(temperature, top_k, top_p, min_p)`` that
+    ``populate_sampling_params_for_one_model`` recorded for the sampling buffers this step reads
+    (``_sampling_params_signature[0]``, shared by the graph views), so a CUDA graph captures the branch its
+    capture batch's parameters select. Unknown parameters refuse."""
+    from ...ops.spec import sharded_verify as _sv
+
+    signature = getattr(spec_metadata, "_sampling_params_signature", None)
+    values = signature[0] if isinstance(signature, list) and signature else None
+    if not isinstance(values, tuple) or not values:
+        return "the step's sampling parameters are not recorded on the host"
+    for _temperature, top_k, top_p, min_p in values:
+        k = int(top_k)
+        filtered_k = k not in _TOP_K_OFF and 0 < k < vocab
+        if top_p < 1.0 or min_p > 0.0:
+            return "a request samples with top-p or min-p"
+        if topk_mode:
+            if not filtered_k or k > _sv.MAX_TOP_K:
+                return f"a request's top-k is outside 1..{_sv.MAX_TOP_K}"
+        elif filtered_k:
+            return "a request samples with top-k"
+    return None
+
+
+def _sv_log_refusal(reason: str) -> None:
+    if reason not in _SV_REFUSALS_LOGGED:
+        _SV_REFUSALS_LOGGED.add(reason)
+        logger.info(
+            f"[musespark_open] sharded_verify: {reason}; the step takes the built-in rejection branch on the "
+            "gathered row (logged once per reason)"
+        )
+
+
 def _sv_gather_programs_refusal() -> None:
     """Raise when ``MUSESPARK_OPEN_TEP8_FC_GATHER_PROGRAMS`` exceeds what the sharded verify runs alongside."""
     from ... import spec_worker as _spec_worker
@@ -938,6 +981,10 @@ class TargetHeadDFlashWorker(DFlashWorker):
         if probs.shape[2] != head.vocab:
             return False
         if not self._stock_methods("_zero_padding_rows", "_compute_probs_from_logits"):
+            return False
+        reason = _sv_filter_refusal(spec_metadata, head.vocab, SHARDED_VERIFY_TOPK)
+        if reason is not None:
+            _sv_log_refusal(reason)
             return False
         return self._rejection_buffers_valid(
             draft_tokens, draft_len, stored_vocab, num_contexts, batch_size, logits, spec_metadata
