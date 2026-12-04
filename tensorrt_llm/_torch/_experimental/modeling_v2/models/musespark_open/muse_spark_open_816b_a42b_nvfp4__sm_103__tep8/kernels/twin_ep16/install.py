@@ -67,6 +67,18 @@ class Ep16Switch:
                 raise RuntimeError("tep8x2_ep16: an EP16 expert call had no finalize in its forward")
 
 
+_NOTED = set()
+
+
+def _note(message: str) -> None:
+    """One INFO line per process and message (Python runs at warmup and capture only)."""
+    if message not in _NOTED:
+        _NOTED.add(message)
+        from tensorrt_llm.logger import logger
+
+        logger.info(f"[musespark_open] tep8x2_ep16: {message}")
+
+
 def _wrap_experts(moe, switch: Ep16Switch, stacks, stacked_call) -> None:
     experts = moe.experts
     inner = experts.forward
@@ -74,14 +86,16 @@ def _wrap_experts(moe, switch: Ep16Switch, stacks, stacked_call) -> None:
     ws = switch.workspace
 
     def forward(self, x, router_logits, *args, do_finalize=True, **kwargs):
-        if (
-            not switch.on
-            or do_finalize
-            or args
-            or not isinstance(x, Fp4QuantizedTensor)
-            or x.is_sf_swizzled
-            or x.fp4_tensor.shape[0] > getattr(moe, "_finalize_ar_max_tokens", 128)
-        ):
+        if not switch.on:
+            return inner(x, router_logits, *args, do_finalize=do_finalize, **kwargs)
+        why = (
+            "a scheduler finalize" if do_finalize or args
+            else "BF16 or swizzled input" if not isinstance(x, Fp4QuantizedTensor) or x.is_sf_swizzled
+            else "rows above the fused finalize" if x.fp4_tensor.shape[0] > getattr(moe, "_finalize_ar_max_tokens", 128)
+            else None
+        )
+        if why is not None:
+            _note(f"an armed expert call took the TEP8 path: {why}")
             return inner(x, router_logits, *args, do_finalize=do_finalize, **kwargs)
         rows = x.fp4_tensor.shape[0]
         if ws.pending is not None:
@@ -96,6 +110,7 @@ def _wrap_experts(moe, switch: Ep16Switch, stacks, stacked_call) -> None:
         if outputs is None:
             raise RuntimeError("tep8x2_ep16: the stacked NVFP4 call declined the 2R-row call")
         ws.pending = (w2, mask, None, rows)
+        _note(f"first EP16 expert call: {rows} rows per group ({ws.part.value} placement)")
         return outputs
 
     experts.forward = types.MethodType(forward, experts)
