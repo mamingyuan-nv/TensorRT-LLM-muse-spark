@@ -198,6 +198,17 @@ _CL4_QK16 = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_QK16", "1") != "0"
 _CL4_ONLINE = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL4_ONLINE", "0") == "1"
 #: CL4's dynamic SMEM: the layout's end (SMEM_END in the source), V in f16 / in FP8.
 _CL4_SMEM = {False: 110_736, True: 75_920}
+#: MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS=N (default 0 = unchanged; README gen_tep8 11.10): a TEP8 multi-request
+#: CL8 (or CL4) call of at least N requests is launched WITHOUT the programmatic-serialization attribute, so its grid
+#: starts only once the QKV projection before it has completed, but it still runs ``griddepcontrol.wait`` (then a
+#: no-op) and ``griddepcontrol.launch_dependents`` right after it, so the output projection behind it (launched with
+#: PDL) still becomes resident early. Why: launched early, the 8-CTA clusters land while the QKV GEMM's CTAs drain and
+#: are placed around them; at 16 requests (32 clusters of the two-CTA build, 36 co-resident on an idle device) that
+#: online placement leaves room for fewer than 32, so 86 % of the layers run a second wave (in the engine and in the M0
+#: chain alike: 23-27 us instead of 14). On an idle device all 32 land at once. A launch property only: the same kernel,
+#: the same statements, the same bits (pre-wait loads then read what they would read after the wait: the QKV grid has
+#: completed and stream order makes its stores visible). Read once at import.
+_CL8_TEP8_LATE_MIN_REQUESTS = int(_sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS", "0") or 0)
 #: CL8 debug knobs (engine failure): MUSESPARK_OPEN_SWA_CL8_PDL=0 launches CL8 without PDL;
 #: MUSESPARK_OPEN_SWA_CL8_TRIGGER=end lets dependents launch only after the output store (default: right after the wait).
 _CL8_PDL = _sm107_env("MUSESPARK_OPEN_SWA_CL8_PDL", "1") != "0"
@@ -1534,7 +1545,11 @@ def _cl8_launch(
     enable_pdl,
     rope,
     cluster: int = 8,
+    late: bool = False,
 ):
+    """``late`` (``MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS``): no programmatic-serialization attribute (the grid
+    starts once its predecessor has completed) while the kernel's ``pdl`` argument stays ``enable_pdl`` (its wait,
+    then a no-op, and its early trigger of the dependent)."""
     import ctypes
 
     from cuda.bindings import driver as cu
@@ -1558,7 +1573,7 @@ def _cl8_launch(
     a1.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
     a1.value.clusterDim.x, a1.value.clusterDim.y, a1.value.clusterDim.z = cluster, 1, 1
     attrs = [a1]
-    if enable_pdl:
+    if enable_pdl and not late:
         a2 = cu.CUlaunchAttribute()
         a2.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
         a2.value.programmaticStreamSerializationAllowed = 1
@@ -3839,6 +3854,7 @@ class SwaBlockMultiAttention(OpWrapper):
                     qkv_permuted,
                     enable_pdl and _CL8_PDL,
                     rope,
+                    late=bool(_CL8_TEP8_LATE_MIN_REQUESTS) and reqs >= _CL8_TEP8_LATE_MIN_REQUESTS,
                 )
         if (
             _CL4_TEP8_MAX_REQUESTS
@@ -3883,6 +3899,7 @@ class SwaBlockMultiAttention(OpWrapper):
                     enable_pdl and _CL8_PDL,
                     rope,
                     cluster=4,
+                    late=bool(_CL8_TEP8_LATE_MIN_REQUESTS) and reqs >= _CL8_TEP8_LATE_MIN_REQUESTS,
                 )
         if num_kv_heads == 2 and reqs > _CL8_TEP8_BASE_MAX_REQUESTS:
             # MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS / ..._CL4_MAX_REQUESTS: only CL8 and CL4 serve TEP8 steps of more
