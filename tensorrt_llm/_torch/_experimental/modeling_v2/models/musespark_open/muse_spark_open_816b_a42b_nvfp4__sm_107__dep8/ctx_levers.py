@@ -128,7 +128,7 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 #: Every ctx lever, in install order.
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
-                           "context_mi_fmha", "mi_head_split")
+                           "context_mi_fmha", "mi_head_split", "ctx_seq_split")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -879,8 +879,37 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         described = install_mi_head_split(text_model)
         done.append("mi_head_split")
         logger.info(f"{_dispatch.TAG} dep8 ctx lever mi_head_split: {described}")
+    if "ctx_seq_split" in names:
+        install_ctx_seq_split(text_model, model_config, names)
+        done.append("ctx_seq_split")
     logger.info(f"{_dispatch.TAG} dep8 ctx levers ({ENV}): named {list(names)}; installed / checked {done} (CTX LEVER, not a fast path)")
     return tuple(done)
+
+
+# --------------------------------------------------------------------------------------------------- ctx_seq_split
+
+
+def install_ctx_seq_split(text_model: Any, model_config: Any, names: Tuple[str, ...]) -> Any:
+    """``ctx_seq_split`` (opt README 21): row lending on a disaggregated context server. The executor's per-step plan
+    (``RuntimeHooks.seq_split``, armed by ``TLLM_CTX_SEQ_SPLIT=1``) lends the leading rows of a long chunk to the ranks
+    below the step's mean; ``seq_split.SeqSplitRuntime`` moves them (inputs, per-layer Q/K/V and attention output, the MoE
+    row counts, DFlash captures, final rows). Without a plan every step is today's path. The plan is built from the head
+    split's gathered rows, so ``ctx_head_split`` must be named too.
+
+    Raises:
+        ValueError: without attention DP or without ctx_head_split named.
+    """
+    mapping = getattr(model_config, "mapping", None)
+    if mapping is None or not getattr(mapping, "enable_attention_dp", False):
+        raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_seq_split needs attention DP")
+    if "ctx_head_split" not in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_seq_split plans from ctx_head_split's rows: name both in {ENV}")
+    from . import seq_split as _seq_split
+
+    rt = _seq_split.install(text_model, mapping)
+    logger.info(f"{_dispatch.TAG} dep8 ctx lever ctx_seq_split: installed on {len(text_model.layers)} layers, rank "
+                f"{rt.rank} of {rt.world} (the executor's plan decides each step; TLLM_CTX_SEQ_SPLIT=1 arms it)")
+    return rt
 
 
 # --------------------------------------------------------------------------------------------------- context_mi_fmha

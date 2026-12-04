@@ -454,7 +454,24 @@ class Dep8Attention(MuseSparkOpenAttention):
     _d8_head_split: Any = None
     _d8_hs_inside: bool = False
 
+    #: ctx lever ``ctx_seq_split``: the rank's ``seq_split.SeqSplitRuntime``; set on every layer.
+    _d8_seq_split: Any = None
+    _d8_ss_inside: bool = False
+
     def _attn_impl(self, q, k, v, attn_metadata, *args, **kwargs):
+        """``ctx_seq_split`` first on a planned step (the borrowed rows' Q/K/V go to their owners and their attention
+        output comes back; the owner's call sees its whole chunk), then ``ctx_head_split``: see ``_attn_impl_hs``."""
+        ss = self._d8_seq_split
+        step = ss.step if ss is not None and not self._d8_ss_inside else None
+        if step is None:
+            return self._attn_impl_hs(q, k, v, attn_metadata, *args, **kwargs)
+        self._d8_ss_inside = True
+        try:
+            return step.attention(self, q, k, v, attn_metadata, args, kwargs)
+        finally:
+            self._d8_ss_inside = False
+
+    def _attn_impl_hs(self, q, k, v, attn_metadata, *args, **kwargs):
         """``ctx_head_split`` around the layer's attention on a step with an accepted plan (else the layer's own path):
         the owner's split chunk is found in the call (its FUSE call pushes / filters / collects), the helper runs its
         received shares after the layer's own attention, every rank frees its receive parity, the last global layer

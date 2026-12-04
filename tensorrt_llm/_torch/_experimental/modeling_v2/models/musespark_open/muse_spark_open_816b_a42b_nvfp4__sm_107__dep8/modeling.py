@@ -232,6 +232,11 @@ class Dep8Core(MuseSparkOpenModel):
         inputs_embeds: Optional[torch.FloatTensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        seq_split = getattr(self, "_d8_seq_split", None)
+        if seq_split is not None and seq_split.pending:
+            # ctx lever ctx_seq_split: a planned step (the plan is the same on every rank) runs the prefill target on
+            # every rank with the lent rows moved (seq_split.SeqSplitRuntime.forward).
+            return seq_split.forward(self, attn_metadata, input_ids, position_ids, inputs_embeds, kwargs)
         return self._select_target(attn_metadata).forward(
             attn_metadata,
             input_ids=input_ids,
