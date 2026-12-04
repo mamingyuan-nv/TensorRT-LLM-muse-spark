@@ -511,6 +511,16 @@ def paged_context_fmha_multi_instance(
     """
     import cuda.bindings.driver as cuda
 
+    if stats is None and trace is None and kf_requested() and plan.num_inst == 4 and plan.tile_n == 64:
+        # [t48mi2] KF_ENV: the Kernel Factory candidate in multi_instance_context_kf (served interface, own workspace).
+        from . import multi_instance_context_kf as _kf
+
+        dev0 = q.device
+        mm = plan.merge_meta if plan.merge_meta is not None else torch.zeros((0, 4), device=dev0, dtype=torch.int32)
+        ms = plan.merge_slots if plan.merge_slots is not None else torch.zeros((0, 1), device=dev0, dtype=torch.int32)
+        return _kf.served_launch(q, kv_pool, table, cu_q, kv_lens, scale_log2, scale_out, plan.units, plan.cta_off,
+                                 mm, ms, out)
+
     heads, kv_heads = q.shape[1], kv_pool.shape[1]
     dev = q.device
     assert stats is None or trace is None
@@ -699,6 +709,16 @@ RAWMMA_ENV = "MUSESPARK_OPEN_MI_FMHA_RAWMMA"
 @functools.lru_cache(maxsize=1)
 def rawmma_requested() -> bool:
     return _env_flag(RAWMMA_ENV)
+
+
+#: ``1`` ([t48mi2]): no-stats calls run the Kernel Factory candidate in ``multi_instance_context_kf`` (currently KF
+#: 601492511633: Q in TMEM, shared S pool, two QK-issue warps; NOT bitwise, fp32 reorder only). Default off.
+KF_ENV = "MUSESPARK_OPEN_MI_FMHA_KF"
+
+
+@functools.lru_cache(maxsize=1)
+def kf_requested() -> bool:
+    return _env_flag(KF_ENV)
 
 
 #: ``1`` ([t48mi2], from KF 7a85c05d88e9; needs LEAN_ENV): softmax first step of a unit peeled (compile-time "first"),
