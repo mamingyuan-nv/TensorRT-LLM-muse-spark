@@ -98,6 +98,16 @@ each is gated by a bitwise unit cell before any served run).
   Bitwise per (token, slot) row: the same K = 64 block-scaled MMA in the same K order and the same per-row epilogues.
   The tile-128 kernels are compiled at construction; each layer's ``_d8_chain`` is wrapped to record the round's token
   count on its pick.
+* ``ctx_prep_fold`` (needs ``prep_vec`` and ``prep_gate_inplace``): on a pure context step of more than 1,024 rows,
+  every attention module that runs ``preattn_prep_vec`` with the gate in place runs ``kernels/ctx_prep_fold``'s one
+  launch instead: the prep's values (bit for bit ``preattn_prep_vec``'s) and the writes the context FMHA reads -- K / V
+  into the paged FP8 cache at the context preprocess's positions, Q in E4M3 into the workspace's query buffer, the scale
+  words and the cumulative query / key lengths, as ``thop.trtllm_gen_context_preprocess`` writes them -- and the
+  attention call runs with that preprocess call replaced by one that checks the call against the fold and returns its
+  outputs built host-side (both routes: the sliding-window layers' built-in context path and the global layers'
+  FUSE / MI routes). A call that does not match runs the prep and the real preprocess. Installed as the modules'
+  ``_d8_fold`` (the hook ``Dep8Attention`` already asks); ``MUSESPARK_OPEN_DEP8_CTX_FOLD_SHADOW=1`` keeps the real
+  preprocess and compares it with the fold on the device.
 * ``dense_lt`` (GB300): the BF16 dense projections of a context step -- qkv+gate (18432 x 8192) and the MoE pooler
   (4096 x 8192) from 2,048 rows, o_proj (8192 x 8192) from 8,192 (``kernels/dense_lt.DEFAULT_POLICY``;
   ``TRTLLM_DENSE_LT_POLICY`` overrides it) -- run ``cublasLtMatmul`` on the 256x256 tile of the nvjet family F.linear's
@@ -145,7 +155,7 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 #: Every ctx lever, in install order.
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
-                           "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_tile_pick")
+                           "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_tile_pick", "ctx_prep_fold")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -795,6 +805,22 @@ def install_ctx_tile_pick(text_model: Any) -> int:
     return _pick.install(moes, mapping, ep_size, logger.info)
 
 
+# ----------------------------------------------------------------------------------------------------- ctx_prep_fold
+
+
+def install_ctx_prep_fold(text_model: Any) -> int:
+    """``ctx_prep_fold``: the model's ``kernels.ctx_prep_fold.CtxPrepFold`` as the ``_d8_fold`` of every attention module
+    whose prep is ``preattn_prep_vec`` with the gate in place. Returns how many. The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: when no module runs ``preattn_prep_vec`` with the gate in place.
+    """
+    from .kernels import ctx_prep_fold as _fold
+    from .layers import _attentions, _mapping
+
+    return _fold.install(list(_attentions(text_model)), _mapping(text_model))
+
+
 # ---------------------------------------------------------------------------------------------------------- dense_lt
 
 
@@ -948,6 +974,18 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         logger.info(
             f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick: {count} CuTe-chain layers run tile 128 at <= {_pick.PICK_ROWS} "
             f"rows per local expert, tile 256 above (bitwise per (token, slot) row)"
+        )
+    if "ctx_prep_fold" in names:
+        if not ("prep_vec" in names and "prep_gate_inplace" in names):
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_prep_fold needs the ctx levers prep_vec and prep_gate_inplace")
+        from .kernels import ctx_prep_fold as _fold
+
+        count = install_ctx_prep_fold(text_model)
+        done.append("ctx_prep_fold")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever ctx_prep_fold: {count} attention modules fold the prep and the context "
+            f"preprocess's writes into one launch on context steps above {_fold.MIN_ROWS - 1} rows"
+            + (" (SHADOW: the real preprocess runs and is compared)" if _fold.shadow_enabled() else "")
         )
     if "dense_lt" in names:
         from .kernels import dense_lt as _dense_lt
