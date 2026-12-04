@@ -268,7 +268,6 @@ class CtxPrepFold:
         self.counts: Dict[str, int] = {"folded": 0, "consumed": 0, "fallback": 0, "declined": 0, "unconsumed": 0}
         self.reasons: Dict[str, int] = {}
         self._last_log = time.monotonic()
-        self._cu: Dict[tuple, torch.Tensor] = {}
 
     # ------------------------------------------------------------------ decisions
     def takes(self, md) -> bool:
@@ -314,19 +313,6 @@ class CtxPrepFold:
         self.reasons[reason] = self.reasons.get(reason, 0) + 1
 
     # ------------------------------------------------------------------ the fold
-    def _cu_q(self, md, ctx_lens: torch.Tensor, seqs: int) -> torch.Tensor:
-        """The call's query offsets ``[0, cumsum(ctx_lens)]`` on the device, built once per step (keyed by the step's
-        lengths tensor and its row count)."""
-        key = (ctx_lens.data_ptr(), seqs, int(md.num_tokens), id(md))
-        cu = self._cu.get(key)
-        if cu is None:
-            if len(self._cu) > 4:
-                self._cu.clear()
-            cu = torch.zeros(seqs + 1, dtype=torch.int32, device=ctx_lens.device)
-            torch.cumsum(ctx_lens[:seqs], 0, out=cu[1:])
-            self._cu[key] = cu
-        return cu
-
     def prep(self, attention, qkv: torch.Tensor, position_ids: Optional[torch.Tensor], md):
         from tensorrt_llm._torch.attention.backends.fmha.utils import get_bmm1_scale
         from tensorrt_llm.bindings.internal import thop
@@ -355,9 +341,9 @@ class CtxPrepFold:
         pos = position_ids.reshape(-1) if rope else None
         eps, q_scale = attention.q_norm.variance_epsilon, attention.scale_query_by
         bmm1_host = get_bmm1_scale(attn)
-        ctx_prep_fold(qkv, cos_sin, pos, H, G, eps, q_scale, q8, kv_pool, block_tables, self._cu_q(md, ctx_lens, seqs),
-                      seq_lens, ctx_lens, attn.kv_scale_orig_quant, attn.kv_scale_quant_orig, bmm1, bmm2, cu_q_out,
-                      cu_kv_out, bmm1_host, int(md.tokens_per_block))
+        ctx_prep_fold(qkv, cos_sin, pos, H, G, eps, q_scale, q8, kv_pool, block_tables, seq_lens, ctx_lens,
+                      attn.kv_scale_orig_quant, attn.kv_scale_quant_orig, bmm1, bmm2, cu_q_out, cu_kv_out, bmm1_host,
+                      int(md.tokens_per_block))
         operand = torch.empty(rows, (H + 2 * G) * 64, dtype=qkv.dtype, device=qkv.device)
         gate = qkv[:, : 2 * H * 64].view(rows, H, 128)[:, :, 64:]
         folded = CtxFolded(
