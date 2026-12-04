@@ -46,6 +46,20 @@ class _Gather:
         return out
 
 
+class _P2P:
+    """Blocking point-to-point over W threads: a queue per (src, dst)."""
+
+    def __init__(self):
+        import queue
+        self.q = {(a, b): queue.Queue() for a in range(W) for b in range(W)}
+
+    def send(self, src, t, dst):
+        self.q[(src, dst)].put(t.clone())
+
+    def recv(self, dst, t, src):
+        t.copy_(self.q[(src, dst)].get(timeout=30))
+
+
 class _Spec:
     def __init__(self, rows):
         self.hidden_size = H
@@ -103,8 +117,9 @@ def _forward(rank, md, emb, pos, spec, step):
     return out
 
 
-def _run(batches, plan):
+def _run(batches, plan, transport="ag"):
     gather = _Gather()
+    p2p = _P2P()
     results = [None] * W
     errors = []
     counts = [b[1].shape[0] for b in batches]
@@ -117,7 +132,9 @@ def _run(batches, plan):
             spec = _Spec(emb.shape[0])
             step = None
             if plan is not None:
-                rt = SimpleNamespace(mapping=None, rank=rank)
+                rt = SimpleNamespace(mapping=None, rank=rank, transport=transport,
+                                     send=lambda t, dst, r=rank: p2p.send(r, t, dst),
+                                     recv=lambda t, src, r=rank: p2p.recv(r, t, src))
                 row0 = ss.SeqSplitRuntime._row0(SimpleNamespace(rank=rank), plan, md)
                 step = ss.Step(rt, ss.Layout(plan, rank, W, counts, row0), md)
             out = _forward(rank, md, emb, pos, spec, step)
@@ -167,12 +184,13 @@ def _rows(batches):
     # the lent chunk is the owner's second request
     [[(3, 400, 100), (7, 6400, 20_000)], [(-5, 1, 0)], [(2, 900, 0)], [(-6, 1, 0)]],
 ])
-def test_lending_is_exact(calls):
+@pytest.mark.parametrize("transport", ["ag", "p2p"])
+def test_lending_is_exact(calls, transport):
     batches = [_batch(r, c) for r, c in enumerate(calls)]
     plan = ssp.build_plan(1, _rows(batches), min_excess=512, align=32)
     assert plan is not None
     base = _run(batches, None)
-    lent = _run(batches, plan)
+    lent = _run(batches, plan, transport)
     for r in range(W):
         assert lent[r][0].shape == base[r][0].shape
         assert torch.equal(lent[r][0], base[r][0]), f"rank {r} output"

@@ -17,9 +17,11 @@ rank, the leading ``lent`` rows of its deepest context chunk and the helper rank
 * output: after the layers the helpers send the borrowed rows' final hidden state and captures to the owners, which
   put them in place, so the forward's output and capture buffer match the attention metadata on every rank.
 
-The exchanges are variable-size all-gathers over the attention-DP group (NCCL broadcasts in one group): two per layer,
-three per forward. Every rank holds the same plan and the same ``all_rank_num_tokens``, so every rank issues the same
-collectives; a rank whose batch does not match the plan raises (a plan / batch mismatch is a bug, never a load state).
+The exchanges (TLLM_CTX_SEQ_SPLIT_TRANSPORT) are point-to-point NCCL send / recv between each owner and its helpers
+(p2p, default: every rank walks the same transfer list sorted by (src, dst, offset)) or variable-size all-gathers over
+the attention-DP group (ag); two per layer, three per forward. Every rank holds the same plan and the same
+``all_rank_num_tokens``, so every rank issues the same transfers in the same order; a rank whose batch does not match the
+plan raises (a plan / batch mismatch is a bug, never a load state).
 Without a plan the forward is today's, untouched.
 """
 
@@ -85,6 +87,18 @@ class Layout:
         # where each of this helper's segments sits in a down-gather (rows), in the helper's order
         down_start = [sum(self.down_sizes[:r]) for r in range(world)]
         self.helper_pieces = [(down_start[s.owner_rank] + s.offset, s.length) for s in self.borrowed]
+        # Point-to-point transfers, the same list on every rank: (src, dst, offset in the owner's lent rows, row in the
+        # helper's borrowed rows, rows), sorted by (src, dst, offset); "up" moves helper -> owner, "down" owner -> helper.
+        inner = {}
+        for h in range(world):
+            row = 0
+            for t in sorted((t for t in segs if t.helper_rank == h), key=lambda t: (t.owner_rank, t.offset)):
+                inner[(t.owner_rank, t.offset)] = row
+                row += t.length
+        self.up_xfers = sorted((t.helper_rank, t.owner_rank, t.offset, inner[(t.owner_rank, t.offset)], t.length)
+                               for t in segs)
+        self.down_xfers = sorted((t.owner_rank, t.helper_rank, t.offset, inner[(t.owner_rank, t.offset)], t.length)
+                                 for t in segs)
 
     @property
     def borrowed_rows(self) -> int:
@@ -104,17 +118,50 @@ class Step:
         self.md = md
         self.side: Optional[torch.Tensor] = None  # borrowed rows' captures [borrowed, H x layers]
 
+    # -- exchanges -----------------------------------------------------------------------------------------------
+    def down(self, lent: torch.Tensor) -> torch.Tensor:
+        """Owner -> helper: ``lent`` is this rank's lent rows in chunk order ([0, cols] when it lends none); returns the
+        rows this rank borrows, in its order ([0, cols] when it borrows none)."""
+        lo, rt = self.layout, self.rt
+        if rt.transport == "ag":
+            gathered = _allgather(lent, rt.mapping, lo.down_sizes)
+            pieces = _take(gathered, lo.helper_pieces)
+            return torch.cat(pieces, dim=0) if pieces else lent[:0]
+        out = lent.new_empty((lo.borrowed_rows,) + tuple(lent.shape[1:]))
+        for src, dst, off, row, n in lo.down_xfers:
+            if src == lo.rank:
+                rt.send(lent[off:off + n], dst)
+            elif dst == lo.rank:
+                rt.recv(out[row:row + n], src)
+        return out
+
+    def up(self, borrowed: torch.Tensor) -> torch.Tensor:
+        """Helper -> owner: ``borrowed`` is this rank's borrowed rows in its order; returns the rows this rank lent, in
+        chunk order ([0, cols] when it lends none)."""
+        lo, rt = self.layout, self.rt
+        if rt.transport == "ag":
+            gathered = _allgather(borrowed, rt.mapping, lo.up_sizes)
+            pieces = _take(gathered, lo.owner_pieces)
+            return torch.cat(pieces, dim=0) if pieces else borrowed[:0]
+        out = borrowed.new_empty((lo.lent,) + tuple(borrowed.shape[1:]))
+        for src, dst, off, row, n in lo.up_xfers:
+            if src == lo.rank:
+                rt.send(borrowed[row:row + n], dst)
+            elif dst == lo.rank:
+                rt.recv(out[off:off + n], src)
+        return out
+
     # -- inputs --------------------------------------------------------------------------------------------------
     def lend_rows(self, x: torch.Tensor) -> torch.Tensor:
         """``x`` [rows, ...] of this rank's batch -> the rows it runs: an owner drops its lent rows, a helper appends
         the rows it borrows (from the owners' lent rows of ``x``'s kind: one down exchange)."""
         lo = self.layout
         lent_part = x[lo.row0:lo.row0 + lo.lent] if lo.lent else x[:0]
-        gathered = _allgather(lent_part, self.rt.mapping, lo.down_sizes)
+        borrowed = self.down(lent_part.contiguous())
         if lo.lent:
             x = torch.cat([x[:lo.row0], x[lo.row0 + lo.lent:]], dim=0)
         if lo.borrowed_rows:
-            x = torch.cat([x] + _take(gathered, lo.helper_pieces), dim=0)
+            x = torch.cat([x, borrowed], dim=0)
         return x
 
     def positions(self, position_ids: torch.Tensor) -> torch.Tensor:
@@ -128,19 +175,19 @@ class Step:
 
     # -- attention -----------------------------------------------------------------------------------------------
     def attention(self, attn: Any, q: torch.Tensor, k: Any, v: Any, md: Any, args: tuple, kwargs: dict):
-        lo, mapping = self.layout, self.rt.mapping
-        up = _allgather(q[q.shape[0] - lo.borrowed_rows:] if lo.borrowed_rows else q[:0], mapping, lo.up_sizes)
+        lo = self.layout
+        lent_q = self.up(q[q.shape[0] - lo.borrowed_rows:] if lo.borrowed_rows else q[:0])
         if lo.lent:
-            q = torch.cat([q[:lo.row0]] + _take(up, lo.owner_pieces) + [q[lo.row0:]], dim=0)
+            q = torch.cat([q[:lo.row0], lent_q, q[lo.row0:]], dim=0)
         out, out_sf = attn._attn_impl(q, k, v, md, *args, **kwargs)
         if out_sf is not None:
             raise RuntimeError(f"{_dispatch.TAG} dep8 ctx_seq_split: a quantized attention output is not lent")
         lent_out = out[lo.row0:lo.row0 + lo.lent] if lo.lent else out[:0]
-        down = _allgather(lent_out, mapping, lo.down_sizes)
+        borrowed_out = self.down(lent_out)
         if lo.lent:
             out = torch.cat([out[:lo.row0], out[lo.row0 + lo.lent:]], dim=0)
         if lo.borrowed_rows:
-            out = torch.cat([out] + _take(down, lo.helper_pieces), dim=0)
+            out = torch.cat([out, borrowed_out], dim=0)
         return out, None
 
     # -- DFlash capture ------------------------------------------------------------------------------------------
@@ -182,7 +229,7 @@ class Step:
     # -- output --------------------------------------------------------------------------------------------------
     def return_rows(self, out: torch.Tensor, spec: Any) -> torch.Tensor:
         """After the layers: the borrowed rows' final hidden state (and captures) go back to their owners."""
-        lo, mapping = self.layout, self.rt.mapping
+        lo = self.layout
         buf = getattr(spec, "captured_hidden_states", None) if spec is not None else None
         width = out.shape[1] + (buf.shape[1] if buf is not None else 0)
         if lo.borrowed_rows:
@@ -192,10 +239,8 @@ class Step:
             out = out[:out.shape[0] - lo.borrowed_rows]
         else:
             mine = out.new_zeros(0, width)
-        back = _allgather(mine, mapping, lo.up_sizes)
+        rows = self.up(mine.contiguous())
         if lo.lent:
-            pieces = _take(back, lo.owner_pieces)
-            rows = torch.cat(pieces, dim=0)
             out = torch.cat([out[:lo.row0], rows[:, :out.shape[1]].to(out.dtype), out[lo.row0:]], dim=0)
             if buf is not None:
                 buf[lo.row0:lo.row0 + lo.lent].copy_(rows[:, out.shape[1]:].to(buf.dtype))
@@ -205,10 +250,25 @@ class Step:
 class SeqSplitRuntime:
     """``RuntimeHooks.seq_split`` and the per-forward driver (``Dep8Core.forward`` hands planned steps here)."""
 
-    def __init__(self, mapping: Any):
+    def __init__(self, mapping: Any, transport: str = "p2p"):
         self.mapping = mapping
         self.rank = int(mapping.tp_rank)
         self.world = int(mapping.tp_size)
+        if transport not in ("p2p", "ag"):
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx_seq_split: transport must be p2p or ag, got {transport!r}")
+        self.transport = transport
+        self._nccl = None
+        if transport == "p2p":
+            if int(mapping.world_size) != self.world or int(mapping.rank) != self.rank:
+                raise ValueError(f"{_dispatch.TAG} dep8 ctx_seq_split: p2p needs the attention-DP group to be the "
+                                 f"world (world {mapping.world_size}, tp {self.world})")
+            self._nccl = torch.classes.trtllm.NcclCommunicatorOp(self.world, self.rank)
+
+    def send(self, t: torch.Tensor, dst: int) -> None:
+        self._nccl.send(t.contiguous(), dst)
+
+    def recv(self, t: torch.Tensor, src: int) -> None:
+        self._nccl.recv(t, src)
         self._plan = None
         self.step: Optional[Step] = None
         self.stats: Counter = Counter()
@@ -279,9 +339,15 @@ class SeqSplitRuntime:
         return out
 
 
+TRANSPORT_ENV = "TLLM_CTX_SEQ_SPLIT_TRANSPORT"
+
+
 def install(text_model: Any, mapping: Any) -> SeqSplitRuntime:
-    """Arm row lending on the text model: the runtime as ``RuntimeHooks.seq_split`` and on every attention layer."""
-    rt = SeqSplitRuntime(mapping)
+    """Arm row lending on the text model: the runtime as ``RuntimeHooks.seq_split`` and on every attention layer.
+    TLLM_CTX_SEQ_SPLIT_TRANSPORT: p2p (default; NCCL send / recv between owner and helper only) or ag (all-gathers)."""
+    import os
+
+    rt = SeqSplitRuntime(mapping, (os.environ.get(TRANSPORT_ENV) or "p2p").strip())
     text_model._d8_seq_split = rt
     extra = dict(getattr(text_model, "_d8_runtime_extra", None) or {})
     extra["seq_split"] = rt
