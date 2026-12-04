@@ -148,6 +148,9 @@ if _TEP8_PREROUTED_MAX_ROWS not in (64, 128):
         f"MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS={_TEP8_PREROUTED_MAX_ROWS}: 64 or 128"
     )
 _TEP8_PREROUTED_ROWS = range(9, _TEP8_PREROUTED_MAX_ROWS + 1)
+#: Windows other than the two-window stack whose calls also run prerouted: ``online_replicas`` adds its
+#: ``32 + R`` window when it installs (opt-in); empty otherwise.
+_EXTRA_PREROUTED_WINDOWS: set = set()
 
 
 #: ``MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS=<129..256>`` (default unset = off; the wide balance
@@ -296,7 +299,7 @@ def _tep8_prerouted_call(
     if (
         rows not in _TEP8_PREROUTED_ROWS
         or meta.get("rows") != rows
-        or window != 2 * BLOCK
+        or (window != 2 * BLOCK and window not in _EXTRA_PREROUTED_WINDOWS)
         or meta.get("tile") != _prerouted_tile(rows)
     ):
         return None

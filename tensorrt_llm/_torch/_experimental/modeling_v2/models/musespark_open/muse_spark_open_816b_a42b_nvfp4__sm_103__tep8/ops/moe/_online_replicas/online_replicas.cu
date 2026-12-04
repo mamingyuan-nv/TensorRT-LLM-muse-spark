@@ -1,0 +1,512 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Per-step placement of the selected experts over the owners and the online replicas
+// (ops/moe/online_replica_assign.py, kernels/replicated_experts/online_replicas.py).
+//
+// TEP8: rank r owns experts [32 r, 32 r + 32) (the built-in order, never moved). Each expert
+// may have one replica, on another rank, in one of that rank's R replica slots; the layer's
+// table (identical on every rank) says where: table[e] = -1 (no replica) or
+// (holder << 8) | slot. A step's selected expert then runs on its owner or its holder, and
+// this kernel picks which, minimizing the busiest rank's count of distinct experts:
+//
+//  1. census: the selected experts (a 256-bin count of the step's ids);
+//  2. T* = max over nonempty rank subsets U of ceil(N(U) / |U|), N(U) = selected experts
+//     whose holders all lie in U (Hall's condition for this transportation problem: the
+//     exact optimum; U = all ranks gives ceil(D / 8));
+//  3. a start: owner-only experts on their owner; every two-holder expert, in id order, on
+//     the less loaded of its two holders (ties: the owner);
+//  4. repair: while a rank is above T*, push along a shortest path of the 8-rank residual
+//     graph (edge g -> h while an expert on g may run on h) from a rank above T* to one
+//     below it, by the path's bottleneck (bounded by MAX_AUG; T* is always reachable, so
+//     the bound only guards the kernel's run time);
+//  5. which experts of a rank pair move: the pair's experts of each owner stay on it up to
+//     the count the flow leaves there, lowest ids first.
+//
+// Every step is an integer function of the step's ids and the table, so every rank derives
+// the same placement and each (token, slot) runs on exactly one rank. The output ids address
+// this rank's stack [own 32 | R replica slots]: own expert e -> e - 32 r, replica slot k ->
+// 32 + k, anything else -> an id in [window, 256) (outside a local_expert_offset = 0,
+// local_num_experts = window call). With a meta tile the kernel also writes the routing
+// tables of TRT-LLM's prerouted expert op for that window (e2p, p2t, c2b, c2m, nnc, tnp),
+// as ring_buddy_assign's META program does for the ring-buddy window. With counts it adds
+// one to counts[e] for every selected expert (the controller's statistics).
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <torch/library.h>
+
+namespace
+{
+
+constexpr int kExperts = 256;
+constexpr int kRanks = 8;
+constexpr int kBlock = 32;
+constexpr int kTopK = 8;
+constexpr int kThreads = 256;
+constexpr int kMaxWindow = 64;
+constexpr int kMaxAug = 64;
+// stats: [0, 8) loads with every expert on its owner, [8, 16) loads placed, 16 T*, 17 augmenting
+// paths, 18 distinct experts, 19 the busiest placed load.
+constexpr int kStats = 20;
+
+__global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__ selected,
+    float const* __restrict__ weights, int const* __restrict__ table, int* __restrict__ counts,
+    int* __restrict__ localIds, __nv_bfloat16* __restrict__ weightsBf16, int* __restrict__ stats,
+    int* __restrict__ e2p, int* __restrict__ p2t, int* __restrict__ c2b, int* __restrict__ c2m,
+    int* __restrict__ nnc, int* __restrict__ tnp, int numSlots, int rank, int window, int tile, bool trigger)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+    __shared__ int cnt[kExperts];
+    __shared__ int holderOf[kExperts];
+    __shared__ short dest[kExperts];
+    __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
+    __shared__ int fixedLoad[kRanks];
+    __shared__ int pairCnt[kRanks * kRanks]; // [g * 8 + h], g < h: two-holder experts with holders {g, h}
+    __shared__ int flow[kRanks * kRanks];    // [g * 8 + h]: two-holder experts on g that may run on h
+    __shared__ int loads[kRanks];
+    __shared__ int placed[kRanks];
+    __shared__ int red[kThreads / 32];
+    __shared__ int tStar;
+    __shared__ int augs;
+    __shared__ int lcnt[kMaxWindow + 1];
+    __shared__ int ctaOff[kMaxWindow + 1];
+    __shared__ int pos[kMaxWindow + 1];
+
+    int const tid = threadIdx.x;
+    int const lane = tid & 31;
+    int const warp = tid >> 5;
+
+    cnt[tid] = 0;
+    if (tid < kRanks * kRanks)
+    {
+        pairCnt[tid] = 0;
+        flow[tid] = 0;
+    }
+    if (tid < kRanks)
+    {
+        placed[tid] = 0;
+    }
+    __syncthreads();
+    for (int s = tid; s < numSlots; s += kThreads)
+    {
+        int const g = selected[s];
+        if (g >= 0 && g < kExperts)
+        {
+            atomicAdd(&cnt[g], 1);
+        }
+    }
+    __syncthreads();
+
+    // One thread per expert; warp w is block w (owner w), lane i its local expert i.
+    int const e = tid;
+    int const owner = warp;
+    bool const present = cnt[e] > 0;
+    if (counts != nullptr && present)
+    {
+        counts[e] += 1;
+    }
+    int const entry = table[e];
+    int holder = entry < 0 ? -1 : ((entry >> 8) & 0xff);
+    if (holder == owner || holder >= kRanks)
+    {
+        holder = -1;
+    }
+    holderOf[e] = holder;
+    bool const two = present && holder >= 0;
+    unsigned const single = __ballot_sync(0xffffffffu, present && !two);
+    for (int h = 0; h < kRanks; ++h)
+    {
+        unsigned const m = __ballot_sync(0xffffffffu, two && holder == h);
+        if (lane == 0)
+        {
+            dmask[owner][h] = m;
+            if (m != 0u)
+            {
+                int const lo = owner < h ? owner : h;
+                int const hi = owner < h ? h : owner;
+                atomicAdd(&pairCnt[lo * kRanks + hi], __popc(m));
+            }
+        }
+    }
+    if (lane == 0)
+    {
+        fixedLoad[owner] = __popc(single);
+    }
+    __syncthreads();
+
+    // T*: thread U (1..255) takes the subset U of ranks.
+    int need = 0;
+    if (tid > 0)
+    {
+        int n = 0;
+        for (int g = 0; g < kRanks; ++g)
+        {
+            if ((tid >> g) & 1)
+            {
+                n += fixedLoad[g];
+                for (int h = g + 1; h < kRanks; ++h)
+                {
+                    if ((tid >> h) & 1)
+                    {
+                        n += pairCnt[g * kRanks + h];
+                    }
+                }
+            }
+        }
+        int const k = __popc(tid);
+        need = (n + k - 1) / k;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+    {
+        need = max(need, __shfl_xor_sync(0xffffffffu, need, off));
+    }
+    if (lane == 0)
+    {
+        red[warp] = need;
+    }
+    __syncthreads();
+
+    if (tid == 0)
+    {
+        int t = 0;
+        for (int w = 0; w < kThreads / 32; ++w)
+        {
+            t = max(t, red[w]);
+        }
+        tStar = t;
+        // The start: owner-only experts on their owner, two-holder experts in id order on the less
+        // loaded holder (ties: the owner).
+        for (int g = 0; g < kRanks; ++g)
+        {
+            loads[g] = fixedLoad[g];
+        }
+        for (int o = 0; o < kRanks; ++o)
+        {
+            unsigned bits = 0u;
+            for (int h = 0; h < kRanks; ++h)
+            {
+                bits |= dmask[o][h];
+            }
+            while (bits != 0u)
+            {
+                int const i = __ffs(bits) - 1;
+                bits &= bits - 1u;
+                int const h = holderOf[o * kBlock + i];
+                if (loads[h] < loads[o])
+                {
+                    loads[h] += 1;
+                    flow[h * kRanks + o] += 1;
+                }
+                else
+                {
+                    loads[o] += 1;
+                    flow[o * kRanks + h] += 1;
+                }
+            }
+        }
+        // The repair: bottleneck pushes along shortest residual paths from above T* to below it.
+        int n = 0;
+        while (n < kMaxAug)
+        {
+            int prev[kRanks];
+            int queue[kRanks];
+            unsigned seen = 0u;
+            int head = 0;
+            int tail = 0;
+            for (int g = 0; g < kRanks; ++g)
+            {
+                prev[g] = -1;
+                if (loads[g] > t)
+                {
+                    seen |= 1u << g;
+                    queue[tail++] = g;
+                }
+            }
+            if (tail == 0)
+            {
+                break;
+            }
+            int found = -1;
+            while (head < tail && found < 0)
+            {
+                int const g = queue[head++];
+                for (int h = 0; h < kRanks; ++h)
+                {
+                    if (!((seen >> h) & 1u) && flow[g * kRanks + h] > 0)
+                    {
+                        seen |= 1u << h;
+                        prev[h] = g;
+                        if (loads[h] < t)
+                        {
+                            found = h;
+                            break;
+                        }
+                        queue[tail++] = h;
+                    }
+                }
+            }
+            if (found < 0)
+            {
+                break; // unreachable when t is Hall's bound; the placement so far is still a partition
+            }
+            int d = t - loads[found];
+            int c = found;
+            while (prev[c] >= 0)
+            {
+                d = min(d, flow[prev[c] * kRanks + c]);
+                c = prev[c];
+            }
+            d = min(d, loads[c] - t);
+            int const source = c;
+            c = found;
+            while (prev[c] >= 0)
+            {
+                int const p = prev[c];
+                flow[p * kRanks + c] -= d;
+                flow[c * kRanks + p] += d;
+                c = p;
+            }
+            loads[source] -= d;
+            loads[found] += d;
+            ++n;
+        }
+        augs = n;
+    }
+    __syncthreads();
+
+    // Which experts of a pair move: of the owner's experts replicated on h, the first
+    // flow[owner][h] by id stay on the owner, the rest run on h.
+    short d = -1;
+    if (present)
+    {
+        if (!two)
+        {
+            d = static_cast<short>(owner);
+        }
+        else
+        {
+            unsigned const mine = dmask[owner][holder];
+            int const rankInSet = __popc(mine & ((1u << lane) - 1u));
+            d = static_cast<short>(rankInSet < flow[owner * kRanks + holder] ? owner : holder);
+        }
+        atomicAdd(&placed[d], 1);
+    }
+    dest[e] = d;
+    __syncthreads();
+
+    // The step's ids in this rank's stack id space.
+    int const outside = kExperts - window;
+    for (int s = tid; s < numSlots; s += kThreads)
+    {
+        int const g = selected[s];
+        int local = window;
+        if (g >= 0 && g < kExperts)
+        {
+            if (dest[g] == rank)
+            {
+                local = (g >> 5) == rank ? (g & 31) : kBlock + (table[g] & 0xff);
+            }
+            else
+            {
+                local = window + g % outside;
+            }
+        }
+        localIds[s] = local;
+        weightsBf16[s] = __float2bfloat16(weights[s]);
+    }
+
+    if (e2p != nullptr)
+    {
+        // The prerouted op's routing tables for the window, tile-token tiles: counts per local expert,
+        // a slot's position within its expert by arrival (atomics), CTA tables by local expert.
+        if (tid <= kMaxWindow)
+        {
+            lcnt[tid] = 0;
+            pos[tid] = 0;
+        }
+        __syncthreads();
+        for (int s = tid; s < numSlots; s += kThreads)
+        {
+            int const l = localIds[s];
+            if (l < window)
+            {
+                atomicAdd(&lcnt[l], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0)
+        {
+            int acc = 0;
+            for (int l = 0; l < window; ++l)
+            {
+                ctaOff[l] = acc;
+                acc += (lcnt[l] + tile - 1) / tile;
+            }
+            ctaOff[window] = acc;
+            *nnc = acc;
+            *tnp = acc * tile;
+        }
+        __syncthreads();
+        for (int s = tid; s < numSlots; s += kThreads)
+        {
+            int const l = localIds[s];
+            int p = -1;
+            if (l < window)
+            {
+                p = ctaOff[l] * tile + atomicAdd(&pos[l], 1);
+                p2t[p] = s / kTopK;
+            }
+            e2p[s] = p;
+        }
+        if (tid < window)
+        {
+            int const tiles = (lcnt[tid] + tile - 1) / tile;
+            int const end = ctaOff[tid] * tile + lcnt[tid];
+            for (int k = 0; k < tiles; ++k)
+            {
+                int const cta = ctaOff[tid] + k;
+                c2b[cta] = tid;
+                c2m[cta] = min((cta + 1) * tile, end);
+            }
+        }
+    }
+
+    if (tid < kRanks)
+    {
+        int before = fixedLoad[tid];
+        for (int h = 0; h < kRanks; ++h)
+        {
+            before += __popc(dmask[tid][h]);
+        }
+        stats[tid] = before;
+        stats[kRanks + tid] = placed[tid];
+    }
+    if (tid == 0)
+    {
+        int d = 0;
+        int busiest = 0;
+        for (int g = 0; g < kRanks; ++g)
+        {
+            d += placed[g];
+            busiest = max(busiest, placed[g]);
+        }
+        stats[16] = tStar;
+        stats[17] = augs;
+        stats[18] = d;
+        stats[19] = busiest;
+    }
+    if (trigger)
+    {
+        __threadfence();
+        __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
+}
+
+void checkInt32(at::Tensor const& t, char const* name)
+{
+    TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kInt && t.is_contiguous(), name,
+        " must be a contiguous int32 CUDA tensor");
+}
+
+void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor const& table,
+    c10::optional<at::Tensor> const& counts, at::Tensor& localIds, at::Tensor& weightsBf16, at::Tensor& stats,
+    c10::optional<at::Tensor> const& e2p, c10::optional<at::Tensor> const& p2t, c10::optional<at::Tensor> const& c2b,
+    c10::optional<at::Tensor> const& c2m, c10::optional<at::Tensor> const& nnc, c10::optional<at::Tensor> const& tnp,
+    int64_t rank, int64_t window, int64_t tile, bool pdl, bool trigger)
+{
+    checkInt32(selected, "selected");
+    checkInt32(table, "table");
+    checkInt32(localIds, "local_ids");
+    checkInt32(stats, "stats");
+    TORCH_CHECK(weights.is_cuda() && weights.scalar_type() == at::kFloat && weights.is_contiguous(),
+        "weights must be contiguous float32");
+    TORCH_CHECK(weightsBf16.is_cuda() && weightsBf16.scalar_type() == at::kBFloat16 && weightsBf16.is_contiguous(),
+        "weights_bf16 must be contiguous bfloat16");
+    TORCH_CHECK(table.numel() == kExperts, "the table holds one word per expert");
+    TORCH_CHECK(stats.numel() >= kStats, "stats needs ", kStats, " words");
+    TORCH_CHECK(window > kBlock && window <= kMaxWindow, "the window is 32 own experts plus 1..32 replica slots");
+    TORCH_CHECK(rank >= 0 && rank < kRanks, "rank in [0, 8)");
+    int64_t const numSlots = selected.numel();
+    TORCH_CHECK(weights.numel() == numSlots && localIds.numel() == numSlots && weightsBf16.numel() == numSlots,
+        "one slot shape");
+    int* countsPtr = nullptr;
+    if (counts.has_value())
+    {
+        checkInt32(*counts, "counts");
+        TORCH_CHECK(counts->numel() == kExperts, "one count per expert");
+        countsPtr = counts->data_ptr<int>();
+    }
+    bool const meta = e2p.has_value();
+    int* metaPtr[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    if (meta)
+    {
+        TORCH_CHECK(p2t.has_value() && c2b.has_value() && c2m.has_value() && nnc.has_value() && tnp.has_value(),
+            "the routing tables come together");
+        TORCH_CHECK(tile == 8 || tile == 16 || tile == 32 || tile == 64, "tiles of 8..64 tokens");
+        at::Tensor const* tensors[6] = {&*e2p, &*p2t, &*c2b, &*c2m, &*nnc, &*tnp};
+        char const* names[6] = {"e2p", "p2t", "c2b", "c2m", "nnc", "tnp"};
+        for (int k = 0; k < 6; ++k)
+        {
+            checkInt32(*tensors[k], names[k]);
+            metaPtr[k] = tensors[k]->data_ptr<int>();
+        }
+        TORCH_CHECK(e2p->numel() == numSlots, "e2p holds one entry per slot");
+    }
+    if (numSlots == 0)
+    {
+        return;
+    }
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(1);
+    config.blockDim = dim3(kThreads);
+    config.dynamicSmemBytes = 0;
+    config.stream = at::cuda::getCurrentCUDAStream();
+    cudaLaunchAttribute attribute[1];
+    attribute[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
+    config.attrs = attribute;
+    config.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&config, assignKernel, selected.data_ptr<int>(), weights.data_ptr<float>(),
+        table.data_ptr<int>(), countsPtr, localIds.data_ptr<int>(),
+        reinterpret_cast<__nv_bfloat16*>(weightsBf16.data_ptr<at::BFloat16>()), stats.data_ptr<int>(), metaPtr[0],
+        metaPtr[1], metaPtr[2], metaPtr[3], metaPtr[4], metaPtr[5], static_cast<int>(numSlots),
+        static_cast<int>(rank), static_cast<int>(window), static_cast<int>(tile), trigger && meta));
+}
+
+} // namespace
+
+TORCH_LIBRARY(musespark_open_online_replicas, m)
+{
+    m.def(
+        "assign(Tensor selected, Tensor weights, Tensor table, Tensor(a!)? counts, Tensor(b!) local_ids, "
+        "Tensor(c!) weights_bf16, Tensor(d!) stats, Tensor(e!)? e2p, Tensor(f!)? p2t, Tensor(g!)? c2b, "
+        "Tensor(h!)? c2m, Tensor(i!)? nnc, Tensor(j!)? tnp, int rank, int window, int tile, bool pdl, "
+        "bool trigger) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(musespark_open_online_replicas, CUDA, m)
+{
+    m.impl("assign", &assign);
+}
