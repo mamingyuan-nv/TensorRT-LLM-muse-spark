@@ -191,165 +191,197 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         fillH[idx] = static_cast<unsigned char>(holder);
     }
 
-    // T*: thread U (1..255) takes the subset U of ranks.
-    int need = 0;
-    if (tid > 0)
+    __syncthreads(); // the compacted start order
+
+    // Warp 0 alone from here to the placement: T*, the start, its residual flow and the repair, with warp
+    // synchronization only.
+    if (warp == 0)
     {
-        int n = 0;
-        for (int g = 0; g < kRanks; ++g)
+        // T* = max over nonempty U of ceil(N(U) / |U|): N by a subset-sum transform over the 256 holder masks, lane
+        // L holding U = L + 32 k (k = 0..7); masks of one rank or two are the only nonzero entries.
+        int v[kRanks];
+#pragma unroll
+        for (int k = 0; k < kRanks; ++k)
         {
-            if ((tid >> g) & 1)
+            int const u = lane + 32 * k;
+            int const pc = __popc(u);
+            int val = 0;
+            if (pc == 1)
             {
-                n += fixedLoad[g];
-                for (int h = g + 1; h < kRanks; ++h)
+                val = fixedLoad[__ffs(u) - 1];
+            }
+            else if (pc == 2)
+            {
+                int const g = __ffs(u) - 1;
+                int const h = 31 - __clz(u);
+                val = pairCnt[g * kRanks + h];
+            }
+            v[k] = val;
+        }
+#pragma unroll
+        for (int b = 0; b < 5; ++b)
+        {
+#pragma unroll
+            for (int k = 0; k < kRanks; ++k)
+            {
+                int const other = __shfl_xor_sync(0xffffffffu, v[k], 1 << b);
+                if ((lane >> b) & 1)
                 {
-                    if ((tid >> h) & 1)
-                    {
-                        n += pairCnt[g * kRanks + h];
-                    }
+                    v[k] += other;
                 }
             }
         }
-        int const k = __popc(tid);
-        need = (n + k - 1) / k;
-    }
-    for (int off = 16; off > 0; off >>= 1)
-    {
-        need = max(need, __shfl_xor_sync(0xffffffffu, need, off));
-    }
-    if (lane == 0)
-    {
-        red[warp] = need;
-    }
-    __syncthreads();
-
-    if (tid == 0)
-    {
-        int t = 0;
-        for (int w = 0; w < kThreads / 32; ++w)
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
         {
-            t = max(t, red[w]);
+#pragma unroll
+            for (int k = 0; k < kRanks; ++k)
+            {
+                if ((k >> j) & 1)
+                {
+                    v[k] += v[k ^ (1 << j)];
+                }
+            }
         }
-        tStar = t;
-        // The start: owner-only experts on their owner, two-holder experts in id order on the less
-        // loaded holder (ties: the owner). Loads packed 8 bits per rank (a rank holds at most 64 experts).
+        int need = 0;
+#pragma unroll
+        for (int k = 0; k < kRanks; ++k)
+        {
+            int const u = lane + 32 * k;
+            if (u != 0)
+            {
+                int const pc = __popc(u);
+                need = max(need, (v[k] + pc - 1) / pc);
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            need = max(need, __shfl_xor_sync(0xffffffffu, need, off));
+        }
+        int const t = need;
         unsigned long long packed = 0ull;
-        for (int g = 0; g < kRanks; ++g)
+        if (lane == 0)
         {
-            packed |= static_cast<unsigned long long>(fixedLoad[g]) << (8 * g);
-        }
+            // The start: owner-only experts on their owner, two-holder experts in id order on the less loaded
+            // holder (ties: the owner). Loads packed 8 bits per rank (a rank holds at most 64 experts).
+            for (int g = 0; g < kRanks; ++g)
+            {
+                packed |= static_cast<unsigned long long>(fixedLoad[g]) << (8 * g);
+            }
 #pragma unroll 4
-        for (int k = 0; k < nTwo; ++k)
+            for (int k = 0; k < nTwo; ++k)
+            {
+                int const x = fillE[k];
+                int const h = fillH[k];
+                int const o = x >> 5;
+                int const lo = static_cast<int>((packed >> (8 * o)) & 0xffull);
+                int const lh = static_cast<int>((packed >> (8 * h)) & 0xffull);
+                bool const move = lh < lo;
+                packed += 1ull << (8 * (move ? h : o));
+                toHolder[x] = move ? 1 : 0;
+            }
+        }
+        __syncwarp();
+        for (int k = lane; k < nTwo; k += 32)
         {
             int const x = fillE[k];
             int const h = fillH[k];
             int const o = x >> 5;
-            int const lo = static_cast<int>((packed >> (8 * o)) & 0xffull);
-            int const lh = static_cast<int>((packed >> (8 * h)) & 0xffull);
-            bool const move = lh < lo;
-            packed += 1ull << (8 * (move ? h : o));
-            toHolder[x] = move ? 1 : 0;
+            bool const move = toHolder[x] != 0;
+            atomicAdd(&flow[(move ? h : o) * kRanks + (move ? o : h)], 1);
         }
-        loadsPacked = packed;
-    }
-    __syncthreads();
-    if (two)
-    {
-        int const from = toHolder[e] ? holder : owner;
-        int const to = toHolder[e] ? owner : holder;
-        atomicAdd(&flow[from * kRanks + to], 1);
-    }
-    __syncthreads();
-    if (tid == 0)
-    {
-        // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual
-        // paths (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier
-        // node with an edge to it; the target is the lowest-index rank below T* of the first level that
-        // reaches one. Push the path's bottleneck; repeat.
-        int const t = tStar;
-        unsigned long long packed = loadsPacked;
-        unsigned long long adj = 0ull; // bit g * 8 + h: flow[g][h] > 0
-        for (int k = 0; k < kRanks * kRanks; ++k)
+        __syncwarp();
+        if (lane == 0)
         {
-            adj |= static_cast<unsigned long long>(flow[k] > 0) << k;
-        }
-        int n = 0;
-        while (n < kMaxAug)
-        {
-            unsigned over = 0u;
-            unsigned under = 0u;
-#pragma unroll
-            for (int g = 0; g < kRanks; ++g)
+            // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual paths
+            // (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier node with an
+            // edge to it; the target is the lowest-index rank below T* of the first level that reaches one. Push
+            // the path's bottleneck; repeat.
+            unsigned long long adj = 0ull; // bit g * 8 + h: flow[g][h] > 0
+            for (int k = 0; k < kRanks * kRanks; ++k)
             {
-                int const l = static_cast<int>((packed >> (8 * g)) & 0xffull);
-                over |= static_cast<unsigned>(l > t) << g;
-                under |= static_cast<unsigned>(l < t) << g;
+                adj |= static_cast<unsigned long long>(flow[k] > 0) << k;
             }
-            if (over == 0u)
+            int n = 0;
+            while (n < kMaxAug)
             {
-                break;
-            }
-            unsigned seen = over;
-            unsigned frontier = over;
-            unsigned prev = 0xffffffffu; // nibble per node: its predecessor (0xf: none)
-            int found = -1;
-            for (int level = 0; level < kRanks && frontier != 0u && found < 0; ++level)
-            {
-                unsigned next = 0u;
+                unsigned over = 0u;
+                unsigned under = 0u;
 #pragma unroll
                 for (int g = 0; g < kRanks; ++g)
                 {
-                    if ((frontier >> g) & 1u)
+                    int const l = static_cast<int>((packed >> (8 * g)) & 0xffull);
+                    over |= static_cast<unsigned>(l > t) << g;
+                    under |= static_cast<unsigned>(l < t) << g;
+                }
+                if (over == 0u)
+                {
+                    break;
+                }
+                unsigned seen = over;
+                unsigned frontier = over;
+                unsigned prev = 0xffffffffu; // nibble per node: its predecessor (0xf: none)
+                int found = -1;
+                for (int level = 0; level < kRanks && frontier != 0u && found < 0; ++level)
+                {
+                    unsigned next = 0u;
+#pragma unroll
+                    for (int g = 0; g < kRanks; ++g)
                     {
-                        unsigned nb = static_cast<unsigned>((adj >> (8 * g)) & 0xffull) & ~seen & ~next;
-                        next |= nb;
-                        while (nb != 0u)
+                        if ((frontier >> g) & 1u)
                         {
-                            int const h = __ffs(nb) - 1;
-                            nb &= nb - 1u;
-                            prev = (prev & ~(0xfu << (4 * h))) | (static_cast<unsigned>(g) << (4 * h));
+                            unsigned nb = static_cast<unsigned>((adj >> (8 * g)) & 0xffull) & ~seen & ~next;
+                            next |= nb;
+                            while (nb != 0u)
+                            {
+                                int const h = __ffs(nb) - 1;
+                                nb &= nb - 1u;
+                                prev = (prev & ~(0xfu << (4 * h))) | (static_cast<unsigned>(g) << (4 * h));
+                            }
                         }
                     }
+                    seen |= next;
+                    unsigned const hit = next & under;
+                    if (hit != 0u)
+                    {
+                        found = __ffs(hit) - 1;
+                    }
+                    frontier = next;
                 }
-                seen |= next;
-                unsigned const hit = next & under;
-                if (hit != 0u)
+                if (found < 0)
                 {
-                    found = __ffs(hit) - 1;
+                    break; // unreachable when t is Hall's bound; the placement so far is still a partition
                 }
-                frontier = next;
-            }
-            if (found < 0)
-            {
-                break; // unreachable when t is Hall's bound; the placement so far is still a partition
-            }
-            int d = t - static_cast<int>((packed >> (8 * found)) & 0xffull);
-            int c = found;
-            for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
-            {
-                d = min(d, flow[p * kRanks + c]);
-                c = p;
-            }
-            int const source = c;
-            d = min(d, static_cast<int>((packed >> (8 * source)) & 0xffull) - t);
-            c = found;
-            for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
-            {
-                int const fw = flow[p * kRanks + c] - d;
-                flow[p * kRanks + c] = fw;
-                flow[c * kRanks + p] += d;
-                if (fw == 0)
+                int d = t - static_cast<int>((packed >> (8 * found)) & 0xffull);
+                int c = found;
+                for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
                 {
-                    adj &= ~(1ull << (p * kRanks + c));
+                    d = min(d, flow[p * kRanks + c]);
+                    c = p;
                 }
-                adj |= 1ull << (c * kRanks + p);
-                c = p;
+                int const source = c;
+                d = min(d, static_cast<int>((packed >> (8 * source)) & 0xffull) - t);
+                c = found;
+                for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
+                {
+                    int const fw = flow[p * kRanks + c] - d;
+                    flow[p * kRanks + c] = fw;
+                    flow[c * kRanks + p] += d;
+                    if (fw == 0)
+                    {
+                        adj &= ~(1ull << (p * kRanks + c));
+                    }
+                    adj |= 1ull << (c * kRanks + p);
+                    c = p;
+                }
+                packed -= static_cast<unsigned long long>(d) << (8 * source);
+                packed += static_cast<unsigned long long>(d) << (8 * found);
+                ++n;
             }
-            packed -= static_cast<unsigned long long>(d) << (8 * source);
-            packed += static_cast<unsigned long long>(d) << (8 * found);
-            ++n;
+            augs = n;
+            tStar = t;
         }
-        augs = n;
     }
     __syncthreads();
 
@@ -368,9 +400,17 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             int const rankInSet = __popc(mine & ((1u << lane) - 1u));
             d = static_cast<short>(rankInSet < flow[owner * kRanks + holder] ? owner : holder);
         }
-        atomicAdd(&placed[d], 1);
     }
     dest[e] = d;
+#pragma unroll
+    for (int g = 0; g < kRanks; ++g)
+    {
+        unsigned const m = __ballot_sync(0xffffffffu, d == g);
+        if (lane == 0 && m != 0u)
+        {
+            atomicAdd(&placed[g], __popc(m));
+        }
+    }
     __syncthreads();
 
     // The step's ids in this rank's stack id space.

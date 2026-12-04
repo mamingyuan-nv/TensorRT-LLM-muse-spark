@@ -136,6 +136,42 @@ class Planner:
         self.window = self.window - (self.window >> self.conf.decay_shift) + counts.astype(np.int64)
 
     def plan(self) -> np.ndarray:
+        """The next ``slot_expert`` (a new array) from the current window (vectorized ``plan_reference``)."""
+        r, hyst = self.conf.replicas, self.conf.hyst
+        layers = self.window.shape[0]
+        qh = np.array([[h for h, _ in q] for q in self.quota])  # [owner, r]
+        qk = np.array([[k for _, k in q] for q in self.quota])
+        w = self.window.reshape(layers, RANKS, BLOCK)
+        order = np.argsort(-w, axis=2, kind="stable")  # hottest first, ties by id
+        rank_of = np.empty_like(order)
+        np.put_along_axis(rank_of, order, np.arange(BLOCK)[None, None, :].repeat(layers, 0).repeat(RANKS, 1), axis=2)
+        cur = self.slot_expert[:, qh, qk]  # [layer, owner, r]
+        local = cur - (np.arange(RANKS) * BLOCK)[None, :, None]
+        valid = cur >= 0
+        cur_rank = np.where(valid, np.take_along_axis(rank_of, np.clip(local, 0, BLOCK - 1), axis=2), BLOCK)
+        kept = valid & (cur_rank < r + hyst)
+        # kept experts by local id, then the top r not kept, in hotness order
+        kept_local = np.zeros((layers, RANKS, BLOCK), dtype=bool)
+        li_, g_, r_ = np.nonzero(kept)
+        kept_local[li_, g_, local[li_, g_, r_]] = True
+        top = order[:, :, :r]
+        want = ~np.take_along_axis(kept_local, top, axis=2)
+        want_pos = np.argsort(~want, axis=2, kind="stable")  # wanted first, in hotness order
+        want_sorted = np.take_along_axis(top, want_pos, axis=2)
+        free_pos = np.argsort(kept, axis=2, kind="stable")  # free slots first, in quota order
+        n_free = (~kept).sum(axis=2)
+        new_cur = np.where(kept, cur, -1)
+        idx = np.arange(r)[None, None, :]
+        fill = idx < n_free[:, :, None]
+        slot_r = np.take_along_axis(np.broadcast_to(np.arange(r), new_cur.shape), free_pos, axis=2)
+        experts = want_sorted + (np.arange(RANKS) * BLOCK)[None, :, None]
+        li_, g_, j_ = np.nonzero(fill)
+        new_cur[li_, g_, slot_r[li_, g_, j_]] = experts[li_, g_, j_]
+        new = np.full_like(self.slot_expert, -1)
+        new[:, qh, qk] = new_cur
+        return new
+
+    def plan_reference(self) -> np.ndarray:
         """The next ``slot_expert`` (a new array) from the current window."""
         r, hyst = self.conf.replicas, self.conf.hyst
         new = np.full_like(self.slot_expert, -1)
@@ -267,6 +303,12 @@ class Controller:
         self.updates = 0
         self.moved = 0
         self.reference: Optional[np.ndarray] = None
+        # Counts come to the host asynchronously (pinned, one update behind: still only past steps); tables go up from
+        # pinned buffers, each reused only after its own copy (two updates ago) finished.
+        self.host_counts = torch.zeros(self.counts.shape, dtype=torch.int32, pin_memory=True)
+        self.counts_event: Optional[torch.cuda.Event] = None
+        self.host_tables = [torch.zeros(self.tables.shape, dtype=torch.int32, pin_memory=True) for _ in range(2)]
+        self.table_events: List[Optional[torch.cuda.Event]] = [None, None]
         self.pdl = _sm107_env("MUSESPARK_OPEN_TEP8_RB_PDL", "0") == "1"
         self.trigger = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TRIGGER", "") == "1"
 
@@ -290,14 +332,22 @@ class Controller:
             self.update()
 
     def update(self) -> None:
+        """Between two forwards, stream-ordered on the forward stream: the moves run after the step in flight and
+        before the next one, the new table is written after the moves. The host never waits for the device: the
+        plan uses the counts the previous update copied (complete since)."""
         from tensorrt_llm._torch.distributed.communicator import Distributed
 
         start = time.perf_counter()
-        # Between two forwards, after the device finished the last one: nothing reads a slot or the
-        # table while they change.
-        torch.cuda.synchronize()
-        counts = self.counts.cpu().numpy()
+        counts = None
+        if self.counts_event is not None:
+            self.counts_event.synchronize()  # recorded one period ago
+            counts = self.host_counts.numpy().copy()
+        self.host_counts.copy_(self.counts, non_blocking=True)
         self.counts.zero_()
+        self.counts_event = torch.cuda.Event()
+        self.counts_event.record()
+        if counts is None:
+            return  # the first update starts the counts' pipeline (every rank alike)
         dist = Distributed.get(self.mapping)
         plan = None
         if self.rank == 0:
@@ -313,19 +363,25 @@ class Controller:
         rounds = self.store.move(moves)
         self.planner.slot_expert = plan
         table = Planner.table_of(plan)
-        self.tables.copy_(torch.from_numpy(table))
-        torch.cuda.synchronize()
+        slot = self.updates % 2
+        if self.table_events[slot] is not None:
+            self.table_events[slot].synchronize()
+        self.host_tables[slot].copy_(torch.from_numpy(table))
+        self.tables.copy_(self.host_tables[slot], non_blocking=True)
+        self.table_events[slot] = torch.cuda.Event()
+        self.table_events[slot].record()
         self.updates += 1
         self.moved += len(moves)
         if self.check:
+            torch.cuda.synchronize()
             self._self_check(table)
         if self.rank == 0:
             per_rank = np.bincount([m[1] for m in moves], minlength=RANKS) if moves else np.zeros(RANKS, int)
             logger.info(
                 f"{TAG} update {self.updates} at serving forward {self.forwards}: {int(counts.sum())} selected "
-                f"experts counted since the last; {len(moves)} slots filled (busiest holder {int(per_rank.max())}) "
-                f"in {rounds} all-gather rounds, {self.moved} so far; plan {1e3 * (planned - start):.1f} ms, "
-                f"total {1e3 * (time.perf_counter() - start):.1f} ms"
+                f"experts counted in the window copied an update ago; {len(moves)} slots filled (busiest holder "
+                f"{int(per_rank.max())}) in {rounds} all-gather rounds, {self.moved} so far; plan "
+                f"{1e3 * (planned - start):.1f} ms, host total {1e3 * (time.perf_counter() - start):.1f} ms"
             )
 
     def _self_check(self, table: np.ndarray) -> None:
