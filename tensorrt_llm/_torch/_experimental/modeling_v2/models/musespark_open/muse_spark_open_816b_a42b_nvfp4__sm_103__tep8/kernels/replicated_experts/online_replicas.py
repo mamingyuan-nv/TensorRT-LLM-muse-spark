@@ -23,10 +23,21 @@ from this run's own routing counts only:
   host, rank 0 folds them into a decaying window and plans (each owner's ``R`` most selected experts
   get replicas, a current replica stays while its expert is in its owner's top ``R + hyst``, the slots
   of a holder split over the other ranks in fixed quotas), the plan is broadcast, the changed slots
-  are filled (every rank packs the expert it sends, one TP-group all-gather per round), and the new
-  table is written -- all stream-ordered between two forwards, after the device has finished the
-  previous one, so no step ever reads a slot that is being written or a half-written table.
-  Before the first update the table is empty (every expert on its owner).
+  are filled and the new table is written. Two transports:
+
+  - ``transport=1`` (default where every rank has NVLink fabric memory): the stacks live in one fabric
+    allocation per rank, mapped on every rank, so a holder fills a slot by a copy-engine pull of the
+    owner's own row (own rows never change), on a side stream, off the forward stream. The switch is
+    two-phase: at the update's forward the table first drops the slots about to change (stream-ordered,
+    so every later step leaves them alone), the side stream waits for that and pulls, and
+    ``switch_delay`` forwards later (the same forward on every rank) the forward stream waits for the
+    pulls on the device and writes the new table. At most ``max_moves`` occupied slots change per
+    update (the largest window-count gains); empty slots always fill.
+  - ``transport=0``: every rank packs the expert it sends, one TP-group all-gather per round, on the
+    forward stream between two forwards, then the new table (one phase).
+
+  No step ever reads a slot that is being written or a half-written table. Before the first update
+  the table is empty (every expert on its owner).
 
 Numerics: expert selection and every expert row are unchanged; only which rank runs an expert
 changes, which regroups the finalize all-reduce's per-rank BF16 partials (the ring buddy's numerics
@@ -82,6 +93,9 @@ class Config:
     persistent: int = 1  # with persistent_experts planned: calls the persistent kernel serves (<= 8 / 16 rows) run it
     persistent_rows: int = 0  # 17..32: also the calls up to this many rows on the persistent kernel's batch builds
     cost_rows: int = 0  # > 0: prerouted calls of at least this many rows also price experts by tiles (ring's costs)
+    transport: int = 1  # 1: fabric stacks, copy-engine pulls on a side stream, two-phase switch; 0: all-gather rounds
+    max_moves: int = 128  # occupied replica slots one update may change (largest gains first); 0: no cap
+    switch_delay: int = 16  # transport 1: forwards from an update's unmapping to its new table (< period)
 
 
 def enabled(environ=os.environ) -> bool:
@@ -107,6 +121,10 @@ def config(environ=os.environ) -> Config:
         raise ValueError(f"{TAG}: replicas={conf.replicas}: 1..{_assign.MAX_REPLICAS}")
     if not 1 <= conf.min_rows <= conf.max_rows <= 256:
         raise ValueError(f"{TAG}: rows {conf.min_rows}..{conf.max_rows}: within 1..256")
+    if conf.transport and not 0 < conf.switch_delay < conf.period:
+        raise ValueError(f"{TAG}: switch_delay={conf.switch_delay}: within 1..period-1 ({conf.period - 1})")
+    if conf.max_moves < 0:
+        raise ValueError(f"{TAG}: max_moves={conf.max_moves}: 0 (no cap) or more")
     return conf
 
 
@@ -174,7 +192,25 @@ class Planner:
         new_cur[li_, g_, slot_r[li_, g_, j_]] = experts[li_, g_, j_]
         new = np.full_like(self.slot_expert, -1)
         new[:, qh, qk] = new_cur
-        return new
+        return self.cap(new)
+
+    def cap(self, new: np.ndarray) -> np.ndarray:
+        """At most ``max_moves`` occupied slots change: those with the largest window-count gain (the new expert's
+        count minus the one it replaces; ties by layer, holder, slot); the others keep their expert. Empty slots
+        always fill. A replaced expert is outside its owner's top ``replicas + hyst``, so it holds no other slot."""
+        m = self.conf.max_moves
+        old = self.slot_expert
+        idx = np.argwhere((old >= 0) & (new != old))
+        if m <= 0 or len(idx) <= m:
+            return new
+        li, h, k = idx[:, 0], idx[:, 1], idx[:, 2]
+        ne, oe = new[li, h, k], old[li, h, k]
+        gain = np.where(ne >= 0, self.window[li, np.clip(ne, 0, None)], 0) - self.window[li, oe]
+        order = np.lexsort((k, h, li, -gain))
+        drop = order[m:]
+        out = new.copy()
+        out[li[drop], h[drop], k[drop]] = oe[drop]
+        return out
 
     def plan_reference(self) -> np.ndarray:
         """The next ``slot_expert`` (a new array) from the current window."""
@@ -199,7 +235,7 @@ class Planner:
                 want = [e for e in top if e not in kept]
                 for (h, k), e in zip(free, want):
                     new[li, h, k] = e
-        return new
+        return self.cap(new)
 
     @staticmethod
     def table_of(slot_expert: np.ndarray) -> np.ndarray:
@@ -210,14 +246,91 @@ class Planner:
         return table
 
 
-class ReplicaStore:
-    """The layers' ``[own 32 | R]`` stacks and the moves that fill their replica slots (collective)."""
+def fabric_supported(mapping: Mapping) -> bool:
+    """Every rank of the TP group can map NVLink fabric memory (collective)."""
+    from tensorrt_llm._mnnvl_utils import MnnvlMemory
 
-    def __init__(self, stacks: List[Dict[str, torch.Tensor]], mapping: Mapping, replicas: int):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    try:
+        ok = bool(MnnvlMemory.supports_mnnvl())
+    except Exception:  # noqa: BLE001 - any failure means no
+        ok = False
+    return all(Distributed.get(mapping).tp_allgather(ok))
+
+
+_FABRIC_ALIGN = 4096
+
+
+class FabricStacks:
+    """Every layer's ``[own 32 | R]`` stacks carved out of one NVLink-fabric allocation per rank, mapped on every
+    rank of the TP group (collective). ``specs[layer][name] = (one expert's shape, dtype)``. ``stacks`` are this
+    rank's tensors; ``src(owner, layer, name, row)`` / ``dst(layer, name, slot)`` are the byte views a pull copies
+    between (a peer's own row through the fabric mapping, this rank's replica slot)."""
+
+    def __init__(self, mapping: Mapping, specs: Sequence[Dict[str, Tuple[Tuple[int, ...], torch.dtype]]], replicas: int):
+        from tensorrt_llm._mnnvl_utils import MnnvlMemory
+
+        class _ReplicaFabricMemory(MnnvlMemory):
+            force_fabric_handle = True
+
+            @classmethod
+            def comm_split_color_key(cls, m: Mapping) -> Tuple[int, int]:
+                return m.pp_rank * m.cp_size + m.cp_rank, m.tp_rank
+
+        self.rank = mapping.tp_rank
+        self.replicas = replicas
+        self.layout: List[Dict[str, Tuple[int, int]]] = []
+        total = 0
+        for spec in specs:
+            lay = {}
+            for name, (shape, dtype) in spec.items():
+                row = int(np.prod(shape, dtype=np.int64)) * torch.empty((), dtype=dtype).element_size()
+                lay[name] = (total, row)
+                total += -(-(BLOCK + replicas) * row // _FABRIC_ALIGN) * _FABRIC_ALIGN
+            self.layout.append(lay)
+        self.total = total
+        MnnvlMemory.initialize()
+        self._memory = _ReplicaFabricMemory(mapping, total)
+        record = type(self._memory).allocated_map[self._memory.ptr]
+        if record.comm_size != RANKS or record.comm_rank != self.rank:
+            raise RuntimeError(f"{TAG}: the fabric allocation does not match the TP group")
+        # Every rank's segment as bytes; kept for the allocation's lifetime (the DLPack record lives in it).
+        self.segments = self._memory.as_torch_strided_tensor(torch.uint8)
+        local = self.segments[self.rank]
+        self.stacks: List[Dict[str, torch.Tensor]] = []
+        for spec, lay in zip(specs, self.layout):
+            st = {}
+            for name, (shape, dtype) in spec.items():
+                off, row = lay[name]
+                st[name] = local[off : off + (BLOCK + replicas) * row].view(dtype).view(BLOCK + replicas, *shape)
+            self.stacks.append(st)
+
+    def src(self, owner: int, li: int, name: str, index: int) -> torch.Tensor:
+        off, row = self.layout[li][name]
+        return self.segments[owner][off + index * row : off + (index + 1) * row]
+
+    def dst(self, li: int, name: str, slot: int) -> torch.Tensor:
+        off, row = self.layout[li][name]
+        return self.segments[self.rank][off + (BLOCK + slot) * row : off + (BLOCK + slot + 1) * row]
+
+
+class ReplicaStore:
+    """The layers' ``[own 32 | R]`` stacks and the moves that fill their replica slots: all-gather rounds
+    (``move``, collective) or, on fabric stacks, copy-engine pulls (``pull``, local)."""
+
+    def __init__(
+        self,
+        stacks: List[Dict[str, torch.Tensor]],
+        mapping: Mapping,
+        replicas: int,
+        fabric: Optional[FabricStacks] = None,
+    ):
         self.stacks = stacks
         self.mapping = mapping
         self.rank = mapping.tp_rank
         self.replicas = replicas
+        self.fabric = fabric
         first = stacks[0]
         self.names = list(first.keys())
         self.row_bytes = [first[n][0].numel() * first[n].element_size() for n in self.names]
@@ -228,8 +341,11 @@ class ReplicaStore:
             total += (nb + 255) // 256 * 256
         self.expert_bytes = total
         device = first[self.names[0]].device
-        self.stage = torch.zeros(total, dtype=torch.uint8, device=device)
+        self.device = device
+        # The all-gather rounds' staging row (transport 0 only).
+        self.stage = torch.zeros(total if fabric is None else 0, dtype=torch.uint8, device=device)
         self.rounds = 0
+        self.pulled = 0
 
     def _rows(self, li: int, index: int):
         for name, off, nb in zip(self.names, self.offsets, self.row_bytes):
@@ -265,6 +381,23 @@ class ReplicaStore:
             del got
         self.rounds += rounds
         return rounds
+
+    def pull(self, moves: Sequence[Tuple[int, int, int, int]]) -> int:
+        """Fabric stacks: fill this rank's slots among ``(layer, holder, slot, expert)`` by copies from the owners'
+        own rows, on the current stream (copy engines: same-device byte copies through the fabric mapping).
+        Returns the slots filled here."""
+        if self.fabric is None:
+            raise RuntimeError(f"{TAG}: pull needs fabric stacks")
+        n = 0
+        for li, h, slot, e in moves:
+            if h != self.rank:
+                continue
+            owner, index = e // BLOCK, e % BLOCK
+            for name in self.names:
+                self.fabric.dst(li, name, slot).copy_(self.fabric.src(owner, li, name, index), non_blocking=True)
+            n += 1
+        self.pulled += n
+        return n
 
     def checksums_local(self) -> np.ndarray:
         """``[layers, 32 + R, tensors]`` int64 sums of every stack row read as bytes."""
@@ -312,7 +445,7 @@ class Controller:
         self.conf = conf
         self.check = check
         self.window = BLOCK + conf.replicas
-        device = store.stage.device
+        device = store.device
         self.tables = torch.full((len(layers), EXPERTS), -1, dtype=torch.int32, device=device)
         self.counts = torch.zeros((len(layers), EXPERTS), dtype=torch.int32, device=device)
         self.planner = Planner(len(layers), conf)
@@ -327,8 +460,14 @@ class Controller:
         # pinned buffers, each reused only after its own copy (two updates ago) finished.
         self.host_counts = torch.zeros(self.counts.shape, dtype=torch.int32, pin_memory=True)
         self.counts_event: Optional[torch.cuda.Event] = None
-        self.host_tables = [torch.zeros(self.tables.shape, dtype=torch.int32, pin_memory=True) for _ in range(2)]
-        self.table_events: List[Optional[torch.cuda.Event]] = [None, None]
+        self.host_tables = [torch.zeros(self.tables.shape, dtype=torch.int32, pin_memory=True) for _ in range(4)]
+        self.table_events: List[Optional[torch.cuda.Event]] = [None] * 4
+        self.table_writes = 0
+        # Transport 1: the side stream of the pulls, and the update waiting for its new table
+        # (forward index, plan, the pulls' completion event).
+        self.side = torch.cuda.Stream(device=device) if store.fabric is not None else None
+        self.pending: Optional[Tuple[int, np.ndarray, torch.cuda.Event, int]] = None
+        self.stalls = 0
         self.pdl = _sm107_env("MUSESPARK_OPEN_TEP8_RB_PDL", "0") == "1"
         self.trigger = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TRIGGER", "") == "1"
 
@@ -347,9 +486,36 @@ class Controller:
             logger.info(f"{TAG}: first serving forward; counting starts (rank {self.rank})")
             return
         self.forwards += 1
+        if self.pending is not None and self.forwards >= self.pending[0]:
+            self._switch()
         if self.forwards >= self.next_update:
             self.next_update = self.forwards + self.conf.period
             self.update()
+
+    def _write_table(self, table: np.ndarray) -> None:
+        """The device table from a pinned buffer, on the forward stream (each buffer reused after its own copy)."""
+        slot = self.table_writes % len(self.host_tables)
+        if self.table_events[slot] is not None:
+            self.table_events[slot].synchronize()
+        self.host_tables[slot].copy_(torch.from_numpy(table))
+        self.tables.copy_(self.host_tables[slot], non_blocking=True)
+        self.table_events[slot] = torch.cuda.Event()
+        self.table_events[slot].record()
+        self.table_writes += 1
+
+    def _switch(self) -> None:
+        """Transport 1, ``switch_delay`` forwards after an update (the same forward on every rank): the forward stream
+        waits on the device for this rank's pulls, then takes the new table."""
+        _, plan, done, _ = self.pending
+        self.pending = None
+        if not done.query():
+            self.stalls += 1  # the forward stream waits for the pulls (device side; the host does not block)
+        torch.cuda.current_stream().wait_event(done)
+        table = Planner.table_of(plan)
+        self._write_table(table)
+        if self.check:
+            torch.cuda.synchronize()
+            self._self_check(table)
 
     def update(self) -> None:
         """Between two forwards, stream-ordered on the forward stream: the moves run after the step in flight and
@@ -380,27 +546,40 @@ class Controller:
         changed = np.argwhere((plan != old) & (plan >= 0))
         moves = [(int(li), int(h), int(k), int(plan[li, h, k])) for li, h, k in changed]
         planned = time.perf_counter()
-        rounds = self.store.move(moves)
         self.planner.slot_expert = plan
-        table = Planner.table_of(plan)
-        slot = self.updates % 2
-        if self.table_events[slot] is not None:
-            self.table_events[slot].synchronize()
-        self.host_tables[slot].copy_(torch.from_numpy(table))
-        self.tables.copy_(self.host_tables[slot], non_blocking=True)
-        self.table_events[slot] = torch.cuda.Event()
-        self.table_events[slot].record()
         self.updates += 1
         self.moved += len(moves)
-        if self.check:
-            torch.cuda.synchronize()
-            self._self_check(table)
+        if self.side is not None:
+            # Phase 1: the table without the slots about to change (or to empty), on the forward stream: every later
+            # step leaves them alone, and the pulls start after every earlier step finished.
+            unmapped = old.copy()
+            unmapped[plan != old] = -1
+            self._write_table(Planner.table_of(unmapped))
+            unmap_done = torch.cuda.Event()
+            unmap_done.record()
+            # Phase 2: the pulls on the side stream (copy engines), off the forward stream.
+            self.side.wait_event(unmap_done)
+            with torch.cuda.stream(self.side):
+                here = self.store.pull(moves)
+                done = torch.cuda.Event()
+                done.record()
+            # Phase 3 at forward + switch_delay (_switch).
+            self.pending = (self.forwards + self.conf.switch_delay, plan, done, here)
+            how = f"{here} pulled here on the side stream, table switch at serving forward {self.pending[0]}"
+        else:
+            rounds = self.store.move(moves)
+            table = Planner.table_of(plan)
+            self._write_table(table)
+            if self.check:
+                torch.cuda.synchronize()
+                self._self_check(table)
+            how = f"{rounds} all-gather rounds"
         if self.rank == 0:
             per_rank = np.bincount([m[1] for m in moves], minlength=RANKS) if moves else np.zeros(RANKS, int)
             logger.info(
                 f"{TAG} update {self.updates} at serving forward {self.forwards}: {int(counts.sum())} selected "
                 f"experts counted in the window copied an update ago; {len(moves)} slots filled (busiest holder "
-                f"{int(per_rank.max())}) in {rounds} all-gather rounds, {self.moved} so far; plan "
+                f"{int(per_rank.max())}), {how}; {self.moved} so far, {self.stalls} switch stalls; plan "
                 f"{1e3 * (planned - start):.1f} ms, host total {1e3 * (time.perf_counter() - start):.1f} ms"
             )
 
@@ -624,16 +803,29 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
     stacks_all: List[Dict[str, torch.Tensor]] = []
     layers: List[_Layer] = []
     failed = None
+    specs = []
+    with torch.inference_mode(False), torch.no_grad():
+        for index, moe in moes:
+            backend = _ring_buddy._backend(moe)
+            backend.quant_method.transform_weights(backend)
+            specs.append({name: (tuple(getattr(backend, name).shape[1:]), getattr(backend, name).dtype)
+                          for name in STACKED})
+    fabric = None
+    if conf.transport == 1 and fabric_supported(mapping):
+        fabric = FabricStacks(mapping, specs, conf.replicas)
     with torch.inference_mode(False), torch.no_grad():
         for li, (index, moe) in enumerate(moes):
             backend = _ring_buddy._backend(moe)
-            backend.quant_method.transform_weights(backend)
             owner_state = getattr(moe, "_replicated_experts", None)
             stacks = {}
             for name in STACKED:
                 param = getattr(backend, name)
                 own = param.data
-                stack = torch.zeros((BLOCK + conf.replicas, *own.shape[1:]), dtype=own.dtype, device=own.device)
+                if fabric is not None:
+                    stack = fabric.stacks[li][name]
+                    stack[BLOCK:].zero_()
+                else:
+                    stack = torch.zeros((BLOCK + conf.replicas, *own.shape[1:]), dtype=own.dtype, device=own.device)
                 stack[:BLOCK].copy_(own)
                 param.data = stack[:BLOCK]
                 if owner_state is not None and name in owner_state.stacks:
@@ -687,14 +879,19 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
         _assign.load_library()
 
     _tp_agreement.agreed_install(mapping, build, (ValueError, RuntimeError, OSError))
-    store = ReplicaStore(stacks_all, mapping, conf.replicas)
+    store = ReplicaStore(stacks_all, mapping, conf.replicas, fabric=fabric)
     check = (os.environ.get(CHECK_ENV) or "").strip() == "1"
     ctrl = Controller(layers, store, mapping, conf, check)
-    # The all-gather's communicator and connections now, before the KV cache is sized.
-    from tensorrt_llm._torch.distributed import allgather
+    if fabric is None:
+        # The all-gather's communicator and connections now, before the KV cache is sized.
+        from tensorrt_llm._torch.distributed import allgather
 
-    got = allgather(store.stage, mapping, dim=0)
-    del got
+        got = allgather(store.stage, mapping, dim=0)
+        del got
+    torch.cuda.synchronize()
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    Distributed.get(mapping).tp_allgather(True)  # every rank's stacks are filled before any pull reads them
     if check:
         ctrl.agree_reference()
     for layer, stacks in zip(layers, stacks_all):
@@ -710,7 +907,11 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
         f"{TAG}: {conf.replicas} replica slots per rank on {len(layers)} NVFP4 MoE layers "
         f"({ctrl.window}-expert window for {conf.min_rows}..{conf.max_rows}-row calls; first update after "
         f"{conf.first} serving forwards, then every {conf.period}; window decay 2^-{conf.decay_shift}, "
-        f"hysteresis {conf.hyst}; self-check {'on' if check else 'off'}); per rank +{added / 2**30:.2f} GiB "
+        f"hysteresis {conf.hyst}; "
+        + (f"fabric stacks, copy-engine pulls on a side stream, table switch {conf.switch_delay} forwards later"
+           if fabric is not None else "all-gather rounds on the forward stream")
+        + f", at most {conf.max_moves or 'any'} occupied slots changed per update; self-check "
+        f"{'on' if check else 'off'}); per rank +{added / 2**30:.2f} GiB "
         f"of device memory ({store.expert_bytes / 2**20:.2f} MiB per expert), "
         f"{torch.cuda.mem_get_info()[0] / 2**30:.2f} GiB free"
     )
