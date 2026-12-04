@@ -79,6 +79,7 @@ class Config:
     max_rows: int = 256
     pin_tile: int = 0  # 8: the prerouted calls of at most 64 rows run 8-token tiles (the runner's default config)
     persistent: int = 1  # with persistent_experts planned: calls the persistent kernel serves (<= 8 / 16 rows) run it
+    persistent_rows: int = 0  # 17..32: also the calls up to this many rows on the persistent kernel's batch builds
 
 
 def enabled(environ=os.environ) -> bool:
@@ -655,14 +656,15 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
                     from ...ops.moe import persistent_experts as _persistent
 
                     _persistent.EXTRA_WINDOWS.add(BLOCK + conf.replicas)
+                    rows_p = _persistent.WIDE_MAX_ROWS if plan.enabled("wide_persistent_experts") else _persistent.MAX_ROWS
+                    batch = _persistent.MAX_ROWS < conf.persistent_rows <= _persistent.BATCH_MAX_ROWS
                     layer.call = _ring_buddy._nvfp4_call(
                         backend,
                         moe.experts.routing_method,
                         persistent=True,
                         stacks={BLOCK + conf.replicas: stacks},
-                        persistent_rows=(
-                            _persistent.WIDE_MAX_ROWS if plan.enabled("wide_persistent_experts") else _persistent.MAX_ROWS
-                        ),
+                        persistent_rows=conf.persistent_rows if batch else rows_p,
+                        persistent_batch=batch,
                     )
                 else:
                     layer.call = _ring_buddy._nvfp4_call(backend, moe.experts.routing_method)
