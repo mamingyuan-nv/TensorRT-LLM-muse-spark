@@ -22,6 +22,7 @@ Every decision depends on the row count and the configuration only, so both inst
 from __future__ import annotations
 
 import contextlib
+import os
 import types
 from typing import Iterator, List, Optional
 
@@ -83,6 +84,68 @@ class Ep16Switch:
 
 
 _NOTED = set()
+_PREROUTED = os.environ.get(_ep16.PREROUTED_ENV, "0") == "1"
+#: (device, rows) -> the expert op's per-slot index scratch of the prerouted call
+_DUMMY = {}
+
+
+def _prerouted_tactic(moe, stacks, x2):
+    """The ``(tile, config)`` the stock runner call of these 2R rows on the 64-expert window runs (the autotuner's
+    cached choice, else its fallback), or None (tuning, no prerouted op): ring_buddy's lookup without its tile limit."""
+    from ..replicated_experts import ring_buddy as _rb
+
+    from ...ops.moe import prerouted_experts as _pr
+
+    if not _pr.available() or _rb._prerouted_ext("moe3") is None:
+        return None
+    backend = _rb._backend(moe)
+    rows = x2.fp4_tensor.shape[0]
+    key = ("ep16_tactic", x2.fp4_tensor.device.index, rows)
+    if key in _DUMMY:
+        return _DUMMY[key]
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    if AutoTuner.get().is_tuning_mode:
+        return None
+    ids = torch.zeros((rows, 8), dtype=torch.int32, device=x2.fp4_tensor.device)
+    wts = torch.zeros((rows, 8), dtype=torch.bfloat16, device=x2.fp4_tensor.device)
+    saved = _rb._prerouted_tile
+    _rb._prerouted_tile = lambda r: max(8, 1 << max(-(-r * 8 // 64) - 1, 0).bit_length())  # accept the fallback tile
+    try:
+        tactic = _rb._stock_tactic(
+            x2, x2.scaling_factor.reshape(-1).view(torch.float8_e4m3fn), stacks, ids, wts,
+            backend.w3_w1_weight.shape[-2] // 2, stacks["w3_w1_weight"].shape[0],
+            moe.experts.routing_method.routing_method_type, _rb._act_type(backend), backend.max_num_tokens)
+    finally:
+        _rb._prerouted_tile = saved
+    if tactic is not None and tactic[0] not in (8, 16, 32, 64, 128):
+        tactic = None
+    _DUMMY[key] = tactic
+    _note(f"prerouted tactic for {rows} rows: {tactic}")
+    return tactic
+
+
+def _prerouted_call(moe, stacks, x2, local, wbf16, meta, tactic):
+    """FC1 / FC2 of the 2R-row call on the placement's routing tables (``fp4_block_scale_moe_prerouted``)."""
+    from ..replicated_experts import ring_buddy as _rb
+
+    ext = _rb._prerouted_ext("moe3")
+    if ext is None:
+        return None
+    backend = _rb._backend(moe)
+    dev = x2.fp4_tensor.device
+    rows = x2.fp4_tensor.shape[0]
+    dummy = _DUMMY.get((dev, rows))
+    if dummy is None:
+        dummy = _DUMMY[(dev, rows)] = torch.zeros(rows * 8, dtype=torch.int32, device=dev)
+    return ext.moe(
+        x2.fp4_tensor, x2.scaling_factor.reshape(-1).view(torch.float8_e4m3fn),
+        stacks["w3_w1_weight"], stacks["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
+        stacks["w2_weight"], stacks["w2_weight_scale"].view(torch.float8_e4m3fn),
+        stacks["fc31_scale_c"], stacks["fc31_alpha"], stacks["fc2_alpha"],
+        local, wbf16, meta["e2p"], meta["p2t"], meta["c2b"], meta["c2m"], meta["nnc"], meta["tnp"], dummy,
+        256, 8, backend.w3_w1_weight.shape[-2] // 2, 0, stacks["w3_w1_weight"].shape[0],
+        tactic[0], tactic[1], _rb._act_type(backend), False)
 
 
 def _note(message: str) -> None:
@@ -125,8 +188,13 @@ def _wrap_experts(moe, switch: Ep16Switch, stacks, stacked_call) -> None:
             if tables is None:
                 raise RuntimeError(f"{_ep16.PARTITION_ENV}=table: layer has no _twin_ep16_tables from a balancer")
         x2, ids2, w2 = ws.dispatch(x, selected.contiguous(), weights.contiguous())
-        local, wbf16, mask = ws.place(ids2, w2, tables)
-        outputs = stacked_call(stacks, x2, local, wbf16)
+        tactic = _prerouted_tactic(moe, stacks, x2) if _PREROUTED else None
+        local, wbf16, mask, meta = ws.place(ids2, w2, tables, tactic[0] if tactic else 0)
+        outputs = None
+        if meta is not None:
+            outputs = _prerouted_call(moe, stacks, x2, local, wbf16, meta, tactic)
+        if outputs is None:
+            outputs = stacked_call(stacks, x2, local, wbf16)
         if outputs is None:
             raise RuntimeError("tep8x2_ep16: the stacked NVFP4 call declined the 2R-row call")
         ws.pending = (w2, mask, None, rows)

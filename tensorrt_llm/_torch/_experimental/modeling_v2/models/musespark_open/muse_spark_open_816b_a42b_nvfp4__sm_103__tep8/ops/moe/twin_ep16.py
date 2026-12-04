@@ -42,6 +42,10 @@ PARTITION_ENV = "TRTLLM_TWIN_EP16"
 ROWS_ENV = "TRTLLM_TWIN_EP16_ROWS"
 #: CTAs of the finalize kernel (all resident: at most the SM count).
 GRID_ENV = "TRTLLM_TWIN_EP16_GRID"
+#: ``TRTLLM_TWIN_EP16_PREROUTED=1`` (default off): the placement also writes the expert op's routing tables and FC1 /
+#: FC2 run on them (``fp4_block_scale_moe_prerouted``, the stock call's tactic) without the runner's routing kernel.
+#: Every expert row is the stock call's; only the order of an expert's rows in the permuted space differs.
+PREROUTED_ENV = "TRTLLM_TWIN_EP16_PREROUTED"
 
 HIDDEN = 4096
 TOP_K = 8
@@ -83,8 +87,10 @@ def partition() -> Optional[Partition]:
 def row_band() -> Tuple[int, int]:
     raw = os.environ.get(ROWS_ENV, "64:248").strip()
     lo, hi = (int(x) for x in raw.split(":"))
-    if not (8 <= lo <= hi <= 248 and lo % 8 == 0):
-        raise ValueError(f"{ROWS_ENV}={raw!r}: lo:hi with 8 <= lo <= hi <= 248, lo a multiple of 8")
+    # From 16 rows: at 8 rows (one request) pool_into_route's routed pool kernel places the experts itself, keyed by
+    # the ring placement state an armed EP16 forward switches off (a variant no warmup built).
+    if not (16 <= lo <= hi <= 248 and lo % 8 == 0):
+        raise ValueError(f"{ROWS_ENV}={raw!r}: lo:hi with 16 <= lo <= hi <= 248, lo a multiple of 8")
     return lo, hi
 
 
@@ -195,14 +201,26 @@ class TwinEp16Workspace:
                                 is_sf_swizzled=False)
         return x2, ids_2, w_2
 
-    def place(self, ids2: torch.Tensor, w2: torch.Tensor, tables=None):
-        """This rank's slot ids in the stack's id space, the BF16 weights and the row masks of the 2R rows.
+    def place(self, ids2: torch.Tensor, w2: torch.Tensor, tables=None, tile: int = 0):
+        """This rank's slot ids in the stack's id space, the BF16 weights and the row masks of the 2R rows; with
+        ``tile`` also the routing tables of the 64-expert window call for ``tile``-row tiles (``meta``: what
+        ``fp4_block_scale_moe_prerouted`` reads, as ``ring_buddy_assign``'s META), else ``meta`` None.
 
         ``tables``: ``(owner, local)`` of the TABLE partition (see ``Partition.TABLE``), else None."""
         rows2 = ids2.shape[0]
         local = torch.empty_like(ids2)
         wbf16 = torch.empty(ids2.shape, dtype=torch.bfloat16, device=ids2.device)
         mask = torch.empty(rows2, dtype=torch.int32, device=ids2.device)
+        meta = None
+        mptr = [0] * 6
+        if tile:
+            from .ring_buddy_assign import META_FIELDS, meta_sizes
+
+            sizes = meta_sizes(rows2, 64, tile)
+            meta = {name: torch.empty(sizes[name], dtype=torch.int32, device=ids2.device) for name in META_FIELDS}
+            mptr = [meta[name].data_ptr() for name in META_FIELDS]
+            meta["e2p"] = meta["e2p"].view(rows2, TOP_K)
+            meta["rows"], meta["tile"] = rows2, int(tile)
         owner_ptr = local_ptr = 0
         if tables is not None:
             owner, local_tab = tables
@@ -211,8 +229,8 @@ class TwinEp16Workspace:
                 raise ValueError("tep8x2_ep16 table partition: two int32 tensors of 256 entries expected")
             owner_ptr, local_ptr = owner.data_ptr(), local_tab.data_ptr()
         self.ext.place16(ids2, w2, rows2, self.tp_rank, self.instance, int(self.part is Partition.RING), local, wbf16,
-                         mask, int(self.pdl), owner_ptr, local_ptr)
-        return local, wbf16, mask
+                         mask, int(self.pdl), owner_ptr, local_ptr, int(tile), *mptr)
+        return local, wbf16, mask, meta
 
     def finalize(self, gemm2_output: torch.Tensor, indices: torch.Tensor, w2: torch.Tensor, norm_weight, eps: float,
                  mask: torch.Tensor, rows: int) -> torch.Tensor:

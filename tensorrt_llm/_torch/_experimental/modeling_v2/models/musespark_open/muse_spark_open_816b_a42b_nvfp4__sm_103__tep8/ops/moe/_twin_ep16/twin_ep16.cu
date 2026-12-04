@@ -126,6 +126,9 @@ __device__ __forceinline__ void pdl_wait(int pdl) {
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   }
 }
+__device__ __forceinline__ void pdl_wait_only(int pdl) {
+  if (pdl) asm volatile("griddepcontrol.wait;" ::: "memory");
+}
 // FP4 transport coding: -0 (nibble 8) -> +0, then -6 (nibble F) -> 8; decode 8 -> F.
 __device__ __forceinline__ uint32_t fp4_enc(uint32_t w) {
   uint32_t neg0 = ~(w ^ 0x88888888u);                       // bits set where the nibble equals 8 ...
@@ -203,12 +206,17 @@ __global__ void __launch_bounds__(256) k_disp16(const uint4* __restrict__ fp4, c
 __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, const float* __restrict__ wts, int rows,
                                                  int my_lr, int my_inst, int ring, int* local_ids,
                                                  __nv_bfloat16* wbf16, int* mask, int pdl,
-                                                 const int* __restrict__ owner, const int* __restrict__ local_tab) {
+                                                 const int* __restrict__ owner, const int* __restrict__ local_tab,
+                                                 int tile, int* e2p, int* p2t, int* c2b, int* c2m, int* nnc_out,
+                                                 int* tnp_out) {
   __shared__ unsigned int pres[16];
   __shared__ int load[16];
   __shared__ int tmax;
   __shared__ int moved[16];
-  pdl_wait(pdl);
+  __shared__ int ecnt[64], eoff[64], ecur[64];
+  // With routing tables (tile > 0) the prerouted FC1 reads them in its prologue before its own wait: trigger it only
+  // once they are written (below). Without, the dependent waits on this grid first: trigger at once.
+  if (tile > 0) pdl_wait_only(pdl); else pdl_wait(pdl);
   const int tid = threadIdx.x, slots = rows * 8;
   const int me_r = 2 * my_lr + my_inst;
   if (tid < 16) pres[tid] = 0u;
@@ -265,6 +273,46 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
     local_ids[s] = local;
     wbf16[s] = __float2bfloat16_rn(wts[s]);
     atomicOr(reinterpret_cast<unsigned int*>(mask) + (s >> 3), 1u << ((exec & 1) * 8 + (exec >> 1)));
+  }
+  if (tile <= 0) return;
+  // The routing tables of the 64-expert window call (as ring_buddy_assign's META): per local expert its slot count,
+  // tiles of `tile` rows laid out expert after expert; a slot's row = its expert's first row + its arrival order.
+  if (tid < 64) { ecnt[tid] = 0; ecur[tid] = 0; }
+  __syncthreads();
+  for (int s = tid; s < slots; s += blockDim.x) {
+    const int l = local_ids[s];
+    if (l < 64) atomicAdd(&ecnt[l], 1);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int run = 0;
+    for (int e = 0; e < 64; ++e) { eoff[e] = run; run += (ecnt[e] + tile - 1) / tile; }
+    *nnc_out = run;
+    *tnp_out = run * tile;
+  }
+  __syncthreads();
+  if (tid < 64) {
+    const int tiles = (ecnt[tid] + tile - 1) / tile;
+    for (int t = 0; t < tiles; ++t) {
+      const int cta = eoff[tid] + t;
+      c2b[cta] = tid;
+      c2m[cta] = min((cta + 1) * tile, eoff[tid] * tile + ecnt[tid]);
+    }
+  }
+  for (int s = tid; s < slots; s += blockDim.x) {
+    const int l = local_ids[s];
+    if (l < 64) {
+      const int row = eoff[l] * tile + atomicAdd(&ecur[l], 1);
+      e2p[s] = row;
+      p2t[row] = s >> 3;
+    } else {
+      e2p[s] = -1;
+    }
+  }
+  if (pdl) {
+    __syncthreads();
+    __threadfence();
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   }
 }
 
@@ -387,11 +435,14 @@ void disp16(torch::Tensor fp4, torch::Tensor sf, torch::Tensor ids, torch::Tenso
 
 void place16(torch::Tensor ids, torch::Tensor wts, int64_t rows, int64_t my_lr, int64_t my_inst, int64_t ring,
              torch::Tensor local_ids, torch::Tensor wbf16, torch::Tensor mask, int64_t pdl, int64_t owner,
-             int64_t local_tab) {
+             int64_t local_tab, int64_t tile, int64_t e2p, int64_t p2t, int64_t c2b, int64_t c2m, int64_t nnc,
+             int64_t tnp) {
   launch(k_place16, 1, 512, pdl != 0, (const int*)ids.data_ptr<int>(), (const float*)wts.data_ptr<float>(), (int)rows,
          (int)my_lr, (int)my_inst, (int)ring, local_ids.data_ptr<int>(),
          reinterpret_cast<__nv_bfloat16*>(wbf16.data_ptr()), mask.data_ptr<int>(), (int)pdl,
-         reinterpret_cast<const int*>(owner), reinterpret_cast<const int*>(local_tab));
+         reinterpret_cast<const int*>(owner), reinterpret_cast<const int*>(local_tab), (int)tile,
+         reinterpret_cast<int*>(e2p), reinterpret_cast<int*>(p2t), reinterpret_cast<int*>(c2b),
+         reinterpret_cast<int*>(c2m), reinterpret_cast<int*>(nnc), reinterpret_cast<int*>(tnp));
 }
 
 void fin16(torch::Tensor gemm, int64_t row_stride_v, int64_t nrows, torch::Tensor idx, torch::Tensor wts,
