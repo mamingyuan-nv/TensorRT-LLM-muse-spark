@@ -21,6 +21,9 @@ nothing here is imported and every call is today's):
   body launched as a PDL dependent of the logits' producer, releasing the (PDL) placement kernel at once;
 * ``push128`` (``ops/moe/router_push``): the router push routes the 113..128-row TP8 calls itself (step A) in a
   per-row-only build whose shared memory, hence residency, is the plain build's.
+* ``wide_cuda`` (implies ``wide``): the 129..256-row calls' split-K sum, routing, placement and tables in one CUDA
+  kernel after the router GEMM (``ops/moe/route_tail_cuda``; warp-level routing and placement, the served reduction
+  orders), instead of the sum, routing and placement kernels.
 
 Why not one kernel: a one-kernel version (one program per row: split-K sum, routing, then the last program to arrive
 placing every slot) gave the same bits but was not faster -- the per-row routing (1.9 us; 4.2 with ``TORCH_ORDER``)
@@ -70,8 +73,10 @@ def _modes(value: Optional[str]) -> frozenset:
     if value in ("1", "on"):
         return frozenset({"narrow", "wide"})
     modes = frozenset(v.strip() for v in value.split(",") if v.strip())
-    if not modes <= {"narrow", "wide", "push128"}:
-        raise ValueError(f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, push128")
+    if not modes <= {"narrow", "wide", "wide_cuda", "push128"}:
+        raise ValueError(f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, wide_cuda, push128")
+    if "wide_cuda" in modes:
+        modes = modes | {"wide"}
     return modes
 
 
@@ -98,6 +103,24 @@ def narrow_takes(rows: int) -> bool:
 
 def wide_takes(rows: int) -> bool:
     return "wide" in _MODES and rows in WIDE_ROWS
+
+
+def wide_cuda() -> bool:
+    """``wide_cuda``: the wide band's split-K sum, routing, placement and tables in the warp-level kernel
+    (``route_tail_cuda``) instead of the router GEMM's sum kernel, the routing kernel and the placement kernel."""
+    return "wide_cuda" in _MODES
+
+
+def gemm_partials(hidden_states: torch.Tensor, weight: torch.Tensor):
+    """The router GEMM of a call as ``router_gemm.RouterGemm`` launches it, without its sum: ``(partials, splits)``."""
+    from . import router_gemm as _rg
+
+    rows = hidden_states.shape[0]
+    split_count = _rg.splits(rows, _rg._sms_of(hidden_states.device.index))
+    partials = torch.empty((split_count, rows, EXPERTS), device=hidden_states.device, dtype=torch.float32)
+    build = _rg._staged if _rg.staged_takes(rows) else None
+    _rg._gemm(_rg.row_tile(rows), build)(hidden_states, weight, partials, split_count)
+    return partials, split_count
 
 
 # ---------------------------------------------------------------------------------------------------------------

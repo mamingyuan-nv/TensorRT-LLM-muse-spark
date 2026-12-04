@@ -168,6 +168,8 @@ if _TEP8_WIDE_BALANCE_ROWS and not 129 <= _TEP8_WIDE_BALANCE_ROWS <= 256:
 #: routing memo does not hold (no router-push step A) is routed by a PDL launch of ``_full_routing_kernel``'s body.
 #: ``push128`` is read by ``ops/moe/router_push``. ``1`` = narrow,wide, or a comma list (README 11.9).
 _ROUTE_TAIL_ENV = "MUSESPARK_OPEN_TEP8_ROUTE_TAIL"
+#: ``wide_cuda``: one control block per installed layer (``ops/moe/route_tail_cuda``)
+_ROUTE_TAIL_SLOTS: List[int] = []
 _route_tail = None
 if (_sm107_env(_ROUTE_TAIL_ENV, "") or "").strip().lower() not in ("", "0", "off"):
     from ...ops.moe import route_tail as _route_tail
@@ -780,12 +782,34 @@ def _route_tail_wide(moe, state: _State, hidden_states: torch.Tensor, weight: to
     tile = _route_tail_tile(moe, state, rows)
     if tile is None:
         return None
+    torch_order = bool(getattr(routing, "_full_routing_torch_order", False)) and rows > 128
+    if _route_tail.wide_cuda():
+        from ...ops.moe import route_tail_cuda as _route_tail_cuda
+
+        partials, split_count = _route_tail.gemm_partials(hidden_states, weight)
+        logits, selected, weights, local_ids, weights_bf16, stats, meta = _route_tail_cuda.wide(
+            partials,
+            split_count,
+            scale,
+            routing.e_score_correction_bias,
+            float(routing.renorm_eps),
+            torch_order,
+            state.rank,
+            tile,
+            state.route_tail_slot,
+        )
+        version = _version(logits)
+        routing._routing_memo = (logits, version, selected, weights)
+        state.placement = (logits, version, local_ids, weights_bf16, stats, state.default_window, meta)
+        state.last_stats = stats
+        _route_tail_logged("wide_cuda", rows, state)
+        return logits
     logits = _router_gemm.router_gemm(hidden_states, weight, scale)
     selected, weights = _route_tail.route(
         logits,
         routing.e_score_correction_bias,
         float(routing.renorm_eps),
-        bool(getattr(routing, "_full_routing_torch_order", False)) and rows > 128,
+        torch_order,
         pdl=False,
     )
     local_ids, weights_bf16, stats, meta = _route_tail.place_wide(selected, weights, state.rank, tile)
@@ -803,6 +827,13 @@ def _patch_routing(moe, state: _State) -> None:
     builtin_clear = routing.clear_routing_memo
     if _route_tail is not None:
         state.route_tail_tiles = {}
+        state.route_tail_slot = len(_ROUTE_TAIL_SLOTS)
+        _ROUTE_TAIL_SLOTS.append(state.route_tail_slot)
+        if _route_tail.wide_cuda():
+            from ...ops.moe import route_tail_cuda as _route_tail_cuda
+
+            # the layer's control block, zero, created before any capture
+            _route_tail_cuda.control(state.stacks["w3_w1_weight"].device, state.route_tail_slot)
         if _route_tail.wide_enabled() and _route_tail_layer(state):
             # the router GEMM hook (kernels/router_gemm/router.py) finds the layer's wide route tail here
             routing._route_tail_wide = functools.partial(_route_tail_wide, moe, state)
