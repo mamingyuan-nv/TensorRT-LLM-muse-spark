@@ -32,8 +32,10 @@
 //     the less loaded of its two holders (ties: the owner);
 //  4. repair: while a rank is above T*, push along a shortest path of the 8-rank residual
 //     graph (edge g -> h while an expert on g may run on h) from a rank above T* to one
-//     below it, by the path's bottleneck (bounded by MAX_AUG; T* is always reachable, so
-//     the bound only guards the kernel's run time);
+//     below it, by the path's bottleneck (level-synchronous bit-mask BFS in registers; a node's
+//     predecessor is the lowest-index frontier node reaching it, the target the lowest-index
+//     rank below T* of the first level that reaches one; bounded by MAX_AUG -- T* is always
+//     reachable, so the bound only guards the kernel's run time);
 //  5. which experts of a rank pair move: the pair's experts of each owner stay on it up to
 //     the count the flow leaves there, lowest ids first.
 //
@@ -78,14 +80,15 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __shared__ int cnt[kExperts];
     __shared__ int holderOf[kExperts];
     __shared__ short dest[kExperts];
+    __shared__ unsigned char toHolder[kExperts];
     __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
     __shared__ int fixedLoad[kRanks];
     __shared__ int pairCnt[kRanks * kRanks]; // [g * 8 + h], g < h: two-holder experts with holders {g, h}
     __shared__ int flow[kRanks * kRanks];    // [g * 8 + h]: two-holder experts on g that may run on h
-    __shared__ int loads[kRanks];
     __shared__ int placed[kRanks];
     __shared__ int red[kThreads / 32];
     __shared__ int tStar;
+    __shared__ unsigned long long loadsPacked;
     __shared__ int augs;
     __shared__ int lcnt[kMaxWindow + 1];
     __shared__ int ctaOff[kMaxWindow + 1];
@@ -111,7 +114,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         int const g = selected[s];
         if (g >= 0 && g < kExperts)
         {
-            atomicAdd(&cnt[g], 1);
+            cnt[g] = 1; // presence only (same value from every writer)
         }
     }
     __syncthreads();
@@ -194,10 +197,11 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         }
         tStar = t;
         // The start: owner-only experts on their owner, two-holder experts in id order on the less
-        // loaded holder (ties: the owner).
+        // loaded holder (ties: the owner). Loads packed 8 bits per rank (a rank holds at most 64 experts).
+        unsigned long long packed = 0ull;
         for (int g = 0; g < kRanks; ++g)
         {
-            loads[g] = fixedLoad[g];
+            packed |= static_cast<unsigned long long>(fixedLoad[g]) << (8 * g);
         }
         for (int o = 0; o < kRanks; ++o)
         {
@@ -211,82 +215,110 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
                 int const i = __ffs(bits) - 1;
                 bits &= bits - 1u;
                 int const h = holderOf[o * kBlock + i];
-                if (loads[h] < loads[o])
-                {
-                    loads[h] += 1;
-                    flow[h * kRanks + o] += 1;
-                }
-                else
-                {
-                    loads[o] += 1;
-                    flow[o * kRanks + h] += 1;
-                }
+                int const lo = static_cast<int>((packed >> (8 * o)) & 0xffull);
+                int const lh = static_cast<int>((packed >> (8 * h)) & 0xffull);
+                bool const move = lh < lo;
+                packed += 1ull << (8 * (move ? h : o));
+                toHolder[o * kBlock + i] = move ? 1 : 0;
             }
         }
-        // The repair: bottleneck pushes along shortest residual paths from above T* to below it.
+        loadsPacked = packed;
+    }
+    __syncthreads();
+    if (two)
+    {
+        int const from = toHolder[e] ? holder : owner;
+        int const to = toHolder[e] ? owner : holder;
+        atomicAdd(&flow[from * kRanks + to], 1);
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual
+        // paths (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier
+        // node with an edge to it; the target is the lowest-index rank below T* of the first level that
+        // reaches one. Push the path's bottleneck; repeat.
+        int const t = tStar;
+        unsigned long long packed = loadsPacked;
+        unsigned long long adj = 0ull; // bit g * 8 + h: flow[g][h] > 0
+        for (int k = 0; k < kRanks * kRanks; ++k)
+        {
+            adj |= static_cast<unsigned long long>(flow[k] > 0) << k;
+        }
         int n = 0;
         while (n < kMaxAug)
         {
-            int prev[kRanks];
-            int queue[kRanks];
-            unsigned seen = 0u;
-            int head = 0;
-            int tail = 0;
+            unsigned over = 0u;
+            unsigned under = 0u;
+#pragma unroll
             for (int g = 0; g < kRanks; ++g)
             {
-                prev[g] = -1;
-                if (loads[g] > t)
-                {
-                    seen |= 1u << g;
-                    queue[tail++] = g;
-                }
+                int const l = static_cast<int>((packed >> (8 * g)) & 0xffull);
+                over |= static_cast<unsigned>(l > t) << g;
+                under |= static_cast<unsigned>(l < t) << g;
             }
-            if (tail == 0)
+            if (over == 0u)
             {
                 break;
             }
+            unsigned seen = over;
+            unsigned frontier = over;
+            unsigned prev = 0xffffffffu; // nibble per node: its predecessor (0xf: none)
             int found = -1;
-            while (head < tail && found < 0)
+            for (int level = 0; level < kRanks && frontier != 0u && found < 0; ++level)
             {
-                int const g = queue[head++];
-                for (int h = 0; h < kRanks; ++h)
+                unsigned next = 0u;
+#pragma unroll
+                for (int g = 0; g < kRanks; ++g)
                 {
-                    if (!((seen >> h) & 1u) && flow[g * kRanks + h] > 0)
+                    if ((frontier >> g) & 1u)
                     {
-                        seen |= 1u << h;
-                        prev[h] = g;
-                        if (loads[h] < t)
+                        unsigned nb = static_cast<unsigned>((adj >> (8 * g)) & 0xffull) & ~seen & ~next;
+                        next |= nb;
+                        while (nb != 0u)
                         {
-                            found = h;
-                            break;
+                            int const h = __ffs(nb) - 1;
+                            nb &= nb - 1u;
+                            prev = (prev & ~(0xfu << (4 * h))) | (static_cast<unsigned>(g) << (4 * h));
                         }
-                        queue[tail++] = h;
                     }
                 }
+                seen |= next;
+                unsigned const hit = next & under;
+                if (hit != 0u)
+                {
+                    found = __ffs(hit) - 1;
+                }
+                frontier = next;
             }
             if (found < 0)
             {
                 break; // unreachable when t is Hall's bound; the placement so far is still a partition
             }
-            int d = t - loads[found];
+            int d = t - static_cast<int>((packed >> (8 * found)) & 0xffull);
             int c = found;
-            while (prev[c] >= 0)
+            for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
             {
-                d = min(d, flow[prev[c] * kRanks + c]);
-                c = prev[c];
-            }
-            d = min(d, loads[c] - t);
-            int const source = c;
-            c = found;
-            while (prev[c] >= 0)
-            {
-                int const p = prev[c];
-                flow[p * kRanks + c] -= d;
-                flow[c * kRanks + p] += d;
+                d = min(d, flow[p * kRanks + c]);
                 c = p;
             }
-            loads[source] -= d;
-            loads[found] += d;
+            int const source = c;
+            d = min(d, static_cast<int>((packed >> (8 * source)) & 0xffull) - t);
+            c = found;
+            for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
+            {
+                int const fw = flow[p * kRanks + c] - d;
+                flow[p * kRanks + c] = fw;
+                flow[c * kRanks + p] += d;
+                if (fw == 0)
+                {
+                    adj &= ~(1ull << (p * kRanks + c));
+                }
+                adj |= 1ull << (c * kRanks + p);
+                c = p;
+            }
+            packed -= static_cast<unsigned long long>(d) << (8 * source);
+            packed += static_cast<unsigned long long>(d) << (8 * found);
             ++n;
         }
         augs = n;

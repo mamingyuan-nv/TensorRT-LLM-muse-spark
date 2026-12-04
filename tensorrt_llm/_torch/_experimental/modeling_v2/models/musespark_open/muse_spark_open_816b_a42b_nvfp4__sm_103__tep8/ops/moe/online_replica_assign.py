@@ -30,7 +30,6 @@ from __future__ import annotations
 import functools
 import hashlib
 import threading
-from collections import deque
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -206,22 +205,29 @@ def reference(flat: Sequence[int], table: Sequence[int], rank: int, window: int)
             flow[o][h] += 1
     n = 0
     while n < 64:
-        prev = [-1] * RANKS
-        queue = deque(g for g in range(RANKS) if loads[g] > t)
-        if not queue:
+        over = [g for g in range(RANKS) if loads[g] > t]
+        if not over:
             break
-        seen = set(queue)
+        # level-synchronous: a node's predecessor is the lowest-index frontier node reaching it, the
+        # target the lowest-index rank below t of the first level that reaches one (the kernel's rule)
+        prev = [-1] * RANKS
+        seen = set(over)
+        frontier = over
         found = -1
-        while queue and found < 0:
-            g = queue.popleft()
-            for h in range(RANKS):
-                if h not in seen and flow[g][h] > 0:
-                    seen.add(h)
-                    prev[h] = g
-                    if loads[h] < t:
-                        found = h
-                        break
-                    queue.append(h)
+        for _ in range(RANKS):
+            if not frontier or found >= 0:
+                break
+            nxt = []
+            for g in sorted(frontier):
+                for h in range(RANKS):
+                    if h not in seen and h not in nxt and flow[g][h] > 0:
+                        nxt.append(h)
+                        prev[h] = g
+            seen |= set(nxt)
+            hits = [h for h in nxt if loads[h] < t]
+            if hits:
+                found = min(hits)
+            frontier = nxt
         if found < 0:
             break
         d = t - loads[found]
