@@ -1497,7 +1497,8 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svVerifyKernel(VerifyParams
 struct FullLayout
 {
     long long chain;  //!< [maxRows][1024][2]: (max, sum) of a thread's fold, from the previous rank
-    long long stats;  //!< [maxRows][2]: the row's max and total mass, from the last rank
+    long long final;  //!< [maxRows][1024][2]: (max, sum) of every thread's whole fold, from the last rank
+    long long stats;  //!< [maxRows][2]: (unused since the block reduce moved into full_verify)
     long long draftx; //!< [maxRows]: the BF16 logit of the draft token of this row, from its holder
     long long agg;    //!< [maxRequests][kFullChunks][32]: group sums of the residual
     long long lanes;  //!< [maxRequests][kMaxRanks][32]: per-thread sums of the boundary groups
@@ -1518,7 +1519,8 @@ __host__ __device__ inline FullLayout fullLayout(long long base, int maxRows, in
 {
     FullLayout l{};
     l.chain = base;
-    l.stats = l.chain + static_cast<long long>(maxRows) * kVerifyThreads * 2;
+    l.final = l.chain + static_cast<long long>(maxRows) * kVerifyThreads * 2;
+    l.stats = l.final + static_cast<long long>(maxRows) * kVerifyThreads * 2;
     l.draftx = l.stats + static_cast<long long>(maxRows) * 2;
     l.agg = l.draftx + maxRows;
     l.lanes = l.agg + static_cast<long long>(maxRequests) * kFullChunks * 32;
@@ -1577,6 +1579,7 @@ struct FoldParams
     unsigned long long timeoutNs;
 };
 
+//! Threads of a fold CTA: one CTA of the fused sampler's B threads per row.
 template <int B>
 __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
 {
@@ -1585,16 +1588,14 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
     int const K = p.rowsPerRequest - 1;
     FullLayout const L = fullLayout(p.base, p.maxRows, p.maxRequests);
     gridDependencyWait();
-    if (p.forceCounter != nullptr && row == 0 && t == 0)
-    {
-        p.forceCounter[0] += 1;
-    }
+    // full_verify reads nothing this kernel writes but through the exchange (polled): let it start now.
+    gridDependencyTrigger();
     float const temperature = p.temperatures[row];
     float const tempInv = temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon;
     // This shard's vectors of thread t, in order: v = t + B j within [rank * sv, (rank + 1) * sv).
     int const sv = p.shard / 4;
     int const first = p.rank * sv;
-    int lead = first + ((t - first) % B + B) % B;
+    int const lead = first + ((t - first) % B + B) % B;
     constexpr int kVecs = foldVecs<B>();
     float xs[kVecs * 4];
     int nv = 0;
@@ -1653,26 +1654,20 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
             }
         }
     }
+    uint2 const out = make_uint2(__float_as_uint(st.max), __float_as_uint(st.sum));
+    long long const slot = (static_cast<long long>(row) * kVerifyThreads + t) * 2;
     if (p.next != nullptr)
     {
-        uint32_t* const out = p.next + L.chain + (static_cast<long long>(row) * kVerifyThreads + t) * 2;
-        *reinterpret_cast<uint2*>(out) = make_uint2(__float_as_uint(st.max), __float_as_uint(st.sum));
+        *reinterpret_cast<uint2*>(p.next + L.chain + slot) = out;
     }
     else
     {
-        using BlockReduceOnline = cub::BlockReduce<OnlineSoftmax, B>;
-        __shared__ typename BlockReduceOnline::TempStorage temp;
-        OnlineSoftmax const rowStats = BlockReduceOnline(temp).Reduce(st, OnlineSoftmaxOp());
-        if (t == 0)
+        // The last rank: every thread's whole fold, to every rank (full_verify block-reduces them).
+        for (int i = 0; i < p.numPublish; ++i)
         {
-            for (int i = 0; i < p.numPublish; ++i)
-            {
-                uint32_t* const o = p.publish[i] + L.stats + static_cast<long long>(row) * 2;
-                *reinterpret_cast<uint2*>(o) = make_uint2(__float_as_uint(rowStats.max), __float_as_uint(rowStats.sum));
-            }
+            *reinterpret_cast<uint2*>(p.publish[i] + L.final + slot) = out;
         }
     }
-    gridDependencyTrigger();
 }
 
 struct MaxIntOp
@@ -1721,7 +1716,8 @@ struct FullParams
     float forceFrac;
     float const* forcePool;
     long long forcePoolMask;
-    long long const* forceCounter;
+    long long* forceCounter;
+    int* ticket; //!< finished-CTA count of a call (the last CTA bumps the forced acceptance's counter and resets it)
     float* debugRequest;
 };
 
@@ -1744,6 +1740,8 @@ struct FullShared
     float scanPrefix[kVerifyThreads / 32];
     float chunk[kChunk];
     unsigned long long stamp[8];
+    OnlineSoftmax groupAgg[kMaxRowsPerRequest][kVerifyThreads / 32];
+    long long forceCount;
 };
 
 //! The residual relu(target - draft) of this rank's elements of chunk `c`, thread tx's four items
@@ -1794,38 +1792,69 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
     int const V = p.vocab;
     int const numChunks = (V + kChunk - 1) / kChunk;
     FullLayout const L = fullLayout(p.base, p.maxRows, p.maxRequests);
-    gridDependencyWait();
+    // No griddepcontrol.wait: svFold, the kernel before, triggers at its start, and this kernel reads nothing it
+    // writes but through the exchange (polled); its other inputs were complete before svFold began.
     bool const stamps = p.debugRequest != nullptr;
     if (stamps && tid == 0)
     {
         s.stamp[0] = globalTimerNs();
     }
 
-    // --- Stage 1: the rows' (max, total) and the draft tokens' logits.
-    if (tid < RPR)
+    // --- Stage 1: every row's block reduce of the last rank's per-thread fold states, as the fused sampler's
+    // cub::BlockReduce<OnlineSoftmax, B> computes it (cub::WarpReduce per 32 threads, the group aggregates folded
+    // in order); then the draft tokens' logits.
     {
-        int const row = req * RPR + tid;
-        uint32_t* const st = p.copy + L.stats + static_cast<long long>(row) * 2;
-        uint2 const w = await2(st, p.status, p.timeoutNs);
-        *reinterpret_cast<uint2*>(st) = make_uint2(kSentinel, kSentinel);
-        s.rowMax[tid] = __uint_as_float(w.x);
-        s.rowScale[tid] = 1.0f / __uint_as_float(w.y);
-        float const t = p.temperatures[row];
-        s.tempInv[tid] = t > 0.0f ? 1.0f / t : 1.0f / kTempEpsilon;
-        int const k = p.topKs[row];
-        if ((k > 0 && k < V) || p.topPs[row] < 1.0f || p.minPs[row] > 0.0f)
+        int const fb = gridDim.x * RPR <= 128 ? 1024 : 512;
+        int const groups = fb / 32;
+        __shared__ cub::WarpReduce<OnlineSoftmax>::TempStorage warpTmpO[kVerifyThreads / 32];
+        for (int item = warp; item < RPR * groups; item += kVerifyThreads / 32)
         {
-            // A filtered row: its target distribution is not the unfiltered softmax this path reproduces.
-            atomicAdd(p.status + kStatusFilteredRows, 1);
+            int const j = item / groups;
+            int const g = item % groups;
+            int const row = req * RPR + j;
+            uint32_t* const w = p.copy + L.final + (static_cast<long long>(row) * kVerifyThreads + g * 32 + lane) * 2;
+            uint2 const v = await2(w, p.status, p.timeoutNs);
+            *reinterpret_cast<uint2*>(w) = make_uint2(kSentinel, kSentinel);
+            OnlineSoftmax const st{__uint_as_float(v.x), __uint_as_float(v.y), g * 32 + lane};
+            OnlineSoftmax const agg = cub::WarpReduce<OnlineSoftmax>(warpTmpO[warp]).Reduce(st, OnlineSoftmaxOp());
+            if (lane == 0)
+            {
+                s.groupAgg[j][g] = agg;
+            }
+            __syncwarp();
         }
-        if (tid < K)
+        if (tid == 0 && p.forceMode == 2)
         {
-            uint32_t* const dx = p.copy + L.draftx + row;
-            s.draftx[tid] = await(dx, p.status, p.timeoutNs);
-            *dx = kSentinel;
+            s.forceCount = p.forceCounter[0] + 1;
         }
+        __syncthreads();
+        if (tid < RPR)
+        {
+            int const row = req * RPR + tid;
+            OnlineSoftmax acc = s.groupAgg[tid][0];
+            for (int g = 1; g < groups; ++g)
+            {
+                acc = combineOnlineSoftmax(acc, s.groupAgg[tid][g]);
+            }
+            s.rowMax[tid] = acc.max;
+            s.rowScale[tid] = 1.0f / acc.sum;
+            float const t = p.temperatures[row];
+            s.tempInv[tid] = t > 0.0f ? 1.0f / t : 1.0f / kTempEpsilon;
+            int const k = p.topKs[row];
+            if ((k > 0 && k < V) || p.topPs[row] < 1.0f || p.minPs[row] > 0.0f)
+            {
+                // A filtered row: its target distribution is not the unfiltered softmax this path reproduces.
+                atomicAdd(p.status + kStatusFilteredRows, 1);
+            }
+            if (tid < K)
+            {
+                uint32_t* const dx = p.copy + L.draftx + row;
+                s.draftx[tid] = await(dx, p.status, p.timeoutNs);
+                *dx = kSentinel;
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (stamps && tid == 0)
     {
@@ -2134,10 +2163,18 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
             if (p.forceMode == 2)
             {
                 long long const index
-                    = (p.forceCounter[0] * kForceCounterStride + static_cast<long long>(req) * kForceSlotStride)
+                    = (s.forceCount * kForceCounterStride + static_cast<long long>(req) * kForceSlotStride)
                     & p.forcePoolMask;
                 int const extra = p.forcePool[index] < p.forceFrac ? 1 : 0;
                 emitted = min(p.forceBase + extra, p.forceMax);
+                // Every CTA has read the counter at its start; the last one to finish advances it.
+                __threadfence();
+                if (atomicAdd(p.ticket, 1) == static_cast<int>(gridDim.x) - 1)
+                {
+                    p.forceCounter[0] = s.forceCount;
+                    *p.ticket = 0;
+                    __threadfence();
+                }
             }
         }
         p.outputEmitted[req] = emitted;
@@ -2373,7 +2410,7 @@ void fullVerify(at::Tensor const& local, int64_t rank, int64_t ranks, int64_t ro
     at::Tensor const& offset, int64_t copy, at::IntArrayRef publish, at::Tensor& outputTokens, at::Tensor& outputAccepted,
     at::Tensor& outputEmitted, at::Tensor& status, int64_t timeoutMs, std::optional<at::Tensor> debugRequest,
     int64_t forceMode, int64_t forceBase, int64_t forceMax, double forceFrac, std::optional<at::Tensor> const& forcePool,
-    std::optional<at::Tensor> const& forceCounter, bool pdl)
+    std::optional<at::Tensor> const& forceCounter, std::optional<at::Tensor> const& ticket, bool pdl)
 {
     int const requests = static_cast<int>(draftTokens.size(0));
     if (requests == 0)
@@ -2429,8 +2466,10 @@ void fullVerify(at::Tensor const& local, int64_t rank, int64_t ranks, int64_t ro
     p.forceFrac = static_cast<float>(forceFrac);
     p.forcePool = forcePool.has_value() ? forcePool->data_ptr<float>() : nullptr;
     p.forcePoolMask = forcePool.has_value() ? forcePool->numel() - 1 : 0;
-    p.forceCounter = forceCounter.has_value() ? reinterpret_cast<long long const*>(forceCounter->data_ptr<int64_t>()) : nullptr;
-    TORCH_CHECK(forceMode != 2 || (p.forcePool != nullptr && p.forceCounter != nullptr), "fractional forced acceptance needs the pool and counter");
+    p.forceCounter = forceCounter.has_value() ? reinterpret_cast<long long*>(forceCounter->data_ptr<int64_t>()) : nullptr;
+    p.ticket = ticket.has_value() ? ticket->data_ptr<int>() : nullptr;
+    TORCH_CHECK(forceMode != 2 || (p.forcePool != nullptr && p.forceCounter != nullptr && p.ticket != nullptr),
+        "fractional forced acceptance needs the pool, the counter and the ticket");
     p.debugRequest = debugRequest.has_value() ? debugRequest->data_ptr<float>() : nullptr;
     size_t const smemBytes = sizeof(FullShared);
     static bool configured = false;
@@ -2587,7 +2626,7 @@ TORCH_LIBRARY(musespark_open_sharded_verify, m)
         "Tensor min_ps, Tensor draft_tokens, Tensor draft_probs, Tensor slot_ids, Tensor seed, Tensor offset, int copy, "
         "int[] publish, Tensor(a!) output_tokens, Tensor(b!) output_accepted, Tensor(c!) output_emitted, "
         "Tensor(d!) status, int timeout_ms, Tensor? debug_request, int force_mode, int force_base, int force_max, "
-        "float force_frac, Tensor? force_pool, Tensor? force_counter, bool pdl) -> ()");
+        "float force_frac, Tensor? force_pool, Tensor? force_counter, Tensor? ticket, bool pdl) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(musespark_open_sharded_verify, CUDA, m)

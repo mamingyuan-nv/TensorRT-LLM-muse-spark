@@ -971,7 +971,6 @@ class TargetHeadDFlashWorker(DFlashWorker):
                 head.soft_cap,
                 ws.status,
                 pdl=head.pdl,
-                force_counter=counter,
             )
             accepted_tokens, num_accepted_tokens, _ = _sv.full_verify(
                 ws,

@@ -150,6 +150,7 @@ class LocalExchange:
         words = total_words(ranks, max_rows, max_requests)
         self.copies = [torch.full((words,), -1, dtype=torch.int32, device=device) for _ in range(ranks)]
         self.buffer = self.copies[0]
+        self.ticket = torch.zeros(1, dtype=torch.int32, device=device)
 
     @property
     def copy_ptr(self) -> int:
@@ -216,6 +217,7 @@ class ShardedVerifyWorkspace:
             with torch.cuda.device(self.device):
                 self.copy.fill_(-1)
                 self.status = torch.zeros(STATUS_WORDS, dtype=torch.int32, device=self.device)
+                self.ticket = torch.zeros(1, dtype=torch.int32, device=self.device)
                 torch.cuda.synchronize(self.device)
         except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
             error = exc
@@ -367,9 +369,8 @@ def fold(
     soft_cap: float,
     status: torch.Tensor,
     pdl: bool = False,
-    force_counter: Optional[torch.Tensor] = None,
 ) -> None:
-    """The full path's first kernel (``force_counter``, when given, is bumped once, as ``select`` does): rank ``rank``'s leg of every (row, thread) online-softmax fold, handed on
+    """The full path's first kernel: rank ``rank``'s leg of every (row, thread) online-softmax fold, handed on
     to the next rank; the last rank publishes every row's (max, total) and each holder its draft-token logits."""
     m, inv, cap = cap_constants(multiplier, soft_cap)
     torch.ops.musespark_open_sharded_verify.fold(
@@ -390,7 +391,7 @@ def fold(
         exchange.publish_of(rank),
         status,
         int(POLL_TIMEOUT_S * 1000),
-        force_counter,
+        None,
         bool(pdl),
     )
 
@@ -419,7 +420,8 @@ def full_verify(
     force_pool: Optional[torch.Tensor] = None,
     force_counter: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The full path's second kernel: ``verify``'s outputs for rows without filters."""
+    """The full path's second kernel: ``verify``'s outputs for rows without filters. With the fractional forced
+    acceptance the counter is read at the start of every CTA and advanced by the last one (``exchange.ticket``)."""
     m, inv, cap = cap_constants(multiplier, soft_cap)
     requests = int(draft_tokens.shape[0])
     dev = draft_tokens.device
@@ -462,6 +464,7 @@ def full_verify(
         float(force[3]),
         force_pool,
         force_counter,
+        exchange.ticket,
         bool(pdl),
     )
     return out, emitted, accepted
