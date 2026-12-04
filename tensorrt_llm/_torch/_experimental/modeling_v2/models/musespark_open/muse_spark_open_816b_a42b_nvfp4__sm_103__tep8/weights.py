@@ -112,6 +112,13 @@ def install_loaded_features(
                 "transport"
             )
         pool_direct.install_sites(text_model, mapping)
+    # tep8x2_ep16 (TRTLLM_TWIN_EP16 with the executor's TRTLLM_TWIN_LOCKSTEP; off: nothing is imported): after the
+    # expert paths whose stacks it reads, before next_qkv_prefetch's wrapper, which then wraps it. Collective over both
+    # paired instances.
+    if os.environ.get("TRTLLM_TWIN_EP16", "off").strip().lower() not in ("", "off", "0"):
+        from .kernels.twin_ep16 import install as _twin_ep16
+
+        _twin_ep16.install(text_model, mapping)
     if plan.enabled("next_qkv_prefetch"):
         from .kernels.next_qkv_prefetch import prefetch as _qkv_prefetch
 

@@ -852,6 +852,9 @@ class DecodeTarget:
         hot_armed = hot is not None and hot.takes(rows)
         batch = self.batch_dense_gemms
         batch_armed = batch is not None and batch.takes(rows)
+        # tep8x2_ep16 (kernels/twin_ep16): installed at weight load; armed on the executor's lockstep steps.
+        ep16 = getattr(core, "_twin_ep16", None)
+        ep16_armed = ep16 is not None and ep16.takes(rows)
 
         layers = core.layers
         precomputed_attn_input = first_attn_input
@@ -874,6 +877,7 @@ class DecodeTarget:
             hot.armed() if hot_armed else contextlib.nullcontext(),
             batch.armed() if batch_armed else contextlib.nullcontext(),
             model_boundary.armed() if model_boundary is not None else contextlib.nullcontext(),
+            ep16.armed() if ep16_armed else contextlib.nullcontext(),
         ):
             for index, decoder_layer in enumerate(layers):
                 if index == early_index:
