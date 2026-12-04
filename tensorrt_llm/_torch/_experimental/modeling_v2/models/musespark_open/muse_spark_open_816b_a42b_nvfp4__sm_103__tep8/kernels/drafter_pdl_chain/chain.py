@@ -105,6 +105,7 @@ from tensorrt_llm.logger import logger
 
 from ...ops.gemm.fixed_low_m_gemm import device_capability
 from ...ops.spec.drafter_silu_and_mul import drafter_silu_and_mul
+from ...sm107_defaults import sm103_tep8_f11 as _sm103_tep8_f11
 
 #: The drafter block rows of one request, K + 1 = 8: the width ``pdl_conv`` / ``pdl_merge`` /
 #: ``pdl_silu`` require a fixed tactic at, and the ``pdl_head`` / ``selector_fork`` step.
@@ -114,6 +115,20 @@ ROWS = 8
 #: K = 7, at most the fixed GEMM's ``MAX_M`` of 32 rows. A width is taken when the
 #: drafter's tactic table covers every successor at it (``entry_rows``).
 ENTRY_ROW_CANDIDATES = (8, 16, 24, 32)
+
+#: Opt-in (default off): ``MUSESPARK_OPEN_SM103_TEP8_DRAFTER_WIDE_TRIGGERS=1`` (sm_103 TEP8 under
+#: ``MUSESPARK_OPEN_SM103_TEP8_F11=1``; read at import) lets the conv and silu triggers also act on the blocks of
+#: 5..16 requests (40..128 rows). Each trigger takes such a width when its own successor has a fixed tactic there in
+#: every layer (``wide_trigger_rows``): the attention convolution's ``qkv_proj``, the MLP convolution's
+#: ``gate_up_proj``, the silu's ``down_proj`` -- with the TP8 table's 64-wide entries that is 40..64 rows for all
+#: three, with ``MUSESPARK_OPEN_SM103_TEP8_DRAFTER_TOL_GEMMS=1`` (``ops/gemm/drafter_tol_gemm``) also the widths
+#: its table adds. The merge trigger keeps ``MERGE_ENTRY_ROWS_BY_SM``. Launches only: the same bits.
+SM103_TEP8_DRAFTER_WIDE_TRIGGERS_ENV = "MUSESPARK_OPEN_SM103_TEP8_DRAFTER_WIDE_TRIGGERS"
+WIDE_ENTRY_ROW_CANDIDATES = (
+    tuple(range(40, 129, 8))
+    if os.environ.get(SM103_TEP8_DRAFTER_WIDE_TRIGGERS_ENV, "").strip() == "1" and _sm103_tep8_f11()
+    else ()
+)
 
 #: The block widths of the merge trigger per compute capability (``trigger_rows``), among
 #: those of ``entry_rows``. sm103: one to four requests. sm107: the one-request block only.
@@ -239,6 +254,28 @@ def entry_rows(draft_model: nn.Module) -> frozenset:
         ):
             rows.append(width)
     return frozenset(rows)
+
+
+def wide_trigger_rows(draft_model: nn.Module) -> dict[str, frozenset]:
+    """The widths of ``WIDE_ENTRY_ROW_CANDIDATES`` each trigger takes: ``attention_convs`` where every layer's
+    ``qkv_proj`` has a fixed tactic, ``mlp_convs`` where every ``gate_up_proj`` has, ``silu`` where every
+    ``down_proj`` has. Rank-uniform (the drafter's shapes and its TP table)."""
+    successors = {
+        "attention_convs": lambda layer: layer.self_attn.qkv_proj,
+        "mlp_convs": lambda layer: layer.mlp.gate_up_proj,
+        "silu": lambda layer: layer.mlp.down_proj,
+    }
+    return {
+        kind: frozenset(
+            width
+            for width in WIDE_ENTRY_ROW_CANDIDATES
+            if all(
+                _fixed_tactic_reason(successor(layer), width, "") is None
+                for layer in draft_model.model.layers
+            )
+        )
+        for kind, successor in successors.items()
+    }
 
 
 class EntryTriggerGatedMLP(GatedMLP):
@@ -548,11 +585,13 @@ def install(llm: nn.Module, mapping=None) -> frozenset:
     before = installed(llm)
     draft_model = llm.draft_model
     widths = entry_rows(draft_model)
-    for conv in list(draft_model.attention_convs) + list(draft_model.mlp_convs):
-        conv._pdl_conv = True
-        conv._pdl_entry_rows = widths
+    wide = wide_trigger_rows(draft_model)
+    for kind in ("attention_convs", "mlp_convs"):
+        for conv in getattr(draft_model, kind):
+            conv._pdl_conv = True
+            conv._pdl_entry_rows = widths | wide[kind]
     merge_rows = widths & trigger_rows(MERGE_ENTRY_ROWS_BY_SM)
-    silu_rows = widths & trigger_rows(SILU_ENTRY_ROWS_BY_SM)
+    silu_rows = (widths & trigger_rows(SILU_ENTRY_ROWS_BY_SM)) | wide["silu"]
     draft_model._pdl_merge = True
     draft_model._pdl_merge_rows = merge_rows
     for layer in draft_model.model.layers:
@@ -572,7 +611,14 @@ def install(llm: nn.Module, mapping=None) -> frozenset:
         logger.info(
             f"[musespark_open] {','.join(sorted(changed))}: drafter PDL chain installed "
             f"(in place: {','.join(sorted(now))}; block rows with the conv trigger "
-            f"{_widths(widths)}, the silu trigger {_widths(silu_rows)}, "
+            f"{_widths(widths)}, "
+            + (
+                f"the attention / MLP conv triggers also {_widths(wide['attention_convs'])} / "
+                f"{_widths(wide['mlp_convs'])}, "
+                if WIDE_ENTRY_ROW_CANDIDATES
+                else ""
+            )
+            + f"the silu trigger {_widths(silu_rows)}, "
             f"the merge trigger {_widths(merge_rows)})"
         )
     return changed
