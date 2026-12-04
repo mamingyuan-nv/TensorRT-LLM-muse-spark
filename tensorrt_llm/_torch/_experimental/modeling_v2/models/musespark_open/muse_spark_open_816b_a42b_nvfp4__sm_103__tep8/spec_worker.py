@@ -125,6 +125,14 @@ if _TEP8_FC_SHARD_WIDE not in ("", "0"):
         64 if _TEP8_FC_SHARD_WIDE == "1" else max(8, min(128, int(_TEP8_FC_SHARD_WIDE)))
     )
 
+#: Opt-in: ``MUSESPARK_OPEN_TEP8_FC_SHARD_CHUNKED=N`` (N rows, at most 1024; default unset = off) lets TP8 calls of
+#: ``FC_SHARD_MAX_ROWS + 1``..N rows (decode steps of 17..31 requests at K + 1 = 8 under a 128-row bound) run the
+#: sharded ``fc`` too: one GEMM on the rank's [1024, 40960] block for all rows, then the fabric projection gather in
+#: consecutive calls of at most ``FC_SHARD_MAX_ROWS`` rows (the workspace double-buffers consecutive calls), joined by
+#: rows. Not bitwise against the replicated cuBLAS GEMM (another K split); only draft tokens can move. Calls above N
+#: rows (prefill chunks) run the built-in.
+TEP8_FC_SHARD_CHUNKED_ROWS = int(_sm107_env("MUSESPARK_OPEN_TEP8_FC_SHARD_CHUNKED", "0") or 0)
+
 #: Opt-in: ``MUSESPARK_OPEN_TEP8_FC_GATHER_PROGRAMS=N`` launches the TP8 fc gather (the built-in
 #: ``_gather_columns`` kernel on the fc's own workspace) with N programs instead of the built-in's 32, so a call of up
 #: to N * 256 / 512 rows is one tile per program (the kernel polls each peer's slot once per tile, in sequence). The
@@ -258,12 +266,19 @@ def sharded_project_target_hidden(
     state: Optional[ShardedFc] = self.__dict__.get("_fc_shard")
     weight = self.fc.weight
     x = hidden_states.to(weight.dtype)
+    chunked = (
+        state is not None
+        and state.max_rows is not None
+        and state.world == 8
+        and x.dim() == 2
+        and state.max_rows < x.shape[0] <= min(TEP8_FC_SHARD_CHUNKED_ROWS, 1024)
+    )
     if (
         state is None
         or self.fc.bias is not None
         or x.dim() != 2
         or x.shape[0] < 1
-        or (state.max_rows is not None and x.shape[0] > state.max_rows)
+        or (state.max_rows is not None and x.shape[0] > state.max_rows and not chunked)
         or x.dtype != torch.bfloat16
         or not weight.is_contiguous()
         or tuple(weight.shape) != (state.rows * state.world, x.shape[1])
@@ -272,6 +287,12 @@ def sharded_project_target_hidden(
     begin = state.rank * state.rows
     shard = weight.detach()[begin : begin + state.rows]
     local = _gemm(x.contiguous(), shard, state.enable_pdl)
+    if chunked:
+        step = state.max_rows
+        parts = [
+            state.gather.gather(local[r : r + step]) for r in range(0, local.shape[0], step)
+        ]
+        return self.hidden_norm(torch.cat(parts, dim=0))
     return self.hidden_norm(state.gather.gather(local))
 
 
