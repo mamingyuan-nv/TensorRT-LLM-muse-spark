@@ -3045,8 +3045,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """The grouped GEMM of ``Sm100BlockScaledContiguousGroupedGemmRunner`` (same inputs, same output
         ``c [permuted rows, n]``, every element ``(alpha[e] * acc).to(bf16)`` over the same K = 64 block-scaled MMAs)
         with the operands swapped: the weights are the MMA's M (``mma_tiler_mn[0]`` = 128 or 256 output features), the
-        permuted rows its N (``mma_tiler_mn[1]`` = 64 / 128 / 256 rows of one expert). ``tile_size`` is moe_sort's
-        tile (rows per ``tile_idx_to_group_idx`` entry, a multiple of the N tile). With ``tile_idx_to_mn_limit`` given,
+        permuted rows its N (``mma_tiler_mn[1]`` = 64 / 128 / 192 / 256 rows of one expert). ``tile_size`` is the rows per
+        ``tile_idx_to_group_idx`` entry (moe_sort's tile, or 192 for a layout padded to 192-row expert tiles; a multiple of
+        the N tile). With ``tile_idx_to_mn_limit`` given,
         N tiles and 32-row output subtiles past an expert's last row are skipped (their C rows are not written).
 
         ``trtllm_gen_m_shuffle``: the weights / scales are TRTLLM-gen's FC2 tensors (rows in shuffle_matrix_a order);
@@ -3077,9 +3078,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 raise ValueError(
                     f"{self.__class__.kernel_class.__name__} supports SM 100 (B200) and SM 103 (B300) only, but got SM {sm_version}"
                 )
-            if self.tile_size % 128 != 0:
+            if self.tile_size % 64 != 0:
                 raise ValueError(
-                    f"{self.__class__.kernel_class.__name__} needs a moe_sort tile that is a multiple of 128, got {self.tile_size}"
+                    f"{self.__class__.kernel_class.__name__} needs a group tile that is a multiple of 64, got {self.tile_size}"
                 )
 
         def unique_id(self):
@@ -3093,7 +3094,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                               **kwargs) -> List[Tuple[int, int]]:
             tactics = []
             for mma_m, cluster_m in ((256, 2), (128, 1)):
-                for mma_n in (64, 128, 256):
+                for mma_n in (64, 128, 192, 256):
                     if self.tile_size % mma_n == 0:
                         tactics.append(((mma_m, mma_n), (cluster_m, 1)))
             return tactics
@@ -3111,7 +3112,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             rows, k = a.size(0), a.size(1) * 2
             l, n_out = b.size(0), b.size(1)  # noqa: E741
             scale_k = k // self.scaling_vector_size
-            assert rows % self.tile_size == 0
+            assert rows % self.tile_size == 0 and rows % 128 == 0
             assert k % (self.scaling_vector_size * 4) == 0
             assert n_out % 128 == 0
             assert b.size(2) * 2 == k

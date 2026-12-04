@@ -86,8 +86,8 @@ class Sm100BlockScaledContiguousGroupedGemmSwapABKernel:
     Tile order: M fastest (raster along M), so all M tiles of one N tile (one group) are adjacent and the scheduler
     stops at the first N tile past ``num_non_exiting_tiles``.
 
-    :note: Constraints: MMA tiler M 128 (1-CTA) or 256 (2-CTA), N 64 / 128 / 256, ``group_tile_n`` a multiple of the
-        N tile and of 128; cluster N 1 (an N tile pair can span two groups).
+    :note: Constraints: MMA tiler M 128 (1-CTA) or 256 (2-CTA), N 64 / 128 / 192 / 256, ``group_tile_n`` a multiple of
+        the N tile and of 64 (rows in total a multiple of 128); cluster N 1 (an N tile pair can span two groups).
     """
 
     def __init__(
@@ -120,8 +120,8 @@ class Sm100BlockScaledContiguousGroupedGemmSwapABKernel:
             memory stages hold.
         """
         assert cluster_shape_mn[1] == 1, "swap-AB grouped GEMM: cluster N must be 1"
-        assert mma_tiler_mn[1] in (64, 128, 256), f"MMA N {mma_tiler_mn[1]} not supported"
-        assert group_tile_n % mma_tiler_mn[1] == 0 and group_tile_n % 128 == 0
+        assert mma_tiler_mn[1] in (64, 128, 192, 256), f"MMA N {mma_tiler_mn[1]} not supported"
+        assert group_tile_n % mma_tiler_mn[1] == 0 and group_tile_n % 64 == 0
         self.group_tile_n = group_tile_n
         self.trtllm_gen_m_shuffle = trtllm_gen_m_shuffle
         self.use_mn_limit = use_mn_limit
@@ -512,6 +512,25 @@ class Sm100BlockScaledContiguousGroupedGemmSwapABKernel:
             self.cluster_layout_sfb_vmnk.shape,
             internal_type=cutlass.Int16,
         )
+
+        if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 192):
+            x = tma_tensor_sfb.stride[0][1]
+            y = cute.ceil_div(tma_tensor_sfb.shape[0][1], 4)
+
+            new_shape = (
+                (tma_tensor_sfb.shape[0][0], ((2, 2), y)),
+                tma_tensor_sfb.shape[1],
+                tma_tensor_sfb.shape[2],
+            )
+            # Use right multiplication for ScaledBasis (3 * x instead of x * 3)
+            x_times_3 = 3 * x
+            new_stride = (
+                (tma_tensor_sfb.stride[0][0], ((x, x), x_times_3)),
+                tma_tensor_sfb.stride[1],
+                tma_tensor_sfb.stride[2],
+            )
+            tma_tensor_sfb_new_layout = cute.make_layout(new_shape, stride=new_stride)
+            tma_tensor_sfb = cute.make_tensor(tma_tensor_sfb.iterator, tma_tensor_sfb_new_layout)
 
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
@@ -1368,7 +1387,21 @@ class Sm100BlockScaledContiguousGroupedGemmSwapABKernel:
                 tCtAcc = tCtAcc_base[(None, None, None, acc_stage_index)]
 
                 tCtSFB_mma = tCtSFB
-                if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
+                if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 192):
+                    # If this is an ODD tile, shift the TMEM start address for cta_tile_shape_n=192 case by two words
+                    # (ignores first 64 columns of SFB)
+                    offset = (
+                        cutlass.Int32(2) if mma_tile_coord_mnl[1] % 2 == 1 else cutlass.Int32(0)
+                    )
+                    shifted_ptr = cute.recast_ptr(
+                        acc_tmem_ptr
+                        + tcgen05.find_tmem_tensor_col_offset(tCtAcc_base)
+                        + tcgen05.find_tmem_tensor_col_offset(tCtSFA)
+                        + offset,
+                        dtype=self.sf_dtype,
+                    )
+                    tCtSFB_mma = cute.make_tensor(shifted_ptr, tCtSFB_layout)
+                elif cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
                     # Move in increments of 64 columns of SFB
                     offset = cutlass.Int32((mma_tile_coord_mnl[1] % 2) * 2)
                     shifted_ptr = cute.recast_ptr(
@@ -2210,8 +2243,8 @@ class Sm100BlockScaledContiguousGroupedGemmSwapABKernel:
         # Skip invalid mma tile shape
         if mma_tiler_mn[0] not in (128, 256):
             is_valid = False
-        # Skip invalid mma tile n (192 does not divide the 128-row group tiles)
-        if mma_tiler_mn[1] not in (64, 128, 256):
+        # Skip invalid mma tile n
+        if mma_tiler_mn[1] not in (64, 128, 192, 256):
             is_valid = False
         # An N tile pair of a cluster can span two groups
         if cluster_shape_mn[1] != 1:
