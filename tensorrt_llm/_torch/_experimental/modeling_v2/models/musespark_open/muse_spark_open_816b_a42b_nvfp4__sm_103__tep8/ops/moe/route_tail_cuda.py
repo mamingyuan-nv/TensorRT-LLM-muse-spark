@@ -35,6 +35,7 @@ be resident at once (one per row, 512 threads; two per SM).
 from __future__ import annotations
 
 import ctypes
+from pathlib import Path
 from typing import Dict
 
 import torch
@@ -399,6 +400,13 @@ class _Kernel:
 
 #: The placement modes the kernel builds (``PLACE_MODE``).
 PLACE_MODES = {"ring": 0, "online": 1}
+#: ``online``'s S4 (``place_online``), passed to NVRTC as a header.
+ONLINE_HEADER = Path(__file__).resolve().parent / "_route_tail" / "place_online.cuh"
+
+
+def online_headers():
+    """The ``online`` build's headers for ``Placement.cuda_args``: ``(("place_online.cuh", source),)``."""
+    return (("place_online.cuh", ONLINE_HEADER.read_text()),)
 _KERNELS: Dict[tuple, _Kernel] = {}
 _CONTROL: Dict[int, torch.Tensor] = {}
 
