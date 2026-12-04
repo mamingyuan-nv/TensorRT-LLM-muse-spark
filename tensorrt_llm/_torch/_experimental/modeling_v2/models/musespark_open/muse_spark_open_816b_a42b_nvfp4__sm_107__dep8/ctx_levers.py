@@ -92,6 +92,17 @@ each is gated by a bitwise unit cell before any served run).
   attention forward holds it in a local until it returns anyway. GB300 lab OCI 1839895 (r25d P3): 8,192 rows prep 104.5 -> 60.0 us RoPE, 94.7 -> 52.7
   NoPE; norm-gate 63.7 -> 64.1 us; all bitwise. Named without ``prep_vec``, it raises.
 
+* ``dense_lt`` (GB300): the BF16 dense projections of a context step -- qkv+gate (18432 x 8192) and the MoE pooler
+  (4096 x 8192) from 2,048 rows, o_proj (8192 x 8192) from 8,192 (``kernels/dense_lt.DEFAULT_POLICY``;
+  ``TRTLLM_DENSE_LT_POLICY`` overrides it) -- run ``cublasLtMatmul`` on the 256x256 tile of the nvjet family F.linear's
+  heuristic takes at 128x256. These GEMMs run at the 1.4 kW power cap (SM clock ~1.35-1.4 GHz with the node's four GPUs
+  busy), so their time follows joules per GEMM; the wider tile reads fewer operand bytes per FLOP. Measured with all
+  four GPUs at the cap (opt/sol denselt_bench, 8,192 rows): the four projections -1.5 .. -2.2 % time and joules, clock
+  +110-130 MHz; with an MI context FMHA call per five sets -0.6 .. -1.1 %. Bitwise: the same K order and no split-K
+  (every policy shape at 2,048 .. 16,384 rows equal on four GPUs), and in the server the first call of each shape on
+  each rank is compared with the built-in method (a differing shape keeps the built-in method). Construct: the policy
+  modules' ``UnquantizedLinearMethod`` is re-classed as ``kernels/dense_lt.DenseLtMethod`` (agreed over the TP group);
+  every call outside the policy, below its rows, or inside a CUDA-graph capture runs the built-in method.
 * ``router_tail_ctx`` (GB300): where the large router's served split is 4 (rows >= 1,921 at 152 SMs) and the routing is
   the image's Torch-order fused kernel (the gen lever ``route_fused`` on this worker), ``Dep8MoE._d8_route`` takes the
   GEMM's split-K partials (``router_bf16x3_tiles.partials``: the router_tiles arm when that lever is installed, else
@@ -115,7 +126,7 @@ An unknown lever raises; nothing is silently ignored. A process with no ctx leve
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -128,7 +139,7 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 #: Every ctx lever, in install order.
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
-                           "context_mi_fmha", "mi_head_split")
+                           "context_mi_fmha", "mi_head_split", "dense_lt")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -757,6 +768,27 @@ def install_router_tail_ctx(text_model: Any) -> int:
     return _dispatch.agreed_install(_mapping(text_model), install)
 
 
+# ---------------------------------------------------------------------------------------------------------- dense_lt
+
+
+def install_dense_lt(text_model: Any) -> Tuple[int, List[Tuple[int, int]]]:
+    """``dense_lt``: the policy's BF16 projections on the 256x256 cuBLASLt tile (``kernels/dense_lt``). Returns (how many
+    modules, their (N, K) shapes). The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: off GB300, without a module of the policy's shapes, or without the 256x256 algo for one.
+    """
+    from .kernels import dense_lt as _dense_lt
+    from .layers import _mapping
+
+    sm = _device_sm()
+
+    def install():
+        return _dense_lt.install(text_model, sm)
+
+    return _dispatch.agreed_install(_mapping(text_model), install)
+
+
 # ------------------------------------------------------------------------------------------------------- construct
 
 
@@ -879,6 +911,15 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         described = install_mi_head_split(text_model)
         done.append("mi_head_split")
         logger.info(f"{_dispatch.TAG} dep8 ctx lever mi_head_split: {described}")
+    if "dense_lt" in names:
+        from .kernels import dense_lt as _dense_lt
+
+        count, shapes = install_dense_lt(text_model)
+        done.append("dense_lt")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever dense_lt: {count} BF16 projections ({shapes}) run the 256x256 cuBLASLt tile "
+            f"at the policy rows {sorted(_dense_lt.DenseLtMethod.policy.items())} (bitwise; first call per shape checked)"
+        )
     logger.info(f"{_dispatch.TAG} dep8 ctx levers ({ENV}): named {list(names)}; installed / checked {done} (CTX LEVER, not a fast path)")
     return tuple(done)
 
