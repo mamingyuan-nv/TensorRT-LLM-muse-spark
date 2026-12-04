@@ -162,3 +162,51 @@ def test_wide_norm_gate_pdl_declines():
     x2 = torch.randn(200, HQ * D, device=dev).to(torch.bfloat16)
     gate2 = torch.randn(200, HQ * D, device=dev).to(torch.bfloat16)
     assert _Gate(False).call(x2, gate2) is None  # the built-in would not launch the CuTe kernel
+
+
+#: MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS=18: the wide steps of 17 / 18 requests run CL8 (36 two-CTA clusters at most,
+#: the device's co-resident count, one wave when launched late). The scored configuration's calls the requests of a
+#: wide step are compared with: groups of 2..8 requests.
+SPLITS_18 = {17: (8, 5, 4), 18: (8, 8, 2)}
+
+
+def _scored(sb, monkeypatch):
+    for name, value in dict(_TEP8_SWA_CL8="1", _SWA_ONE2=True, _CL8_2CTA=True, _CL8_TEP8_MIN_REQUESTS=2).items():
+        monkeypatch.setattr(sb, name, value)
+
+
+@SM103
+@pytest.mark.parametrize("reqs", sorted(SPLITS_18))
+def test_cl8_to_18_requests_equals_the_scored_configuration(monkeypatch, reqs):
+    """CL8 口径逐位 at 17 / 18 requests: with the knob at 18 (late launch from 16) every request's output and every K/V
+    byte equal the scored configuration's calls (cap 8) on groups of the same requests; the layer-level gates take
+    the step (wide step, fused norm-gate up to 18 x 8 rows)."""
+    sb = _sb()
+    _scored(sb, monkeypatch)
+    s = _step(reqs, seed=31 + reqs)
+    torch.matmul(s["x"], s["w"].t(), out=s["qkv"])
+    monkeypatch.setattr(sb, "_CL8_TEP8_MAX_REQUESTS", 18)
+    monkeypatch.setattr(sb, "_CL8_TEP8_LATE_MIN_REQUESTS", 16)
+    assert sb.multi_max_requests(2) == 18 and sb.wide_step(2, reqs)
+    pool = s["pool"].clone()
+    out = _block(sb, s, pool)
+    torch.cuda.synchronize()
+    monkeypatch.setattr(sb, "_CL8_TEP8_MAX_REQUESTS", 8)
+    monkeypatch.setattr(sb, "_CL8_TEP8_LATE_MIN_REQUESTS", 0)
+    pool_ref = s["pool"].clone()
+    pda = importlib.import_module(f"{TARGET}.ops.attention.paged_decode_attention")
+    first = 0
+    for n in SPLITS_18[reqs]:
+        rs = slice(first * M, (first + n) * M)
+        q = s["qkv"][rs].contiguous()
+        gate = q[:, : 2 * HQ * D].view(n * M, HQ, 2 * D)[..., D:]
+        o = sb.swa_block_multi_attention(
+            q, pool_ref, s["table"][first:first + n].contiguous(), s["lens"][first:first + n].contiguous(),
+            torch.ones(1, dtype=torch.float32, device=pool.device), HQ, HKV, WINDOW, pda.window_splits(WINDOW), True,
+            fused_prep=True, cos_sin=s["cos_sin"], position_ids=s["positions"][rs].contiguous(), prep_eps=1e-6,
+            q_scale=0.125, qkv_permuted=False, gate=gate, gate_eps=1e-6, enable_pdl=True)
+        torch.cuda.synchronize()
+        assert torch.equal(out[rs].view(torch.int16), o.view(torch.int16)), f"requests {first}..{first + n - 1}"
+        first += n
+    assert torch.equal(pool.view(torch.uint8), pool_ref.view(torch.uint8))
+
