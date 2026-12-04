@@ -201,16 +201,20 @@ def reference(
     for e in present:
         if holder_of[e] < 0:
             loads[e // BLOCK] += 1
-    for e in present:
-        o, h = e // BLOCK, holder_of[e]
-        if h < 0:
-            continue
-        if loads[h] < loads[o]:
-            loads[h] += 1
-            flow[h][o] += 1
-        else:
-            loads[o] += 1
-            flow[o][h] += 1
+    # the start in rounds: round r takes every owner's r-th two-holder expert (id order), decided on the loads at the
+    # round's start (the kernel's warp-parallel rule)
+    lists = [[e for e in present if e // BLOCK == g and holder_of[e] >= 0] for g in range(RANKS)]
+    for r in range(max(len(x) for x in lists)):
+        placed_now = []
+        for g in range(RANKS):
+            if r < len(lists[g]):
+                e = lists[g][r]
+                h = holder_of[e]
+                move = loads[h] < loads[g]
+                placed_now.append((h, g) if move else (g, h))
+        for dst, other in placed_now:
+            loads[dst] += 1
+            flow[dst][other] += 1
     n = 0
     while n < 64:
         over = [g for g in range(RANKS) if loads[g] > t]

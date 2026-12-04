@@ -28,8 +28,9 @@
 //  2. T* = max over nonempty rank subsets U of ceil(N(U) / |U|), N(U) = selected experts
 //     whose holders all lie in U (Hall's condition for this transportation problem: the
 //     exact optimum; U = all ranks gives ceil(D / 8));
-//  3. a start: owner-only experts on their owner; every two-holder expert, in id order, on
-//     the less loaded of its two holders (ties: the owner);
+//  3. a start: owner-only experts on their owner; then in rounds, every owner's next two-holder
+//     expert (id order) on its holder when the holder's load at the round's start is below the
+//     owner's (ties: the owner);
 //  4. repair: while a rank is above T*, push along a shortest path of the 8-rank residual
 //     graph (edge g -> h while an expert on g may run on h) from a rank above T* to one
 //     below it, by the path's bottleneck (level-synchronous bit-mask BFS in registers; a node's
@@ -191,28 +192,58 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
 
     __syncthreads(); // the compacted start order
 
-    if (tid == 0)
+    if (warp == 0)
     {
-        // The start: owner-only experts on their owner, two-holder experts in id order on the less loaded holder
-        // (ties: the owner). Loads packed 8 bits per rank in one register (a rank holds at most 64 experts).
+        // The start, in rounds (lane g < 8 is owner g): owner-only experts on their owner; in round r every owner's
+        // r-th two-holder expert (id order) goes to its holder when the holder's load at the start of the round is
+        // below the owner's, else stays (decisions of one round read the loads before any of them; a rank's load
+        // then grows by the experts the round placed on it).
+        int ld = lane < kRanks ? fixedLoad[lane] : 0;
+        unsigned bits = 0u;
+        if (lane < kRanks)
+        {
+#pragma unroll
+            for (int h = 0; h < kRanks; ++h)
+            {
+                bits |= dmask[lane][h];
+            }
+        }
+        while (__any_sync(0xffffffffu, bits != 0u))
+        {
+            int dst = -1;
+            int x = -1;
+            int h = 0;
+            if (bits != 0u)
+            {
+                int const i = __ffs(bits) - 1;
+                bits &= bits - 1u;
+                x = lane * kBlock + i;
+                h = holderOf[x];
+            }
+            int const lh = __shfl_sync(0xffffffffu, ld, h & 31);
+            if (x >= 0)
+            {
+                bool const move = lh < ld;
+                dst = move ? h : lane;
+                toHolder[x] = move ? 1 : 0;
+            }
+#pragma unroll
+            for (int g = 0; g < kRanks; ++g)
+            {
+                unsigned const m = __ballot_sync(0xffffffffu, dst == g);
+                ld += lane == g ? __popc(m) : 0;
+            }
+        }
         unsigned long long packedStart = 0ull;
+#pragma unroll
         for (int g = 0; g < kRanks; ++g)
         {
-            packedStart |= static_cast<unsigned long long>(fixedLoad[g]) << (8 * g);
+            packedStart |= static_cast<unsigned long long>(__shfl_sync(0xffffffffu, ld, g)) << (8 * g);
         }
-#pragma unroll 4
-        for (int k = 0; k < nTwo; ++k)
+        if (lane == 0)
         {
-            int const x = fillE[k];
-            int const h = fillH[k];
-            int const o = x >> 5;
-            int const lo = static_cast<int>((packedStart >> (8 * o)) & 0xffull);
-            int const lh = static_cast<int>((packedStart >> (8 * h)) & 0xffull);
-            bool const move = lh < lo;
-            packedStart += 1ull << (8 * (move ? h : o));
-            toHolder[x] = move ? 1 : 0;
+            loadsPacked = packedStart;
         }
-        loadsPacked = packedStart;
     }
     __syncthreads();
     if (two)
