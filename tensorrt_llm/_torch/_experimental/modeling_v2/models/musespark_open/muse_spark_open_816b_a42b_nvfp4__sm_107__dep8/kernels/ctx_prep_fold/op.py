@@ -46,9 +46,12 @@ except ImportError:  # the pre-3.2 layout
 LOG2E = 1.4426950408889634
 #: Sequences one call takes (the step's context requests on a rank).
 MAX_SEQS = 64
-#: (row, head) items per program and warps (a GB300 sweep picks among these; every one stores the same bytes).
+#: The launch geometry: a (row block, head) grid of ``ITEMS`` rows of one head per program, ``WARPS`` warps (the
+#: fastest of a GB300 sweep of both grids at 8 .. 128 items and 1 .. 8 warps on 8,192-row calls: 80.8 us NoPE,
+#: 96.8 us RoPE; every geometry stores the same bytes).
+GRID2D = True
 ITEMS = 32
-WARPS = 4
+WARPS = 1
 
 
 @triton.jit
@@ -224,7 +227,7 @@ def ctx_prep_fold(
     o_scale: float = 1.0,
     items: int = ITEMS,
     warps: int = WARPS,
-    grid2d: bool = False,
+    grid2d: bool = GRID2D,
 ) -> None:
     """See the module docstring. ``qkv`` BF16 ``[rows, 2 (H + G) 64]`` (head-interleaved query / gate, then K, V);
     ``pool`` E4M3 ``[blocks, G, P, 64]``; ``block_tables`` int32 ``[seqs, 2, width]``; ``cu_q`` int32 ``[seqs + 1]``
