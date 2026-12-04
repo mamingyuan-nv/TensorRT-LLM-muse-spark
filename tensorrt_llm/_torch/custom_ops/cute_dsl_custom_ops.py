@@ -566,6 +566,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         Sm100BlockScaledContiguousGroupedGemmKernel
     from ..cute_dsl_kernels.blackwell.blockscaled_contiguous_grouped_gemm_finalize_fusion import \
         Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel
+    from ..cute_dsl_kernels.blackwell.blockscaled_contiguous_grouped_gemm_swapab import \
+        Sm100BlockScaledContiguousGroupedGemmSwapABKernel
     from ..cute_dsl_kernels.blackwell.blockscaled_contiguous_grouped_gemm_swiglu_fusion import \
         Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel
     from ..cute_dsl_kernels.blackwell.blockwise_gemm.blockwise_gemm import \
@@ -3037,6 +3039,182 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 l,
                 stream=stream,
             )
+            return c
+
+    class Sm100BlockScaledContiguousGroupedGemmSwapABRunner(TunableRunner):
+        """The grouped GEMM of ``Sm100BlockScaledContiguousGroupedGemmRunner`` (same inputs, same output
+        ``c [permuted rows, n]``, every element ``(alpha[e] * acc).to(bf16)`` over the same K = 64 block-scaled MMAs)
+        with the operands swapped: the weights are the MMA's M (``mma_tiler_mn[0]`` = 128 or 256 output features), the
+        permuted rows its N (``mma_tiler_mn[1]`` = 64 / 128 / 256 rows of one expert). ``tile_size`` is moe_sort's
+        tile (rows per ``tile_idx_to_group_idx`` entry, a multiple of the N tile). With ``tile_idx_to_mn_limit`` given,
+        N tiles and 32-row output subtiles past an expert's last row are skipped (their C rows are not written).
+
+        ``trtllm_gen_m_shuffle``: the weights / scales are TRTLLM-gen's FC2 tensors (rows in shuffle_matrix_a order);
+        C columns are written in logical order."""
+        kernel_class = Sm100BlockScaledContiguousGroupedGemmSwapABKernel
+        kernel_cache = dict()
+
+        def __init__(self,
+                     num_experts: int,
+                     top_k: int,
+                     num_local_experts: int,
+                     local_expert_offset: int,
+                     tile_size: int,
+                     output_dtype: torch.dtype,
+                     scaling_vector_size: int = 16,
+                     trtllm_gen_m_shuffle: bool = False):
+            super().__init__()
+            self.trtllm_gen_m_shuffle = trtllm_gen_m_shuffle
+            self.num_experts = num_experts
+            self.top_k = top_k
+            self.num_local_experts = num_local_experts
+            self.local_expert_offset = local_expert_offset
+            self.tile_size = tile_size
+            assert output_dtype == torch.bfloat16
+            self.output_dtype = output_dtype
+            self.scaling_vector_size = scaling_vector_size
+            if (sm_version := get_sm_version()) not in (100, 103):
+                raise ValueError(
+                    f"{self.__class__.kernel_class.__name__} supports SM 100 (B200) and SM 103 (B300) only, but got SM {sm_version}"
+                )
+            if self.tile_size % 128 != 0:
+                raise ValueError(
+                    f"{self.__class__.kernel_class.__name__} needs a moe_sort tile that is a multiple of 128, got {self.tile_size}"
+                )
+
+        def unique_id(self):
+            return (self.num_experts, self.top_k, self.num_local_experts,
+                    self.local_expert_offset, self.tile_size,
+                    self.output_dtype, self.scaling_vector_size,
+                    self.trtllm_gen_m_shuffle)
+
+        def get_valid_tactics(self, inputs: List[torch.Tensor],
+                              profile: OptimizationProfile,
+                              **kwargs) -> List[Tuple[int, int]]:
+            tactics = []
+            for mma_m, cluster_m in ((256, 2), (128, 1)):
+                for mma_n in (64, 128, 256):
+                    if self.tile_size % mma_n == 0:
+                        tactics.append(((mma_m, mma_n), (cluster_m, 1)))
+            return tactics
+
+        def forward(self, inputs: List[torch.Tensor],
+                    tactic: Optional[tuple]) -> torch.Tensor:
+            a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, \
+                tile_idx_to_mn_limit, num_non_exiting_tiles = inputs
+            assert a.dtype == torch.float4_e2m1fn_x2 and a.dim() == 2
+            assert b.dtype == torch.float4_e2m1fn_x2 and b.dim() == 3
+            assert a_sf.dtype == torch.uint8 and a_sf.dim() == 1
+            assert b_sf.dtype == torch.uint8 and b_sf.dim() == 3
+            assert alpha.dtype == torch.float32 and alpha.dim() == 1
+
+            rows, k = a.size(0), a.size(1) * 2
+            l, n_out = b.size(0), b.size(1)  # noqa: E741
+            scale_k = k // self.scaling_vector_size
+            assert rows % self.tile_size == 0
+            assert k % (self.scaling_vector_size * 4) == 0
+            assert n_out % 128 == 0
+            assert b.size(2) * 2 == k
+            assert a_sf.size(0) == rows * scale_k
+            assert b_sf.size(0) == l and b_sf.size(1) == n_out and b_sf.size(
+                2) == scale_k
+            assert alpha.size(0) == l
+            num_tiles = rows // self.tile_size
+            assert tile_idx_to_group_idx.dtype == torch.int32
+            assert tile_idx_to_group_idx.size() == (num_tiles, )
+            use_mn_limit = tile_idx_to_mn_limit is not None
+            if use_mn_limit:
+                assert tile_idx_to_mn_limit.dtype == torch.int32
+                assert tile_idx_to_mn_limit.size() == (num_tiles, )
+            assert num_non_exiting_tiles.dtype == torch.int32
+            assert num_non_exiting_tiles.numel() == 1
+
+            # tactic: (mma_tiler_mn, cluster_shape_mn[, kernel options as ((name, value), ...)])
+            opts = ()
+            if isinstance(tactic, tuple):
+                mma_tiler_mn, cluster_shape_mn = tactic[:2]
+                if len(tactic) > 2:
+                    opts = tuple(tactic[2])
+            else:
+                mma_tiler_mn, cluster_shape_mn = (256, 128), (2, 1)
+
+            c = torch.empty(rows, n_out, dtype=self.output_dtype,
+                            device=a.device)
+
+            w_ptr = make_ptr(cutlass.Float4E2M1FN, b.data_ptr(),
+                             cute.AddressSpace.gmem, assumed_align=32)
+            x_ptr = make_ptr(cutlass.Float4E2M1FN, a.data_ptr(),
+                             cute.AddressSpace.gmem, assumed_align=32)
+            w_sf_ptr = make_ptr(cutlass.Float8E4M3FN, b_sf.data_ptr(),
+                                cute.AddressSpace.gmem, assumed_align=16)
+            x_sf_ptr = make_ptr(cutlass.Float8E4M3FN, a_sf.data_ptr(),
+                                cute.AddressSpace.gmem, assumed_align=16)
+            alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(),
+                                 cute.AddressSpace.gmem)
+            t2g_ptr = make_ptr(cutlass.Int32, tile_idx_to_group_idx.data_ptr(),
+                               cute.AddressSpace.gmem)
+            t2lim_ptr = make_ptr(
+                cutlass.Int32, (tile_idx_to_mn_limit if use_mn_limit else
+                                tile_idx_to_group_idx).data_ptr(),
+                cute.AddressSpace.gmem)
+            nne_ptr = make_ptr(cutlass.Int32, num_non_exiting_tiles.data_ptr(),
+                               cute.AddressSpace.gmem)
+            c_ptr = make_ptr(cutlass.BFloat16, c.data_ptr(),
+                             cute.AddressSpace.gmem, assumed_align=16)
+            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+            cache_key = (self.scaling_vector_size, self.tile_size,
+                         tuple(mma_tiler_mn), tuple(cluster_shape_mn),
+                         self.trtllm_gen_m_shuffle, use_mn_limit, opts)
+            compiled_gemm = self.__class__.kernel_cache.get(cache_key)
+            if compiled_gemm is None:
+                gemm = self.__class__.kernel_class(
+                    sf_vec_size=self.scaling_vector_size,
+                    mma_tiler_mn=tuple(mma_tiler_mn),
+                    cluster_shape_mn=tuple(cluster_shape_mn),
+                    group_tile_n=self.tile_size,
+                    trtllm_gen_m_shuffle=self.trtllm_gen_m_shuffle,
+                    use_mn_limit=use_mn_limit,
+                    **dict(opts),
+                )
+                hardware_info = cutlass.utils.HardwareInfo()
+                max_active_clusters = hardware_info.get_max_active_clusters(
+                    cluster_shape_mn[0] * cluster_shape_mn[1])
+                compiled_gemm = cute.compile(
+                    gemm.wrapper,
+                    w_ptr,
+                    x_ptr,
+                    w_sf_ptr,
+                    x_sf_ptr,
+                    c_ptr,
+                    alpha_ptr,
+                    t2g_ptr,
+                    t2lim_ptr,
+                    nne_ptr,
+                    n_out,
+                    rows,
+                    k,
+                    l,
+                    scaling_vector_size=self.scaling_vector_size,
+                    max_active_clusters=max_active_clusters,
+                    stream=stream,
+                )
+                self.__class__.kernel_cache[cache_key] = compiled_gemm
+
+            compiled_gemm(w_ptr,
+                          x_ptr,
+                          w_sf_ptr,
+                          x_sf_ptr,
+                          c_ptr,
+                          alpha_ptr,
+                          t2g_ptr,
+                          t2lim_ptr,
+                          nne_ptr,
+                          n_out,
+                          rows,
+                          k,
+                          l,
+                          stream=stream)
             return c
 
     @torch.library.custom_op("trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell",
