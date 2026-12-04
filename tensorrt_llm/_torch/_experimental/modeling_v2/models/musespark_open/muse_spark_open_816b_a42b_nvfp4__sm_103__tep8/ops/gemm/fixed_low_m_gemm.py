@@ -29,6 +29,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import (
 
 from ...sm107_defaults import env as _sm107_env
 from ...sm107_defaults import sm103_tep8_f11 as _sm103_tep8_f11
+from . import drafter_tol_gemm as _drafter_tol
 
 #: The split-K tactic ``(mma_m, mma_n, split_k, ab_stages)`` per ``(M, K, N)`` of a
 #: tep8 drafter (two trays) on sm103, chosen on GB300 with cold weights and PDL on;
@@ -243,6 +244,17 @@ _DRAFTER_TILES = _sm107_env(SM103_TEP8_DRAFTER_TILES_ENV, "").strip()
 if _DRAFTER_TILES and _sm103_tep8_f11():
     SPLITK_TACTICS.update(_drafter_tile_overrides(_DRAFTER_TILES))
 
+#: Opt-in (default off): ``MUSESPARK_OPEN_SM103_TEP8_DRAFTER_TOL_GEMMS=1`` (``drafter_tol_gemm``) puts the sm103 TP8
+#: drafter's sites at the rows ``drafter_tol_gemm.TOL_TACTICS`` lists (40..128) on per-shape split-K tactics with
+#: their own split_k, replacing the entries above at those rows, and raises ``MAX_M`` to 128. Tolerance class: a
+#: row's bits are no longer its one-request bits where the split_k or the kernel changes. The context K/V GEMM has
+#: qkv's per-rank shape and takes the same entries.
+SM103_TEP8_DRAFTER_TOL_GEMMS = (
+    _sm107_env(_drafter_tol.TOL_ENV, "0").strip() == "1" and _sm103_tep8_f11()
+)
+if SM103_TEP8_DRAFTER_TOL_GEMMS:
+    SPLITK_TACTICS.update(_drafter_tol.TOL_TACTICS)
+
 #: The same for a tep4 drafter (one tray) on sm103: every TP-sharded projection is
 #: twice the tep8 one along its sharded dimension; the replicated convolution
 #: coefficient projection is the tep8 one. The fastest split-K tactic of each shape in
@@ -321,6 +333,8 @@ SPLITK_TACTICS_BY_SM_TP: dict[
 #: 40..64-row entries (``MUSESPARK_OPEN_TEP8_WIDE64_SPLITK=1``, which needs the split-K kernel's 64-wide
 #: tiles). Shapes no table lists still run the built-in GEMM.
 MAX_M = 64 if TEP8_WIDE64 and (TEP8_DRAFTER_WIDE or TEP8_FC_WIDE) else 32
+if SM103_TEP8_DRAFTER_TOL_GEMMS:
+    MAX_M = _drafter_tol.MAX_ROWS
 
 _DEVICE_CAPABILITY: tuple[int, int] | None = None
 
@@ -421,6 +435,9 @@ class FixedLowMGemm(OpWrapper):
         tactic: tuple[int, int, int, int],
         enable_pdl: bool,
     ) -> torch.Tensor:
+        if isinstance(tactic, _drafter_tol.TolTactic):
+            # Only the entries MUSESPARK_OPEN_SM103_TEP8_DRAFTER_TOL_GEMMS adds are TolTactic.
+            return _drafter_tol.run_tol(x, weight, tactic, enable_pdl)
         from .splitk_gemm import SplitKTactic, run_splitk_dense
 
         out = torch.empty((x.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
