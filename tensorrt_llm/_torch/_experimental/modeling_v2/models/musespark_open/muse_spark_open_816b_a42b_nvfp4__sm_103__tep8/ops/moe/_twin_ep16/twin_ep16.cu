@@ -117,8 +117,14 @@ __device__ __forceinline__ void ctrl_end(int* ctrl, int b) {
     }
   }
 }
+// PDL: wait for the producer, then at once let the next kernel launch (it waits for this one's completion itself in
+// griddepcontrol.wait before reading anything; every CTA of this grid is resident by the time the trigger fires, so a
+// dependent occupying SMs early cannot starve this grid's own exchange waits).
 __device__ __forceinline__ void pdl_wait(int pdl) {
-  if (pdl) asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (pdl) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
 }
 // FP4 transport coding: -0 (nibble 8) -> +0, then -6 (nibble F) -> 8; decode 8 -> F.
 __device__ __forceinline__ uint32_t fp4_enc(uint32_t w) {
