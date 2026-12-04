@@ -100,6 +100,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ... import dispatch as _tp_agreement
+from ...ops.moe import expert_prefetch as _expert_prefetch
 from ...ops.moe import prerouted_experts as _prerouted
 from ...ops.moe.ring_buddy_assign import (
     BLOCK,
@@ -645,6 +646,11 @@ def _patch_routing(moe, state: _State) -> None:
             and weights.is_contiguous()
             and not torch.compiler.is_compiling()
         ):
+            prefetch = _expert_prefetch.instance()
+            if prefetch is not None and state.kind == "nvfp4" and not state.half and state.block == 32:
+                # Before the placement kernel: the L2 fetches the first selected own-block experts' FC1
+                # weights while ring_buddy_assign and FC1's launch run (``ops/moe/expert_prefetch``).
+                prefetch.ask(selected, state.rank, state.stacks)
             meta = None
             if (
                 _TEP8_PREROUTED
@@ -1376,6 +1382,8 @@ def install(
             f"backend (this build registers no trtllm::{_prerouted.OP_NAME}); the 9..64-row "
             "NVFP4 calls keep the stock expert call"
         )
+    if ranks == 8 and windows >= 2 and balance:
+        _expert_prefetch.install(text_model)
     return sorted(installed + refreshed)
 
 
