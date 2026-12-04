@@ -65,6 +65,25 @@ PIECE_OVERHEAD = 13.0
 NUM_INST = 4
 TILE_N = 64
 KV_STAGE = 12
+#: The kernel builds a call can run, all with O bitwise the served build's: ``served`` (``cute_kernel``'s default),
+#: ``lean`` (``cute_kernel`` with ``lean_sync``: fewer synchronisations) and ``spool`` (``spool_kernel``: Q and P in their own
+#: TMEM columns, a two-buffer S pool, QK_j(t + 1) under softmax j's work on S_j(t)). ``set_kernel`` picks one per
+#: process (ctx levers ``mi_fmha_lean`` / ``mi_fmha_spool``, before the MI lever compiles and warms the kernel).
+KERNELS = ("served", "lean", "spool")
+_KERNEL = "served"
+
+
+def set_kernel(name: str) -> None:
+    """Every later MI call of this process runs build ``name`` (one of ``KERNELS``)."""
+    global _KERNEL
+    if name not in KERNELS:
+        raise ValueError(f"context_mi_fmha: kernel {name!r} is not one of {KERNELS}")
+    _KERNEL = name
+
+
+def kernel_name() -> str:
+    """The build MI calls run (``set_kernel``)."""
+    return _KERNEL
 
 
 @dataclass
@@ -301,8 +320,9 @@ def plan_context_fmha(
 
 @functools.lru_cache(maxsize=8)
 def compiled_kernel(device_index: int, num_heads: int, num_kv_heads: int, num_inst: int = NUM_INST,
-                    tile_n: int = TILE_N, kv_stage: int = KV_STAGE):
-    """The compiled kernel of the served build on one device (every size is a runtime argument)."""
+                    tile_n: int = TILE_N, kv_stage: int = KV_STAGE, kernel_name: str = "served"):
+    """The compiled kernel of build ``kernel_name`` (``KERNELS``) on one device (every size is a runtime argument).
+    ``spool``'s call has no statistics pointer."""
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -310,8 +330,18 @@ def compiled_kernel(device_index: int, num_heads: int, num_kv_heads: int, num_in
 
     from . import cute_kernel
 
-    kernel = cute_kernel.MultiInstancePagedContextFmha(num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n,
-                                                       kv_stage=kv_stage)
+    if kernel_name == "spool":
+        from . import spool_kernel
+
+        if num_inst != NUM_INST or tile_n != TILE_N:
+            raise ValueError(f"context_mi_fmha: the spool build serves num_inst {NUM_INST} / tile_n {TILE_N} only")
+        kernel = spool_kernel.MultiInstancePagedContextFmha(num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n,
+                                                            kv_stage=kv_stage)
+    elif kernel_name in ("served", "lean"):
+        kernel = cute_kernel.MultiInstancePagedContextFmha(num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n,
+                                                           kv_stage=kv_stage, lean_sync=kernel_name == "lean")
+    else:
+        raise ValueError(f"context_mi_fmha: kernel {kernel_name!r} is not one of {KERNELS}")
     gmem = cute.AddressSpace.gmem
     ptrs = [
         make_ptr(cutlass.Float8E4M3FN, 16, gmem, assumed_align=16),  # q
@@ -328,6 +358,8 @@ def compiled_kernel(device_index: int, num_heads: int, num_kv_heads: int, num_in
         make_ptr(cutlass.Float32, 16, gmem, assumed_align=4),  # scale_log2
         make_ptr(cutlass.Float32, 16, gmem, assumed_align=4),  # scale_out
     ]
+    if kernel_name == "spool":
+        del ptrs[10]  # no statistics pointer
     with torch.cuda.device(device_index):
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         return cute.compile(
@@ -509,8 +541,9 @@ def paged_context_fmha_multi_instance(
 
     heads, kv_heads = q.shape[1], kv_pool.shape[1]
     dev = q.device
+    name = _KERNEL
     compiled = compiled_kernel(dev.index if dev.index is not None else torch.cuda.current_device(), heads, kv_heads,
-                               plan.num_inst, plan.tile_n)
+                               plan.num_inst, plan.tile_n, KV_STAGE, name)
     if plan.num_slots and (workspace.part_o is None
                            or workspace.part_o.numel() < plan.num_slots * plan.num_inst * M_TILE * HEAD_DIM):
         raise RuntimeError("context_mi_fmha: the workspace is smaller than the plan's partials (reserve it first)")
@@ -527,7 +560,7 @@ def paged_context_fmha_multi_instance(
         plan.cta_off.data_ptr(),
         part_o.data_ptr(),
         part_ml.data_ptr(),
-        part_ml.data_ptr(),
+        *(() if name == "spool" else (part_ml.data_ptr(),)),
         scale_log2.data_ptr(),
         scale_out.data_ptr(),
         q.shape[0],
