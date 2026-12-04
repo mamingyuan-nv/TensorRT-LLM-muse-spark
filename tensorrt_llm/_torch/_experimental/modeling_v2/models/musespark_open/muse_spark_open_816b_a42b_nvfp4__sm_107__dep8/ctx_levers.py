@@ -92,6 +92,10 @@ each is gated by a bitwise unit cell before any served run).
   attention forward holds it in a local until it returns anyway. GB300 lab OCI 1839895 (r25d P3): 8,192 rows prep 104.5 -> 60.0 us RoPE, 94.7 -> 52.7
   NoPE; norm-gate 63.7 -> 64.1 us; all bitwise. Named without ``prep_vec``, it raises.
 
+* ``ctx_fc2_n192`` (GB300; needs ``ctx_cute_experts``): the tile-256 CuTe chain runs FC2 at MMA tile (256, 192) cluster
+  (2, 1) instead of (256, 256) (``kernels/ctx_fc2_n192``); moe_sort and FC1 are the served call's. Bitwise per (token,
+  slot) row: the same K = 64 block-scaled MMA in the same K order and the same ``alpha * acc`` per row. The kernel is
+  compiled at construction; with ``ctx_tile_pick`` the pick's tile-256 call is this one.
 * ``ctx_tile_pick`` (GB300; needs ``ctx_cute_experts``): a CuTe-chain round whose rows per local expert (the step's
   summed per-rank token counts x 8 / 256) are at most ``kernels/ctx_tile_pick.PICK_ROWS`` runs the chain at tile 128
   (moe_sort tile 128, FC1 (128, 256) cluster (1, 1), FC2 (128, 256) cluster (1, 1)); every other round keeps tile 256.
@@ -155,7 +159,7 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 #: Every ctx lever, in install order.
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
-                           "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_tile_pick", "ctx_prep_fold")
+                           "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_fc2_n192", "ctx_tile_pick", "ctx_prep_fold")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -784,6 +788,27 @@ def install_router_tail_ctx(text_model: Any) -> int:
     return _dispatch.agreed_install(_mapping(text_model), install)
 
 
+# ------------------------------------------------------------------------------------------------------ ctx_fc2_n192
+
+
+def install_ctx_fc2_n192(text_model: Any) -> int:
+    """``ctx_fc2_n192``: every layer that runs ``ctx_cute_experts`` runs it on ``kernels.ctx_fc2_n192``'s op (FC2 at
+    (256, 192)). Returns how many layers. The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: when no layer runs ``ctx_cute_experts`` (name it with this lever) or the kernel does not build.
+    """
+    from .kernels import ctx_fc2_n192 as _fc2
+    from .layers import _mapping
+    from .moe import Dep8MoE
+
+    mapping = _mapping(text_model)
+    ep_size = int(getattr(mapping, "moe_ep_size", 8) or 8)
+    moes = [(index, layer.feed_forward) for index, layer in enumerate(getattr(text_model, "layers", ()))
+            if isinstance(getattr(layer, "feed_forward", None), Dep8MoE)]
+    return _fc2.install(moes, mapping, ep_size, logger.info)
+
+
 # ----------------------------------------------------------------------------------------------------- ctx_tile_pick
 
 
@@ -964,6 +989,17 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         described = install_mi_head_split(text_model)
         done.append("mi_head_split")
         logger.info(f"{_dispatch.TAG} dep8 ctx lever mi_head_split: {described}")
+    if "ctx_fc2_n192" in names:
+        if "ctx_cute_experts" not in names:
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_fc2_n192 needs the ctx lever ctx_cute_experts")
+        from .kernels import ctx_fc2_n192 as _fc2
+
+        count = install_ctx_fc2_n192(text_model)
+        done.append("ctx_fc2_n192")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever ctx_fc2_n192: {count} CuTe-chain layers run FC2 at {_fc2.FC2_TACTIC} "
+            f"(bitwise per (token, slot) row)"
+        )
     if "ctx_tile_pick" in names:
         if "ctx_cute_experts" not in names:
             raise ValueError(f"{_dispatch.TAG} dep8 ctx lever ctx_tile_pick needs the ctx lever ctx_cute_experts")
