@@ -310,6 +310,9 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
       c2b[c] = 32 + lane;
       c2m[c] = min((c + 1) * tile, off_p * tile + pred_cnt);
     }
+    // the padding rows of the last tile name tokens spread over the call's rows (position % rows): FC1 gathers them
+    for (int k = own_cnt; k < own_t * tile; ++k) p2t[off_o * tile + k] = (off_o * tile + k) % rows;
+    for (int k = pred_cnt; k < pred_t * tile; ++k) p2t[off_p * tile + k] = (off_p * tile + k) % rows;
     if (lane == 0) { nnc[0] = total; tnp[0] = total * tile; }
     if (lane < 8) {
       stats[lane] = st_load;

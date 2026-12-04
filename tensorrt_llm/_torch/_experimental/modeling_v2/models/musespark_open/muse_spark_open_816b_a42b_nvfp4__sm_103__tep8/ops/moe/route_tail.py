@@ -24,6 +24,9 @@ nothing here is imported and every call is today's):
 * ``pool_fork`` (``kernels/projection_publish``): the 65..248-row pool GEMM (one split-K launch) forks from the
   post-attention hop as a programmatic dependent, as the 33..64-row one does; the side branch FC1 also waits for then
   starts with the hop instead of a launch latency after it.
+* ``pad`` (``ring_buddy_assign``): the tabled calls of 9..128 rows also write every expert's last tile's padding rows
+  (``PAD_SPREAD``); the wide band's table writers always do. FC1 gathers padding rows too: left stale (zeros in a fresh
+  graph pool) they all name one row and FC1 slows by up to 17 us at 248 rows (``sol/tools/rtail_fc1order.py``).
 * ``wide_cuda`` (implies ``wide``): the 129..256-row calls' split-K sum, routing, placement and tables in one CUDA
   kernel after the router GEMM (``ops/moe/route_tail_cuda``; warp-level routing and placement, the served reduction
   orders), instead of the sum, routing and placement kernels.
@@ -76,9 +79,9 @@ def _modes(value: Optional[str]) -> frozenset:
     if value in ("1", "on"):
         return frozenset({"narrow", "wide"})
     modes = frozenset(v.strip() for v in value.split(",") if v.strip())
-    if not modes <= {"narrow", "wide", "wide_cuda", "push128", "pool_fork"}:
+    if not modes <= {"narrow", "wide", "wide_cuda", "push128", "pool_fork", "pad"}:
         raise ValueError(
-            f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, wide_cuda, push128, pool_fork"
+            f"{ENV}={value!r}: expected 0, 1 or a comma list of narrow, wide, wide_cuda, push128, pool_fork, pad"
         )
     if "wide_cuda" in modes:
         modes = modes | {"wide"}
@@ -287,6 +290,12 @@ def _ring_buddy_wide_meta_kernel(
     tl.store(c2m_ptr + cta, tl.minimum((cta + 1) * TILE, (cta_off * TILE + cnt)[:, None]), mask=cmask)
     tl.store(nnc_ptr, nnc)
     tl.store(tnp_ptr, nnc * TILE)
+    # every expert's last tile's padding rows name tokens spread over the call's rows (position % rows): FC1 gathers
+    # them too, and a stale buffer of zeros makes all of them one row (an L2 hot spot); their results are never read
+    jj = tl.arange(0, TILE)
+    ppos = (cta_off + tiles - 1)[:, None] * TILE + jj[None, :]  # [BINS, TILE]
+    pmask = (tiles[:, None] > 0) & (ppos >= (cta_off * TILE + cnt)[:, None])
+    tl.store(p2t_ptr + ppos, ppos % (num_slots // 8), mask=pmask)
     tl.debug_barrier()
     _fence_acq_rel_gpu(nnc)
     gdc_launch_dependents()
