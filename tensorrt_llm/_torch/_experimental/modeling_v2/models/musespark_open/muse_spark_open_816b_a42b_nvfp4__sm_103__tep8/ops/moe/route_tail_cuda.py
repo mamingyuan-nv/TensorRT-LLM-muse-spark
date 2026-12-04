@@ -117,6 +117,28 @@ __device__ __forceinline__ int ld_acq(const int* p) {
   int v; asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ int ld_cg_i(const int* p) {
   int v; asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+// Warps 1..7 of the last CTA, block q: the census and the table, the placement, the local ids and the census cleared
+// (released by warp 0's flag after barrier 5), then the planner's counts and the stats. Not inlined: the kernel's
+// register allocation (warp 0's selection) stays the ring build's.
+__device__ __noinline__ void pof_helper(int q, int* ctl, const int* __restrict__ table, int* counts_acc, int rank,
+                                        int window, unsigned* S, unsigned* info, int* lcnt) {
+  const int e = 32 * q + (threadIdx.x & 31);
+  const int cntv = ld_cg_i(ctl + C_COUNTS + e);
+  const int entry = ld_cg_i(table + e);
+  pof_p1(q, cntv, entry, S, info);
+  asm volatile("bar.sync 3, 256;" ::: "memory");
+  asm volatile("bar.sync 4, 256;" ::: "memory");
+  int loc;
+  const int dq = pof_p3(q, cntv, entry, rank, window, S, info, lcnt, &loc);
+  ctl[C_LOCAL + e] = loc;
+  ctl[C_COUNTS + e] = 0;
+  asm volatile("bar.arrive 5, 256;" ::: "memory");
+  if (counts_acc != nullptr && cntv > 0) atomicAdd(counts_acc + e, 1);
+  pof_count(q, dq, S);
+  asm volatile("bar.arrive 6, 256;" ::: "memory");
+}
+#endif
 
 extern "C" __global__ void __launch_bounds__(512, 2)
 route_tail_wide(const float* __restrict__ partials, int splits, float scale, const float* __restrict__ bias,
@@ -172,24 +194,7 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   // warps 1..7 wait for warp 0's arrival (named barrier 2) and, in the last CTA, take blocks 1..7 of the placement
   unsigned* const pof_info = reinterpret_cast<unsigned*>(red[0]);
   if (t >= 32 && t < 256) {
-    if (pof_last(false)) {
-      // block q: the census and the table, the placement, the local ids and the census cleared (released by warp 0's
-      // flag after barrier 5), then the planner's counts and the stats
-      const int q = t >> 5, e = 32 * q + lane;
-      const int cntv = ld_cg_i(ctl + C_COUNTS + e);
-      const int entry = ld_cg_i(table + e);
-      pof_p1(q, cntv, entry, ords, pof_info);
-      asm volatile("bar.sync 3, 256;" ::: "memory");
-      asm volatile("bar.sync 4, 256;" ::: "memory");
-      int loc;
-      const int dq = pof_p3(q, cntv, entry, rank, window, ords, pof_info, lcnt, &loc);
-      ctl[C_LOCAL + e] = loc;
-      ctl[C_COUNTS + e] = 0;
-      asm volatile("bar.arrive 5, 256;" ::: "memory");
-      if (counts_acc != nullptr && cntv > 0) atomicAdd(counts_acc + e, 1);
-      pof_count(q, dq, ords);
-      asm volatile("bar.arrive 6, 256;" ::: "memory");
-    }
+    if (pof_last(false)) pof_helper(t >> 5, ctl, table, counts_acc, rank, window, ords, pof_info, lcnt);
     return;
   }
 #endif
@@ -322,8 +327,9 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
     }
 #else
 #if PLACE_FAST
-    int pof_loc0;
-    pof_dq0 = pof_place0(cnt[0], pof_entry0, rank, window, ords, pof_info, lcnt, &pof_loc0, POF_TB);
+    const int pof_r0 = pof_place0(cnt[0], pof_entry0, rank, window, ords, pof_info, lcnt, POF_TB);
+    const int pof_loc0 = pof_r0 >> 8;
+    pof_dq0 = (pof_r0 & 0xff) - 1;
 #else
     place_online(cnt, table, rank, window, loc, &st_load, &st_after);
 #endif

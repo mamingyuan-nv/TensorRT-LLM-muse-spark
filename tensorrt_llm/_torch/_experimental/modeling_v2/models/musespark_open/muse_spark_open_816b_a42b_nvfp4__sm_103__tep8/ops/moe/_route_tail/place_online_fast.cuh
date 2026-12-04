@@ -235,10 +235,10 @@ __device__ __forceinline__ void pof_count(int q, int dq, unsigned* S) {
 }
 
 // Warp 0 of the last CTA (warps 1..7: pof_p1 / pof_p3 / pof_count of blocks 1..7 around the named barriers 3, 4,
-// 5 (arrive), 6 (arrive)): block 0's ids in this rank's stack (*loc0); lcnt complete on return; returns block 0's
-// placed ranks for pof_after0.
-__device__ __forceinline__ int pof_place0(int cnt0, int entry0, int rank, int window, unsigned* S, unsigned* info,
-                                          int* lcnt, int* loc0, unsigned long long* tb = nullptr) {
+// 5 (arrive), 6 (arrive)); lcnt complete on return; returns (block 0's id in this rank's stack << 8) | (its placed
+// rank + 1) (the rank for pof_after0). Not inlined: the kernel's register allocation stays the ring build's.
+__device__ __noinline__ int pof_place0(int cnt0, int entry0, int rank, int window, unsigned* S, unsigned* info,
+                                       int* lcnt, unsigned long long* tb) {
   const int lane = threadIdx.x & 31;
   POF_T(0);
   lcnt[lane] = 0;
@@ -249,10 +249,11 @@ __device__ __forceinline__ int pof_place0(int cnt0, int entry0, int rank, int wi
   pof_p2(S, tb);
   POF_T(3);
   asm volatile("bar.sync 4, 256;" ::: "memory");
-  const int dq = pof_p3(0, cnt0, entry0, rank, window, S, info, lcnt, loc0);
+  int loc0;
+  const int dq = pof_p3(0, cnt0, entry0, rank, window, S, info, lcnt, &loc0);
   asm volatile("bar.sync 5, 256;" ::: "memory");
   POF_T(4);
-  return dq;
+  return (loc0 << 8) | (dq + 1);
 }
 
 // Warp 0, after its CTA's release: the experts placed on rank `lane` (lanes 0..7).
