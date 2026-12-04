@@ -296,6 +296,8 @@ class MultiInstancePagedContextFmha:
         alpha_skip: bool = False,
         lean_sync: bool = False,
         pv_split: bool = False,
+        pv_lag: int = 0,
+        pv_noearly: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -334,6 +336,12 @@ class MultiInstancePagedContextFmha:
         #: P.V_j(t - 1)). Same MMAs in the same order, same exps and sum order: bitwise.
         assert not pv_split or (lean_sync and tile_n == 64)
         self.pv_split = pv_split
+        #: pv_lag (D3 tuning): the first half's tcgen05.wait::st + p_half arrival are deferred until pv_lag groups of
+        #: four exps of the second half are done (the store completes in their shadow). pv_noearly (diagnostic):
+        #: split stores, but P.V in one piece after p_full (measures the store-split cost alone). Both bitwise.
+        assert 0 <= pv_lag <= tile_n // 8 and (pv_split or (pv_lag == 0 and not pv_noearly))
+        self.pv_lag = pv_lag
+        self.pv_noearly = pv_noearly
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.h_r = num_heads // num_kv_heads
@@ -912,7 +920,7 @@ class MultiInstancePagedContextFmha:
                                     for sub in cutlass.range_constexpr(self.tile_n // 16 - 1):
                                         self.gemm_qk16(tStS[j], tSrQ[None, None, None, q_base + j],
                                                        tSrK16, k_slot, sub)  # fmt: skip
-                            if cutlass.const_expr(self.pv_split):
+                            if cutlass.const_expr(self.pv_split and not self.pv_noearly):
                                 # p_half[j] (= p_empty[j]): P_j(t) keys 0-31 stored -> P.V_j(t) k-step 0.
                                 cute.arch.mbarrier_wait(p_empty + j, p_ph)
                                 self.gemm_pv_k(tOtO[j], tOrP[j][0], tOrV[None, None, None, v_slot], t > t0, 0)
@@ -923,6 +931,8 @@ class MultiInstancePagedContextFmha:
                                         cute.arch.clock64()
                                     )
                             if cutlass.const_expr(self.pv_split):
+                                if cutlass.const_expr(self.pv_noearly):
+                                    self.gemm_pv_k(tOtO[j], tOrP[j][0], tOrV[None, None, None, v_slot], t > t0, 0)
                                 self.gemm_pv_k(tOtO[j], tOrP[j][0], tOrV[None, None, None, v_slot], t > t0, 1)
                             else:
                                 self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
@@ -1445,14 +1455,22 @@ class MultiInstancePagedContextFmha:
                     sum2 = cute.arch.add_packed_f32x2(sum2, (e0, e1))
                     sum2 = cute.arch.add_packed_f32x2(sum2, (e2, e3))
                     rPh_i32[(i - hh * nh) // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)
+                    if cutlass.const_expr(hh == 1 and self.pv_lag > 0 and i == nh + 4 * (self.pv_lag - 1)):
+                        # Deferred first-half release (pv_lag groups of the second half done).
+                        cute.arch.fence_view_async_tmem_store()
+                        if row % 32 == 0:
+                            if cutlass.const_expr(not self.pv_noearly):
+                                cute.arch.mbarrier_arrive(p_empty_j)  # p_half[j]
                 tPh = cute.make_tensor(
                     tTMEM_STOREtPh.iterator + sb * n + hh * (n // 8), tTMEM_STOREtPh.layout
                 )
                 cute.copy(tiled_tmem_store_h, rPh, tPh)
-                cute.arch.fence_view_async_tmem_store()
+                if cutlass.const_expr(hh == 1 or self.pv_lag == 0):
+                    cute.arch.fence_view_async_tmem_store()
                 if row % 32 == 0:
                     if cutlass.const_expr(hh == 0):
-                        cute.arch.mbarrier_arrive(p_empty_j)  # p_half[j]
+                        if cutlass.const_expr(self.pv_lag == 0 and not self.pv_noearly):
+                            cute.arch.mbarrier_arrive(p_empty_j)  # p_half[j]
                     else:
                         cute.arch.mbarrier_arrive(p_full_j)
         else:

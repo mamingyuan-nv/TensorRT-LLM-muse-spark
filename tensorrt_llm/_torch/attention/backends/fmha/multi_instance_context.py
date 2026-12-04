@@ -280,6 +280,8 @@ def _compiled_kernel(
     alpha_skip: bool = False,
     lean_sync: bool = False,
     pv_split: bool = False,
+    pv_lag: int = 0,
+    pv_noearly: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -312,6 +314,8 @@ def _compiled_kernel(
         alpha_skip=alpha_skip,
         lean_sync=lean_sync,
         pv_split=pv_split,
+        pv_lag=pv_lag,
+        pv_noearly=pv_noearly,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -480,6 +484,8 @@ def paged_context_fmha_multi_instance(
     alpha_skip: Optional[bool] = None,
     lean_sync: Optional[bool] = None,
     pv_split: Optional[bool] = None,
+    pv_lag: int = 0,
+    pv_noearly: bool = False,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -541,6 +547,8 @@ def paged_context_fmha_multi_instance(
         bool(alpha_skip),
         bool(lean_sync),
         bool(pv_split),
+        int(pv_lag),
+        bool(pv_noearly),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
