@@ -91,6 +91,8 @@ from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._utils import CUASSERT
 from tensorrt_llm.logger import logger
 
+from ...ops.spec import draft_probs_prezero as _draft_probs_prezero
+from ...ops.spec import post_accept_prep as _post_accept_prep
 from ...ops.spec.context_kv_commit import MAX_REQUESTS, context_kv_commit
 from ...ops.spec.context_kv_commit_windowed import context_kv_commit_windowed
 from ...sm107_defaults import env as _sm107_env
@@ -104,6 +106,11 @@ from ...sm107_defaults import env as _sm107_env
 #: copies; rows clamped to one column overwrite it in an unspecified order, as the built-in's index assignment does).
 #: At TEP8 bs4-8 the side chain is the context-K/V join's critical input (it still is with ``drafter_fc_shard`` above
 #: 8 rows): the glue it removes is ~22 us/step there. Unset: the image's side chain.
+#: Opt-in: ``MUSESPARK_OPEN_TEP8_FUSED_PREP_EARLY_REFRESH=1`` runs the fused side chain's page-table decode
+#: (``MUSESPARK_OPEN_DRAFTER_FUSED_PREP``) on the side stream at the decode step's start (``ContextKvFork.arm``)
+#: instead of first thing at the fork point, where it delays the drafter's fc projection behind it and runs under
+#: the LM-head GEMM. The same launches on the same values (bitwise). Unset: at the fork point.
+FUSED_PREP_EARLY_REFRESH = _sm107_env("MUSESPARK_OPEN_TEP8_FUSED_PREP_EARLY_REFRESH", "0") == "1"
 CTX_KV_GLUE_ENV = "MUSESPARK_OPEN_CTX_KV_GLUE"
 CTX_KV_GLUE = _sm107_env(CTX_KV_GLUE_ENV, "0") == "1"
 
@@ -420,6 +427,8 @@ class ContextKvFork:
         self.declined: Optional[Callable[..., None]] = None
         #: The fused paged bookkeeping (``MUSESPARK_OPEN_DRAFTER_FUSED_PREP=1``), or None (default off).
         self.prep = _fused_prep_from_env()
+        #: ``(id(attn_metadata), requests, capture)`` of a step whose page-table decode ran at ``arm``, or None.
+        self._early_refresh: Optional[tuple] = None
 
     @property
     def launched(self) -> bool:
@@ -432,6 +441,29 @@ class ContextKvFork:
         if spec_metadata is None:
             return
         self._armed = (spec_metadata, attn_metadata)
+        if FUSED_PREP_EARLY_REFRESH and self.prep is not None:
+            self._refresh_early(spec_metadata, attn_metadata)
+
+    def _refresh_early(self, spec_metadata, attn_metadata) -> None:
+        """``MUSESPARK_OPEN_TEP8_FUSED_PREP_EARLY_REFRESH``: the fused side chain's page-table decode
+        (``drafter_step_prep.refresh_block_tables``) on the side stream at the step's start instead of at
+        the fork point. It reads only the step's block offsets, which the step's input writes complete
+        before the forward, and writes only the drafter's decoded table and page counts, which nothing
+        reads before the side chain's columns, store and commit and the drafter after the join. The
+        same launches on the same values; ``side_chain`` then skips its own decode."""
+        plan = self.plan(spec_metadata, attn_metadata)
+        if plan is None:
+            return
+        num_gens, k = plan
+        if not self.prep.takes(self.worker, num_gens, k + 1):
+            return
+        main = torch.cuda.current_stream()
+        if main == self.stream:
+            return
+        self.stream.wait_stream(main)
+        with torch.cuda.stream(self.stream):
+            self.prep.refresh_block_tables(self.worker, attn_metadata, num_gens)
+        self._early_refresh = (id(attn_metadata), num_gens, current_capture_id())
 
     def _decline(self, lever: str, reason: str, num_gens: int) -> None:
         if self.declined is not None:
@@ -663,9 +695,12 @@ class ContextKvFork:
         next step's.
         """
         launched, self._launched = self._launched, None
+        early_refresh, self._early_refresh = self._early_refresh, None
         self._armed = None
         self._early = None
-        if launched is not None and current_capture_id() == launched.capture:
+        if (launched is not None and current_capture_id() == launched.capture) or (
+            early_refresh is not None and current_capture_id() == early_refresh[2]
+        ):
             torch.cuda.current_stream().wait_stream(self.stream)
 
     # -- what forks ----------------------------------------------------------
@@ -724,7 +759,9 @@ class ContextKvFork:
         """
         worker, drafter = self.worker, self.draft_model
         if fused:
-            self.prep.refresh_block_tables(worker, attn_metadata, num_gens)
+            early, self._early_refresh = self._early_refresh, None
+            if early != (id(attn_metadata), num_gens, current_capture_id()):
+                self.prep.refresh_block_tables(worker, attn_metadata, num_gens)
             slots = worker._batch_to_slot[:num_gens]
             gen_hs = spec_metadata.captured_hidden_states[
                 : num_gens * (k + 1), : spec_metadata.hidden_size * spec_metadata.num_capture_layers
@@ -1159,6 +1196,33 @@ class ContextKvForkDFlashWorker(DFlashWorker):
                     "'dflash_config.mask_token_id' or 'mask_token_id'."
                 )
         mask_token_id = self._resolved_mask_token_id
+        from ..draft_head import head as _draft_head
+
+        self.__dict__.pop(_draft_head.WALK_TAIL_ATTR, None)
+        if _draft_head.WALK_TAIL:
+            # The step's acceptance outputs for the sampled walk's tail (MUSESPARK_OPEN_TEP8_DRAFT_WALK_TAIL).
+            self.__dict__[_draft_head.WALK_TAIL_SOURCE_ATTR] = (
+                accepted_tokens,
+                num_accepted_tokens,
+                attn_metadata,
+                current_capture_id(),
+            )
+        if _draft_probs_prezero.ENABLED:
+            # The sampled walk's draft_probs zeroing, issued now (the verify was the rows' last
+            # reader) on a side stream; the walk joins it (MUSESPARK_OPEN_TEP8_DRAFT_PROBS_PREZERO).
+            selector = getattr(draft_model, "candidate_selector", None)
+            if (
+                selector is not None
+                and getattr(draft_model, "has_candidate_selector", False)
+                and spec_metadata.wants_advanced_draft_sampling
+            ):
+                _draft_probs_prezero.fork(
+                    self,
+                    spec_metadata.draft_probs,
+                    spec_metadata.batch_slot_ids[0:num_gens],
+                    launched.k,
+                    selector.predecessor_codebook.shape[0],
+                )
         embed_tokens = draft_model.draft_model_full.model.embed_tokens
 
         gen_num_accepted = num_accepted_tokens[0:num_gens]
@@ -1167,23 +1231,39 @@ class ContextKvForkDFlashWorker(DFlashWorker):
         block_size = self._compute_block_size
         slots = self._batch_to_slot[0:num_gens]
 
-        bonus_idx = (gen_num_accepted - 1).clamp_min(0).long().unsqueeze(1)
-        bonus = gen_accepted_tokens.gather(1, bonus_idx).squeeze(1).long()
-        ctx_len_gen = self._ctx_len[slots]
-        j_block = torch.arange(block_size, dtype=torch.long, device="cuda")
-        ctx_len_now = (ctx_len_gen + gen_num_accepted.long()).clamp_(max=self._max_ctx)
-        query_position_ids = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
+        # MUSESPARK_OPEN_TEP8_POST_ACCEPT_PREP: the statements below in one launch, same bytes.
+        prepared = _post_accept_prep.prepare(
+            gen_num_accepted,
+            gen_accepted_tokens,
+            slots,
+            self._ctx_len,
+            self._max_ctx,
+            embed_tokens,
+            mask_token_id,
+            block_size,
+        )
+        if prepared is not None:
+            bonus, query_position_ids, noise_embed_2d = prepared
+            # The launch was the main stream's last read of _ctx_len.
+            num_ctx_per_req_t = fork.commit(launched, slots, gen_num_accepted)
+        else:
+            bonus_idx = (gen_num_accepted - 1).clamp_min(0).long().unsqueeze(1)
+            bonus = gen_accepted_tokens.gather(1, bonus_idx).squeeze(1).long()
+            ctx_len_gen = self._ctx_len[slots]
+            j_block = torch.arange(block_size, dtype=torch.long, device="cuda")
+            ctx_len_now = (ctx_len_gen + gen_num_accepted.long()).clamp_(max=self._max_ctx)
+            query_position_ids = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
 
-        # Past the main stream's last read of _ctx_len: the side stream may
-        # rewrite the lengths and the masked rows from here on.
-        num_ctx_per_req_t = fork.commit(launched, slots, gen_num_accepted)
+            # Past the main stream's last read of _ctx_len: the side stream may
+            # rewrite the lengths and the masked rows from here on.
+            num_ctx_per_req_t = fork.commit(launched, slots, gen_num_accepted)
 
-        mask_tok = torch.full((1,), int(mask_token_id), dtype=torch.long, device="cuda")
-        combined_embed = embed_tokens(torch.cat([bonus, mask_tok], dim=0))
-        embed_bonus = combined_embed[:num_gens]
-        embed_mask = combined_embed[num_gens]
-        noise_embed_2d = embed_mask.expand(num_gens, block_size, -1).clone()
-        noise_embed_2d[:, 0, :] = embed_bonus
+            mask_tok = torch.full((1,), int(mask_token_id), dtype=torch.long, device="cuda")
+            combined_embed = embed_tokens(torch.cat([bonus, mask_tok], dim=0))
+            embed_bonus = combined_embed[:num_gens]
+            embed_mask = combined_embed[num_gens]
+            noise_embed_2d = embed_mask.expand(num_gens, block_size, -1).clone()
+            noise_embed_2d[:, 0, :] = embed_bonus
 
         fork.join(launched)
         rows = fork.rows[:num_gens]
