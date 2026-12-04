@@ -195,7 +195,7 @@ def reference(
         v = int(table[e])
         h = -1 if v < 0 else (v >> 8) & 0xFF
         holder_of.append(-1 if h == e // BLOCK or h >= RANKS else h)
-    t = hall_bound(present, holder_of)
+    t = -(-len(present) // RANKS)  # the kernel starts at ceil(D / 8) and raises t when no augmenting path exists
     loads = [0] * RANKS
     flow = [[0] * RANKS for _ in range(RANKS)]
     for e in present:
@@ -237,7 +237,8 @@ def reference(
                 found = min(hits)
             frontier = nxt
         if found < 0:
-            break
+            t += 1
+            continue
         d = t - loads[found]
         c = found
         while prev[c] >= 0:

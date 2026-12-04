@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
     __shared__ int fixedLoad[kRanks];
     __shared__ int pairCnt[kRanks * kRanks]; // [g * 8 + h], g < h: two-holder experts with holders {g, h}
-    __shared__ int flow[kRanks * kRanks];    // [g * 8 + h]: two-holder experts on g that may run on h
+    __shared__ __align__(16) int flow[kRanks * kRanks]; // [g * 8 + h]: two-holder experts on g that may run on h
     __shared__ int placed[kRanks];
     __shared__ int red[kThreads / 32];
     __shared__ int tStar;
@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     {
         if (gs[k] >= 0 && gs[k] < kExperts)
         {
-            cnt[gs[k]] = 1; // presence only (same value from every writer)
+            atomicAdd(&cnt[gs[k]], 1); // slots per expert (the prerouted tables reuse them)
         }
     }
     __syncthreads();
@@ -189,57 +189,10 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         fillH[idx] = static_cast<unsigned char>(holder);
     }
 
-    // T* = max over nonempty U of ceil(N(U) / |U|), N(U) = selected experts whose holders all lie in U: a subset-sum
-    // transform over the holder masks (one rank: the owner-only experts; two: the pair's two-holder experts).
-    {
-        int const u = tid;
-        int const pc = __popc(u);
-        int v = 0;
-        if (pc == 1)
-        {
-            v = fixedLoad[__ffs(u) - 1];
-        }
-        else if (pc == 2)
-        {
-            int const g = __ffs(u) - 1;
-            int const h = 31 - __clz(u);
-            v = __popc(dmask[g][h]) + __popc(dmask[h][g]);
-        }
-        zs[u] = v;
-    }
-#pragma unroll
-    for (int b = 0; b < kRanks; ++b)
-    {
-        __syncthreads();
-        if ((tid >> b) & 1)
-        {
-            zs[tid] += zs[tid ^ (1 << b)];
-        }
-    }
-    int need = 0;
-    if (tid > 0)
-    {
-        int const k = __popc(tid);
-        need = (zs[tid] + k - 1) / k;
-    }
-    for (int off = 16; off > 0; off >>= 1)
-    {
-        need = max(need, __shfl_xor_sync(0xffffffffu, need, off));
-    }
-    if (lane == 0)
-    {
-        red[warp] = need;
-    }
-    __syncthreads();
+    __syncthreads(); // the compacted start order
 
     if (tid == 0)
     {
-        int t = 0;
-        for (int w = 0; w < kThreads / 32; ++w)
-        {
-            t = max(t, red[w]);
-        }
-        tStar = t;
         // The start: owner-only experts on their owner, two-holder experts in id order on the less loaded holder
         // (ties: the owner). Loads packed 8 bits per rank in one register (a rank holds at most 64 experts).
         unsigned long long packedStart = 0ull;
@@ -270,7 +223,16 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __syncthreads();
     if (tid == 0)
     {
-        int const t = tStar;
+        // T starts at the lower bound ceil(D / 8) and rises by one whenever no augmenting path exists: then the
+        // ranks the search reached all hold at least T and some more, so T is infeasible (Hall); the first T
+        // the repair reaches is the exact optimum T*.
+        int d = nTwo;
+#pragma unroll
+        for (int g = 0; g < kRanks; ++g)
+        {
+            d += fixedLoad[g];
+        }
+        int t = (d + kRanks - 1) / kRanks;
         unsigned long long packed = loadsPacked;
         // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual
         // paths (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier
@@ -278,9 +240,11 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         // reaches one. Push the path's bottleneck; repeat.
         unsigned long long adj = 0ull; // bit g * 8 + h: flow[g][h] > 0
 #pragma unroll
-        for (int k = 0; k < kRanks * kRanks; ++k)
+        for (int k4 = 0; k4 < kRanks * kRanks / 4; ++k4)
         {
-            adj |= static_cast<unsigned long long>(flow[k] > 0) << k;
+            int4 const f = reinterpret_cast<int4 const*>(flow)[k4];
+            adj |= (static_cast<unsigned long long>(f.x > 0) << (4 * k4)) | (static_cast<unsigned long long>(f.y > 0) << (4 * k4 + 1))
+                | (static_cast<unsigned long long>(f.z > 0) << (4 * k4 + 2)) | (static_cast<unsigned long long>(f.w > 0) << (4 * k4 + 3));
         }
         int n = 0;
         while (n < kMaxAug)
@@ -330,7 +294,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             }
             if (found < 0)
             {
-                break; // unreachable when t is Hall's bound; the placement so far is still a partition
+                ++t; // no augmenting path: t is infeasible
+                continue;
             }
             int d = t - static_cast<int>((packed >> (8 * found)) & 0xffull);
             int c = found;
@@ -359,6 +324,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             ++n;
         }
         augs = n;
+        tStar = t;
     }
     __syncthreads();
 
@@ -439,13 +405,9 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             pos[tid] = 0;
         }
         __syncthreads();
-#pragma unroll
-        for (int k = 0; k < kMaxPerThread; ++k)
+        if (runHere[e])
         {
-            if (tid + k * kThreads < numSlots && ls[k] < window)
-            {
-                atomicAdd(&lcnt[ls[k]], 1);
-            }
+            lcnt[(e >> 5) == rank ? (e & 31) : kBlock + slotOf[e]] = cnt[e];
         }
         __syncthreads();
         int const tileShift = __ffs(tile) - 1;
