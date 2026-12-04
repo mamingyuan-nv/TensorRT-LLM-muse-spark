@@ -18,7 +18,10 @@ anything else -> an id in ``[window, 256)``. The placement is an integer functio
 ids and the table, so every rank derives the same partition of the ``(token, slot)`` pairs.
 With ``meta_tile`` it also writes the routing tables of TRT-LLM's prerouted expert op for the
 ``window``-expert call (``ring_buddy_assign``'s ``META_FIELDS``); with ``counts`` it adds one to
-``counts[e]`` for every expert the step selects.
+``counts[e]`` for every expert the step selects. With ``cost = (A, B)`` (and ``meta_tile``) the
+count-optimal placement is then refined by tile pricing: an expert costs ``A + B * (tiles - 1)`` at
+``meta_tile``-token tiles (``ring_buddy_assign``'s TILE_PLACEMENT costs), and single two-holder moves
+off the costliest rank are made while they lower it (see the kernel's step 6).
 
 The library is CUDA C++ built with ``torch.utils.cpp_extension`` on first use (one build per
 architecture and source digest, like ``ops/spec/head_sampler``). ``reference`` is the same
@@ -119,6 +122,7 @@ def online_replica_assign(
     trigger: bool = False,
     split: int = 1,
     member: int = 0,
+    cost: Optional[Tuple[int, int]] = None,
 ):
     """``(local_ids, weights_bf16, stats[, meta])`` of one step on ``rank`` (see the module docstring).
 
@@ -126,8 +130,11 @@ def online_replica_assign(
     ``[256]`` views. With ``meta_tile`` the tables of the ``window``-expert prerouted call come back
     as a dict (``rows`` and ``tile`` included, as ``ring_buddy_assign`` returns them). ``split`` / ``member``
     (EP16: ``split`` ranks share one TEP8 rank's stack): the experts placed on ``rank`` are dealt in id order, the
-    k-th to ``member`` k mod ``split``; ``split = 1`` is TEP8.
+    k-th to ``member`` k mod ``split``; ``split = 1`` is TEP8. ``cost = (A, B)`` (0.1 us; with ``meta_tile``):
+    tile pricing after the count-optimal placement.
     """
+    if cost is not None and meta_tile is None:
+        raise ValueError("online_replica_assign: tile pricing needs the call's meta_tile")
     load_library()
     device = selected.device
     local_ids = torch.empty_like(selected)
@@ -154,6 +161,8 @@ def online_replica_assign(
         int(meta_tile or 8),
         int(split),
         int(member),
+        int(cost[0]) if cost is not None else 0,
+        int(cost[1]) if cost is not None else 0,
         bool(pdl),
         bool(trigger),
     )
@@ -186,9 +195,16 @@ def hall_bound(present: Sequence[int], holder_of: Sequence[int]) -> int:
 
 
 def reference(
-    flat: Sequence[int], table: Sequence[int], rank: int, window: int, split: int = 1, member: int = 0
+    flat: Sequence[int],
+    table: Sequence[int],
+    rank: int,
+    window: int,
+    split: int = 1,
+    member: int = 0,
+    cost: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[List[int], List[int], int, int]:
-    """``(local ids, per-rank placed loads, T*, augmenting paths)`` of the kernel's placement."""
+    """``(local ids, per-rank placed loads, T*, augmenting paths)`` of the kernel's placement; ``cost`` =
+    ``(A, B, tile)`` adds the kernel's tile pricing."""
     present = sorted(set(int(e) for e in flat))
     holder_of = []
     for e in range(EXPERTS):
@@ -269,6 +285,34 @@ def reference(
             same = [x for x in present if x // BLOCK == o and holder_of[x] == h and x < e]
             dest[e] = o if len(same) < flow[o][h] else h
         placed[dest[e]] += 1
+    if cost is not None and cost[0] > 0:
+        a, b, tile = cost
+        cnt = {}
+        for e in flat:
+            cnt[int(e)] = cnt.get(int(e), 0) + 1
+        w = {e: a + b * (-(-cnt[e] // tile) - 1) for e in present}
+        costs = [0] * RANKS
+        for e in present:
+            costs[dest[e]] += w[e]
+        for _ in range(16):
+            cm = max(costs)
+            m = costs.index(cm)
+            best = None
+            for x in present:
+                if holder_of[x] >= 0 and dest[x] == m:
+                    o = holder_of[x] if x // BLOCK == m else x // BLOCK
+                    v = max(cm - w[x], costs[o] + w[x])
+                    if v < cm and (best is None or (v, x) < best):
+                        best = (v, x)
+            if best is None:
+                break
+            x = best[1]
+            o = holder_of[x] if x // BLOCK == m else x // BLOCK
+            dest[x] = o
+            costs[m] -= w[x]
+            costs[o] += w[x]
+            placed[m] -= 1
+            placed[o] += 1
     here = sorted(e for e in present if dest[e] == rank)
     runs = set(e for k, e in enumerate(here) if k % split == member)
     local = []

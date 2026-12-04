@@ -38,7 +38,12 @@
 //     rank below T* of the first level that reaches one; bounded by MAX_AUG -- T* is always
 //     reachable, so the bound only guards the kernel's run time);
 //  5. which experts of a rank pair move: the pair's experts of each owner stay on it up to
-//     the count the flow leaves there, lowest ids first.
+//     the count the flow leaves there, lowest ids first;
+//  6. opt-in tile pricing (cost_a > 0, ring_buddy_assign's TILE_PLACEMENT costs): an expert costs
+//     cost_a + cost_b * (tiles - 1) at the call's token tile; while moving one two-holder expert off the
+//     costliest rank (lowest index on ties) to its other holder lowers that rank's cost below its old
+//     cost without raising the other above it, the move with the lowest resulting pair maximum (lowest
+//     id on ties) is made, at most kMaxCostMoves times.
 //
 // Every step is an integer function of the step's ids and the table, so every rank derives
 // the same placement and each (token, slot) runs on exactly one rank. The output ids address
@@ -65,6 +70,7 @@ constexpr int kTopK = 8;
 constexpr int kThreads = 256;
 constexpr int kMaxWindow = 64;
 constexpr int kMaxAug = 64;
+constexpr int kMaxCostMoves = 16;
 // Slots per thread: a call has at most 2048 slots (256 rows of top-8), each thread keeps its slots in registers.
 constexpr int kMaxPerThread = 8;
 // stats: [0, 8) loads with every expert on its owner, [8, 16) loads placed, 16 T*, 17 augmenting
@@ -76,7 +82,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     int* __restrict__ localIds, __nv_bfloat16* __restrict__ weightsBf16, int* __restrict__ stats,
     int* __restrict__ e2p, int* __restrict__ p2t, int* __restrict__ c2b, int* __restrict__ c2m,
     int* __restrict__ nnc, int* __restrict__ tnp, int numSlots, int rank, int window, int tile, int split, int member,
-    bool trigger)
+    int costA, int costB, bool trigger)
 {
     __shared__ int cnt[kExperts];
     __shared__ unsigned char slotOf[kExperts];
@@ -91,6 +97,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __shared__ int fixedLoad[kRanks];
     __shared__ __align__(16) int flow[kRanks * kRanks]; // [g * 8 + h]: two-holder experts on g that may run on h
     __shared__ int placed[kRanks];
+    __shared__ int costS[kRanks]; // tile pricing: per-rank cost of the placed experts
+    __shared__ int wS[kExperts];  // and each present expert's cost
     __shared__ int tStar;
     __shared__ int augs;
     __shared__ int lcnt[kMaxWindow + 1];
@@ -109,6 +117,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     if (tid < kRanks)
     {
         placed[tid] = 0;
+        costS[tid] = 0;
     }
     if (tid <= kMaxWindow)
     {
@@ -363,6 +372,64 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         atomicAdd(&placed[d], 1);
     }
     dest[e] = d;
+    if (costA > 0)
+    {
+        int const tiles = (cnt[e] + tile - 1) >> (__ffs(tile) - 1);
+        int const w = present ? costA + costB * (tiles - 1) : 0;
+        wS[e] = w;
+        if (present)
+        {
+            atomicAdd(&costS[d], w);
+        }
+        __syncthreads();
+        if (warp == 0)
+        {
+            for (int it = 0; it < kMaxCostMoves; ++it)
+            {
+                // the costliest rank, lowest index on ties
+                int const top = __reduce_max_sync(
+                    0xffffffffu, lane < kRanks ? (costS[lane] << 3) | (kRanks - 1 - lane) : -1);
+                int const m = kRanks - 1 - (top & 7);
+                int const cm = top >> 3;
+                unsigned best = 0xffffffffu;
+#pragma unroll
+                for (int j = 0; j < kExperts / 32; ++j)
+                {
+                    int const x = j * 32 + lane;
+                    int const h = holderOf[x];
+                    if (h >= 0 && dest[x] == m)
+                    {
+                        int const o = (x >> 5) == m ? h : (x >> 5);
+                        int const wx = wS[x];
+                        int const v = max(cm - wx, costS[o] + wx);
+                        if (v < cm)
+                        {
+                            best = min(best, (static_cast<unsigned>(v) << 8) | static_cast<unsigned>(x));
+                        }
+                    }
+                }
+                best = __reduce_min_sync(0xffffffffu, best);
+                if (best == 0xffffffffu)
+                {
+                    break;
+                }
+                if (lane == 0)
+                {
+                    int const x = static_cast<int>(best & 0xffu);
+                    int const o = (x >> 5) == m ? holderOf[x] : (x >> 5);
+                    int const wx = wS[x];
+                    dest[x] = static_cast<short>(o);
+                    costS[m] -= wx;
+                    costS[o] += wx;
+                    placed[m] -= 1;
+                    placed[o] += 1;
+                }
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+        d = dest[e];
+    }
     // This rank runs the experts placed on it. With split > 1 (EP16: the split ranks of one TEP8 rank hold the same
     // stack) the experts placed on rank are dealt in id order: the k-th to member k mod split.
     bool const placedHere = d == rank;
@@ -512,7 +579,8 @@ void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor co
     c10::optional<at::Tensor> const& counts, at::Tensor& localIds, at::Tensor& weightsBf16, at::Tensor& stats,
     c10::optional<at::Tensor> const& e2p, c10::optional<at::Tensor> const& p2t, c10::optional<at::Tensor> const& c2b,
     c10::optional<at::Tensor> const& c2m, c10::optional<at::Tensor> const& nnc, c10::optional<at::Tensor> const& tnp,
-    int64_t rank, int64_t window, int64_t tile, int64_t split, int64_t member, bool pdl, bool trigger)
+    int64_t rank, int64_t window, int64_t tile, int64_t split, int64_t member, int64_t costA, int64_t costB, bool pdl,
+    bool trigger)
 {
     checkInt32(selected, "selected");
     checkInt32(table, "table");
@@ -527,6 +595,8 @@ void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor co
     TORCH_CHECK(window > kBlock && window <= kMaxWindow, "the window is 32 own experts plus 1..32 replica slots");
     TORCH_CHECK(rank >= 0 && rank < kRanks, "rank in [0, 8)");
     TORCH_CHECK(split >= 1 && member >= 0 && member < split, "member in [0, split)");
+    TORCH_CHECK(costA >= 0 && costB >= 0 && costA < (1 << 12) && costB < (1 << 12), "tile costs in [0, 4096)");
+    TORCH_CHECK(costA == 0 || tile == 8 || tile == 16 || tile == 32 || tile == 64, "tile pricing needs a tile of 8..64");
     int64_t const numSlots = selected.numel();
     TORCH_CHECK(numSlots <= kThreads * kMaxPerThread, "at most ", kThreads * kMaxPerThread, " slots (256 rows)");
     TORCH_CHECK(weights.numel() == numSlots && localIds.numel() == numSlots && weightsBf16.numel() == numSlots,
@@ -573,7 +643,7 @@ void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor co
         reinterpret_cast<__nv_bfloat16*>(weightsBf16.data_ptr<at::BFloat16>()), stats.data_ptr<int>(), metaPtr[0],
         metaPtr[1], metaPtr[2], metaPtr[3], metaPtr[4], metaPtr[5], static_cast<int>(numSlots),
         static_cast<int>(rank), static_cast<int>(window), static_cast<int>(tile), static_cast<int>(split),
-        static_cast<int>(member), trigger && meta));
+        static_cast<int>(member), static_cast<int>(costA), static_cast<int>(costB), trigger && meta));
 }
 
 } // namespace
@@ -584,7 +654,7 @@ TORCH_LIBRARY(musespark_open_online_replicas, m)
         "assign(Tensor selected, Tensor weights, Tensor table, Tensor(a!)? counts, Tensor(b!) local_ids, "
         "Tensor(c!) weights_bf16, Tensor(d!) stats, Tensor(e!)? e2p, Tensor(f!)? p2t, Tensor(g!)? c2b, "
         "Tensor(h!)? c2m, Tensor(i!)? nnc, Tensor(j!)? tnp, int rank, int window, int tile, int split, int member, "
-        "bool pdl, bool trigger) -> ()");
+        "int cost_a, int cost_b, bool pdl, bool trigger) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(musespark_open_online_replicas, CUDA, m)

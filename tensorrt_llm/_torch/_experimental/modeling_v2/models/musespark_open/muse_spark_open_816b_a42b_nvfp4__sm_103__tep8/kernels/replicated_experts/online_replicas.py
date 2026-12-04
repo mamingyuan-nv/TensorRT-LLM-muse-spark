@@ -53,6 +53,7 @@ from tensorrt_llm.mapping import Mapping
 
 from ... import dispatch as _tp_agreement
 from ...ops.moe import online_replica_assign as _assign
+from ...ops.moe import ring_buddy_assign as _ring_buddy_assign
 from ...ops.moe import prerouted_experts as _prerouted
 from ...sm107_defaults import env as _sm107_env
 from . import ring_buddy as _ring_buddy
@@ -80,6 +81,7 @@ class Config:
     pin_tile: int = 0  # 8: the prerouted calls of at most 64 rows run 8-token tiles (the runner's default config)
     persistent: int = 1  # with persistent_experts planned: calls the persistent kernel serves (<= 8 / 16 rows) run it
     persistent_rows: int = 0  # 17..32: also the calls up to this many rows on the persistent kernel's batch builds
+    cost_rows: int = 0  # > 0: prerouted calls of at least this many rows also price experts by tiles (ring's costs)
 
 
 def enabled(environ=os.environ) -> bool:
@@ -468,6 +470,11 @@ def _patch_routing(layer: _Layer, ctrl: Controller) -> None:
                 if prerouted_on and rows in rows_prerouted
                 else None
             )
+            cost = (
+                _ring_buddy_assign._TILE_COST
+                if ctrl.conf.cost_rows and meta_tile is not None and rows >= ctrl.conf.cost_rows
+                else None
+            )
             out = _assign.online_replica_assign(
                 selected,
                 weights,
@@ -476,6 +483,7 @@ def _patch_routing(layer: _Layer, ctrl: Controller) -> None:
                 ctrl.window,
                 counts=ctrl.counts[layer.li],
                 meta_tile=meta_tile,
+                cost=cost,
                 pdl=ctrl.pdl and meta_tile is not None,
                 trigger=ctrl.trigger and meta_tile is not None,
             )
