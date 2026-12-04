@@ -81,9 +81,9 @@ SKIP_ROWS = int(_sm107_env("MUSESPARK_OPEN_NEXT_QKV_PREFETCH_SKIP_ROWS", "") or 
 #: immutable weight and writes nothing anyone reads: bitwise. ``SKIP_ROWS`` still applies. Unset = unchanged.
 _WIDE = _sm107_env("MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE", "").strip()
 WIDE_ROWS = tuple(int(v) for v in _WIDE.split("-")) if _WIDE else None
-if WIDE_ROWS is not None and (len(WIDE_ROWS) != 2 or not 9 <= WIDE_ROWS[0] <= WIDE_ROWS[1] <= 64):
+if WIDE_ROWS is not None and (len(WIDE_ROWS) != 2 or not 9 <= WIDE_ROWS[0] <= WIDE_ROWS[1] <= 128):
     raise ValueError(
-        f"[musespark_open] MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE={_WIDE!r}: expected lo-hi within 9-64"
+        f"[musespark_open] MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE={_WIDE!r}: expected lo-hi within 9-128"
     )
 
 
