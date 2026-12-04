@@ -188,30 +188,23 @@ __device__ __forceinline__ uint2 loadRelaxedSys2(uint2 const* address)
 }
 
 //! Whether request `req`'s verify rows carry a filter, by the fused sampler's own test (loadRowParams):
-//! top-k with 0 < k < vocab, top-p below 1 or min-p above 0, on any of its rows. Every load is issued before any
-//! is tested (rows past the request's last read the last row again), and the tests combine without short
-//! circuits: one memory latency, not one per load.
+//! top-k with 0 < k < vocab, top-p below 1 or min-p above 0, on any of its rows. Called by every lane of a warp:
+//! lane j tests row j (its three loads issued together, the tests combined without short circuits) and the warp
+//! votes, so the answer costs one memory latency.
 __device__ __forceinline__ bool requestFiltered(
     int const* topKs, float const* topPs, float const* minPs, int req, int rowsPerRequest, int vocab)
 {
-    int k[kMaxRowsPerRequest];
-    float tp[kMaxRowsPerRequest];
-    float mp[kMaxRowsPerRequest];
-#pragma unroll
-    for (int j = 0; j < kMaxRowsPerRequest; ++j)
+    int const lane = threadIdx.x & 31;
+    bool mine = false;
+    if (lane < rowsPerRequest)
     {
-        int const row = req * rowsPerRequest + min(j, rowsPerRequest - 1);
-        k[j] = __ldg(topKs + row);
-        tp[j] = __ldg(topPs + row);
-        mp[j] = __ldg(minPs + row);
+        int const row = req * rowsPerRequest + lane;
+        int const k = __ldg(topKs + row);
+        float const tp = __ldg(topPs + row);
+        float const mp = __ldg(minPs + row);
+        mine = ((k > 0) & (k < vocab)) | (tp < 1.0f) | (mp > 0.0f);
     }
-    bool filtered = false;
-#pragma unroll
-    for (int j = 0; j < kMaxRowsPerRequest; ++j)
-    {
-        filtered = filtered | ((k[j] > 0) & (k[j] < vocab)) | (tp[j] < 1.0f) | (mp[j] > 0.0f);
-    }
-    return filtered;
+    return __any_sync(0xffffffffu, mine);
 }
 
 __device__ __forceinline__ uint64_t globalTimerNs()
