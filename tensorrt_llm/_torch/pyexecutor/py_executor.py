@@ -4731,19 +4731,41 @@ class PyExecutor:
         the common verdict (``twin_lockstep.Twin.decide``). A lockstep step forwards on both sides, an empty side with a
         generation dummy (``_twin_pad``); otherwise this instance forwards its own batch alone, if it has one. Padding
         dummies are not this side's work: a batch of nothing else counts as empty (an empty side's verdict lets it
-        process its previous batch, which retires such a dummy)."""
-        if getattr(self, "_twin_refusal_checked", False) is False:
-            self._twin_refusal_checked = True
-            if self._kv_connector_moves_kv or self._head_split is not None:
-                raise NotImplementedError(
-                    f"{_twin_lockstep.ENABLE_ENV}=1: a KV connector that moves KV (a second _can_queue in the "
-                    "iteration) is not supported yet")
+        process its previous batch, which retires such a dummy).
+
+        One exchange per iteration, at the first call. With a KV connector that moves KV the loop calls again after the
+        connector parked the requests that wait on asynchronous prefix loads: the exchange already counted them out
+        (the connector's own prediction, ``count_scheduled_requests_pending_load``), so the second call only checks the
+        batch it left and keeps the verdict -- the other side never sees a second exchange."""
+        if self._head_split is not None:
+            raise NotImplementedError(f"{_twin_lockstep.ENABLE_ENV}=1: the context head split (attention DP) is not supported")
+        first = getattr(self, "_twin_fresh", True)
+        self._twin_fresh = False
+        if not first:
+            step = getattr(self, "_twin_last_step", None)
+            real = PyExecutor._real_rows(scheduled_batch)
+            if step is not None and step.lockstep:
+                if scheduled_batch.batch_size == 0:
+                    raise RuntimeError(
+                        "twin lockstep: the KV connector emptied a lockstep batch beyond its predicted parking; the other "
+                        "instance forwards this step")
+                return True, True
+            return real > 0, real > 0
         real = PyExecutor._real_rows(scheduled_batch)
         context = sum(1 for r in scheduled_batch.context_requests
                       if not getattr(r, "is_attention_dp_dummy", False))
+        parked = 0
+        if self._kv_connector_moves_kv:
+            count = getattr(self.kv_connector_manager, "count_scheduled_requests_pending_load", None)
+            if count is not None:
+                # Requests the connector will park before the forward (context requests waiting on prefix loads).
+                parked = int(count(scheduled_batch))
+        real = max(0, real - parked)
+        context = max(0, context - parked)
         can_pad = real > 0 or self._twin_can_pad()
         step = self._twin.decide(real, context, can_pad)
         _twin_lockstep.set_step(step)
+        self._twin_last_step = step
         if step.pad_dummy and not any(getattr(r, "is_attention_dp_dummy", False)
                                       for r in scheduled_batch.generation_requests):
             self._twin_pad(scheduled_batch)
@@ -5258,6 +5280,8 @@ class PyExecutor:
 
         # The batch is final for this rank; _can_queue's allgather comes next.
         self._guard_kv_step(scheduled_batch)
+        # TRTLLM_TWIN_LOCKSTEP: the next _can_queue is this iteration's first, the one that exchanges.
+        self._twin_fresh = True
         self.num_scheduled_requests = scheduled_batch.batch_size
         self.num_dummy_requests = sum(1 for r in scheduled_batch.all_requests()
                                       if r.is_attention_dp_dummy)
