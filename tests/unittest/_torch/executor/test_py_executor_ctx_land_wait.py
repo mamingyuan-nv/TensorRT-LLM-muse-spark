@@ -67,7 +67,7 @@ def _executor(monkeypatch, ms, requests):
     if ms is not None:
         monkeypatch.setenv(KNOB, str(ms))
     ex = object.__new__(pe.PyExecutor)
-    ex.is_warmup = False
+    ex._is_warmup = False  # the property setter reaches the model engine (absent on this stub)
     ex.active_requests = requests
     ex._init_ctx_land_wait()
     return ex
@@ -83,7 +83,7 @@ def test_off_and_warmup_do_not_wait(clock, monkeypatch):
     ex._ctx_land_wait()
     assert clock.t == 100.0 and _Event.recorded == 0
     ex = _executor(monkeypatch, 400, [r])
-    ex.is_warmup = True
+    ex._is_warmup = True
     ex._ctx_land_wait()
     assert clock.t == 100.0 and _Event.recorded == 0
 
