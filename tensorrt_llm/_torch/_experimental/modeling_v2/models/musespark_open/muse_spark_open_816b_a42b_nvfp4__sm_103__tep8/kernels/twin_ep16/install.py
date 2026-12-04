@@ -33,14 +33,21 @@ from tensorrt_llm._torch.utils import Fp4QuantizedTensor
 from ...ops.moe import twin_ep16 as _ep16
 
 ATTRIBUTE = "_finalize_ar_workspace"
+MAX_TOKENS_ATTRIBUTE = "_finalize_ar_max_tokens"
 
 
 class Ep16Switch:
-    """What ``DecodeTarget`` arms (``core._twin_ep16``)."""
+    """What ``DecodeTarget`` arms (``core._twin_ep16``).
 
-    def __init__(self, workspace: "_ep16.TwinEp16Workspace", states: List[object], band) -> None:
+    Armed, the EP16 layers' fused-finalize bound (``_finalize_ar_max_tokens``, 128 at TP8 once finalize_two_shot bounds
+    its unarmed calls) is raised to the band's top, so their 129..248-row calls reach the layers' finalize workspace
+    (its ``finalize_chunked``) -- the EP16 finalize -- instead of the unfused finalize + all-reduce.
+    """
+
+    def __init__(self, workspace: "_ep16.TwinEp16Workspace", states: List[object], band, moes=()) -> None:
         self.workspace = workspace
         self.states = states
+        self.moes = list(moes)
         self.lo, self.hi = band
         self.on = False
 
@@ -53,15 +60,23 @@ class Ep16Switch:
     @contextlib.contextmanager
     def armed(self) -> Iterator[None]:
         saved = [state.active for state in self.states]
+        bounds = [getattr(moe, MAX_TOKENS_ATTRIBUTE, None) for moe in self.moes]
         self.on = True
         for state in self.states:
             state.active = False
+        for moe, bound in zip(self.moes, bounds):
+            setattr(moe, MAX_TOKENS_ATTRIBUTE, max(bound or 0, self.hi))
         try:
             yield
         finally:
             self.on = False
             for state, active in zip(self.states, saved):
                 state.active = active
+            for moe, bound in zip(self.moes, bounds):
+                if bound is None:
+                    delattr(moe, MAX_TOKENS_ATTRIBUTE)
+                else:
+                    setattr(moe, MAX_TOKENS_ATTRIBUTE, bound)
             if self.workspace.pending is not None:
                 self.workspace.pending = None
                 raise RuntimeError("tep8x2_ep16: an EP16 expert call had no finalize in its forward")
@@ -142,7 +157,7 @@ def install(text_model, mapping) -> Optional[Ep16Switch]:
         raise ValueError("tep8x2_ep16: no NVFP4 layer has the replicated_experts stacks it runs on")
     ws = _ep16.TwinEp16Workspace(twin, mapping, part, pdl=LAUNCH_PDL)
     band = _ep16.row_band()
-    switch = Ep16Switch(ws, [state for _, state in layers], band)
+    switch = Ep16Switch(ws, [state for _, state in layers], band, [layer.feed_forward for layer, _ in layers])
     finalize = None
     for layer, state in layers:
         moe = layer.feed_forward
