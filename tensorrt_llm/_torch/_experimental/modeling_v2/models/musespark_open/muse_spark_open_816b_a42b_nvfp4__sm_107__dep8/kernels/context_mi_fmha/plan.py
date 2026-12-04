@@ -219,8 +219,9 @@ def plan_context_fmha(
     """The work units of one context call; see the module docstring.
 
     ``keep(request, head_group) -> bool``: after the split, only the units and merges of the items it keeps stay, each
-    with its cut points, workspace slots and per-CTA place from the whole plan (a kept item's pieces and their merge are
-    the whole plan's, so every kept head's output is bitwise that plan's).
+    with its cut points and workspace slots from the whole plan (a kept item's pieces and their merge are the whole
+    plan's, so every kept head's output is bitwise that plan's); the kept units are then packed onto the CTAs again,
+    longest first to the CTA with the least work (a unit's result does not depend on the CTA that runs it).
 
     The plan's int32 arrays reach ``device`` in one copy: from pinned host memory without a host wait when ``device``
     is a CUDA device (the copy is ordered on the current stream, so a kernel launched after this call on that stream
@@ -252,8 +253,18 @@ def plan_context_fmha(
     if per_cta is None:
         per_cta, loads, pieces, num_slots = _lpt(items, num_ctas, item_overhead)
     if keep is not None:
-        per_cta = [[u for u in units if keep(u[0], u[2])] for units in per_cta]
+        kept = [u for units in per_cta for u in units if keep(u[0], u[2])]
         pieces = {i: sl for i, sl in pieces.items() if keep(items[i][0], items[i][2])}
+        # a unit (b, m, hg, a, end, piece, slot) costs its key tiles plus the whole-item or the piece overhead
+        cost = [(u[4] - u[3]) + (piece_overhead if u[5] else item_overhead) for u in kept]
+        per_cta = [[] for _ in range(num_ctas)]
+        loads = [0.0] * num_ctas
+        heap = [(0.0, k) for k in range(num_ctas)]
+        for j in sorted(range(len(kept)), key=lambda j: (-cost[j], j)):
+            load, k = heapq.heappop(heap)
+            per_cta[k].append(kept[j])
+            loads[k] = load + cost[j]
+            heapq.heappush(heap, (loads[k], k))
     counts = [len(c) for c in per_cta]
     num_listed = sum(counts)
     cta_off = [0] + list(itertools.accumulate(counts))
