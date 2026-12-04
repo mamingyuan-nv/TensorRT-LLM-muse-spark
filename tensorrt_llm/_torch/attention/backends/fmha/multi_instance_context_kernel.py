@@ -294,6 +294,7 @@ class MultiInstancePagedContextFmha:
         dyn_issue: bool = False,
         qk_split: bool = False,
         alpha_skip: bool = False,
+        lean_sync: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -318,6 +319,12 @@ class MultiInstancePagedContextFmha:
         #: alpha_skip ([t48mi2]): the per-step alpha = exp2(scale * (old_max - new_max)) MUFU is skipped when no row
         #: of the warp raised its maximum (alpha = exp2(0) = 1 exactly). Bitwise.
         self.alpha_skip = alpha_skip
+        #: lean_sync ([t48mi2] port of KF FMHA candidate dadbe7acfdee): one 64-column S load + max, no s_empty
+        #: (QK_j(t + 1) follows the p_full_j(t) wait, which follows softmax j's S load), no p_empty (softmax j's
+        #: O rescale follows s_full_j(t + 1), committed after P.V_j(t); the drain waits q_empty, committed after
+        #: every P.V of the unit), p_full with one arrival per warp. Bitwise.
+        assert not lean_sync or (s_stages == 1 and not (p_sep or ablate_p_in_o or p_smem or dyn_issue or qk_split))
+        self.lean_sync = lean_sync
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.h_r = num_heads // num_kv_heads
@@ -625,7 +632,7 @@ class MultiInstancePagedContextFmha:
                     cute.arch.mbarrier_init(s_full + i, 1)
                     cute.arch.mbarrier_init(s_empty + i, 128)
                 for i in cutlass.range_constexpr(ni):
-                    cute.arch.mbarrier_init(p_full + i, 128)
+                    cute.arch.mbarrier_init(p_full + i, 4 if self.lean_sync else 128)
                     cute.arch.mbarrier_init(p_empty + i, 1)
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
@@ -892,7 +899,8 @@ class MultiInstancePagedContextFmha:
                                     )
                             self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
                                           tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
-                            self.commit(p_empty + j)
+                            if cutlass.const_expr(not self.lean_sync):
+                                self.commit(p_empty + j)
                             if cutlass.const_expr(self.qk_split):
                                 # The last 16 keys over P_j(t)'s columns, after P.V_j(t) (issue order).
                                 if has_next:
@@ -940,7 +948,7 @@ class MultiInstancePagedContextFmha:
                 tmem_ptr,
                 qk_thr_mma,
                 pv_thr_mma,
-                (s_full, s_empty, p_full, p_empty),
+                (s_full, s_empty, p_full, p_empty, q_empty),
                 (units, u_begin, u_end, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr, stats_ptr),
                 (scale_qk, scale_o),
                 (trace, step_base, bidx),
@@ -1022,7 +1030,8 @@ class MultiInstancePagedContextFmha:
         has read that buffer's previous tile; commits ``s_full``."""
         sb = n % self.s_stages
         idx = j * self.s_stages + sb
-        cute.arch.mbarrier_wait(s_empty + idx, ((n // self.s_stages) & 1) ^ 1)
+        if cutlass.const_expr(not self.lean_sync):
+            cute.arch.mbarrier_wait(s_empty + idx, ((n // self.s_stages) & 1) ^ 1)
         tS = cute.make_tensor(tStS_j.iterator + sb * self.tile_n, tStS_j.layout)
         self.gemm_qk(tiled_mma, tS, tSrQ, tSrK)
         self.commit(s_full + idx)
@@ -1147,7 +1156,7 @@ class MultiInstancePagedContextFmha:
     ):
         """Softmax warpgroup of instance ``inst``; thread ``row`` owns TMEM lane / query row
         ``row`` of every unit."""
-        s_full, s_empty, p_full, p_empty = bars
+        s_full, s_empty, p_full, p_empty, q_empty = bars
         units, u_begin, u_end, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr, stats_ptr = work
         s_full_j = s_full + inst * self.s_stages
         s_empty_j = s_empty + inst * self.s_stages
@@ -1166,7 +1175,7 @@ class MultiInstancePagedContextFmha:
         # S loads with the per-32-column max (tcgen05.ld.red.max).
         tmem_load_atom = cute.make_copy_atom(
             tcgen05.copy.LdRed32x32bOp(
-                tcgen05.copy.Repetition(32), redOp=tcgen05.TmemLoadRedOp.MAX
+                tcgen05.copy.Repetition(n if self.lean_sync else 32), redOp=tcgen05.TmemLoadRedOp.MAX
             ),
             Float32,
         )
@@ -1201,6 +1210,8 @@ class MultiInstancePagedContextFmha:
         # waited so far (parity).
         n0 = Int32(0)
         pe_ph = Int32(0)
+        qe_base = Int32(0)
+        qe_ph = Int32(0)
         for u in cutlass.range(u_begin, u_end, 1, unroll=1):
             rec = (bidx == 0) & (u == u_begin) & (row == 0)
             if cutlass.const_expr(self.trace):
@@ -1249,8 +1260,16 @@ class MultiInstancePagedContextFmha:
                 if row == 0:
                     trace[u * TRACE_FIELDS + 16 + inst] = cute.arch.globaltimer()
             # Drain: the unit's last P.V of this instance has completed.
-            cute.arch.mbarrier_wait(p_empty_j, pe_ph)
-            pe_ph ^= 1
+            if cutlass.const_expr(self.lean_sync):
+                # q_empty[slot] is committed after every P.V of the unit (tracks all prior MMAs).
+                cute.arch.mbarrier_wait(q_empty + qe_base + inst, qe_ph)
+                qe_base += self.ni
+                if qe_base == self.q_stage:
+                    qe_base = Int32(0)
+                    qe_ph ^= 1
+            else:
+                cute.arch.mbarrier_wait(p_empty_j, pe_ph)
+                pe_ph ^= 1
             n0 += t1 - t0
             head = hg * self.ni + inst
             r_local = row
@@ -1314,7 +1333,8 @@ class MultiInstancePagedContextFmha:
                 tiled_tmem_load, tS[None, c, 0, 0], (rS[None, c, 0, 0], rMax[None, c])
             )
         cute.arch.fence_view_async_tmem_load()
-        cute.arch.mbarrier_arrive(s_empty_j + sb)
+        if cutlass.const_expr(not self.lean_sync):
+            cute.arch.mbarrier_arrive(s_empty_j + sb)
         tile_max = -Float32.inf
         if cutlass.const_expr(masked):
             # Register i of a 32x32b TMEM load holds column i of this thread's row.
@@ -1361,8 +1381,10 @@ class MultiInstancePagedContextFmha:
             rP_i32[i // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)
         if not is_first:
             # P.V of the previous step has completed: O is stable until this step's P arrives.
-            cute.arch.mbarrier_wait(p_empty_j, pe_ph)
-            pe_ph ^= 1
+            # (lean_sync: implied by this step's s_full, committed after QK(t), issued after P.V(t - 1).)
+            if cutlass.const_expr(not self.lean_sync):
+                cute.arch.mbarrier_wait(p_empty_j, pe_ph)
+                pe_ph ^= 1
             if cutlass.const_expr(not self.ablate_rescale):
                 if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
                     self.rescale_o(pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row)
@@ -1385,7 +1407,11 @@ class MultiInstancePagedContextFmha:
             tP = cute.make_tensor(tTMEM_STOREtP.iterator + sb * n, tTMEM_STOREtP.layout)
             cute.copy(tiled_tmem_store, rP, tP)
             cute.arch.fence_view_async_tmem_store()
-        cute.arch.mbarrier_arrive(p_full_j)
+        if cutlass.const_expr(self.lean_sync):
+            if row % 32 == 0:
+                cute.arch.mbarrier_arrive(p_full_j)
+        else:
+            cute.arch.mbarrier_arrive(p_full_j)
         if cutlass.const_expr(self.trace):
             if rec & (step < TRACE_STEPS):
                 trace[step_base + (4 + inst) * TRACE_STEPS + step] = cute.arch.clock64()

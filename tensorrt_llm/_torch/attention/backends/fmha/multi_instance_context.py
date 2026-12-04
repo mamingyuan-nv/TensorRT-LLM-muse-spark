@@ -278,6 +278,7 @@ def _compiled_kernel(
     dyn_issue: bool = False,
     qk_split: bool = False,
     alpha_skip: bool = False,
+    lean_sync: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -308,6 +309,7 @@ def _compiled_kernel(
         dyn_issue=dyn_issue,
         qk_split=qk_split,
         alpha_skip=alpha_skip,
+        lean_sync=lean_sync,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -474,6 +476,7 @@ def paged_context_fmha_multi_instance(
     dyn_issue: Optional[bool] = None,
     qk_split: Optional[bool] = None,
     alpha_skip: Optional[bool] = None,
+    lean_sync: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -506,6 +509,9 @@ def paged_context_fmha_multi_instance(
                     and not (p_sep or p_smem or ablate_p_in_o or dyn_issue))
     if alpha_skip is None:
         alpha_skip = askip_requested()
+    if lean_sync is None:
+        lean_sync = (lean_requested() and int(s_stages) == 1
+                     and not (p_sep or p_smem or ablate_p_in_o or dyn_issue or qk_split))
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -528,6 +534,7 @@ def paged_context_fmha_multi_instance(
         bool(dyn_issue),
         bool(qk_split),
         bool(alpha_skip),
+        bool(lean_sync),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -636,6 +643,16 @@ def dyn_requested() -> bool:
 QKSPLIT_ENV = "MUSESPARK_OPEN_MI_FMHA_QKSPLIT"
 #: ``1`` ([t48mi2]): skip the per-step alpha exp2 when no row of the warp raised its max; bitwise. Default off.
 ASKIP_ENV = "MUSESPARK_OPEN_MI_FMHA_ASKIP"
+
+
+#: ``1`` ([t48mi2], port of KF FMHA candidate dadbe7acfdee): one 64-column S load + max, no s_empty / p_empty
+#: barriers (ordering by tcgen05.commit; drain via q_empty), p_full with one arrival per warp. Bitwise. Default off.
+LEAN_ENV = "MUSESPARK_OPEN_MI_FMHA_LEAN"
+
+
+@functools.lru_cache(maxsize=1)
+def lean_requested() -> bool:
+    return _env_flag(LEAN_ENV)
 
 
 @functools.lru_cache(maxsize=1)
