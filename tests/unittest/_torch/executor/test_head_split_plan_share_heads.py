@@ -113,3 +113,18 @@ def test_full_load_steps_pick_one_head_shares_often():
         gain.append(o[2][0] - o[1][0])
     assert total > 50 and picked > total // 3, (picked, total)
     assert sum(gain) / len(gain) > 0
+
+
+def test_one_head_shares_pay_the_fuse_ratio_where_the_sink_runs_another_kernel():
+    pid = hsp.PLANNER_MULTI | hsp.PLANNER_ONE_HEAD
+    shape = [(8192, 300_000), (8192, 120_000), (8192, 10_000), (8192, 60_000)]
+    chosen = {}
+    for mask, ratio in ((0, 1000), (1 << 8, 1300), (1 << 8, 3000)):
+        rows = [_row(n, d, n, pid, mask=mask, kept=1000, rid=i + 1) for i, (n, d) in enumerate(shape)]
+        for r in rows:
+            r[F["fuse_ratio_milli"]] = ratio
+        tr = {}
+        hsp.build_plan(1, rows, _Policy(), min_gain_ms=0.0, trace=tr)
+        chosen[(mask, ratio)] = (tr.get("share_heads"), tr.get("objective"))
+    assert chosen[(0, 1000)][0] == 1               # FUSE everywhere: one-head shares win on this full-load step
+    assert chosen[(1 << 8, 3000)][0] == 2          # a far faster kernel on the two-head helper form keeps two-head shares

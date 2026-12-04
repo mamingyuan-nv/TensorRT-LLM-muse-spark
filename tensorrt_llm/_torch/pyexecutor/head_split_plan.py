@@ -450,6 +450,10 @@ def build_plan(step: int, rows: Sequence[Sequence[int]], policy: HeadSplitPolicy
             if share <= 0:
                 continue
             rel = kernel_efficiency(w, n) / kernel_efficiency(heads, n)
+            if w == 1 and int(rows[o][12]):
+                # the sink runs another kernel than FUSE on this owner's split calls (kept mask set: mi_head_split), whose
+                # helper form takes two-head shares only: a one-head share runs FUSE there, charged the owner's FUSE ratio
+                rel /= max(1.0, int(rows[o][10]) / RATIO_SCALE)
             wk = {} if w == 2 else {"heads": w}   # policies without the width argument keep today's 2-head sizes
             cap = min(max_shares, stg_cap // max(1, int(policy.share_kv_bytes(n, d, **wk))),
                       o_cap // max(1, int(policy.o_bytes(n, **wk))))
