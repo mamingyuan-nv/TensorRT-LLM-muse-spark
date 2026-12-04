@@ -64,6 +64,8 @@ constexpr int kTopK = 8;
 constexpr int kThreads = 256;
 constexpr int kMaxWindow = 64;
 constexpr int kMaxAug = 64;
+// Slots per thread: a call has at most 2048 slots (256 rows of top-8), each thread keeps its slots in registers.
+constexpr int kMaxPerThread = 8;
 // stats: [0, 8) loads with every expert on its owner, [8, 16) loads placed, 16 T*, 17 augmenting
 // paths, 18 distinct experts, 19 the busiest placed load.
 constexpr int kStats = 20;
@@ -74,13 +76,14 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     int* __restrict__ e2p, int* __restrict__ p2t, int* __restrict__ c2b, int* __restrict__ c2m,
     int* __restrict__ nnc, int* __restrict__ tnp, int numSlots, int rank, int window, int tile, bool trigger)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-#endif
     __shared__ int cnt[kExperts];
+    __shared__ unsigned char slotOf[kExperts];
     __shared__ int holderOf[kExperts];
     __shared__ short dest[kExperts];
     __shared__ unsigned char toHolder[kExperts];
+    __shared__ unsigned char fillE[kExperts]; // the two-holder selected experts in id order
+    __shared__ unsigned char fillH[kExperts]; // and their holders
+    __shared__ int warpTwo[kRanks];
     __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
     __shared__ int fixedLoad[kRanks];
     __shared__ int pairCnt[kRanks * kRanks]; // [g * 8 + h], g < h: two-holder experts with holders {g, h}
@@ -98,7 +101,11 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     int const lane = tid & 31;
     int const warp = tid >> 5;
 
+    // The table and the shared state before the dependency wait: the host writes the table between forwards,
+    // long before the kernel this one may overlap (PDL) started.
+    int const entry = table[tid];
     cnt[tid] = 0;
+    slotOf[tid] = static_cast<unsigned char>(entry & 0xff);
     if (tid < kRanks * kRanks)
     {
         pairCnt[tid] = 0;
@@ -108,13 +115,25 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     {
         placed[tid] = 0;
     }
-    __syncthreads();
-    for (int s = tid; s < numSlots; s += kThreads)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+    int gs[kMaxPerThread];
+    float ws[kMaxPerThread];
+#pragma unroll
+    for (int k = 0; k < kMaxPerThread; ++k)
     {
-        int const g = selected[s];
-        if (g >= 0 && g < kExperts)
+        int const s = tid + k * kThreads;
+        gs[k] = s < numSlots ? selected[s] : -1;
+        ws[k] = s < numSlots ? weights[s] : 0.0f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < kMaxPerThread; ++k)
+    {
+        if (gs[k] >= 0 && gs[k] < kExperts)
         {
-            cnt[g] = 1; // presence only (same value from every writer)
+            cnt[gs[k]] = 1; // presence only (same value from every writer)
         }
     }
     __syncthreads();
@@ -125,9 +144,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     bool const present = cnt[e] > 0;
     if (counts != nullptr && present)
     {
-        counts[e] += 1;
+        atomicAdd(&counts[e], 1); // fire and forget
     }
-    int const entry = table[e];
     int holder = entry < 0 ? -1 : ((entry >> 8) & 0xff);
     if (holder == owner || holder >= kRanks)
     {
@@ -150,11 +168,28 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             }
         }
     }
+    unsigned const twoMask = __ballot_sync(0xffffffffu, two);
     if (lane == 0)
     {
         fixedLoad[owner] = __popc(single);
+        warpTwo[owner] = __popc(twoMask);
     }
     __syncthreads();
+    // The start's order: the two-holder selected experts compacted in id order.
+    int nTwo = 0;
+    int base = 0;
+#pragma unroll
+    for (int w = 0; w < kRanks; ++w)
+    {
+        base += w < warp ? warpTwo[w] : 0;
+        nTwo += warpTwo[w];
+    }
+    if (two)
+    {
+        int const idx = base + __popc(twoMask & ((1u << lane) - 1u));
+        fillE[idx] = static_cast<unsigned char>(e);
+        fillH[idx] = static_cast<unsigned char>(holder);
+    }
 
     // T*: thread U (1..255) takes the subset U of ranks.
     int need = 0;
@@ -203,24 +238,17 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         {
             packed |= static_cast<unsigned long long>(fixedLoad[g]) << (8 * g);
         }
-        for (int o = 0; o < kRanks; ++o)
+#pragma unroll 4
+        for (int k = 0; k < nTwo; ++k)
         {
-            unsigned bits = 0u;
-            for (int h = 0; h < kRanks; ++h)
-            {
-                bits |= dmask[o][h];
-            }
-            while (bits != 0u)
-            {
-                int const i = __ffs(bits) - 1;
-                bits &= bits - 1u;
-                int const h = holderOf[o * kBlock + i];
-                int const lo = static_cast<int>((packed >> (8 * o)) & 0xffull);
-                int const lh = static_cast<int>((packed >> (8 * h)) & 0xffull);
-                bool const move = lh < lo;
-                packed += 1ull << (8 * (move ? h : o));
-                toHolder[o * kBlock + i] = move ? 1 : 0;
-            }
+            int const x = fillE[k];
+            int const h = fillH[k];
+            int const o = x >> 5;
+            int const lo = static_cast<int>((packed >> (8 * o)) & 0xffull);
+            int const lh = static_cast<int>((packed >> (8 * h)) & 0xffull);
+            bool const move = lh < lo;
+            packed += 1ull << (8 * (move ? h : o));
+            toHolder[x] = move ? 1 : 0;
         }
         loadsPacked = packed;
     }
@@ -347,23 +375,30 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
 
     // The step's ids in this rank's stack id space.
     int const outside = kExperts - window;
-    for (int s = tid; s < numSlots; s += kThreads)
+    int ls[kMaxPerThread];
+#pragma unroll
+    for (int k = 0; k < kMaxPerThread; ++k)
     {
-        int const g = selected[s];
+        int const s = tid + k * kThreads;
+        int const g = gs[k];
         int local = window;
         if (g >= 0 && g < kExperts)
         {
             if (dest[g] == rank)
             {
-                local = (g >> 5) == rank ? (g & 31) : kBlock + (table[g] & 0xff);
+                local = (g >> 5) == rank ? (g & 31) : kBlock + slotOf[g];
             }
             else
             {
                 local = window + g % outside;
             }
         }
-        localIds[s] = local;
-        weightsBf16[s] = __float2bfloat16(weights[s]);
+        ls[k] = local;
+        if (s < numSlots)
+        {
+            localIds[s] = local;
+            weightsBf16[s] = __float2bfloat16(ws[k]);
+        }
     }
 
     if (e2p != nullptr)
@@ -376,12 +411,12 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             pos[tid] = 0;
         }
         __syncthreads();
-        for (int s = tid; s < numSlots; s += kThreads)
+#pragma unroll
+        for (int k = 0; k < kMaxPerThread; ++k)
         {
-            int const l = localIds[s];
-            if (l < window)
+            if (tid + k * kThreads < numSlots && ls[k] < window)
             {
-                atomicAdd(&lcnt[l], 1);
+                atomicAdd(&lcnt[ls[k]], 1);
             }
         }
         __syncthreads();
@@ -398,16 +433,21 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             *tnp = acc * tile;
         }
         __syncthreads();
-        for (int s = tid; s < numSlots; s += kThreads)
+#pragma unroll
+        for (int k = 0; k < kMaxPerThread; ++k)
         {
-            int const l = localIds[s];
-            int p = -1;
-            if (l < window)
+            int const s = tid + k * kThreads;
+            if (s < numSlots)
             {
-                p = ctaOff[l] * tile + atomicAdd(&pos[l], 1);
-                p2t[p] = s / kTopK;
+                int const l = ls[k];
+                int p = -1;
+                if (l < window)
+                {
+                    p = ctaOff[l] * tile + atomicAdd(&pos[l], 1);
+                    p2t[p] = s / kTopK;
+                }
+                e2p[s] = p;
             }
-            e2p[s] = p;
         }
         if (tid < window)
         {
@@ -481,6 +521,7 @@ void assign(at::Tensor const& selected, at::Tensor const& weights, at::Tensor co
     TORCH_CHECK(window > kBlock && window <= kMaxWindow, "the window is 32 own experts plus 1..32 replica slots");
     TORCH_CHECK(rank >= 0 && rank < kRanks, "rank in [0, 8)");
     int64_t const numSlots = selected.numel();
+    TORCH_CHECK(numSlots <= kThreads * kMaxPerThread, "at most ", kThreads * kMaxPerThread, " slots (256 rows)");
     TORCH_CHECK(weights.numel() == numSlots && localIds.numel() == numSlots && weightsBf16.numel() == numSlots,
         "one slot shape");
     int* countsPtr = nullptr;
