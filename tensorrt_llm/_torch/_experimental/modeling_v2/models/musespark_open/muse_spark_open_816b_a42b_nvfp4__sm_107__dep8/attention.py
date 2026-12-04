@@ -408,6 +408,9 @@ class Dep8Attention(MuseSparkOpenAttention):
         if swaf is not None and not overlap_sp_output_projection and not pad_sp_output_projection:
             call = swaf.plan(self, position_ids, hidden_states, attn_metadata, kwargs)
         fold = self._d8_fold
+        ss = self._d8_seq_split
+        if ss is not None and ss.step is not None:
+            fold = None  # ctx_seq_split moves rows: this rank's rows are not its attention metadata's rows this step
         if call is None and fold is not None and fold.takes(attn_metadata):
             self._d8_fold_md = attn_metadata
             try:

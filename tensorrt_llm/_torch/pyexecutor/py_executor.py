@@ -10725,12 +10725,18 @@ class PyExecutor:
             return None
         self._head_split_step += 1
         described = self._kv_connector_moves_kv or self._head_split_regather
-        plan = (build_head_split_plan(self._head_split_step, rows, self._head_split)
-                if described else None)
+        hs_rows = rows
         if getattr(self, "_seq_split", None) is not None and described:
             self._seq_split_plan = _seq_split_plan.build_plan(self._head_split_step, rows, self._seq_split_min_excess,
                                                               min_gain_ms=self._seq_split_min_gain)
             self._note_seq_split(self._seq_split_plan)
+            if self._seq_split_plan is not None:
+                # The head split plans with each rank's tokens after the lending (the rank-local work it will run).
+                hs_rows = [list(r) for r in rows]
+                for r, planned in zip(hs_rows, self._seq_split_plan.planned_tokens):
+                    r[_seq_split_plan.TOKENS] = int(planned)
+        plan = (build_head_split_plan(self._head_split_step, hs_rows, self._head_split)
+                if described else None)
         self._note_head_split(rows, plan)
         every = getattr(self, "_head_split_rows_every", 0)
         periodic = every > 0 and self._head_split_step % every == 0 and self.dist.rank == 0
