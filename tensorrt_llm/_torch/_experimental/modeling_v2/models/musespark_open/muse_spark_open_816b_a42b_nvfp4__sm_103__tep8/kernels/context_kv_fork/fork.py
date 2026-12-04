@@ -111,6 +111,13 @@ from ...sm107_defaults import env as _sm107_env
 #: instead of first thing at the fork point, where it delays the drafter's fc projection behind it and runs under
 #: the LM-head GEMM. The same launches on the same values (bitwise). Unset: at the fork point.
 FUSED_PREP_EARLY_REFRESH = _sm107_env("MUSESPARK_OPEN_TEP8_FUSED_PREP_EARLY_REFRESH", "0") == "1"
+#: ``MUSESPARK_OPEN_TEP8_FUSED_PREP_EARLY_REFRESH_CHECK=1`` (with the early refresh; a validation mode): at the fork
+#: point a step whose decode ran early decodes the page table again, as without the early refresh, and counts on the
+#: device the requests whose decoded table row or page count differ from the early decode; a daemon thread logs the
+#: counters (pinned host mirror, no CUDA call) when they change. The fork point's decode is the one the side chain then
+#: uses.
+FUSED_PREP_EARLY_REFRESH_CHECK = _sm107_env("MUSESPARK_OPEN_TEP8_FUSED_PREP_EARLY_REFRESH_CHECK", "0") == "1"
+EARLY_REFRESH_CHECK_LOG_S = 30.0
 CTX_KV_GLUE_ENV = "MUSESPARK_OPEN_CTX_KV_GLUE"
 CTX_KV_GLUE = _sm107_env(CTX_KV_GLUE_ENV, "0") == "1"
 
@@ -394,6 +401,27 @@ class Launched:
     fused: bool = False
 
 
+
+def _start_refresh_check_log(fork: "ContextKvFork") -> None:
+    """The early page-table refresh's validation log: the pinned counters every EARLY_REFRESH_CHECK_LOG_S, when they
+    change."""
+    import threading
+    import time
+
+    def loop() -> None:
+        seen = None
+        while True:
+            time.sleep(EARLY_REFRESH_CHECK_LOG_S)
+            values = tuple(fork._refresh_check_host.tolist())
+            if values != seen:
+                seen = values
+                logger.info(
+                    f"[musespark_open] fused_prep early refresh check: {values[1]} of {values[0]} requests "
+                    f"({values[2]} steps) decoded at the step start differ from the fork point's decode"
+                )
+
+    threading.Thread(target=loop, name="early-refresh-check", daemon=True).start()
+
 class ContextKvFork:
     """One worker's fork: its side stream, the armed step, the side chain in flight.
 
@@ -429,6 +457,14 @@ class ContextKvFork:
         self.prep = _fused_prep_from_env()
         #: ``(id(attn_metadata), requests, capture)`` of a step whose page-table decode ran at ``arm``, or None.
         self._early_refresh: Optional[tuple] = None
+        #: FUSED_PREP_EARLY_REFRESH_CHECK's device counters (requests compared, requests differing, steps) and their
+        #: pinned host mirror.
+        self._refresh_check_dev: Optional[torch.Tensor] = None
+        self._refresh_check_host: Optional[torch.Tensor] = None
+        if FUSED_PREP_EARLY_REFRESH_CHECK and self.prep is not None:
+            self._refresh_check_dev = torch.zeros(3, dtype=torch.int64, device=torch.cuda.current_device())
+            self._refresh_check_host = torch.zeros(3, dtype=torch.int64, pin_memory=True)
+            _start_refresh_check_log(self)
 
     @property
     def launched(self) -> bool:
@@ -464,6 +500,20 @@ class ContextKvFork:
         with torch.cuda.stream(self.stream):
             self.prep.refresh_block_tables(self.worker, attn_metadata, num_gens)
         self._early_refresh = (id(attn_metadata), num_gens, current_capture_id())
+
+    def _check_early_refresh(self, worker, attn_metadata, num_gens: int) -> None:
+        """FUSED_PREP_EARLY_REFRESH_CHECK: decode the page table again here and count the requests whose table row or
+        page count differ from the decode issued at ``arm``."""
+        tables = worker._ctx_block_tables[:num_gens]
+        counts = worker._ctx_block_counts[:num_gens]
+        early_tables = tables.clone()
+        early_counts = counts.clone()
+        self.prep.refresh_block_tables(worker, attn_metadata, num_gens)
+        bad = (early_tables != tables).any(dim=1) | (early_counts != counts)
+        self._refresh_check_dev[0] += num_gens
+        self._refresh_check_dev[1] += bad.sum()
+        self._refresh_check_dev[2] += 1
+        self._refresh_check_host.copy_(self._refresh_check_dev, non_blocking=True)
 
     def _decline(self, lever: str, reason: str, num_gens: int) -> None:
         if self.declined is not None:
@@ -762,6 +812,8 @@ class ContextKvFork:
             early, self._early_refresh = self._early_refresh, None
             if early != (id(attn_metadata), num_gens, current_capture_id()):
                 self.prep.refresh_block_tables(worker, attn_metadata, num_gens)
+            elif FUSED_PREP_EARLY_REFRESH_CHECK:
+                self._check_early_refresh(worker, attn_metadata, num_gens)
             slots = worker._batch_to_slot[:num_gens]
             gen_hs = spec_metadata.captured_hidden_states[
                 : num_gens * (k + 1), : spec_metadata.hidden_size * spec_metadata.num_capture_layers
