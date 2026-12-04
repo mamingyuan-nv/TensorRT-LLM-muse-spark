@@ -173,6 +173,87 @@ TRACE_STEPS = 64
 TRACE_STEP_WORDS = 16 * TRACE_STEPS
 
 
+# ---------------------------------------------------------------- raw_mma ([t48mi2], from KF 7a85c05d88e9)
+#: Upper word of every shared-memory MMA descriptor of this kernel: SBO 512 B (8 rows of 64 B), version 1,
+#: 64B swizzle (K-major Q / K and MN-major V tiles of 64-byte rows).
+DESC_HI = 0x80004020
+DESC_HI64 = (DESC_HI << 32) - (1 << 64) if DESC_HI >= (1 << 31) else (DESC_HI << 32)
+#: Descriptor units (16 B) per Q slot (128 x 64 E4M3).
+Q_SLOT_DESC = M_TILE * D // 16
+
+
+@dsl_user_op
+def _mbar_spin_wait(mbar_ptr, parity, *, loc=None, ip=None):
+    """mbarrier wait for the phase of ``parity`` by non-suspending test_wait polling."""
+    llvm.inline_asm(
+        None,
+        [Int32(mbar_ptr.toint()).ir_value(loc=loc, ip=ip), Int32(parity).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\t"
+        "SPIN_${:uid}:\n\t"
+        "mbarrier.test_wait.parity.shared::cta.b64 p, [$0], $1;\n\t"
+        "@!p bra SPIN_${:uid};\n\t}\n",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _umma_qk64(d_tmem, a0, a1, b0, b1, idesc: int, *, loc=None, ip=None):
+    """S = Q K^T as two K = 32 E4M3 MMAs from 64-bit descriptors (k-blocks 0 / 1); D fresh."""
+    llvm.inline_asm(
+        None,
+        [Int32(d_tmem).ir_value(loc=loc, ip=ip)]
+        + [Int64(x).ir_value(loc=loc, ip=ip) for x in (a0, a1, b0, b1)],
+        "{\n\t.reg .pred p0, p1;\n\t"
+        "setp.ne.b32 p0, $0, $0;\n\tsetp.eq.b32 p1, $0, $0;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], $1, $3, {hex(idesc)}, p0;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], $2, $4, {hex(idesc)}, p1;\n\t"
+        "}\n",
+        "r,l,l,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _umma_pv64(d_tmem, a_tmem0, a_tmem1, b0, b1, acc, idesc: int, *, loc=None, ip=None):
+    """O (+)= P V as two MMAs of 32 keys (P k-blocks at TMEM a_tmem0 / a_tmem1, V descriptors b0 / b1);
+    the first accumulates iff ``acc`` != 0."""
+    llvm.inline_asm(
+        None,
+        [Int32(x).ir_value(loc=loc, ip=ip) for x in (d_tmem, a_tmem0, a_tmem1)]
+        + [Int64(x).ir_value(loc=loc, ip=ip) for x in (b0, b1)]
+        + [Int32(acc).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p0, p1;\n\t"
+        "setp.ne.b32 p0, $5, 0;\n\tsetp.eq.b32 p1, $5, $5;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], [$1], $3, {hex(idesc)}, p0;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], [$2], $4, {hex(idesc)}, p1;\n\t"
+        "}\n",
+        "r,r,r,l,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _pin64(x, *, loc=None, ip=None) -> Int64:
+    """``x`` through an opaque move: computed once and kept in a register, not re-derived per use."""
+    return Int64(llvm.inline_asm(T.i64(), [Int64(x).ir_value(loc=loc, ip=ip)], "mov.b64 $0, $1;",
+                                 "=l,l", has_side_effects=True, is_align_stack=False,
+                                 asm_dialect=llvm.AsmDialect.AD_ATT))
+
+
+@dsl_user_op
+def _pin32(x, *, loc=None, ip=None) -> Int32:
+    return Int32(llvm.inline_asm(T.i32(), [Int32(x).ir_value(loc=loc, ip=ip)], "mov.b32 $0, $1;",
+                                 "=r,r", has_side_effects=True, is_align_stack=False,
+                                 asm_dialect=llvm.AsmDialect.AD_ATT))
+
+
 @dsl_user_op
 def _cvt_f32x4_to_e4m3x4(a, b, c, d, *, loc=None, ip=None) -> Int32:
     """Four fp32 values rounded (satfinite) to E4M3 and packed into one 32-bit word, a lowest."""
@@ -298,6 +379,7 @@ class MultiInstancePagedContextFmha:
         pv_split: bool = False,
         pv_lag: int = 0,
         pv_noearly: bool = False,
+        raw_mma: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -342,6 +424,15 @@ class MultiInstancePagedContextFmha:
         assert 0 <= pv_lag <= tile_n // 8 and (pv_split or (pv_lag == 0 and not pv_noearly))
         self.pv_lag = pv_lag
         self.pv_noearly = pv_noearly
+        #: raw_mma ([t48mi2] port of KF 7a85c05d88e9's MMA-warp levers, on lean_sync): the MMA warp issues the same
+        #: tcgen05.mma instructions from descriptors computed once per unit / step and pinned in registers (raw PTX,
+        #: no per-step CuTe descriptor math), and spin-polls p_full (mbarrier.test_wait.parity, same parity). Bitwise.
+        assert not raw_mma or (lean_sync and not pv_split and tile_n == 64 and not trace)
+        self.raw_mma = raw_mma
+        # E4M3 x E4M3 -> F32, M = 128: N / 8 in bits 17-22, M / 16 in bits 24-28, B MN-major bit 16.
+        self.idesc_qk = 0x10 | ((tile_n >> 3) << 17) | ((M_TILE >> 4) << 24)
+        self.idesc_pv = 0x10 | (1 << 16) | ((D >> 3) << 17) | ((M_TILE >> 4) << 24)
+        self.kv_slot_desc = tile_n * D // 16
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.h_r = num_heads // num_kv_heads
@@ -817,6 +908,16 @@ class MultiInstancePagedContextFmha:
                 tOrPs = self.fresh_pv_ss_mma().get_slice(0).make_fragment_A(sP)
                 tOrP = [[tOrPs[None, None, None, j]] for j in range(ni)]
             lane = cute.arch.lane_idx()
+            if cutlass.const_expr(self.raw_mma):
+                # Per-instance TMEM addresses (S, O, P k-blocks) and descriptor start words of Q slot 0 and K / V
+                # slot 0 (bits 0-13 address >> 4, LBO 16 B; upper word DESC_HI), pinned in registers.
+                tmem_base = tmem_ptr.toint()
+                tm_s = [_pin32(tmem_base + j * self.inst_cols) for j in range(ni)]
+                tm_o = [_pin32(tmem_base + j * self.inst_cols + self.o_off) for j in range(ni)]
+                tm_p0 = [_pin32(tmem_base + j * self.inst_cols + self.p_off) for j in range(ni)]
+                tm_p1 = [_pin32(tmem_base + j * self.inst_cols + self.p_off + 8) for j in range(ni)]
+                q_desc0 = ((storage.sQ.data_ptr().toint() & 0x3FFFF) >> 4) | 0x10000
+                kv_desc0 = ((storage.sK.data_ptr().toint() & 0x3FFFF) >> 4) | 0x10000
             q_base = Int32(0)
             q_ph = Int32(0)
             kv_idx = Int32(0)
@@ -843,9 +944,20 @@ class MultiInstancePagedContextFmha:
                 cute.arch.mbarrier_wait(kv_full + kv_idx, kv_ph)
                 k_slot = kv_idx
                 kv_idx, kv_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
-                for j in cutlass.range_constexpr(ni):
-                    self.issue_qk(qk_tiled_mma, tStS[j], tSrQ[None, None, None, q_base + j],
-                                  tSrK[None, None, None, k_slot], s_full, s_empty, j, n0)  # fmt: skip
+                if cutlass.const_expr(self.raw_mma):
+                    q_lo = q_desc0 + q_base * Q_SLOT_DESC
+                    q_ds = [_pin64(Int64(q_lo + j * Q_SLOT_DESC) + Int64(DESC_HI64)) for j in range(ni)]
+                    q_ds1 = [_pin64(q_ds[j] + Int64(2)) for j in range(ni)]
+                    k_d0 = _pin64(Int64(kv_desc0 + k_slot * self.kv_slot_desc) + Int64(DESC_HI64))
+                    k_d1 = _pin64(k_d0 + Int64(2))
+                    for j in cutlass.range_constexpr(ni):
+                        with cute.arch.elect_one():
+                            _umma_qk64(tm_s[j], q_ds[j], q_ds1[j], k_d0, k_d1, self.idesc_qk)
+                            tcgen05.commit(s_full + j)
+                else:
+                    for j in cutlass.range_constexpr(ni):
+                        self.issue_qk(qk_tiled_mma, tStS[j], tSrQ[None, None, None, q_base + j],
+                                      tSrK[None, None, None, k_slot], s_full, s_empty, j, n0)  # fmt: skip
                 self.commit(kv_empty + k_slot)
                 if cutlass.const_expr(self.trace):
                     if lane == 0:
@@ -887,7 +999,23 @@ class MultiInstancePagedContextFmha:
                                               tSrQ[None, None, None, q_base + j],
                                               tSrK[None, None, None, k_slot],
                                               s_full, s_empty, j, n + 1)  # fmt: skip
-                    if cutlass.const_expr(self.dyn_issue):
+                    if cutlass.const_expr(self.raw_mma):
+                        # Same MMAs as issue_pv / issue_qk below, from pinned descriptors (K / V k-blocks: +32 B /
+                        # +2 KiB = one page box; P k-block 1 at +8 TMEM columns).
+                        acc = cutlass.select_(t > t0, Int32(1), Int32(0))
+                        kd0 = _pin64(Int64(kv_desc0 + k_slot * self.kv_slot_desc) + Int64(DESC_HI64))
+                        kd1 = _pin64(kd0 + Int64(2))
+                        vd0 = _pin64(Int64(kv_desc0 + v_slot * self.kv_slot_desc) + Int64(DESC_HI64))
+                        vd1 = _pin64(vd0 + Int64(0x80))
+                        for j in cutlass.range_constexpr(ni):
+                            _mbar_spin_wait(p_full + j, p_ph)
+                            with cute.arch.elect_one():
+                                _umma_pv64(tm_o[j], tm_p0[j], tm_p1[j], vd0, vd1, acc, self.idesc_pv)
+                            if has_next:
+                                with cute.arch.elect_one():
+                                    _umma_qk64(tm_s[j], q_ds[j], q_ds1[j], kd0, kd1, self.idesc_qk)
+                                    tcgen05.commit(s_full + j)
+                    elif cutlass.const_expr(self.dyn_issue):
                         # Issue each instance as soon as its P arrived (warp-uniform: all lanes saw the phase).
                         pending = Int32((1 << ni) - 1)
                         while pending != 0:

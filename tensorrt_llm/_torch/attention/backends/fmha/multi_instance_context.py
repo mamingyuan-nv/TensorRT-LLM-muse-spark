@@ -282,6 +282,7 @@ def _compiled_kernel(
     pv_split: bool = False,
     pv_lag: int = 0,
     pv_noearly: bool = False,
+    raw_mma: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -316,6 +317,7 @@ def _compiled_kernel(
         pv_split=pv_split,
         pv_lag=pv_lag,
         pv_noearly=pv_noearly,
+        raw_mma=raw_mma,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -486,6 +488,7 @@ def paged_context_fmha_multi_instance(
     pv_split: Optional[bool] = None,
     pv_lag: int = 0,
     pv_noearly: bool = False,
+    raw_mma: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -523,6 +526,8 @@ def paged_context_fmha_multi_instance(
                      and not (p_sep or p_smem or ablate_p_in_o or dyn_issue or qk_split))
     if pv_split is None:
         pv_split = pvsplit_requested() and lean_sync and plan.tile_n == 64
+    if raw_mma is None:
+        raw_mma = (rawmma_requested() and lean_sync and not pv_split and plan.tile_n == 64 and trace is None)
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -549,6 +554,7 @@ def paged_context_fmha_multi_instance(
         bool(pv_split),
         int(pv_lag),
         bool(pv_noearly),
+        bool(raw_mma),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -677,6 +683,16 @@ PVSPLIT_ENV = "MUSESPARK_OPEN_MI_FMHA_PVSPLIT"
 @functools.lru_cache(maxsize=1)
 def pvsplit_requested() -> bool:
     return _env_flag(PVSPLIT_ENV)
+
+
+#: ``1`` ([t48mi2], port of KF FMHA candidate 7a85c05d88e9's MMA-warp levers; needs LEAN_ENV): the MMA warp issues the
+#: same tcgen05.mma from pinned raw descriptors and spin-polls p_full. Bitwise. Default off.
+RAWMMA_ENV = "MUSESPARK_OPEN_MI_FMHA_RAWMMA"
+
+
+@functools.lru_cache(maxsize=1)
+def rawmma_requested() -> bool:
+    return _env_flag(RAWMMA_ENV)
 
 
 @functools.lru_cache(maxsize=1)
