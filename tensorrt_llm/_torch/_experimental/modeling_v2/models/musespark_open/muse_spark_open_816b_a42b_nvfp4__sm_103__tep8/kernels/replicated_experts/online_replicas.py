@@ -279,6 +279,21 @@ class _Layer:
         self.li = li
         self.call = None
         self.placement = None
+        # (intermediate, act type, routing method type): the stock tactic's key besides device, window and rows
+        self.tactic_key = None
+
+    def meta_tile(self, rows: int, window: int, device_index: int) -> int:
+        """The token tile of the prerouted tables: the tile of the tactic the stock call runs for this call
+        (ring_buddy._stock_tactic's cached choice, known after the call's first eager run), else the op's
+        fallback tile nextPowerOfTwo(rows * top_k / window), at least 8 and at most 64. A call whose tactic has
+        another tile than its tables keeps the stock call (_tep8_prerouted_call)."""
+        if self.tactic_key is not None:
+            key = (device_index, window, rows, *self.tactic_key)
+            cached = _ring_buddy._prerouted_state.get(("tactic", key))
+            if cached is not None and cached[0] in (8, 16, 32, 64):
+                return int(cached[0])
+        avg = -(-rows * _assign.TOP_K // window)
+        return min(64, max(8, 1 << max(avg - 1, 0).bit_length()))
 
 
 class Controller:
@@ -445,7 +460,11 @@ def _patch_routing(layer: _Layer, ctrl: Controller) -> None:
             and weights.is_contiguous()
             and not torch.compiler.is_compiling()
         ):
-            meta_tile = _ring_buddy._prerouted_tile(rows) if prerouted_on and rows in rows_prerouted else None
+            meta_tile = (
+                layer.meta_tile(rows, ctrl.window, router_logits.device.index)
+                if prerouted_on and rows in rows_prerouted
+                else None
+            )
             out = _assign.online_replica_assign(
                 selected,
                 weights,
@@ -594,6 +613,11 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
             stacks_all.append(stacks)
             layer = _Layer(index, moe, li)
             try:
+                layer.tactic_key = (
+                    backend.w3_w1_weight.shape[-2] // 2,
+                    _ring_buddy._act_type(backend),
+                    moe.experts.routing_method.routing_method_type,
+                )
                 layer.call = _ring_buddy._nvfp4_call(backend, moe.experts.routing_method)
             except Exception as error:  # noqa: BLE001 - every failure must reach the agreement
                 failed = f"layer {index}: {error!r}"
