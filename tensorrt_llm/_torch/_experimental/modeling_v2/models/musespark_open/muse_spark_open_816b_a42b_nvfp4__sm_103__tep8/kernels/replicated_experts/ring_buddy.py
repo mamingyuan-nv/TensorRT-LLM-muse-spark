@@ -89,6 +89,7 @@ call stays TRTLLM-gen's.
 
 from __future__ import annotations
 
+import functools
 import types
 from typing import Dict, List, Optional
 
@@ -159,6 +160,20 @@ _TEP8_WIDE_BALANCE_ROWS = int(_sm107_env("MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS"
 if _TEP8_WIDE_BALANCE_ROWS and not 129 <= _TEP8_WIDE_BALANCE_ROWS <= 256:
     raise ValueError(f"MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS={_TEP8_WIDE_BALANCE_ROWS}: 129..256")
 
+#: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL`` (default unset = off; ``ops/moe/route_tail``, imported only when set): the
+#: NVFP4 layers' balanced two-window decode calls take a shorter chain from the router logits to FC1, bit for bit.
+#: ``wide`` (129..256 rows, with ``MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS``): the router GEMM hook
+#: (``kernels/router_gemm/router.py``) routes and places the call and writes its prerouted tables at the stock expert
+#: call's tile, so the expert call runs prerouted (no runner routing kernel). ``narrow`` (97..128 rows): a call the
+#: routing memo does not hold (no router-push step A) is routed by a PDL launch of ``_full_routing_kernel``'s body.
+#: ``push128`` is read by ``ops/moe/router_push``. ``1`` = narrow,wide, or a comma list (README 11.9).
+_ROUTE_TAIL_ENV = "MUSESPARK_OPEN_TEP8_ROUTE_TAIL"
+#: ``wide_cuda``: one control block per installed layer (``ops/moe/route_tail_cuda``)
+_ROUTE_TAIL_SLOTS: List[int] = []
+_route_tail = None
+if (_sm107_env(_ROUTE_TAIL_ENV, "") or "").strip().lower() not in ("", "0", "off"):
+    from ...ops.moe import route_tail as _route_tail
+
 
 def _prerouted_tile(rows: int) -> int:
     """The token tile of the prerouted tables of a ``rows``-row two-window call: 8 up to 64 rows, 16 above
@@ -177,10 +192,12 @@ def _stock_tactic(
     routing_method_type,
     act_type,
     tune_max_num_tokens,
+    any_tile: bool = False,
 ):
     """The ``(tile_n, config)`` the stock ``fp4_block_scale_moe_runner`` call runs on these inputs: the
     autotuner's cached choice, looked up as that op looks it up, else (cache miss) the op's fallback, the
-    runner's default config. None while tuning, or when that is not an 8-token tile."""
+    runner's default config. None while tuning, or when that fallback's tile is not ``_prerouted_tile``'s
+    (``any_tile``: whatever its tile, the route-tail tables are written for it)."""
     from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
         FP4BlockScaleMoERunner,
@@ -261,7 +278,7 @@ def _stock_tactic(
         rows = x.fp4_tensor.shape[0]
         avg = -(-rows * TOP_K // window)
         tile = max(8, 1 << max(avg - 1, 0).bit_length())
-        if tile != _prerouted_tile(rows):
+        if tile != _prerouted_tile(rows) and not any_tile:
             return None
         hidden = 2 * x.fp4_tensor.shape[1]
         ext = _prerouted_ext("moe3")
@@ -293,11 +310,13 @@ def _tep8_prerouted_call(
 ):
     """FC1 / FC2 of a two-window call on ``ring_buddy_assign``'s tables, or None (the stock call)."""
     rows = x.fp4_tensor.shape[0]
+    # route-tail wide calls (129..256 rows) carry tables at the stock tactic's tile (``_route_tail_tile``)
+    wide = _route_tail is not None and _route_tail.wide_takes(rows)
     if (
-        rows not in _TEP8_PREROUTED_ROWS
+        (rows not in _TEP8_PREROUTED_ROWS and not wide)
         or meta.get("rows") != rows
         or window != 2 * BLOCK
-        or meta.get("tile") != _prerouted_tile(rows)
+        or (meta.get("tile") != _prerouted_tile(rows) and not wide)
     ):
         return None
     if tactic is None:
@@ -312,6 +331,7 @@ def _tep8_prerouted_call(
             routing_method_type,
             act_type,
             tune_max_num_tokens,
+            any_tile=wide,
         )
     if tactic is None or tactic[0] != meta.get("tile"):
         return None
@@ -321,7 +341,10 @@ def _tep8_prerouted_call(
     device = x.fp4_tensor.device
     dummy = _prerouted_state.get(("tep8_indexes", device))
     if dummy is None:
-        dummy = torch.zeros(_TEP8_PREROUTED_ROWS[-1] * TOP_K, dtype=torch.int32, device=device)
+        most = _TEP8_PREROUTED_ROWS[-1]
+        if _route_tail is not None and _route_tail.wide_enabled():
+            most = max(most, _route_tail.WIDE_ROWS[-1])
+        dummy = torch.zeros(most * TOP_K, dtype=torch.int32, device=device)
         _prerouted_state[("tep8_indexes", device)] = dummy
     return ext.moe(
         x.fp4_tensor,
@@ -627,13 +650,171 @@ def _refresh(moe, state: _State, mapping: Mapping) -> None:
     state.placement = None
 
 
+def _route_tail_layer(state: _State) -> bool:
+    """Whether the layer's placement is the balanced tep8 two-window one the route-tail kernels reproduce."""
+    return (
+        state.active
+        and state.kind == "nvfp4"
+        and not state.half
+        and state.block == 32
+        and state.ranks == 8
+        and state.windows >= 2
+        and state.balance
+        and state.static_from == state.block
+        and _TEP8_PREROUTED
+        and _prerouted.available()
+    )
+
+
+def _route_tail_routing(routing, rows: int) -> bool:
+    """``route_tail.routing_eligible`` (the built-in routing method's own conditions)."""
+    return _route_tail.routing_eligible(routing, rows)
+
+
+def _route_tail_logged(kind: str, rows: int, state: _State) -> None:
+    key = ("route_tail_logged", kind, rows)
+    if key in _prerouted_state:
+        return
+    _prerouted_state[key] = True
+    logger.info(
+        f"[musespark_open] route tail ({_ROUTE_TAIL_ENV}): a {rows}-row decode call runs the {kind} kernel "
+        f"(rank {state.rank}; routing, placement and prerouted tables in one kernel; logged once per row count)"
+    )
+
+
+def _route_tail_route(routing, state: _State, router_logits: torch.Tensor):
+    """``narrow``: ``(selected, weights)`` of a 97..128-row call the routing memo does not hold, from
+    ``route_tail.route`` (``_full_routing_kernel``'s body as a PDL dependent of the logits' producer, releasing the
+    placement kernel at once), memoized as ``routing.apply`` memoizes it; None: the built-in ``apply``."""
+    rows = router_logits.shape[0] if router_logits.ndim == 2 else 0
+    if (
+        not _route_tail.narrow_takes(rows)
+        or rows > state.max_rows
+        or rows not in _TEP8_PREROUTED_ROWS
+        or not _route_tail_layer(state)
+        or state.current(router_logits) is not None
+        or not router_logits.is_cuda
+        or router_logits.dtype != torch.float32
+        or not router_logits.is_contiguous()
+        or router_logits.shape[1] != EXPERTS
+        or torch.compiler.is_compiling()
+        or not _route_tail_routing(routing, rows)
+    ):
+        return None
+    version = _version(router_logits)
+    memo = routing._routing_memo
+    if memo is not None and memo[0] is router_logits and memo[1] == version:
+        # the router push's step A routed this call
+        return None
+    selected, weights = _route_tail.route(
+        router_logits, routing.e_score_correction_bias, float(routing.renorm_eps), False, pdl=True
+    )
+    routing._routing_memo = (router_logits, version, selected, weights)
+    _route_tail_logged("narrow", rows, state)
+    return selected, weights
+
+
+def _route_tail_tile(moe, stacks, window: int, rows: int) -> Optional[int]:
+    """The tile of the stock expert call's tactic for a ``rows``-row call over ``window`` local experts
+    (``_stock_tactic`` on stand-in tensors of the call's shapes: only the shapes key the lookup), or None while
+    tuning. The same rule for every placement mode (``route_tail.Placement.tile``)."""
+    backend = _backend(moe)
+    w1 = stacks["w3_w1_weight"]
+    x = types.SimpleNamespace(
+        fp4_tensor=torch.empty((rows, w1.shape[-1]), dtype=torch.uint8, device=w1.device)
+    )
+    x_sf = torch.empty(rows * w1.shape[-1] * 2 // 16, dtype=torch.float8_e4m3fn, device=w1.device)
+    ids = torch.empty((rows, TOP_K), dtype=torch.int32, device=w1.device)
+    wbf = torch.empty((rows, TOP_K), dtype=torch.bfloat16, device=w1.device)
+    tactic = _stock_tactic(
+        x,
+        x_sf,
+        stacks,
+        ids,
+        wbf,
+        backend.w3_w1_weight.shape[-2] // 2,
+        window,
+        moe.experts.routing_method.routing_method_type,
+        _act_type(backend),
+        backend.max_num_tokens,
+        any_tile=True,
+    )
+    return None if tactic is None else int(tactic[0])
+
+
+class _RingPlacement:
+    """``route_tail.Placement`` of a ring-buddy layer: owner or successor, window 64 (``ring_buddy_assign``)."""
+
+    kind = "ring"
+
+    def __init__(self, moe, state: _State):
+        self.moe = moe
+        self.state = state
+        self.window = state.default_window
+        self.rank = state.rank
+        self._tiles: Dict[int, int] = {}
+
+    def tile(self, rows: int) -> Optional[int]:
+        if rows not in self._tiles:
+            tile = _route_tail_tile(self.moe, self.state.by_window[self.window], self.window, rows)
+            if tile is None:
+                return None
+            self._tiles[rows] = tile
+        return self._tiles[rows]
+
+    def place(self, selected: torch.Tensor, weights: torch.Tensor, tile: int):
+        return _route_tail.place_wide(selected, weights, self.rank, tile)
+
+    def cuda_args(self):
+        return 0, 0, ()
+
+    def commit(self, logits, version, local_ids, weights_bf16, stats, meta) -> None:
+        self.state.placement = (logits, version, local_ids, weights_bf16, stats, self.window, meta)
+        self.state.last_stats = stats
+        _route_tail_logged("wide_cuda" if _route_tail.wide_cuda() else "wide", logits.shape[0], self.state)
+
+
+def _route_tail_wide(placement: _RingPlacement, hidden_states: torch.Tensor, weight: torch.Tensor, scale: float):
+    """``wide``: the router GEMM hook's call (``kernels/router_gemm/router.py``) for a ring-buddy layer: the FP32 router
+    logits of a 129..256-row call from ``route_tail.wide_logits`` with this layer's ring placement, or None."""
+    state = placement.state
+    if hidden_states.shape[0] > state.max_rows or not _route_tail_layer(state):
+        return None
+    return _route_tail.wide_logits(
+        placement.moe.experts.routing_method,
+        placement,
+        hidden_states,
+        weight,
+        scale,
+        state.route_tail_slot,
+    )
+
+
 def _patch_routing(moe, state: _State) -> None:
     routing = moe.experts.routing_method
     builtin_apply = routing.apply
     builtin_clear = routing.clear_routing_memo
+    if _route_tail is not None:
+        state.route_tail_slot = len(_ROUTE_TAIL_SLOTS)
+        _ROUTE_TAIL_SLOTS.append(state.route_tail_slot)
+        if _route_tail.wide_cuda():
+            from ...ops.moe import route_tail_cuda as _route_tail_cuda
+
+            # the layer's control block, zero, created before any capture
+            _route_tail_cuda.control(state.stacks["w3_w1_weight"].device, state.route_tail_slot)
+        if _route_tail.wide_enabled() and _route_tail_layer(state):
+            # the router GEMM hook (kernels/router_gemm/router.py) finds the layer's wide route tail here; another
+            # placement mode (the online replicas) installs its own ``route_tail.Placement`` the same way
+            routing._route_tail_wide = functools.partial(_route_tail_wide, _RingPlacement(moe, state))
 
     def apply(self, router_logits, input_ids=None):
-        selected, weights = builtin_apply(router_logits, input_ids)
+        routed = None
+        if _route_tail is not None and _route_tail.narrow_enabled():
+            routed = _route_tail_route(self, state, router_logits)
+        if routed is not None:
+            selected, weights = routed
+        else:
+            selected, weights = builtin_apply(router_logits, input_ids)
         if (
             state.active
             and state.current(router_logits) is None

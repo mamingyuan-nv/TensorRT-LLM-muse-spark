@@ -138,6 +138,10 @@ _META_TRIGGER = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TRIGGER", "") == "1"
 _META_WARPS = int(_sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_WARPS", "8"))
 
 
+#: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL`` naming ``pad`` (default off; ``ops/moe/route_tail``): the tabled calls also write
+#: their padding rows (``PAD_SPREAD``). Launch-time choice only; the routed rows' entries are unchanged.
+_PAD_SPREAD = "pad" in [v.strip().lower() for v in (_sm107_env("MUSESPARK_OPEN_TEP8_ROUTE_TAIL", "") or "").split(",")]
+
 #: Opt-in: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT=1``
 #: places the TEP8 prerouted calls (``meta_tile``, balanced, two windows) of at least
 #: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_MIN_ROWS`` rows (default 33: bs5-8) by expert cost instead of expert count.
@@ -247,6 +251,7 @@ def _ring_buddy_assign_kernel(
     COST_A: tl.constexpr = 20,
     COST_B: tl.constexpr = 11,
     PDL: tl.constexpr = False,
+    PAD_SPREAD: tl.constexpr = False,
 ):
     if PDL:
         # RB_PDL: wait for the routing kernel (a PDL predecessor) before reading anything it wrote
@@ -415,6 +420,14 @@ def _ring_buddy_assign_kernel(
         )
         tl.store(nnc_ptr, nnc)
         tl.store(tnp_ptr, nnc * TILE)
+        if PAD_SPREAD:
+            # Route tail ``pad``: every expert's last tile's padding rows name tokens spread over the call's rows
+            # (position % rows) instead of whatever the buffer held; FC1 gathers them too, and a buffer of zeros
+            # makes all of them the same row (an L2 hot spot). Padding rows' results are never read.
+            jj = tl.arange(0, TILE)
+            ppos = (cta_off + tiles - 1)[:, None] * TILE + jj[None, :]  # [BINS, TILE]
+            pmask = (tiles[:, None] > 0) & (ppos >= (cta_off * TILE + cnt)[:, None])
+            tl.store(p2t_ptr + ppos, ppos % (num_slots // 8), mask=pmask)
         if TRIGGER:
             # Every table write is visible GPU-wide before FC1, whose prologue reads the tables before it
             # waits on this grid, may launch.
@@ -698,6 +711,7 @@ class RingBuddyAssign(OpWrapper):
             COST_A=_TILE_COST[0],
             COST_B=_TILE_COST[1],
             PDL=pdl,
+            **({"PAD_SPREAD": True} if _PAD_SPREAD and meta is not None else {}),
             num_warps=_META_WARPS if meta is not None else NUM_WARPS,
             launch_pdl=pdl,
         )
