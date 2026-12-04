@@ -76,6 +76,16 @@ ROWS_BY_SM_TP = {
     (107, 4): (MIN_ROWS_BY_SM[107], MAX_ROWS),
     (103, 8): (24, 152),
 }
+#: Opt-in (lane t48sol, default off): ``MUSESPARK_OPEN_SM103_TEP8_FINALIZE_TWO_SHOT_WIDE=<rows>`` (153..512) extends the
+#: TP8 band past 152 rows (bs31 = 248 rows), where the served path is the unfused combine + cast + MNNVL two-shot +
+#: separate norm-combine (three launches). Calls of more tokens than SMs run the two-blocks-per-SM build. Order-only
+#: against the served unfused path (the per-expert norm's sum of squares is rounded in another order, as for 129..152).
+TP8_WIDE_ENV = "MUSESPARK_OPEN_SM103_TEP8_FINALIZE_TWO_SHOT_WIDE"
+_TP8_WIDE = os.environ.get(TP8_WIDE_ENV, "").strip()
+if _TP8_WIDE not in ("", "0"):
+    if not _TP8_WIDE.isdigit() or not 153 <= int(_TP8_WIDE) <= MAX_ROWS:
+        raise ValueError(f"{TP8_WIDE_ENV} must be an integer in 153..{MAX_ROWS}, got {_TP8_WIDE!r}")
+    ROWS_BY_SM_TP[(103, 8)] = (24, int(_TP8_WIDE))
 #: At TP8, a lower last row count of the band (default: ``ROWS_BY_SM_TP[(103, 8)]``'s): ``128``
 #: keeps the band to the rows whose served kernel is the built-in fused finalize, where this
 #: kernel returns its bits, so no step's values change.
