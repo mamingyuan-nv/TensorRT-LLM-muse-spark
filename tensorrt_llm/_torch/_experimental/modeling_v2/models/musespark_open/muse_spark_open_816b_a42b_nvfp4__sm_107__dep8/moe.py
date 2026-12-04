@@ -119,6 +119,9 @@ class Dep8MoE(MuseSparkOpenMoE):
     _d8_finalize_skip: Any = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
     _d8_pdl: bool = False
+    #: online_eplb (opt-in, ``online_eplb``): the layer's ``LayerEplb`` -- right after the top-8 the routed ids are
+    #: rewritten into the slots that hold those experts now, and counted. None: the ids are the checkpoint's.
+    _d8_eplb: Any = None
 
     @classmethod
     def adopt(cls, moe: MuseSparkOpenMoE) -> "Dep8MoE":
@@ -148,6 +151,9 @@ class Dep8MoE(MuseSparkOpenMoE):
                 f"{TAG} dep8 flat_moe declines a step to the built-in MoE forward: {reason}",
                 key=("dep8_flat_moe_decline", reason.split(" (")[0]),
             )
+            if self._d8_eplb is not None:
+                with self._d8_eplb.builtin_routing(self.experts.routing_method):
+                    return super().forward(hidden_states, attn_metadata, sp_num_tokens=sp_num_tokens)
             return super().forward(hidden_states, attn_metadata, sp_num_tokens=sp_num_tokens)
         return self._d8_chain(hidden_states, list(all_rank_num_tokens))
 
@@ -196,6 +202,8 @@ class Dep8MoE(MuseSparkOpenMoE):
                     router_ids, router_scales = self._d8_routing(logits)
                 else:
                     _, router_ids, router_scales = self._d8_route(hidden_states)
+                if self._d8_eplb is not None:
+                    router_ids = self._d8_eplb.ids(router_ids)
             with self.nvtx("pool"):
                 x = self._d8_expert_input(self._d8_pool(hidden_states), fused=not padded)
                 if padded:
@@ -264,6 +272,8 @@ class Dep8MoE(MuseSparkOpenMoE):
             x = self._d8_expert_input(self._d8_pool(hidden_states), fused=True)
         with torch.cuda.stream(side), self.nvtx("router"):
             logits, ids, scales = self._d8_route(hidden_states)
+            if self._d8_eplb is not None:
+                ids = self._d8_eplb.ids(ids)
         main.wait_stream(side)
         if not torch.cuda.is_current_stream_capturing():
             hidden_states.record_stream(side)
