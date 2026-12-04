@@ -99,6 +99,7 @@ from .head_split_plan import owner_ratio as head_split_owner_ratio
 from .head_split_plan import planner_from_env as head_split_planner_from_env
 from .head_split_plan import rank_row as head_split_rank_row
 from .head_split_plan import splittable as head_split_splittable
+from . import seq_split_plan as _seq_split_plan
 from .hang_detector import (HangDetector, all_ranks_crashed,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
@@ -938,6 +939,24 @@ class PyExecutor:
         # The plan's share-count rule (TLLM_HEAD_SPLIT_PLANNER: greedy = today's, search = K3's planner v2); it travels in the
         # gathered row, so ranks that read different settings get no plan instead of different plans.
         self._head_split_planner = head_split_planner_from_env() if self._head_split is not None else 0
+        # The model's context sequence-split sink (runtime_hooks.SeqSplitSink), armed by TLLM_CTX_SEQ_SPLIT=1 (default off)
+        # under attention DP; it plans from the head split's gathered rows, so it needs the head split's sink too.
+        self._seq_split = None
+        self._seq_split_plan = None
+        self._seq_split_stats = Counter()
+        self._seq_split_report_t = time.monotonic()
+        if self.enable_attention_dp and _seq_split_plan.enabled():
+            sink = runtime_hooks_of(getattr(model_engine, "model", None)).seq_split
+            if sink is None or self._head_split is None:
+                logger.warning(f"{_seq_split_plan.ENV}=1 but the model has no "
+                               f"{'sequence-split sink' if sink is None else 'head-split sink (its rows plan the split)'}"
+                               f": the context sequence split stays off")
+            else:
+                self._seq_split = sink
+                self._seq_split_min_excess = _seq_split_plan.min_excess_from_env()
+                logger.info(f"context sequence split on ({_seq_split_plan.ENV}=1): a rank at least "
+                            f"{self._seq_split_min_excess} tokens above the step's mean lends the leading rows of its "
+                            f"deepest chunk to the ranks below it; planned from the head split's gathered rows")
         # TLLM_HEAD_SPLIT_ROWS_LOG=<N>: log the gathered rows and the plan of every N-th forward (exact input for offline replay of the planner; 0 = only the first 10 plans)
         self._head_split_rows_every = int(os.environ.get("TLLM_HEAD_SPLIT_ROWS_LOG", "0") or 0)
         if self._head_split is not None:
@@ -10700,11 +10719,17 @@ class PyExecutor:
         describe the forward: no plan then, unless KV pool hooks gather them again after prepare_resources
         (_head_split_regather)."""
         rows, self._head_split_rows = self._head_split_rows, None
+        self._seq_split_plan = None
         if rows is None:
             return None
         self._head_split_step += 1
+        described = self._kv_connector_moves_kv or self._head_split_regather
         plan = (build_head_split_plan(self._head_split_step, rows, self._head_split)
-                if self._kv_connector_moves_kv or self._head_split_regather else None)
+                if described else None)
+        if getattr(self, "_seq_split", None) is not None and described:
+            self._seq_split_plan = _seq_split_plan.build_plan(self._head_split_step, rows,
+                                                              self._seq_split_min_excess)
+            self._note_seq_split(self._seq_split_plan)
         self._note_head_split(rows, plan)
         every = getattr(self, "_head_split_rows_every", 0)
         periodic = every > 0 and self._head_split_step % every == 0 and self.dist.rank == 0
@@ -10716,6 +10741,31 @@ class PyExecutor:
                         f"{[(c.owner_rank, c.req_id, c.prefix_len, c.new_len) for c in plan.chunks]} shares "
                         f"{[(s.owner_rank, s.helper_rank, s.first_kv_head) for s in plan.shares]} digest {plan.digest}")
         return plan
+
+    def _note_seq_split(self, plan) -> None:
+        """Engagement counters of the sequence-split plan, one INFO line per 60 s on rank 0 (the plan is the same on every
+        rank): forwards planned, plans built, owners, lent rows, predicted gain. Decision-neutral."""
+        st = self._seq_split_stats
+        st["forwards"] += 1
+        if plan is not None:
+            st["plans"] += 1
+            st["owners"] += len(plan.lends)
+            st["lent"] += plan.lent
+            st["gain_us"] += int(plan.gain_ms * 1e3)
+            if st["plans"] <= 5 and self.dist.rank == 0:
+                logger.info(f"context sequence split: step {plan.step} lends "
+                            f"{[(x.owner_rank, x.req_id, x.prefix_len, x.new_len, x.lent) for x in plan.lends]} segments "
+                            f"{[(g.owner_rank, g.helper_rank, g.offset, g.length) for g in plan.segments]} planned "
+                            f"{list(plan.planned_tokens)} gain {plan.gain_ms:.1f} ms digest {plan.digest}")
+        now = time.monotonic()
+        if now - self._seq_split_report_t < 60.0:
+            return
+        if self.dist.rank == 0:
+            logger.info(f"context sequence split over {now - self._seq_split_report_t:.0f} s: forwards "
+                        f"{st['forwards']}, plans {st['plans']}, owners {st['owners']}, lent rows {st['lent']}, "
+                        f"predicted gain {st['gain_us'] / 1e3:.0f} ms")
+        st.clear()
+        self._seq_split_report_t = now
 
     def _note_head_split(self, rows, plan) -> None:
         """Engagement counters of the head-split plan, one INFO line per 60 s on rank 0 (the plan is the same on every
@@ -10799,6 +10849,10 @@ class PyExecutor:
         head_split = getattr(self, "_head_split", None)
         if head_split is not None:
             head_split.set_plan(self._take_head_split_plan())
+        seq_split = getattr(self, "_seq_split", None)
+        if seq_split is not None:
+            seq_split.set_plan(self._seq_split_plan)
+            self._seq_split_plan = None
         if _CTX_PAIRS_LOG and scheduled_requests.context_requests:
             self._log_ctx_pairs(scheduled_requests)
         ExpertStatistic.set_iter(self.iter_counter)

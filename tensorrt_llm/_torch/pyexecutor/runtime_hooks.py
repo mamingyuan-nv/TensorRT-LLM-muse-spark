@@ -235,6 +235,21 @@ class HeadSplitSink(Protocol):
         """The plan of the forward that follows (None: today's path)."""
 
 
+class SeqSplitSink(Protocol):
+    """Takes the step's context sequence-split plan (``seq_split_plan.SeqSplitPlan``) under attention DP.
+
+    The executor builds the plan on every attention-DP rank from the same rows it all-gathered for the head split (the
+    batch it forwards), with ``seq_split_plan.build_plan``, and hands it, or None for a step that does not split, to
+    ``set_plan`` right before every model forward (after the head split's ``set_plan``), host only and with no collective.
+    The lending itself (the lent rows' inputs, their per-layer Q / K / V and attention output, the planned per-rank token
+    counts of the MoE exchange) is the model's. A model that refuses a plan must refuse it on every rank alike (the plan is
+    the same everywhere) and run the step unsplit.
+    """
+
+    def set_plan(self, plan: Optional[Any]) -> None:
+        """The plan of the forward that follows (None: today's path)."""
+
+
 class KvCacheManagerClass(Protocol):
     """The KV cache manager class a model has the executor build.
 
@@ -279,6 +294,8 @@ class RuntimeHooks:
     forward_rows: Optional[ForwardRowsWriter] = None
     # Takes each attention-DP context step's head-split plan before the forward (see HeadSplitSink).
     head_split: Optional[HeadSplitSink] = None
+    # Takes each attention-DP context step's sequence-split plan before the forward (see SeqSplitSink).
+    seq_split: Optional[SeqSplitSink] = None
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()
