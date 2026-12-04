@@ -104,6 +104,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import Optional, Sequence
 
 import torch
@@ -152,6 +153,10 @@ assert GRID_STEP >= MAX_ROWS
 #: per SM in one wave instead of starting a second wave.
 MIN_BLOCKS = 1
 WIDE_MIN_BLOCKS = 2
+#: Opt-in (lane t48sol, default off): MUSESPARK_OPEN_SM103_TEP8_FINALIZE_TWO_SHOT_ONE_BLOCK=1 runs every call on the
+#: ``MIN_BLOCKS`` build (no 64-register cap: the 2-blocks build spills its 8 x 4 row words + 8 x 4 peer words), a second
+#: wave instead. Register allocation only: the same statements, the same bits.
+ONE_BLOCK = os.environ.get("MUSESPARK_OPEN_SM103_TEP8_FINALIZE_TWO_SHOT_ONE_BLOCK", "0") == "1"
 #: Control words: 2 holds the free-running arrival counter (0, 1 and 3 unused).
 CONTROL_WORDS = 4
 COUNTER_WORD = 2
@@ -719,7 +724,7 @@ class FinalizeTwoShotWorkspace:
             ) from error
 
     def _launch(self, gemm, indices, weights, norm, out, rows, row_stride, tokens, eps, dry=0):
-        self._compiled[WIDE_MIN_BLOCKS if tokens > self.sms else MIN_BLOCKS](
+        self._compiled[WIDE_MIN_BLOCKS if tokens > self.sms and not ONE_BLOCK else MIN_BLOCKS](
             gemm,
             indices,
             weights,
