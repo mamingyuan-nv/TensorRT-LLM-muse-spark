@@ -89,6 +89,7 @@ LL safety: armed only on decode forwards of 33..512 rows at TEP4 (sm103 and sm10
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Callable, Dict, FrozenSet, Iterator, Optional, Sequence, Tuple
 
 import torch
@@ -141,6 +142,26 @@ QKV_TGV_ROWS_BY_CAPABILITY = {(10, 3): QKV_TGV_ROWS, (10, 7): QKV_TGV_ROWS_SM107
 QKV_TGV_CONFIG = (64, 128, 7, True)
 #: The alignment in bytes the TGV GEMM assumes for every operand (``assumed_align=32``).
 TGV_ALIGN = 32
+#: Opt-in (lane t48sol, default off): ``MUSESPARK_OPEN_SM103_TEP8_QKV_TGV=1`` serves this path at TEP8 on sm_103 as
+#: the QKV TGV GEMM only (add ``batch_dense_gemms`` to ``MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS``): armed only on
+#: decode forwards whose rows are in ``QKV_TGV_TEP8_CONFIGS``, every other projection call of those forwards runs the
+#: built-in GEMM, and the attentions get no switch (no o_proj prefetch, no PDL norm-gate). Per row count the TGV
+#: tactic that measured bitwise (torch.equal) to cuBLAS's ``F.linear`` on the TP8 QKV [8192 -> 2304] and faster
+#: (lanes/t48opt/sol/bench/tgv.out, GB300, cold weights: 128 rows 11.00 vs 12.37 us, 192 11.92 vs 12.56, 224 12.45
+#: vs 12.70, 248 12.41 vs 12.77, 256 12.48 vs 12.79). cuBLAS does not split K at these rows; same bits.
+SM103_TEP8_QKV_TGV_ENV = "MUSESPARK_OPEN_SM103_TEP8_QKV_TGV"
+QKV_TGV_TEP8_CONFIGS = {
+    128: (64, 32, 11, True),
+    192: (64, 64, 9, True),
+    224: (64, 64, 9, True),
+    248: (64, 64, 9, True),
+    256: (64, 64, 9, True),
+}
+
+
+def sm103_tep8_qkv_tgv() -> bool:
+    """Whether ``SM103_TEP8_QKV_TGV_ENV`` is on."""
+    return os.environ.get(SM103_TEP8_QKV_TGV_ENV, "0").strip() == "1"
 
 
 def call_rows(input_tensor: torch.Tensor) -> int:
@@ -175,20 +196,27 @@ class BatchDenseGemms:
         plan,
         qkv_tgv_rows: FrozenSet[int] = QKV_TGV_ROWS,
         qkv_tgv_tactic: Optional[int] = None,
+        qkv_tgv_tactics: Optional[Dict[int, int]] = None,
+        qkv_only: bool = False,
     ) -> None:
         self.plan = plan
         #: The QKV rows of the TGV table; empty without a tactic.
         self.qkv_tgv_rows = frozenset(qkv_tgv_rows) if qkv_tgv_tactic is not None else frozenset()
         self.qkv_tgv_tactic = qkv_tgv_tactic
+        #: Per-row tactics overriding ``qkv_tgv_tactic`` (``SM103_TEP8_QKV_TGV_ENV``).
+        self.qkv_tgv_tactics = dict(qkv_tgv_tactics or {})
+        #: ``SM103_TEP8_QKV_TGV_ENV``: armed only at the QKV table's rows.
+        self.qkv_only = bool(qkv_only)
         self.active = False
         #: Calls per kind in armed forwards: TGV QKVs, prep prefetches, norm-gates by copy,
         #: and calls left to the built-in (with why, once each).
         self.counts: Dict[str, int] = {}
         self.declined: Dict[str, int] = {}
 
-    @staticmethod
-    def takes(rows: int) -> bool:
+    def takes(self, rows: int) -> bool:
         """Whether a decode forward of ``rows`` rows is armed (every rank sees the same rows)."""
+        if self.qkv_only:
+            return rows in self.qkv_tgv_rows
         return MIN_ROWS <= rows <= MAX_ROWS
 
     @contextlib.contextmanager
@@ -226,10 +254,11 @@ class BatchDenseGemms:
         """
         if site.role != "qkv" or module is None or not self.qkv_tgv_rows:
             return builtin()
-        if call_rows(input_tensor) not in self.qkv_tgv_rows or not tgv_takes(module, input_tensor):
+        rows = call_rows(input_tensor)
+        if rows not in self.qkv_tgv_rows or not tgv_takes(module, input_tensor):
             return builtin()
         self._count("qkv_tgv")
-        return qkv_tgv(module.weight, input_tensor, self.qkv_tgv_tactic)
+        return qkv_tgv(module.weight, input_tensor, self.qkv_tgv_tactics.get(rows, self.qkv_tgv_tactic))
 
     def prep_prefetch(self, attention, rows: int) -> Optional[torch.Tensor]:
         """The weight the multi-request decode prep of ``attention`` asks the L2 to fetch on a
@@ -389,9 +418,11 @@ def install(
     device's); it stays empty on another device or when flashinfer's TGV tactic table does not
     hold ``QKV_TGV_CONFIG``.
     """
-    check(model, plan)
     if capability is None and torch.cuda.is_available():
         capability = tuple(torch.cuda.get_device_capability())
+    if model.layers[0].mapping.tp_size == 8 and sm103_tep8_qkv_tgv():
+        return _install_tep8_qkv_only(model, plan, capability)
+    check(model, plan)
     rows = QKV_TGV_ROWS_BY_CAPABILITY.get(capability, frozenset())
     tactic = tgv_tactic()
     if tactic is None and run_tgv_cute_ext is not None:
@@ -418,4 +449,37 @@ def install(
         f"{TRITON_NORM_GATE_MAX_ROWS} (CuTe rmsnorm_gate copy); the QKV projection runs the TGV "
         f"GEMM (tactic {tactic}) at {sorted(switch.qkv_tgv_rows)} rows"
     )
+    return switch
+
+
+def _install_tep8_qkv_only(model, plan, capability) -> BatchDenseGemms:
+    """``SM103_TEP8_QKV_TGV_ENV`` at TEP8 (lane t48sol): the QKV TGV GEMM at ``QKV_TGV_TEP8_CONFIGS``'s rows only.
+
+    Raises:
+        ValueError: off sm_103, without the ``dense_gemms`` plan or its re-classed QKV projections, or when
+            flashinfer's TGV table lacks one of the configs.
+    """
+    from ..dense_gemms.dispatcher import MuseSparkOpenTepDenseLinear
+
+    tag = f"[musespark_open] batch_dense_gemms ({SM103_TEP8_QKV_TGV_ENV})"
+    if capability != (10, 3):
+        raise ValueError(f"{tag}: sm_103 only, got {capability}")
+    if plan is None:
+        raise ValueError(f"{tag}: needs the dense_gemms plan")
+    for index, layer in enumerate(model.layers):
+        if not isinstance(layer.self_attn.qkv_proj, MuseSparkOpenTepDenseLinear):
+            raise ValueError(f"{tag}: layer {index} qkv is not re-classed by dense_gemms")
+    if run_tgv_cute_ext is None:
+        raise ValueError(f"{tag}: flashinfer's TGV GEMM is not importable")
+    from flashinfer.gemm.kernels import tgv_gemm_cute_ext
+
+    table = [tuple(c) for c in getattr(tgv_gemm_cute_ext, "_TGV_CUTE_EXT_TACTIC_CONFIGS", ())]
+    tactics = {}
+    for rows, config in QKV_TGV_TEP8_CONFIGS.items():
+        if config not in table:
+            raise ValueError(f"{tag}: flashinfer's TGV tactic table holds no {config}")
+        tactics[rows] = table.index(config)
+    first = tactics[min(tactics)]
+    switch = BatchDenseGemms(plan, frozenset(tactics), first, tactics, qkv_only=True)
+    logger.info(f"{tag}: TEP8 QKV on the TGV GEMM at rows {sorted(tactics)} (tactics {tactics}); nothing else")
     return switch
