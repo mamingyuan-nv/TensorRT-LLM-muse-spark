@@ -153,6 +153,12 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   STAMP(1);
   if (t >= 32) return;
   // warp 0 from here on
+#if PLACE_MODE == PLACE_ONLINE
+  // the layer's table, staged while the row is routed (the last CTA's placement reads it from shared memory)
+  __shared__ int table_s[E];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) table_s[lane + 32 * q] = table[lane + 32 * q];
+#endif
   u32 ord[8];
 #pragma unroll
   for (int q = 0; q < 8; ++q) ord[q] = ords[lane + 32 * q];
@@ -265,7 +271,8 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
       st_after = st_load - xr + __shfl_sync(0xffffffffu, xr, (lane + 7) & 7);
     }
 #else
-    place_online(cnt, table, rank, window, loc, &st_load, &st_after);
+    __syncwarp();
+    place_online(cnt, table_s, rank, window, loc, &st_load, &st_after);
 #endif
     // S5 (every mode): the local ids, each local expert's rows (a local id names one expert), the census cleared
     lcnt[lane] = 0;

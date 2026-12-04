@@ -113,7 +113,9 @@ __device__ __forceinline__ int place_online(const int cnt[8], const int* __restr
     }
     __syncwarp();
   }
-  // T* and the repair (lane 0)
+  // T* and the repair (lane 0); the residual graph's edges (flow > 0) from two warp ballots
+  const unsigned long long adj0 = static_cast<unsigned long long>(__ballot_sync(0xffffffffu, po_flow[lane] > 0)) |
+                                  (static_cast<unsigned long long>(__ballot_sync(0xffffffffu, po_flow[32 + lane] > 0)) << 32);
   int result = 0;
   if (lane == 0) {
     unsigned long long packed = 0ull;
@@ -124,9 +126,7 @@ __device__ __forceinline__ int place_online(const int cnt[8], const int* __restr
       d += po_two[g] + po_fixed[g];
     }
     int t = (d + 7) / 8;
-    unsigned long long adj = 0ull;
-#pragma unroll
-    for (int k = 0; k < 64; ++k) adj |= static_cast<unsigned long long>(po_flow[k] > 0) << k;
+    unsigned long long adj = adj0;
     int n = 0;
     while (n < 64) {
       unsigned over = 0u, under = 0u;
