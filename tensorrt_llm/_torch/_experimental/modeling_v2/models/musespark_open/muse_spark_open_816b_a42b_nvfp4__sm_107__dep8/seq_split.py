@@ -293,6 +293,19 @@ class Step:
         return out
 
 
+def matchings(world: int) -> dict:
+    """{(a, b): k} for a < b: the round-robin (circle method) split of the pairs of ``world`` (even) ranks into
+    world - 1 perfect matchings; every rank is in exactly one pair of each matching."""
+    out = {}
+    ranks = list(range(world))
+    for k in range(world - 1):
+        for i in range(world // 2):
+            a, b = ranks[i], ranks[world - 1 - i]
+            out[(min(a, b), max(a, b))] = k
+        ranks = [ranks[0]] + [ranks[-1]] + ranks[1:-1]
+    return out
+
+
 class SeqSplitRuntime:
     """``RuntimeHooks.seq_split`` and the per-forward driver (``Dep8Core.forward`` hands planned steps here)."""
 
@@ -305,37 +318,48 @@ class SeqSplitRuntime:
         self.transport = transport
         self._nccl = None
         if transport == "p2p":
-            if int(mapping.world_size) != self.world or int(mapping.rank) != self.rank:
+            if int(mapping.world_size) != self.world or int(mapping.rank) != self.rank or self.world % 2:
                 raise ValueError(f"{_dispatch.TAG} dep8 ctx_seq_split: p2p needs the attention-DP group to be the "
-                                 f"world (world {mapping.world_size}, tp {self.world})")
-            self._nccl = torch.classes.trtllm.NcclCommunicatorOp(self.world, self.rank)
-        self._comm = torch.cuda.Stream() if transport == "p2p" else None
+                                 f"world, of an even size (world {mapping.world_size}, tp {self.world})")
+        # Point-to-point: the rank pairs split into world - 1 perfect matchings (round robin); each matching has its own
+        # NCCL communicator and comm stream, so the transfers of one owner with its helpers run concurrently while each
+        # communicator still carries one pair of a rank at a time, in the shared transfer order.
+        self._match = matchings(self.world) if transport == "p2p" else {}
+        self._nccl = ([torch.classes.trtllm.NcclCommunicatorOp(self.world, self.rank) for _ in range(self.world - 1)]
+                      if transport == "p2p" else [])
+        self._comms = [torch.cuda.Stream() for _ in self._nccl]
         self._plan = None
         self.step: Optional[Step] = None
         self.stats: Counter = Counter()
         self._t_log = time.monotonic()
 
     def on_comm(self, *tensors: torch.Tensor):
-        """Context: the ops inside run on the comm stream after the main stream's work so far; ``tensors`` (used there)
-        are kept for the comm stream by the caching allocator."""
+        """Context: the transfers issued inside run on the comm streams after the main stream's work so far;
+        ``tensors`` (used there) are kept for those streams by the caching allocator."""
         import contextlib
 
         main = torch.cuda.current_stream()
-        comm = self._comm
-        comm.wait_stream(main)
-        for t in tensors:
-            t.record_stream(comm)
-        return torch.cuda.stream(comm) if comm is not None else contextlib.nullcontext()
+        for comm in self._comms:
+            comm.wait_stream(main)
+            for t in tensors:
+                t.record_stream(comm)
+        return contextlib.nullcontext()
 
     def join_comm(self) -> None:
-        """The main stream waits for everything queued on the comm stream."""
-        torch.cuda.current_stream().wait_stream(self._comm)
+        """The main stream waits for everything queued on the comm streams."""
+        main = torch.cuda.current_stream()
+        for comm in self._comms:
+            main.wait_stream(comm)
 
     def send(self, t: torch.Tensor, dst: int) -> None:
-        self._nccl.send(t.contiguous(), dst)
+        m = self._match[(min(self.rank, dst), max(self.rank, dst))]
+        with torch.cuda.stream(self._comms[m]):
+            self._nccl[m].send(t.contiguous(), dst)
 
     def recv(self, t: torch.Tensor, src: int) -> None:
-        self._nccl.recv(t, src)
+        m = self._match[(min(self.rank, src), max(self.rank, src))]
+        with torch.cuda.stream(self._comms[m]):
+            self._nccl[m].recv(t, src)
 
     # RuntimeHooks.seq_split
     def set_plan(self, plan: Optional[Any]) -> None:
