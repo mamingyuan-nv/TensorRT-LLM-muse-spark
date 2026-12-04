@@ -50,6 +50,8 @@ MAX_REPLICAS = 32
 
 SOURCE_DIR = Path(__file__).resolve().parent / "_online_replicas"
 SOURCES = ("online_replicas.cu",)
+#: The placement itself (steps 2-5), plain CUDA shared with the fused routing tail (README gen_tep8 §10.15 / §11.9).
+HEADERS = ("place_online.cuh",)
 NVCC_FLAGS = ("-O3", "--expt-relaxed-constexpr", "-lineinfo")
 LIBRARY_NAME = "musespark_open_online_replicas"
 
@@ -71,7 +73,7 @@ def arch_target() -> str:
 @functools.lru_cache(maxsize=None)
 def source_digest() -> str:
     digest = hashlib.sha256()
-    for name in SOURCES:
+    for name in SOURCES + HEADERS:
         digest.update(name.encode() + b"\0")
         digest.update((SOURCE_DIR / name).read_bytes())
     digest.update("\0".join(NVCC_FLAGS).encode())
@@ -92,6 +94,7 @@ def load_library() -> str:
                 sources=[str(SOURCE_DIR / SOURCES[0])],
                 extra_cuda_cflags=list(NVCC_FLAGS)
                 + [f"-gencode=arch=compute_{target},code=sm_{target}"],
+                extra_include_paths=[str(SOURCE_DIR)],
                 is_python_module=False,
                 verbose=False,
             )
