@@ -384,6 +384,10 @@ def windowed_block_decode(
         hops = None
     if hops is not None:
         hops.begin_forward()
+    # MUSESPARK_OPEN_SM103_TEP8_DRAFTER_L2_PREFETCH (l2_prefetch.py): weight prefetches on a side stream.
+    l2pf = self.__dict__.get("_drafter_l2_prefetch")
+    if l2pf is not None and not l2pf.begin(B * block_size):
+        l2pf = None
     layers = self.model.layers
     prenormed = None
     # PDL chain merge trigger (drafter_pdl_chain/chain.py): the merge releases o_proj's GEMM at its entry.
@@ -424,6 +428,8 @@ def windowed_block_decode(
             )
 
         qkv_query = attn_mod.qkv_proj(hs_normed_flat)
+        if l2pf is not None:
+            l2pf.after_qkv(layer_idx)
         attn_mod.apply_qk_norm_rope(qkv_query, query_positions_flat_i32)
         q_bshd = qkv_query[:, :q_size].reshape(B, block_size, num_heads_per_rank, head_dim)
         k_new = qkv_query[:, q_size : q_size + kv_size].reshape(-1, num_kv_heads_per_rank, head_dim)
@@ -514,6 +520,8 @@ def windowed_block_decode(
         hidden_states = hidden_out.reshape(B, block_size, -1)
         residual = res_flat.reshape(B, block_size, -1)
 
+    if l2pf is not None:
+        l2pf.end()
     if hops is not None:
         return prenormed
     hidden_states_out, _ = self.model.norm(
@@ -560,6 +568,9 @@ def install(draft_model: nn.Module | None, block_conv: bool, block_decode: bool)
         _install_fused_block_conv(draft_model)
     if block_decode:
         _install_windowed_attention(draft_model, True)
+        from . import l2_prefetch as _l2_prefetch
+
+        _l2_prefetch.install(draft_model)
 
 
 def _builtin_block_convs(draft_model: nn.Module) -> int:

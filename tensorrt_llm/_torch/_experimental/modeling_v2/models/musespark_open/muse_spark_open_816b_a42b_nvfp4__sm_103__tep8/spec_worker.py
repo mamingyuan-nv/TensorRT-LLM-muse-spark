@@ -628,6 +628,14 @@ class FixedTacticLinearMethod(UnquantizedLinearMethod):
         return tactic_for(m, k, n, self.tactics)
 
     def apply(self, module, input, bias):
+        out = self._apply(module, input, bias)
+        # MUSESPARK_OPEN_SM103_TEP8_DRAFTER_L2_PREFETCH (drafter_block_decode/l2_prefetch.py): set on down_proj only.
+        after = module.__dict__.get("_after_gemm")
+        if after is not None:
+            after(out)
+        return out
+
+    def _apply(self, module, input, bias):
         if (
             bias is None
             and isinstance(input, torch.Tensor)
