@@ -959,6 +959,11 @@ class PyExecutor:
                         f"{', several shares per helper' if self._head_split_planner & 2 else ''} "
                         "(TLLM_HEAD_SPLIT_PLANNER, TLLM_HEAD_SPLIT_MULTI)")
         self.dist = dist
+        # EP32-SYSTEM (shared-EP port): TRTLLM_ALWAYS_STEP=1 (default off): this executor is one of several whose models
+        # step in lockstep (the shared expert-parallel MoE of several TP groups): every iteration runs one forward -- a
+        # generation dummy when nothing is scheduled -- and the request fetch never blocks.
+        self._always_step = (os.environ.get("TRTLLM_ALWAYS_STEP", "0") == "1"
+                             and not self.enable_attention_dp and dist.pp_size == 1)
         self.sampler = sampler
         # Opt-in in-graph sampling: let the engine sample inside its forward CUDA
         # graph. The sampler resolves each batch to a tier and stages the
@@ -8068,7 +8073,8 @@ class PyExecutor:
         # on `shutdown_event`.
         idle = (total_num_live_requests == 0 and len(waiting_queue) == 0
                 and not self.is_shutdown
-                and not self._has_pending_connector_transfers())
+                and not self._has_pending_connector_transfers()
+                and not self._always_step)
         if idle and self._kv_defer_close_armed:
             # No forward step is coming to flush the caches of the requests
             # that just finished, so close them before waiting: the next
@@ -10198,10 +10204,10 @@ class PyExecutor:
         pad to the reserve (``_adp_pad_due``), so an idle rank on a full pool
         pads as well.
         """
-        if not self.enable_attention_dp:
+        if not (self.enable_attention_dp or self._always_step):
             return
         admission = getattr(self, "_context_admission", None)
-        if admission is not None and admission.idle_hold(self):
+        if not self._always_step and admission is not None and admission.idle_hold(self):
             return  # the model's context admission holds every rank idle: no forward
         if scheduled_batch is None:
             return
@@ -10212,22 +10218,24 @@ class PyExecutor:
             parking = PyExecutor._scheduled_pending_load_count(self, scheduled_batch)
             if parking == 0 or parking < scheduled_batch.batch_size:
                 return
-        if self.expected_num_active_requests <= 0:
-            return
-        # A rank without active requests is padded here only when the pre-schedule pad left its generation pad to
-        # the reserve or could not allocate it (``_adp_pad_due``); otherwise that pad already decided.
-        if not self.active_requests and not getattr(self, "_adp_pad_due", False):
-            return
-        # This path also pads a rank that already holds active requests, so it
-        # must respect the cap that `_pad_attention_dp_dummy_request` asserts
-        # against. A rank at the cap is not starved anyway.
-        if len(self.active_requests) >= self.max_num_active_requests:
-            return
-        # The fill gate suppresses forwards on purpose; dummies added then are
-        # never terminated (termination follows a forward pass).
-        if self._should_skip_dummy_for_benchmark_disagg(
-                self._count_schedulable_active_requests()):
-            return
+        if not self._always_step:
+            # (always-step: an empty batch is padded unconditionally, so the shared-EP groups keep their lockstep)
+            if self.expected_num_active_requests <= 0:
+                return
+            # A rank without active requests is padded here only when the pre-schedule pad left its generation pad to
+            # the reserve or could not allocate it (``_adp_pad_due``); otherwise that pad already decided.
+            if not self.active_requests and not getattr(self, "_adp_pad_due", False):
+                return
+            # This path also pads a rank that already holds active requests, so it
+            # must respect the cap that `_pad_attention_dp_dummy_request` asserts
+            # against. A rank at the cap is not starved anyway.
+            if len(self.active_requests) >= self.max_num_active_requests:
+                return
+            # The fill gate suppresses forwards on purpose; dummies added then are
+            # never terminated (termination follows a forward pass).
+            if self._should_skip_dummy_for_benchmark_disagg(
+                    self._count_schedulable_active_requests()):
+                return
         # ATTENTION_DP_DUMMY_REQUEST_ID is a singleton resource.
         if any(request.py_request_id == ATTENTION_DP_DUMMY_REQUEST_ID
                for request in self.active_requests):
@@ -10898,6 +10906,14 @@ class PyExecutor:
         if _CTX_PAIRS_LOG and scheduled_requests.context_requests:
             self._log_ctx_pairs(scheduled_requests)
         ExpertStatistic.set_iter(self.iter_counter)
+        # EP32-SYSTEM (shared-EP port): pre-forward hooks a model registered (pre_forward_hooks.py; e.g. shared-EP valid
+        # rows, the online-EPLB census): host side, before this step's graph replay or eager forward.
+        from .pre_forward_hooks import HOOKS as _PRE_FORWARD_HOOKS, run as _run_pre_forward_hooks
+        if _PRE_FORWARD_HOOKS:
+            _me = self.model_engine
+            _tok = (_me.get_runtime_tokens_per_gen_step(_me.runtime_draft_len)
+                    if getattr(_me, "enable_spec_decode", False) else 1)
+            _run_pre_forward_hooks(scheduled_requests, int(_tok))
         # Router Replay (R3): the capturer is owned by the model engine (None
         # when the feature is off or for engines that do not support it).
         route_capture = getattr(self.model_engine, "route_capture", None)

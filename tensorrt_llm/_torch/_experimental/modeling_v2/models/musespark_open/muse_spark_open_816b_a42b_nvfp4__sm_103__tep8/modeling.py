@@ -1302,12 +1302,15 @@ _SM103_TEP8_F11_EXTRA_PATHS = _paths_from_env("MUSESPARK_OPEN_SM103_TEP8_F11_EXT
 #: the per-position sampling loop.
 _SM103_TEP8_F11_OPT_IN = frozenset({"draft_head_sampled"})
 _SM103_TEP8_F11_TARGET = _dispatch.TargetPaths(
-    served=(_SM107_TEP8_PATHS - _SM103_TEP8_F11_EXCLUDED_PATHS)
-    | _SM103_TEP8_F11_EXTRA_PATHS
-    | _SM103_TEP8_F11_OPT_IN
-    | _PREFETCH_LEVERS
-    | _SM107_LEVERS
-    | _SM107_TEP8_LEVERS,
+    served=(
+        (_SM107_TEP8_PATHS - _SM103_TEP8_F11_EXCLUDED_PATHS)
+        | _SM103_TEP8_F11_EXTRA_PATHS
+        | _SM103_TEP8_F11_OPT_IN
+        | _PREFETCH_LEVERS
+        | _SM107_LEVERS
+        | _SM107_TEP8_LEVERS
+    )
+    - _DROP_PATHS,
     topology=_dispatch.TWO_TRAYS_OF_4,
 )
 if _sm103_tep8_f11():

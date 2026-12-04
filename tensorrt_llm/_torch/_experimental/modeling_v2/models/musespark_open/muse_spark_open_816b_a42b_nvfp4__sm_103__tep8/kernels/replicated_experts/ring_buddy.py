@@ -149,6 +149,11 @@ if _TEP8_PREROUTED_MAX_ROWS not in (64, 128):
         f"MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS={_TEP8_PREROUTED_MAX_ROWS}: 64 or 128"
     )
 _TEP8_PREROUTED_ROWS = range(9, _TEP8_PREROUTED_MAX_ROWS + 1)
+#: ``MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS=1``: a cached stock tactic at another tile than the tables' is treated as a
+#: cache miss (the default config at the tables' tile) instead of sending the call back to the stock call and its
+#: routing kernel, as the sm107 target does. GB300's autotuner cache holds 16- / 32-token tiles at 9..64 rows, so
+#: without it no call is prerouted. Unset: unchanged.
+_TEP8_PREROUTED_TILE_MISS = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS", "") == "1"
 #: Windows other than the two-window stack whose calls also run prerouted: ``online_replicas`` adds its
 #: ``32 + R`` window when it installs (opt-in); empty otherwise.
 _EXTRA_PREROUTED_WINDOWS: set = set()
@@ -182,6 +187,24 @@ def _prerouted_tile(rows: int) -> int:
     """The token tile of the prerouted tables of a ``rows``-row two-window call: 8 up to 64 rows, 16 above
     (the fallback tile of the 64-expert window at 65..128 rows)."""
     return _PREROUTED_TILE if rows <= 64 else 2 * _PREROUTED_TILE
+
+
+#: ``MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE=1``: the tables of a prerouted call are written for the token tile of the
+#: stock call's tactic (the autotuner's cached choice, learned at the row count's first eager call), so the
+#: call is prerouted at the stock tactic. GB300's caches hold 16- / 32-token tiles at 9..64 rows and 64 at 65..128, so the
+#: ``_prerouted_tile`` tables never match. Tile placement still costs ``_prerouted_tile`` tiles (``cost_tile``): the
+#: placement and every expert row are unchanged. Unset:
+#: unchanged. ``..._TILE_MISS=1`` takes precedence (its tactic is the 8-token default config).
+_STOCK_TILE = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE", "") == "1"
+#: ``(device index, rows) -> token tile`` of the stock call, learned by ``_tep8_prerouted_call``.
+_stock_tiles: Dict[tuple, int] = {}
+
+
+def _meta_tile(device_index: int, rows: int) -> int:
+    """The token tile of the tables ``ring_buddy_assign`` writes for a ``rows``-row two-window call."""
+    if _STOCK_TILE and rows in _TEP8_PREROUTED_ROWS:
+        return _stock_tiles.get((device_index, rows), _prerouted_tile(rows))
+    return _prerouted_tile(rows)
 
 
 def _stock_tactic(
@@ -274,11 +297,13 @@ def _stock_tactic(
         ids,
     ]
     _, tactic = tuner.choose_one("trtllm::fp4_block_scale_moe_runner", [runner], config, inputs)
-    if tactic is None or isinstance(tactic, int) or -1 in tuple(tactic):
+    rows = x.fp4_tensor.shape[0]
+    missed = tactic is None or isinstance(tactic, int) or -1 in tuple(tactic)
+    cached_tile = None if missed else int(tactic[0])
+    if missed or (_TEP8_PREROUTED_TILE_MISS and cached_tile != _prerouted_tile(rows)):
         # No tuned entry (e.g. an engine whose autotuner never sees these stacked shapes): the op then
         # runs its fallback, the runner's default config at tile nextPowerOfTwo(rows * top_k / window),
         # clamped to its smallest tile (8).
-        rows = x.fp4_tensor.shape[0]
         avg = -(-rows * TOP_K // window)
         tile = max(8, 1 << max(avg - 1, 0).bit_length())
         if tile != _prerouted_tile(rows) and not any_tile and window not in _EXTRA_PREROUTED_WINDOWS:
@@ -291,6 +316,13 @@ def _stock_tactic(
             tile,
             int(ext.default_config(tile, TOP_K, hidden, intermediate, window, rows, act_type)),
         )
+        if cached_tile is not None:
+            logger.info_once(
+                f"[musespark_open] tep8 prerouted experts: the {window}-expert stacked-window tactic cached at "
+                f"tile {cached_tile} is not used; FC1 / FC2 run the default config at tile {tile} "
+                "(MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS=1)",
+                key=f"musespark_open.tep8_prerouted.cached_tile_{window}_{cached_tile}_{tile}",
+            )
     else:
         tactic = (int(tactic[0]), int(tactic[1]))
     _prerouted_state[("tactic", key)] = tactic
@@ -319,7 +351,7 @@ def _tep8_prerouted_call(
         (rows not in _TEP8_PREROUTED_ROWS and not wide)
         or meta.get("rows") != rows
         or (window != 2 * BLOCK and window not in _EXTRA_PREROUTED_WINDOWS)
-        or (window == 2 * BLOCK and meta.get("tile") != _prerouted_tile(rows) and not wide)
+        or (window == 2 * BLOCK and meta.get("tile") != _meta_tile(x.fp4_tensor.device.index, rows) and not wide)
     ):
         return None
     if tactic is None:
@@ -337,6 +369,15 @@ def _tep8_prerouted_call(
             any_tile=wide,
         )
     if tactic is None or tactic[0] != meta.get("tile"):
+        if _STOCK_TILE and tactic is not None and tactic[0] in (8, 16, 32, 64):
+            key = (x.fp4_tensor.device.index, rows)
+            if key not in _stock_tiles:
+                logger.info_once(
+                    f"[musespark_open] tep8 prerouted experts: {rows}-row calls write {tactic[0]}-token tables "
+                    "(the stock tactic's tile) from the next call (MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE=1)",
+                    key=f"musespark_open.prerouted_stock_tile_{rows}",
+                )
+            _stock_tiles[key] = tactic[0]
         return None
     ext = _prerouted_ext("moe3")
     if ext is None:
@@ -846,7 +887,8 @@ def _patch_routing(moe, state: _State) -> None:
                     state.static_from,
                     ranks=state.ranks,
                     half=state.half,
-                    meta_tile=_prerouted_tile(router_logits.shape[0]),
+                    meta_tile=_meta_tile(router_logits.device.index, router_logits.shape[0]),
+                    cost_tile=_prerouted_tile(router_logits.shape[0]),
                 )
             else:
                 local_ids, weights_bf16, stats = ring_buddy_assign(
