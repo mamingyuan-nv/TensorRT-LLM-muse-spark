@@ -180,3 +180,62 @@ class DraftPathSample(OpWrapper):
 
 
 draft_path_sample = DraftPathSample()
+
+
+#: ``1``: the sampled walk also writes the step's last bookkeeping (``draft_path_sample_tail``), and the
+#: worker's ``_apply_kv_rewind_after_draft`` / ``_prepare_next_new_tokens`` hand back what it wrote.
+WALK_TAIL_ENV = "MUSESPARK_OPEN_TEP8_DRAFT_WALK_TAIL"
+
+
+def draft_path_sample_tail(
+    edges: torch.Tensor,
+    unary: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    seed: torch.Tensor,
+    offset: torch.Tensor,
+    slot_base: int,
+    slot_span: int,
+    draft_probs: Optional[torch.Tensor],
+    slots: Optional[torch.Tensor],
+    accepted: torch.Tensor,
+    num_accepted: torch.Tensor,
+    batch_indices: torch.Tensor,
+    kv_lens: Optional[torch.Tensor],
+    rewind: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``draft_path_sample``, plus the step's tail in the same launch.
+
+        accepted        [rows, >= K + 1] int32, this step's accepted tokens (unit column stride)
+        num_accepted    [>= B] int32
+        batch_indices   [>= B] int32, the rows of ``accepted`` (``spec_metadata.batch_indices_cuda``)
+        kv_lens, rewind [>= B] int32 / [B] int32, or both None: ``kv_lens[:B] = max(kv_lens[:B] - rewind, 0)`` in place
+
+    Returns ``(tokens, proposal, next_tokens)``: ``draft_path_sample``'s two results and the ``[B, K + 1]``
+    int32 next input tokens ``accepted[batch_indices[b], num_accepted[b] - 1]`` followed by request ``b``'s draft
+    tokens (``SpecWorkerBase._prepare_next_new_tokens``). Integer moves: bitwise the built-in statements.
+    """
+    tokens, probs, next_tokens = torch.ops.musespark_open_head_sampler.draft_path_sample_tail(
+        edges,
+        unary,
+        candidate_ids,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        seed,
+        offset,
+        slot_base,
+        slot_span,
+        draft_probs,
+        slots,
+        accepted,
+        num_accepted,
+        batch_indices,
+        kv_lens,
+        rewind,
+    )
+    return tokens, probs.transpose(0, 1), next_tokens

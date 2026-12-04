@@ -92,6 +92,7 @@ idempotent. With ``TRTLLM_ENABLE_PDL`` off nothing is installed (logged).
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -149,6 +150,19 @@ def trigger_rows(table: dict, capability: Optional[tuple] = None) -> frozenset:
 #: The draft head's rows for that request: its K = 7 draft slots. ``selector_fork``
 #: forks the selector projection only for this many rows.
 HEAD_ROWS = ROWS - 1
+
+#: ``MUSESPARK_OPEN_TEP8_SELECTOR_FORK_MAX_ROWS=N``: ``selector_fork`` also forks the projection of
+#: every multiple of ``HEAD_ROWS`` draft rows up to N (several requests' K slots, one contiguous
+#: block); the same ``nn.Linear`` call on the same rows, on the side stream. Unset or 0: the
+#: one-request rows only.
+SELECTOR_FORK_MAX_ROWS = int(os.environ.get("MUSESPARK_OPEN_TEP8_SELECTOR_FORK_MAX_ROWS", "0") or 0)
+
+
+def _selector_fork_rows(rows: int) -> bool:
+    """Whether ``selector_fork`` forks the projection of a draft head call of ``rows`` rows."""
+    if rows == HEAD_ROWS:
+        return True
+    return 0 < rows <= SELECTOR_FORK_MAX_ROWS and rows % HEAD_ROWS == 0
 
 
 # --------------------------------------------------------------------------
@@ -383,7 +397,7 @@ class SelectorFork:
         if not (
             isinstance(hidden_states, torch.Tensor)
             and hidden_states.dim() == 2
-            and hidden_states.shape[0] == HEAD_ROWS
+            and _selector_fork_rows(hidden_states.shape[0])
             and hidden_states.dtype == weight.dtype
             and hidden_states.shape[-1] == weight.shape[1]
             and hidden_states.is_contiguous()

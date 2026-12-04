@@ -67,7 +67,7 @@ from tensorrt_llm.logger import logger
 
 from ...sm107_defaults import env as _sm107_env
 
-KIND_COPY, KIND_GATHER, KIND_FILL, KIND_BLOCKS = 0, 1, 2, 3
+KIND_COPY, KIND_GATHER, KIND_FILL, KIND_BLOCKS, KIND_OP_BLOCKS = 0, 1, 2, 3, 4
 
 #: int64 fields per descriptor: kind, dst, src, count, a4, a5, a6, unused.
 DESC_FIELDS = 8
@@ -164,6 +164,71 @@ def _step_commit_kernel_v2(desc_addr, BLOCK: tl.constexpr):
             tl.store(dst + offs, tl.where(bad, 0, scaled), mask=mask)
             dst_v = a6.to(tl.pointer_type(tl.int32))
             tl.store(dst_v + offs, tl.where(bad, 0, scaled + a5.to(tl.int32)), mask=mask)
+
+
+#: ``MUSESPARK_OPEN_TEP8_STAGE_OP_POOL_BLOCKS=1`` (read at import): the launches use the kernels below, which also
+#: execute ``KIND_OP_BLOCKS`` descriptors (``StepStaging.op_blocks``); unset, the kernels above, unchanged.
+STAGE_OP_POOL_BLOCKS = _sm107_env("MUSESPARK_OPEN_TEP8_STAGE_OP_POOL_BLOCKS", "0").strip() == "1"
+
+
+@triton.jit
+def _commit_words(kind, dst, src, a4, a5, a6, offs, mask, BLOCK: tl.constexpr):
+    """One program's writes of a descriptor: ``_step_commit_kernel``'s four kinds and ``KIND_OP_BLOCKS``."""
+    if kind == 0:
+        values = tl.load(src + offs, mask=mask, cache_modifier=".cv")
+        tl.store(dst + offs, values, mask=mask)
+    elif kind == 1:
+        values = tl.load(src + offs * a4, mask=mask)
+        tl.store(dst + offs * a6, values + a5.to(tl.int32), mask=mask)
+    elif kind == 2:
+        values = tl.zeros([BLOCK], dtype=tl.int32) + a5.to(tl.int32)
+        tl.store(dst + offs * a6, values, mask=mask)
+    elif kind == 4:
+        pages = tl.load(src + offs, mask=mask, cache_modifier=".cv")
+        tl.store(dst + offs, tl.where(pages == -1, -1, pages * a4.to(tl.int32) + a5.to(tl.int32)), mask=mask)
+    else:
+        pages = tl.load(src + offs, mask=mask, cache_modifier=".cv")
+        scaled = pages * a4.to(tl.int32)
+        bad = pages == -1
+        tl.store(dst + offs, tl.where(bad, 0, scaled), mask=mask)
+        dst_v = a6.to(tl.pointer_type(tl.int32))
+        tl.store(dst_v + offs, tl.where(bad, 0, scaled + a5.to(tl.int32)), mask=mask)
+
+
+@triton.jit(do_not_specialize=["desc_addr"])
+def _step_commit_op_kernel(desc_addr, BLOCK: tl.constexpr):
+    """``_step_commit_kernel`` that also executes ``KIND_OP_BLOCKS`` (``STAGE_OP_POOL_BLOCKS``)."""
+    desc = desc_addr.to(tl.pointer_type(tl.int64)) + tl.program_id(0) * 8
+    count = tl.load(desc + 3, cache_modifier=".cv")
+    first = tl.program_id(1) * BLOCK
+    if first < count:
+        kind = tl.load(desc + 0, cache_modifier=".cv")
+        dst = tl.load(desc + 1, cache_modifier=".cv").to(tl.pointer_type(tl.int32))
+        src = tl.load(desc + 2, cache_modifier=".cv").to(tl.pointer_type(tl.int32))
+        a4 = tl.load(desc + 4, cache_modifier=".cv")
+        a5 = tl.load(desc + 5, cache_modifier=".cv")
+        a6 = tl.load(desc + 6, cache_modifier=".cv")
+        offs = first + tl.arange(0, BLOCK).to(tl.int64)
+        _commit_words(kind, dst, src, a4, a5, a6, offs, offs < count, BLOCK)
+
+
+@triton.jit(do_not_specialize=["desc_addr"])
+def _step_commit_op_kernel_v2(desc_addr, BLOCK: tl.constexpr):
+    """``_step_commit_kernel_v2`` that also executes ``KIND_OP_BLOCKS`` (``STAGE_OP_POOL_BLOCKS``)."""
+    fields = tl.arange(0, 8)
+    desc = desc_addr.to(tl.pointer_type(tl.int64)) + tl.program_id(0) * 8
+    row = tl.load(desc + fields, cache_modifier=".cv")
+    count = tl.sum(tl.where(fields == 3, row, 0), axis=0)
+    first = tl.program_id(1) * BLOCK
+    if first < count:
+        kind = tl.sum(tl.where(fields == 0, row, 0), axis=0)
+        dst = tl.sum(tl.where(fields == 1, row, 0), axis=0).to(tl.pointer_type(tl.int32))
+        src = tl.sum(tl.where(fields == 2, row, 0), axis=0).to(tl.pointer_type(tl.int32))
+        a4 = tl.sum(tl.where(fields == 4, row, 0), axis=0)
+        a5 = tl.sum(tl.where(fields == 5, row, 0), axis=0)
+        a6 = tl.sum(tl.where(fields == 6, row, 0), axis=0)
+        offs = first + tl.arange(0, BLOCK).to(tl.int64)
+        _commit_words(kind, dst, src, a4, a5, a6, offs, offs < count, BLOCK)
 
 
 def _split_pieces(rows: np.ndarray, block: int) -> np.ndarray:
@@ -342,6 +407,32 @@ class StepStaging:
         """Record the block-offset transform of one host page-index row's first ``count`` columns."""
         self._add(KIND_BLOCKS, dst_k_addr, src_addr, count, scale, kv_offset, dst_v_addr)
 
+    def op_blocks(self, dst_addr: int, payload: np.ndarray, scale: int, offset: int) -> None:
+        """Record ``dst[i] = -1 if page[i] == -1 else page[i] * scale + offset`` over an int32 payload of page
+        indices, which is copied into the data area now (the attention-op tables' conversion of
+        ``KVCacheManagerV2._copy_batch_block_offsets_by_op_pool``, BAD_PAGE_INDEX kept)."""
+        nbytes = payload.nbytes
+        start = (self.data_used + _ALIGN - 1) // _ALIGN * _ALIGN
+        if start + nbytes > self._data_np.shape[0]:
+            raise RuntimeError(f"StepStaging: data area of {self._data_np.shape[0]} bytes is full")
+        self._data_np[start : start + nbytes] = payload.view(np.uint8)
+        self.data_used = start + nbytes
+        self._add(KIND_OP_BLOCKS, dst_addr, self._data_base + start, nbytes // 4, scale, offset, 0)
+
+    def op_blocks_at(self, dst_addr: int, data_addr: int, count: int, scale: int, offset: int) -> None:
+        """``op_blocks`` over ``count`` page indices already in the data area at ``data_addr``."""
+        self._add(KIND_OP_BLOCKS, dst_addr, data_addr, count, scale, offset, 0)
+
+    def stage_words(self, payload: np.ndarray) -> int:
+        """Copy an int32 payload into the data area; return its device-visible address."""
+        nbytes = payload.nbytes
+        start = (self.data_used + _ALIGN - 1) // _ALIGN * _ALIGN
+        if start + nbytes > self._data_np.shape[0]:
+            raise RuntimeError(f"StepStaging: data area of {self._data_np.shape[0]} bytes is full")
+        self._data_np[start : start + nbytes] = payload.view(np.uint8)
+        self.data_used = start + nbytes
+        return self._data_base + start
+
     # Execution -------------------------------------------------------------
 
     @property
@@ -359,13 +450,13 @@ class StepStaging:
         else:
             chunks = triton.cdiv(self._max_count, _BLOCK)
             if STEP_COMMIT_V2:
-                _step_commit_kernel_v2[(pending, chunks)](
+                (_step_commit_op_kernel_v2 if STAGE_OP_POOL_BLOCKS else _step_commit_kernel_v2)[(pending, chunks)](
                     self._desc_base + self.launched * _DESC_BYTES,
                     BLOCK=_BLOCK,
                     num_warps=_V2_NUM_WARPS,
                 )
             else:
-                _step_commit_kernel[(pending, chunks)](
+                (_step_commit_op_kernel if STAGE_OP_POOL_BLOCKS else _step_commit_kernel)[(pending, chunks)](
                     self._desc_base + self.launched * _DESC_BYTES,
                     BLOCK=_BLOCK,
                     num_warps=_NUM_WARPS,
@@ -398,7 +489,7 @@ class StepStaging:
         start = self._pieces_used
         self._pieces_np[start : start + n] = pieces
         self._pieces_used = start + n
-        _step_commit_kernel_v2[(n, 1)](
+        (_step_commit_op_kernel_v2 if STAGE_OP_POOL_BLOCKS else _step_commit_kernel_v2)[(n, 1)](
             self._pieces.data_ptr() + start * _DESC_BYTES, BLOCK=_BLOCK, num_warps=_V2_NUM_WARPS
         )
 

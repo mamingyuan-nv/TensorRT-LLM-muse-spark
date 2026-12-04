@@ -81,6 +81,7 @@ refuses the install if they disagree.
 
 from __future__ import annotations
 
+import os
 import weakref
 from typing import Optional
 
@@ -94,7 +95,9 @@ from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN, SpecWorkerBase
 from tensorrt_llm.logger import logger
 
+from ...ops.spec import draft_probs_prezero as _draft_probs_prezero
 from ...ops.spec import head_sampler
+from ...ops.spec import draft_path_sample as _draft_path_sample
 from ...ops.spec.draft_path_sample import DraftPathSample
 from ...ops.spec.draft_probs_zero import DraftProbsZero
 from ...ops.spec.draft_path_walk import DraftPathWalk
@@ -107,6 +110,29 @@ draft_shard_topk = DraftShardTopK()
 draft_topk_merge = DraftTopKMerge()
 draft_path_walk = DraftPathWalk()
 draft_path_sample = DraftPathSample()
+
+#: ``MUSESPARK_OPEN_TEP8_DRAFT_WALK_TAIL=1``: the sampled walk also writes the step's next input tokens and the
+#: KV-length rewind (``draft_path_sample_tail``); default off.
+WALK_TAIL = os.environ.get(_draft_path_sample.WALK_TAIL_ENV, "0") == "1"
+#: The worker attribute the forked prepare records the step's acceptance outputs under, for the tail walk.
+WALK_TAIL_SOURCE_ATTR = "_draft_walk_tail_source"
+#: The worker attribute holding what the tail walk wrote, until the worker's tail methods take it.
+WALK_TAIL_ATTR = "_draft_walk_tail"
+
+
+class _WalkTail:
+    """What ``draft_path_sample_tail`` wrote for a step."""
+
+    __slots__ = ("tokens", "next_tokens", "rewound", "batch_indices", "accepted", "num_accepted", "attn_metadata")
+
+    def __init__(self, tokens, next_tokens, rewound, batch_indices, accepted, num_accepted, attn_metadata):
+        self.tokens = tokens
+        self.next_tokens = next_tokens
+        self.rewound = rewound
+        self.batch_indices = batch_indices
+        self.accepted = accepted
+        self.num_accepted = num_accepted
+        self.attn_metadata = attn_metadata
 draft_probs_zero = DraftProbsZero()
 
 #: Attribute of the zero-copy block-logits stand-in that carries the draft tokens.
@@ -640,6 +666,17 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
         """
         selector = draft_model.candidate_selector
         full_vocab = selector.predecessor_codebook.shape[0]
+        # MUSESPARK_OPEN_TEP8_DRAFT_PROBS_PREZERO: the zeroing below, issued at the prepare on a side
+        # stream; the walk waits for it here (both branches), and skips its own when it covered these rows.
+        prezeroed = _draft_probs_prezero.join(
+            self,
+            spec_metadata.draft_probs,
+            spec_metadata.batch_slot_ids[num_contexts:batch_size]
+            if spec_metadata.draft_probs is not None
+            else None,
+            gen_logits.shape[1],
+            full_vocab,
+        )
         if gen_logits.shape[-1] == full_vocab or not self._draft_head_takes(
             draft_model, gen_logits, spec_metadata, full_vocab
         ):
@@ -666,7 +703,9 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
         slots = None
         if draft_probs is not None:
             slots = spec_metadata.batch_slot_ids[gen]
-            if draft_probs.dtype == torch.float32 and draft_probs.stride(-1) == 1:
+            if prezeroed and unary.shape[1] == gen_logits.shape[1]:
+                pass
+            elif draft_probs.dtype == torch.float32 and draft_probs.stride(-1) == 1:
                 # The built-in zeroing of the rows the walk writes: the same +0.0 to the same
                 # elements, as contiguous row stores instead of an advanced-indexing index_put.
                 draft_probs_zero(draft_probs, slots, slots.shape[0], unary.shape[1], full_vocab)
@@ -674,7 +713,7 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
                 # The built-in zeroing of the rows the walk writes, as the built-in method runs it.
                 draft_probs[slots, : unary.shape[1], :full_vocab] = draft_probs.new_zeros(())
             spec_metadata.draft_probs_last_dim = full_vocab
-        tokens, _ = draft_path_sample(
+        walk_args = (
             edges,
             unary,
             ids,
@@ -689,7 +728,122 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
             draft_probs,
             slots,
         )
+        tail = self._walk_tail_args(spec_metadata, num_contexts, batch_size, unary.shape[1])
+        if tail is None:
+            tokens, _ = draft_path_sample(*walk_args)
+            return tokens, full_vocab
+        accepted, num_accepted, batch_indices, kv_lens, rewind, attn_metadata = tail
+        tokens, _, next_tokens = _draft_path_sample.draft_path_sample_tail(
+            *walk_args, accepted, num_accepted[: unary.shape[0]], batch_indices, kv_lens, rewind
+        )
+        self.__dict__[WALK_TAIL_ATTR] = _WalkTail(
+            tokens, next_tokens, kv_lens is not None, batch_indices, accepted, num_accepted, attn_metadata
+        )
+        if kv_lens is not None:
+            # The walk has rewound kv_lens_cuda: nothing is owed any more.
+            self._kv_rewind_pending = False
         return tokens, full_vocab
+
+    # MUSESPARK_OPEN_TEP8_DRAFT_WALK_TAIL: the step's last bookkeeping in the sampled walk's launch.
+    def _walk_tail_args(self, spec_metadata, num_contexts: int, batch_size: int, positions: int):
+        """``(accepted, num_accepted, batch_indices, kv_lens, rewind, attn_metadata)`` for the tail walk, or None.
+
+        The step's acceptance outputs and attention metadata are the ones the forked prepare recorded
+        (``WALK_TAIL_SOURCE_ATTR``); the rewind is folded only where the built-in
+        ``_apply_kv_rewind_after_draft`` would apply it (outside the eager CUDA-graph warmup).
+        """
+        from ..context_kv_fork.fork import current_capture_id
+
+        source = self.__dict__.pop(WALK_TAIL_SOURCE_ATTR, None)
+        if not WALK_TAIL or source is None:
+            return None
+        accepted, num_accepted, attn_metadata, capture = source
+        requests = batch_size - num_contexts
+        batch_indices = getattr(spec_metadata, "batch_indices_cuda", None)
+        if not (
+            capture == current_capture_id()
+            and num_contexts == 0
+            and getattr(attn_metadata, "num_contexts", None) == 0
+            and getattr(attn_metadata, "num_seqs", None) == requests
+            and isinstance(batch_indices, torch.Tensor)
+            and batch_indices.dtype == torch.int32
+            and batch_indices.dim() == 1
+            and batch_indices.is_contiguous()
+            and batch_indices.numel() >= requests
+            and isinstance(accepted, torch.Tensor)
+            and accepted.dtype == torch.int32
+            and accepted.dim() == 2
+            and accepted.stride(-1) == 1
+            and accepted.shape[0] >= requests
+            and accepted.shape[1] >= 1
+            and isinstance(num_accepted, torch.Tensor)
+            and num_accepted.dtype == torch.int32
+            and num_accepted.dim() == 1
+            and num_accepted.is_contiguous()
+            and num_accepted.numel() == requests
+        ):
+            return None
+        warmup = spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
+        kv_lens = rewind = None
+        if (
+            not warmup
+            and self._kv_rewind_pending
+            and self._kv_rewind_amount is not None
+            and hasattr(attn_metadata, "kv_lens_cuda")
+        ):
+            kv, amount = attn_metadata.kv_lens_cuda, self._kv_rewind_amount
+            if not (
+                self._kv_rewind_nc == 0
+                and self._kv_rewind_bs == requests
+                and isinstance(kv, torch.Tensor)
+                and kv.dtype == torch.int32
+                and kv.dim() == 1
+                and kv.is_contiguous()
+                and kv.numel() >= requests
+                and amount.dtype == torch.int32
+                and amount.dim() == 1
+                and amount.is_contiguous()
+                and amount.numel() == requests
+            ):
+                return None
+            kv_lens, rewind = kv, amount
+        return accepted, num_accepted, batch_indices, kv_lens, rewind, attn_metadata
+
+    def _apply_kv_rewind_after_draft(self, attn_metadata, spec_metadata):
+        tail = self.__dict__.get(WALK_TAIL_ATTR)
+        if tail is not None and tail.rewound:
+            if attn_metadata is not tail.attn_metadata:
+                raise RuntimeError(
+                    "[musespark_open] draft_walk_tail: _apply_kv_rewind_after_draft got another attention "
+                    "metadata than the step's after the sampled walk had applied the rewind"
+                )
+            # Applied by the walk, after every reader of the pre-rewind kv_lens_cuda in this step.
+            tail.rewound = False
+            self._kv_rewind_pending = False
+            return
+        return super()._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
+
+    def _prepare_next_new_tokens(
+        self,
+        accepted_tokens,
+        next_draft_tokens,
+        batch_indices_cuda,
+        batch_size,
+        num_accepted_tokens,
+    ):
+        tail = self.__dict__.pop(WALK_TAIL_ATTR, None)
+        if (
+            tail is not None
+            and next_draft_tokens is tail.tokens
+            and accepted_tokens is tail.accepted
+            and num_accepted_tokens is tail.num_accepted
+            and batch_indices_cuda is tail.batch_indices
+            and batch_size == tail.tokens.shape[0]
+        ):
+            return tail.next_tokens
+        return super()._prepare_next_new_tokens(
+            accepted_tokens, next_draft_tokens, batch_indices_cuda, batch_size, num_accepted_tokens
+        )
 
     def sample_draft_tokens(self, logits, spec_metadata, batch_size, **kwargs):
         if self.__dict__.get(OWED_ATTR):

@@ -55,6 +55,7 @@ rest of the built-in prepare runs in its original order.
 from __future__ import annotations
 
 import math
+import os
 from collections import Counter
 from typing import Any, Optional
 
@@ -191,6 +192,93 @@ class _BlockOffsetsMemo:
         return runs
 
 
+def _op_pool_mode(manager: Any):
+    """How ``manager.copy_batch_block_offsets`` writes the tables: True for its attention-op tables path
+    (``_copy_batch_block_offsets_by_op_pool``), a decline reason for a per-layer path this does not record,
+    None for the shared-table path (``block_offsets``' built-in recording)."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    per_layer = bool(getattr(manager, "_use_per_layer_page_tables", False))
+    groups = getattr(manager, "_attention_op_pool_groups", None)
+    if not per_layer and groups is None:
+        return None
+    cls = type(manager)
+    if not isinstance(manager, KVCacheManagerV2) or any(
+        getattr(cls, name, None) is not getattr(KVCacheManagerV2, name, None)
+        for name in (
+            "copy_batch_block_offsets",
+            "_copy_batch_block_offsets_by_op_pool",
+            "_copy_batch_block_offsets_per_layer",
+        )
+    ):
+        return "block offsets: attention-op tables of another manager class"
+    if per_layer and getattr(manager, "enable_swa_scratch_reuse", False):
+        return "block offsets: per-layer tables with SWA scratch slots"
+    if getattr(manager, "sparse_metadata_batch", None) is not None:
+        return "block offsets: sparse metadata"
+    return True
+
+
+#: Host copies of the managers' attention-op table parameters ([3, tables, 2] int32: pool, scale, offset).
+_OP_POOL_PARAMS: dict = {}
+
+
+def _op_pool_params(manager: Any) -> Optional[np.ndarray]:
+    """``manager._device_attention_op_params`` on the host, read once per tensor (one device sync)."""
+    device_params = getattr(manager, "_device_attention_op_params", None)
+    if not isinstance(device_params, torch.Tensor) or device_params.dtype != torch.int32:
+        return None
+    key = (id(manager), device_params.data_ptr())
+    params = _OP_POOL_PARAMS.get(key)
+    if params is None:
+        params = device_params.cpu().numpy().copy()
+        _OP_POOL_PARAMS[key] = params
+    return params
+
+
+#: ``MUSESPARK_OPEN_TEP8_STAGE_OP_POOL_BLOCKS_CHECK=1``: after each staged launch, the built-in
+#: ``_copy_batch_block_offsets_by_op_pool`` into a scratch table and a device comparison with the staged words;
+#: the counts are logged every ``_OP_POOL_CHECK_LOG_S`` seconds when they change.
+_OP_POOL_CHECK = os.environ.get("MUSESPARK_OPEN_TEP8_STAGE_OP_POOL_BLOCKS_CHECK", "0") == "1"
+_OP_POOL_CHECK_LOG_S = 30.0
+_OP_POOL_CHECK_STATE: dict = {}
+
+
+def _op_pool_compare(manager, dst, request_ids, copy_idx, num_seqs, tables) -> None:
+    """The built-in conversion into a scratch table of ``dst``'s shape, compared with ``dst`` on the device."""
+    state = _OP_POOL_CHECK_STATE
+    if "counts" not in state:
+        import threading
+        import time
+
+        state["counts"] = torch.zeros(2, dtype=torch.int64, device=dst.device)
+        state["host"] = torch.zeros(2, dtype=torch.int64, pin_memory=True)
+
+        def loop() -> None:
+            seen = None
+            while True:
+                time.sleep(_OP_POOL_CHECK_LOG_S)
+                values = tuple(state["host"].tolist())
+                if values != seen:
+                    seen = values
+                    logger.info(
+                        f"[musespark_open] staged op-pool block offsets check: {values[1]} of {values[0]} steps "
+                        "differ from the built-in tables"
+                    )
+
+        threading.Thread(target=loop, name="op-pool-blocks-check", daemon=True).start()
+    scratch = state.get(("scratch", tuple(dst.shape)))
+    if scratch is None:
+        scratch = torch.empty_like(dst, memory_format=torch.contiguous_format)
+        state[("scratch", tuple(dst.shape))] = scratch
+    manager._copy_batch_block_offsets_by_op_pool(scratch, request_ids, copy_idx, num_seqs)
+    bad = (scratch[:tables, :num_seqs] != dst[:tables, :num_seqs]).any()
+    counts = state["counts"]
+    counts[0] += 1
+    counts[1] += bad.long()
+    state["host"].copy_(counts, non_blocking=True)
+
+
 class _PrepareStager:
     """One step's window, the model's ``StepInputStager``: records the prepare-phase device
     writes (see the module docstring).
@@ -223,6 +311,7 @@ class _PrepareStager:
         self.declined: list[str] = []
         self.block_cols: Optional[int] = None
         self.block_seqs: int = 0
+        self._op_pool_check: Optional[tuple] = None
         self._static: Optional[tuple] = None
         # Writes into the buffers the graph replay copies into its static inputs:
         # name -> [(descriptor index, element offset, element count)].
@@ -447,6 +536,14 @@ class _PrepareStager:
         if self._after_decline():
             self._forget_blocks()
             return False
+        if _sc.STAGE_OP_POOL_BLOCKS:
+            mode = _op_pool_mode(manager)
+            if mode is not None:
+                if mode is not True:
+                    return self._decline_blocks(mode)
+                return self._op_pool_block_offsets(
+                    manager, dst, request_ids, beam_width, num_contexts, num_seqs
+                )
         host = getattr(manager, "host_kv_cache_block_offsets", None)
         if (
             host is None
@@ -536,6 +633,91 @@ class _PrepareStager:
         self.block_seqs = num_seqs
         return True
 
+    def _op_pool_block_offsets(
+        self,
+        manager: Any,
+        dst: torch.Tensor,
+        request_ids: list[int],
+        beam_width: int,
+        num_contexts: int,
+        num_seqs: int,
+    ) -> bool:
+        """``KVCacheManagerV2._copy_batch_block_offsets_by_op_pool`` as recorded writes (``STAGE_OP_POOL_BLOCKS``).
+
+        The built-in snapshots the batch's host page-index rows (pool, request row, lane 0, the batch's widest
+        allocation) into pinned memory, copies them to the device and converts them into every attention-op
+        table: ``dst[t, seq, lane, col] = BAD if page == BAD else page * scale + offset`` with the table's
+        (pool, scale, offset) per lane, ``BAD`` past the snapshot's width up to the table's last column. Here
+        the rows are snapshotted into the staging block's data area now and the conversion and the ``BAD``
+        columns are ``KIND_OP_BLOCKS`` and ``FILL`` descriptors of the step's launch: every word of
+        ``dst[:tables, :num_seqs]`` the built-in writes, with its value.
+        """
+        from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
+
+        host = manager.host_kv_cache_block_offsets
+        tables = int(manager.num_attention_op_pools)
+        if (
+            not dst.is_cuda
+            or dst.dtype != torch.int32
+            or dst.dim() != 4
+            or dst.shape[0] < tables
+            or dst.shape[2] != 2
+            or not dst[0].is_contiguous()
+            or num_seqs > dst.shape[1]
+            or host.dtype != torch.int32
+            or host.dim() != 4
+            or not host.is_contiguous()
+            or beam_width > getattr(manager, "max_copy_beam_width", 0)
+        ):
+            return self._decline_blocks("block offsets: attention-op tables layout")
+        if num_seqs == 0:
+            return True
+        caches = [manager.kv_cache_map.get(rid) for rid in request_ids]
+        width = (
+            int(manager.max_blocks_per_seq)
+            if None in caches
+            else max([1] + [int(cache.num_blocks) for cache in caches])
+        )
+        num_blocks = dst.shape[3]
+        if width > num_blocks or width > host.shape[3]:
+            return self._decline_blocks("block offsets: attention-op tables width")
+        copy_idx = manager.index_mapper.get_copy_index(
+            request_ids, num_contexts, beam_width, manager.kv_cache_type == CacheTypeCpp.CROSS
+        )
+        rows = copy_idx.tolist()
+        if len(rows) != num_seqs:
+            return self._decline_blocks("block offsets: copy index length")
+        params = _op_pool_params(manager)
+        if params is None or params.shape != (3, tables, 2):
+            return self._decline_blocks("block offsets: attention-op tables parameters")
+        pools = sorted({int(params[0, t, lane]) for t in range(tables) for lane in range(2)})
+        fill = num_blocks > width
+        descriptors = tables * num_seqs * 2 * (2 if fill else 1)
+        payloads = len(pools) * num_seqs
+        if not self.staging.room(descriptors, payloads * width * 4, payloads):
+            return self._decline_blocks("staging block full")
+        st = self.staging
+        pages = host.numpy()
+        snap = {}
+        for pool in pools:
+            for seq, row in enumerate(rows):
+                snap[(pool, seq)] = st.stage_words(np.ascontiguousarray(pages[pool, row, 0, :width]))
+        s0, s1, s2 = (int(x) for x in dst.stride()[:3])
+        for t in range(tables):
+            for seq in range(num_seqs):
+                for lane in range(2):
+                    pool, scale, offset = (int(params[k, t, lane]) for k in range(3))
+                    base = _addr(dst, t * s0 + seq * s1 + lane * s2)
+                    st.op_blocks_at(self._dst(base, width * 4), snap[(pool, seq)], width, scale, offset)
+                    if fill:
+                        st.fill(self._dst(base + width * 4, (num_blocks - width) * 4), 1, num_blocks - width, -1)
+        self.counts["op-pool block columns"] += width * num_seqs * tables * 2
+        self.block_cols = width
+        self.block_seqs = num_seqs
+        if _OP_POOL_CHECK:
+            self._op_pool_check = (manager, dst, list(request_ids), copy_idx, num_seqs, tables)
+        return True
+
     def _forget_blocks(self) -> None:
         if self.blocks_memo is not None:
             self.blocks_memo.forget()
@@ -561,6 +743,9 @@ class _PrepareStager:
             self.counts["static inputs copied by replay"] += 1
         self.staging.launch()
         self._static = mirrored
+        check, self._op_pool_check = getattr(self, "_op_pool_check", None), None
+        if check is not None:
+            _op_pool_compare(*check)
         if self.declined:
             self.counts["prepare partially declined"] += 1
             if self.counts["prepare partially declined"] <= 5:

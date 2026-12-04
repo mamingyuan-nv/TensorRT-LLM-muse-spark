@@ -66,6 +66,7 @@
 #include <cstdlib>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 namespace tensorrt_llm
 {
@@ -1864,13 +1865,13 @@ at::Tensor vpArgmax(at::Tensor const& status, int64_t rows, int64_t copy, int64_
     return tokens;
 }
 
-//! The DFlash 2 sampled path walk (draft_path_sample.cuh): the [B, K] int32 draft tokens and the [K, B, top_k]
-//! distributions the positions were drawn from. With draft_probs, also writes each position's distribution into
-//! its request's slot row at the candidates' vocabulary ids (the caller zeroes those rows first).
-std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::Tensor const& unary,
+//! The walk's argument checks, outputs (tokens [B, K] int32, probs [K, B, top_k]) and scratch (rows, offsets, picks),
+//! allocated in this order, and its kernel parameters.
+fs::DraftPathSampleParams draftPathParams(at::Tensor const& edges, at::Tensor const& unary,
     at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
     at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
-    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots)
+    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots, at::Tensor& tokens, at::Tensor& probs,
+    std::vector<at::Tensor>& scratch)
 {
     TORCH_CHECK(unary.is_cuda() && unary.dim() == 3 && unary.scalar_type() == at::kFloat && unary.is_contiguous(),
         "unary must be a contiguous FP32 [B, K, top_k] CUDA tensor");
@@ -1894,11 +1895,11 @@ std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::
     at::cuda::CUDAGuard guard(unary.device());
 
     auto const options = unary.options();
-    auto rowScratch = at::empty({steps, rows, topK}, options);
-    auto probs = at::empty({steps, rows, topK}, options);
-    auto offsets = at::empty({steps, rows}, options.dtype(at::kLong));
-    auto picks = at::empty({steps, rows}, options.dtype(at::kInt));
-    auto tokens = at::empty({rows, steps}, options.dtype(at::kInt));
+    at::Tensor rowScratch = at::empty({steps, rows, topK}, options);
+    probs = at::empty({steps, rows, topK}, options);
+    at::Tensor offsets = at::empty({steps, rows}, options.dtype(at::kLong));
+    at::Tensor picks = at::empty({steps, rows}, options.dtype(at::kInt));
+    tokens = at::empty({rows, steps}, options.dtype(at::kInt));
 
     fs::DraftPathSampleParams p;
     p.edges = edges.data_ptr<float>();
@@ -1933,18 +1934,113 @@ std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::
     p.numRows = static_cast<int32_t>(rows);
     p.numSteps = static_cast<int32_t>(steps);
     p.topK = static_cast<int32_t>(topK);
-    // The shipped launcher's block: 1024 threads up to kWideBlockMaxRows rows, else 512.
-    if (rows <= fs::kWideBlockMaxRows)
+    // The scratch outlives the launch: the caller holds it until the kernel is enqueued.
+    scratch = {rowScratch, offsets, picks};
+    return p;
+}
+
+//! The kernel's block: the shipped launcher's 1024 threads up to kWideBlockMaxRows rows, else 512.
+template <int BLOCK>
+void launchDraftPath(int64_t rows, bool warpKernel, fs::DraftPathSampleParams const& p, fs::DraftPathTailParams const& tail)
+{
+    if (warpKernel)
     {
-        launch(fs::draftPathSampleKernel<fs::kWideBlock>, dim3(static_cast<unsigned>(rows)), dim3(fs::kWideBlock),
-            false, p);
+        launch(fs::draftPathSampleWarpKernel<BLOCK>, dim3(static_cast<unsigned>(rows)), dim3(BLOCK), false, p, tail);
     }
     else
     {
-        launch(fs::draftPathSampleKernel<fs::kNarrowBlock>, dim3(static_cast<unsigned>(rows)), dim3(fs::kNarrowBlock),
-            false, p);
+        launch(fs::draftPathSampleKernel<BLOCK>, dim3(static_cast<unsigned>(rows)), dim3(BLOCK), false, p);
+    }
+}
+
+//! MUSESPARK_OPEN_TEP8_DRAFT_PATH_WARP=1: unfiltered requests walk on one warp (draftPathSampleWarpKernel, the same
+//! values); read once per process.
+bool draftPathWarp()
+{
+    static bool const on = []
+    {
+        char const* v = std::getenv("MUSESPARK_OPEN_TEP8_DRAFT_PATH_WARP");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+//! The DFlash 2 sampled path walk (draft_path_sample.cuh): the [B, K] int32 draft tokens and the [K, B, top_k]
+//! distributions the positions were drawn from. With draft_probs, also writes each position's distribution into
+//! its request's slot row at the candidates' vocabulary ids (the caller zeroes those rows first).
+std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::Tensor const& unary,
+    at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
+    at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
+    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots)
+{
+    at::cuda::CUDAGuard guard(unary.device());
+    at::Tensor tokens, probs;
+    std::vector<at::Tensor> scratch;
+    fs::DraftPathSampleParams const p = draftPathParams(edges, unary, ids, temperatures, topKs, topPs, minPs, seed,
+        offset, slotBase, slotSpan, draftProbs, slots, tokens, probs, scratch);
+    int64_t const rows = unary.size(0);
+    fs::DraftPathTailParams const tail{};
+    if (rows <= fs::kWideBlockMaxRows)
+    {
+        launchDraftPath<fs::kWideBlock>(rows, draftPathWarp(), p, tail);
+    }
+    else
+    {
+        launchDraftPath<fs::kNarrowBlock>(rows, draftPathWarp(), p, tail);
     }
     return {tokens, probs};
+}
+
+//! draft_path_sample, plus each request's next input tokens [B, K + 1] (accepted[batch_indices[b], num_accepted[b] -
+//! 1], then its K draft tokens) and, with kv_lens and rewind, kv_lens[b] = max(kv_lens[b] - rewind[b], 0) in place,
+//! written by the walk's kernel after the request's walk (draftPathSampleWarpKernel, its loop for every request
+//! unless MUSESPARK_OPEN_TEP8_DRAFT_PATH_WARP=1).
+std::tuple<at::Tensor, at::Tensor, at::Tensor> draftPathSampleTail(at::Tensor const& edges, at::Tensor const& unary,
+    at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
+    at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
+    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots, at::Tensor const& accepted,
+    at::Tensor const& numAccepted, at::Tensor const& batchIndices, std::optional<at::Tensor> const& kvLens,
+    std::optional<at::Tensor> const& rewind)
+{
+    at::cuda::CUDAGuard guard(unary.device());
+    at::Tensor tokens, probs;
+    std::vector<at::Tensor> scratch;
+    fs::DraftPathSampleParams const p = draftPathParams(edges, unary, ids, temperatures, topKs, topPs, minPs, seed,
+        offset, slotBase, slotSpan, draftProbs, slots, tokens, probs, scratch);
+    int64_t const rows = unary.size(0);
+    int64_t const steps = unary.size(1);
+    TORCH_CHECK(accepted.is_cuda() && accepted.scalar_type() == at::kInt && accepted.dim() == 2
+            && accepted.stride(1) == 1 && accepted.size(0) >= 1 && accepted.size(1) >= 1,
+        "accepted must be an int32 [rows, width] CUDA tensor of unit column stride");
+    checkRowVector(numAccepted, "num_accepted", at::kInt, rows);
+    checkRowVector(batchIndices, "batch_indices", at::kInt, rows);
+    TORCH_CHECK(kvLens.has_value() == rewind.has_value(), "kv_lens and rewind go together");
+    auto nextTokens = at::empty({rows, steps + 1}, unary.options().dtype(at::kInt));
+    fs::DraftPathTailParams tail;
+    tail.warpWalk = draftPathWarp();
+    tail.accepted = accepted.data_ptr<int32_t>();
+    tail.acceptedStride = accepted.stride(0);
+    tail.acceptedRows = accepted.size(0);
+    tail.acceptedWidth = static_cast<int32_t>(accepted.size(1));
+    tail.numAccepted = numAccepted.data_ptr<int32_t>();
+    tail.batchIndices = batchIndices.data_ptr<int32_t>();
+    tail.nextTokens = nextTokens.data_ptr<int32_t>();
+    if (kvLens.has_value())
+    {
+        checkRowVector(kvLens.value(), "kv_lens", at::kInt, rows);
+        checkRowVector(rewind.value(), "rewind", at::kInt, rows);
+        tail.kvLens = kvLens->data_ptr<int32_t>();
+        tail.rewind = rewind->data_ptr<int32_t>();
+    }
+    if (rows <= fs::kWideBlockMaxRows)
+    {
+        launchDraftPath<fs::kWideBlock>(rows, true, p, tail);
+    }
+    else
+    {
+        launchDraftPath<fs::kNarrowBlock>(rows, true, p, tail);
+    }
+    return {tokens, probs, nextTokens};
 }
 
 } // namespace
@@ -1988,6 +2084,11 @@ TORCH_LIBRARY(musespark_open_head_sampler, m)
         "draft_path_sample(Tensor edges, Tensor unary, Tensor ids, Tensor temperatures, Tensor top_ks, "
         "Tensor top_ps, Tensor min_ps, Tensor seed, Tensor offset, int slot_base, int slot_span, "
         "Tensor(a!)? draft_probs, Tensor? slots) -> (Tensor, Tensor)");
+    m.def(
+        "draft_path_sample_tail(Tensor edges, Tensor unary, Tensor ids, Tensor temperatures, Tensor top_ks, "
+        "Tensor top_ps, Tensor min_ps, Tensor seed, Tensor offset, int slot_base, int slot_span, "
+        "Tensor(a!)? draft_probs, Tensor? slots, Tensor accepted, Tensor num_accepted, Tensor batch_indices, "
+        "Tensor(b!)? kv_lens, Tensor? rewind) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(musespark_open_head_sampler, CUDA, m)
@@ -2004,4 +2105,5 @@ TORCH_LIBRARY_IMPL(musespark_open_head_sampler, CUDA, m)
     m.impl("vp_decide", &vpDecide);
     m.impl("vp_argmax", &vpArgmax);
     m.impl("draft_path_sample", &draftPathSample);
+    m.impl("draft_path_sample_tail", &draftPathSampleTail);
 }

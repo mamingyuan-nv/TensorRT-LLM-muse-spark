@@ -134,6 +134,44 @@ VP_FILL_LOGITS = os.environ.get("MUSESPARK_OPEN_VP_FILL_LOGITS", "0") == "1"
 #: order with the host's FP32 reciprocal for the division and an accurate ``tanhf`` that keeps subnormals, as
 #: ``soft_capped_logits`` documents and the built-in processor relies on. ``install`` builds its Triton variants first.
 FUSED_SOFT_CAP = os.environ.get("MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP", "0") == "1"
+#: MUSESPARK_OPEN_TEP8_SHARDED_VERIFY=1 (default off; read at import, the same on every rank): decode steps of
+#: ``sharded_verify.MIN_ROWS``..``SHARDED_VERIFY_MAX_ROWS`` rows leave only this rank's ``[rows, shard]`` LM-head
+#: output pending (no logits all-gather), and a non-greedy step that rejection-samples them under the fused
+#: sampling mode verifies the drafts from the ranks' shards (``ops/spec/sharded_verify.py``: each rank publishes
+#: its shard's top-k candidates over a multicast exchange; every rank computes the target distributions on the
+#: kept sets and runs the chain kernel's acceptance and residual draw on them), bitwise the built-in tokens and
+#: counts. Every other consumer of such a row gathers it first (``materialize``). Unset: the image's behaviour.
+#: ``1`` / ``full``: rows without top-k / top-p / min-p (the full-vocabulary softmax, as served: T = 1, top_k 0);
+#: ``topk``: rows of top-k <= 64 without top-p / min-p. Rows of the other kind are flagged (``status``).
+_SHARDED_VERIFY_MODE = os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY", "0").strip().lower()
+SHARDED_VERIFY = _SHARDED_VERIFY_MODE not in ("", "0", "off")
+SHARDED_VERIFY_TOPK = _SHARDED_VERIFY_MODE == "topk"
+#: The exchange's row capacity (``MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MAX_ROWS``, default 256: 32 requests at K = 7).
+SHARDED_VERIFY_MAX_ROWS = int(os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MAX_ROWS", "256") or 256)
+#: MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_CHECK=1 (with SHARDED_VERIFY; a validation mode, slow): every sharded-verify
+#: step also runs the built-in chain on the gathered row (all-gather, soft cap, ``_sample_and_accept_draft_tokens_rejection``
+#: with the forced acceptance held off) and counts on the device the requests (CUDA-graph padding excluded) whose
+#: tokens or counts differ; a daemon thread logs the counters (pinned host mirror, no CUDA call) when they change.
+SHARDED_VERIFY_CHECK = os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_CHECK", "0") == "1"
+SHARDED_VERIFY_CHECK_LOG_S = 30.0
+#: The most programs the drafter fc's TP8 gather may launch alongside the sharded verify. Both poll the other
+#: ranks while resident; above this the gather's programs and the verify's fold and verify CTAs can fill the SMs of
+#: two ranks waiting on each other (a cross-rank deadlock, observed at 256 during CUDA-graph warmup).
+SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS = 128
+
+
+def _sv_gather_programs_refusal() -> None:
+    """Raise when ``MUSESPARK_OPEN_TEP8_FC_GATHER_PROGRAMS`` exceeds what the sharded verify runs alongside."""
+    from ... import spec_worker as _spec_worker
+
+    programs = int(getattr(_spec_worker, "TEP8_FC_GATHER_PROGRAMS", 0) or 0)
+    if programs > SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS:
+        raise ValueError(
+            "[musespark_open] MUSESPARK_OPEN_TEP8_SHARDED_VERIFY with MUSESPARK_OPEN_TEP8_FC_GATHER_PROGRAMS="
+            f"{programs}: the fc gather's polling programs above {SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS} and the "
+            "sharded verify's polling kernels can deadlock across ranks; unset it or set it to at most "
+            f"{SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS}"
+        )
 #: The installed head's ``(multiplier, soft_cap)``, for readers of the BF16 uncapped row these
 #: fast paths return as the step's logits (a drift check caps it with
 #: ``head_sampler.reference_capped``, the built-in processor's chain). None until ``install``.
@@ -337,6 +375,10 @@ class TargetHead:
     vp: Optional[_hs.VocabParallelWorkspace] = None
     #: This rank's ``[rows, shard]`` LM-head output while a vocab-parallel row is pending.
     pending_local: Optional[torch.Tensor] = None
+    #: The sharded verify's exchange (``SHARDED_VERIFY``), or None.
+    sv = None
+    #: Whether the pending local row is a sharded-verify row (rather than a vocab-parallel one).
+    pending_sv: bool = False
 
     #: ``head_multimem_gather``'s MULTIMEM gather, when every rank built it.
     multimem: Optional["MultimemGather"] = None
@@ -387,6 +429,24 @@ class TargetHead:
             self.vp = _hs.VocabParallelWorkspace(
                 mapping, int(lm_head.weight.shape[0]), self.max_rows
             )
+        # sharded verify: the exchange of every decode step of MIN_ROWS..SHARDED_VERIFY_MAX_ROWS rows
+        # (collective; every rank reads the same environment).
+        self.sv = None
+        self.pending_sv = False
+        self.shard = int(lm_head.weight.shape[0])
+        self.vocab = self.shard * int(mapping.tp_size)
+        if SHARDED_VERIFY:
+            from ...ops.spec import sharded_verify as _sv
+
+            _sv_gather_programs_refusal()
+            self.sv = _sv.ShardedVerifyWorkspace(mapping, SHARDED_VERIFY_MAX_ROWS)
+            if SHARDED_VERIFY_CHECK:
+                # checked requests, mismatched requests, then the exchange's status words
+                self.sv_check_dev = torch.zeros(2 + _sv.STATUS_WORDS, dtype=torch.int64, device=self.device)
+                self.sv_check_host = torch.zeros(
+                    2 + _sv.STATUS_WORDS, dtype=torch.int64, pin_memory=True
+                )
+                _start_sv_check_log(self)
         # head_multimem_gather: the MULTIMEM logits gather of MULTIMEM_GATHER_ROWS-row steps,
         # when every rank can build it (collective). Its row band (8) is below
         # vocab_parallel_head's (VP_MIN_ROWS..max_rows), so the two never take the same step
@@ -424,17 +484,19 @@ class TargetHead:
         self, hidden_states: torch.Tensor, attn_metadata, return_context_logits: bool
     ) -> bool:
         """Whether this call produces the pending row. Rank-uniform facts only."""
+        rows = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
+        sv_rows = self._sv_rows(rows)
         step = (
             return_context_logits
             and attn_metadata is not None
             and attn_metadata.num_contexts == 0
             and hidden_states.dim() == 2
             and hidden_states.dtype == torch.bfloat16
-            and 1 <= hidden_states.shape[0] <= self.max_rows
+            and (1 <= rows <= self.max_rows or sv_rows)
         )
         if not step:
             return False
-        if hidden_states.shape[0] > _hs.MAX_ROWS and not self._has_wide_states():
+        if rows > _hs.MAX_ROWS and not sv_rows and not self._has_wide_states():
             return False
         if getattr(self.worker, "guided_decoder", None) is not None:
             if not self._bypass_logged:
@@ -445,6 +507,14 @@ class TargetHead:
                 )
             return False
         return True
+
+    def _sv_rows(self, rows: int) -> bool:
+        """Whether a decode step of ``rows`` rows leaves only the local LM-head output pending (sharded verify)."""
+        if self.sv is None:
+            return False
+        from ...ops.spec import sharded_verify as _sv
+
+        return _sv.MIN_ROWS <= rows <= self.sv.max_rows
 
     def _has_wide_states(self) -> bool:
         """Whether the scratch above ``MAX_ROWS`` rows exists, allocating it outside a capture.
@@ -492,6 +562,16 @@ class TargetHead:
                 "drained within its step"
             )
         rows = hidden_states.shape[0]
+        if self._sv_rows(rows):
+            # The built-in Linear.forward's local GEMM, through the instance's apply_linear; the
+            # all-gather is left to the consumer (``materialize``) unless the step is sharded-verified.
+            local = lm_head.apply_linear(hidden_states, lm_head.bias, None, None)
+            logits = torch.empty((rows, self.vocab), dtype=torch.bfloat16, device=hidden_states.device)
+            self.pending_local = local
+            self.pending_sv = True
+            self.pending_inbox = False
+            self.pending = logits
+            return logits
         if self.vp is not None and _hs.VP_MIN_ROWS <= rows <= self.vp.max_rows:
             # The built-in Linear.forward's local GEMM (column-parallel: apply_linear, then the
             # all-gather this path leaves out), through the instance's apply_linear.
@@ -614,7 +694,19 @@ class TargetHead:
 
     def vocab_parallel(self, logits) -> bool:
         """Whether ``logits`` is the pending row of a vocab-parallel step."""
-        return self.owns(logits) and self.pending_local is not None
+        return self.owns(logits) and self.pending_local is not None and not self.pending_sv
+
+    def sv_pending(self, logits) -> bool:
+        """Whether ``logits`` is the pending row of a sharded-verify step."""
+        return self.owns(logits) and self.pending_sv
+
+    def take_sv(self) -> torch.Tensor:
+        """This rank's ``[rows, shard]`` LM-head output of the pending sharded-verify row; consumes the row."""
+        local = self.pending_local
+        self.pending = None
+        self.pending_local = None
+        self.pending_sv = False
+        return local
 
     def argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """``torch.argmax`` of the built-in capped row of a vocab-parallel pending row (int64); consumes it."""
@@ -645,6 +737,7 @@ class TargetHead:
             local = self.pending_local
             self.pending = None
             self.pending_local = None
+            self.pending_sv = False
             # The built-in Linear.forward's gather of the column-parallel output.
             return allgather(local, self.lm_head.mapping, sizes=self.lm_head.gather_output_sizes)
         if self.pending_inbox:
@@ -691,8 +784,28 @@ class TargetHead:
         if self.pending_local is not None:
             self.pending = None
             self.pending_local = None
+            self.pending_sv = False
         elif self.pending is not None:
             self._gather_now(self.pending)
+
+
+def _start_sv_check_log(head: "TargetHead") -> None:
+    """The sharded verify's validation log: the pinned counters every SHARDED_VERIFY_CHECK_LOG_S, when they change."""
+    import threading
+
+    def loop() -> None:
+        seen = None
+        while True:
+            time.sleep(SHARDED_VERIFY_CHECK_LOG_S)
+            values = tuple(head.sv_check_host.tolist())
+            if values != seen:
+                seen = values
+                logger.info(
+                    f"[musespark_open] sharded_verify check: {values[1]} of {values[0]} requests differ from the "
+                    f"built-in chain; flagged {values[2]}, padding {values[3]}, poll timeouts {values[4]}"
+                )
+
+    threading.Thread(target=loop, name="sharded-verify-check", daemon=True).start()
 
 
 class SplitSamplerLogitsProcessor(MuseSparkOpenLogitsProcessor):
@@ -736,6 +849,10 @@ class TargetHeadDFlashWorker(DFlashWorker):
         # penalties are enabled (a penalized copy) or rejection sampling applies.
         head = self._split_sampler_head
         head.check_routed(logits, "_accept_draft_tokens")
+        if head.sv_pending(logits) and self._sv_serves(
+            logits, draft_tokens, num_contexts, batch_size, spec_metadata
+        ):
+            return self._sv_accept(head, draft_tokens, batch_size, spec_metadata)
         if head.owns(logits) and (
             spec_metadata is None
             or getattr(spec_metadata, "enable_penalty", False)
@@ -749,6 +866,9 @@ class TargetHeadDFlashWorker(DFlashWorker):
     def _sample_tokens_for_batch(self, logits, spec_metadata, num_contexts, batch_size):
         head = self._split_sampler_head
         head.check_routed(logits, "_sample_tokens_for_batch")
+        if head.sv_pending(logits):
+            # A sharded-verify row sampled by anything but its rejection step: the built-in chain.
+            logits = head.materialize(logits)
         if head.owns(logits):
             if (
                 spec_metadata is not None
@@ -775,6 +895,215 @@ class TargetHeadDFlashWorker(DFlashWorker):
                 )
             logits = head.materialize(logits)
         return super()._sample_tokens_for_batch(logits, spec_metadata, num_contexts, batch_size)
+
+
+    def _sv_serves(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata) -> bool:
+        """Whether the built-in ``_accept_draft_tokens`` would take its rejection branch on this step
+        with exactly the kernels the sharded verify reproduces: generation rows only, no occurrence
+        penalties, the fused sampling mode (the fused sampler's target distribution), uniform
+        verification, draft and target vocabularies equal, the NaN guard off and valid
+        rejection buffers. Host-side facts only: every rank decides alike, and a CUDA graph
+        captures the branch its key selects."""
+        from tensorrt_llm._torch.speculative import rs_guard
+
+        from ...ops.spec import sharded_verify as _sv
+
+        if spec_metadata is None or num_contexts != 0 or batch_size <= 0:
+            return False
+        if getattr(spec_metadata, "enable_penalty", False) or spec_metadata.is_ragged_verify:
+            return False
+        if not self._can_use_rejection_sampling(spec_metadata):
+            return False
+        if not spec_metadata.advanced_sampling_mode.is_fused or rs_guard.enabled():
+            return False
+        if draft_tokens.dim() != 2 or draft_tokens.shape[0] != batch_size:
+            return False
+        draft_len = int(draft_tokens.shape[1])
+        rows_per_request = draft_len + 1
+        if not 2 <= rows_per_request <= _sv.MAX_ROWS_PER_REQUEST:
+            return False
+        if logits.shape[0] != batch_size * rows_per_request:
+            return False
+        head = self._split_sampler_head
+        stored_vocab = (
+            spec_metadata.draft_probs_last_dim
+            if spec_metadata.draft_probs_last_dim > 0
+            else spec_metadata.draft_probs_vocab_size
+        )
+        if stored_vocab != head.vocab:
+            return False
+        probs = spec_metadata.draft_probs
+        if probs is None or probs.dtype != torch.float32 or probs.dim() != 3 or probs.stride(2) != 1:
+            return False
+        if probs.shape[2] != head.vocab:
+            return False
+        if not self._stock_methods("_zero_padding_rows", "_compute_probs_from_logits"):
+            return False
+        return self._rejection_buffers_valid(
+            draft_tokens, draft_len, stored_vocab, num_contexts, batch_size, logits, spec_metadata
+        )
+
+    def _sv_accept(self, head, draft_tokens, batch_size, spec_metadata):
+        """``_accept_draft_tokens``'s rejection branch on a sharded-verify row: the tokens and counts
+        ``_sample_and_accept_draft_tokens_rejection`` returns, then its forced-acceptance and
+        occurrence bookkeeping, statement for statement."""
+        from ...ops.spec import sharded_verify as _sv
+
+        local = head.take_sv()
+        draft_len = int(draft_tokens.shape[1])
+        rows_per_request = draft_len + 1
+        rows = batch_size * rows_per_request
+        slot_ids = spec_metadata.batch_slot_ids[:batch_size]
+        dummy = int(getattr(spec_metadata, "dummy_slot_row", 0) or 0)
+        tokens = draft_tokens.to(torch.int32).contiguous()
+        seed, offset = self._rng_state_per_request(
+            spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot
+        )
+        ws = head.sv
+        # The forced acceptance (``_apply_force_accepted_tokens``), folded into the kernels unless the
+        # validation mode compares the unforced tokens first: the same branches on the same host facts.
+        force = (_sv.FORCE_NONE, 0, 0, 0.0)
+        pool = counter = None
+        forced = self.force_num_accepted_tokens
+        warmup = spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
+        if forced != 0.0 and not warmup and not SHARDED_VERIFY_CHECK:
+            int_part = int(forced)
+            frac_part = forced - int_part
+            max_total = draft_len + 1
+            base_total = min(int_part + 1, max_total)
+            if frac_part > 0.0 and base_total < max_total:
+                self._ensure_force_accept_rng_state(local.device)
+                pool, counter = self._force_accept_rng_pool, self._force_accept_rng_counter
+                frac32 = float(torch.tensor(frac_part, dtype=torch.float32))
+                force = (_sv.FORCE_FRACTIONAL, base_total, max_total, frac32)
+            else:
+                force = (_sv.FORCE_FIXED, base_total, max_total, 0.0)
+        if not SHARDED_VERIFY_TOPK:
+            _sv.fold(
+                ws,
+                ws.rank,
+                local,
+                spec_metadata.temperatures[:rows],
+                tokens,
+                rows_per_request,
+                head.multiplier,
+                head.soft_cap,
+                ws.status,
+                pdl=head.pdl,
+            )
+            accepted_tokens, num_accepted_tokens, _ = _sv.full_verify(
+                ws,
+                ws.rank,
+                local,
+                rows_per_request,
+                head.vocab,
+                head.multiplier,
+                head.soft_cap,
+                spec_metadata.temperatures[:rows],
+                spec_metadata.top_ks[:rows],
+                spec_metadata.top_ps[:rows],
+                spec_metadata.min_ps[:rows],
+                tokens,
+                spec_metadata.draft_probs,
+                slot_ids,
+                seed,
+                offset,
+                ws.status,
+                pdl=head.pdl,
+                force=force,
+                force_pool=pool,
+                force_counter=counter,
+            )
+        else:
+            accepted_tokens, num_accepted_tokens = self._sv_topk(
+                ws, head, local, tokens, rows, rows_per_request, slot_ids, dummy, seed, offset, spec_metadata,
+                force, pool, counter,
+            )
+        if force[0] != _sv.FORCE_NONE:
+            return self._commit_occurrence_counts(
+                (accepted_tokens, num_accepted_tokens), batch_size, spec_metadata
+            )
+        if SHARDED_VERIFY_CHECK:
+            self._sv_check(
+                head, local, draft_tokens, accepted_tokens, num_accepted_tokens, batch_size, spec_metadata
+            )
+        if self.force_num_accepted_tokens != 0.0:
+            accepted_tokens[:, 1 : draft_len + 1].copy_(tokens)
+        num_accepted_tokens = self._apply_force_accepted_tokens(
+            num_accepted_tokens, 0, draft_len, spec_metadata=spec_metadata
+        )
+        return self._commit_occurrence_counts(
+            (accepted_tokens, num_accepted_tokens), batch_size, spec_metadata
+        )
+
+
+    def _sv_topk(
+        self, ws, head, local, tokens, rows, rows_per_request, slot_ids, dummy, seed, offset, spec_metadata,
+        force, pool, counter,
+    ):
+        """The top-k sharded verify (``select`` + ``verify``)."""
+        from ...ops.spec import sharded_verify as _sv
+
+        _sv.select(
+            ws,
+            ws.rank,
+            local,
+            spec_metadata.top_ks[:rows],
+            spec_metadata.top_ps[:rows],
+            spec_metadata.min_ps[:rows],
+            rows_per_request,
+            head.vocab,
+            slot_ids,
+            dummy,
+            pdl=head.pdl,
+            force_counter=counter,
+        )
+        accepted_tokens, num_accepted_tokens, _ = _sv.verify(
+            ws,
+            rows_per_request,
+            head.vocab,
+            head.multiplier,
+            head.soft_cap,
+            spec_metadata.temperatures[:rows],
+            spec_metadata.top_ks[:rows],
+            tokens,
+            spec_metadata.draft_probs,
+            slot_ids,
+            seed,
+            offset,
+            ws.status,
+            dummy,
+            pdl=head.pdl,
+            force=force,
+            force_pool=pool,
+            force_counter=counter,
+        )
+        return accepted_tokens, num_accepted_tokens
+
+    def _sv_check(self, head, local, draft_tokens, tokens, counts, batch_size, spec_metadata) -> None:
+        """SHARDED_VERIFY_CHECK: the built-in chain on the gathered row, compared on the device."""
+        from tensorrt_llm._torch.distributed import allgather
+
+        draft_len = int(draft_tokens.shape[1])
+        gathered = allgather(local, head.lm_head.mapping, sizes=head.lm_head.gather_output_sizes)
+        capped = soft_capped_logits(gathered, head.multiplier, head.soft_cap)
+        slot_ids = spec_metadata.batch_slot_ids[:batch_size]
+        draft_probs = spec_metadata.draft_probs[slot_ids, :draft_len, : head.vocab]
+        forced = self.force_num_accepted_tokens
+        self.force_num_accepted_tokens = 0.0
+        try:
+            ref_tokens, ref_counts = self._sample_and_accept_draft_tokens_rejection(
+                capped, draft_tokens, draft_probs, 0, batch_size, spec_metadata
+            )
+        finally:
+            self.force_num_accepted_tokens = forced
+        dummy = int(getattr(spec_metadata, "dummy_slot_row", 0) or 0)
+        real = slot_ids != dummy if dummy > 0 else torch.ones_like(slot_ids, dtype=torch.bool)
+        bad = ((ref_tokens != tokens).any(dim=1) | (ref_counts != counts)) & real
+        head.sv_check_dev[0] += real.sum()
+        head.sv_check_dev[1] += bad.sum()
+        head.sv_check_dev[2:].copy_(head.sv.status)
+        head.sv_check_host.copy_(head.sv_check_dev, non_blocking=True)
 
 
 #: The worker methods ``TargetHeadDFlashWorker`` overrides (each calls the next body in
@@ -1029,6 +1358,12 @@ def install(
         + (
             "; MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP: rejection sampling's capped rows on the fused soft-cap kernel"
             if FUSED_SOFT_CAP
+            else ""
+        )
+        + (
+            f"; sharded_verify ({_SHARDED_VERIFY_MODE}): decode steps of 33..{head.sv.max_rows} rows keep the LM-head shard local and "
+            f"rejection-sample from the ranks' shards ({head.sv.nbytes() / 2**20:.1f} MiB exchange)"
+            if head.sv is not None
             else ""
         )
         + f"; library {head.library} (load {head.load_seconds:.2f} s); "
