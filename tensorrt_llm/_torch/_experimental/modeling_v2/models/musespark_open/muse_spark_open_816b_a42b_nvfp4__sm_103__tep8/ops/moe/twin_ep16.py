@@ -63,6 +63,11 @@ class Partition(enum.Enum):
     BUILTIN = "builtin"
     #: The owner or its ring successor, balanced per step (needs the two-window stacks of replicated_experts).
     RING = "ring"
+    #: An external balancer's tables (the two-level online EPLB line): each EP16 layer's ``_twin_ep16_tables``, two
+    #: int32 device tensors of 256 entries updated in place between steps -- ``owner`` (the 16-ring rank
+    #: r' = 2 * tp_rank + instance that runs expert e this step) and ``local`` (this rank's id of expert e in the
+    #: layer's stack, -1 where the stack does not hold it). Every expert a rank owns must be in its stack.
+    TABLE = "table"
 
 
 def partition() -> Optional[Partition]:
@@ -190,14 +195,23 @@ class TwinEp16Workspace:
                                 is_sf_swizzled=False)
         return x2, ids_2, w_2
 
-    def place(self, ids2: torch.Tensor, w2: torch.Tensor):
-        """This rank's slot ids in the stack's id space, the BF16 weights and the row masks of the 2R rows."""
+    def place(self, ids2: torch.Tensor, w2: torch.Tensor, tables=None):
+        """This rank's slot ids in the stack's id space, the BF16 weights and the row masks of the 2R rows.
+
+        ``tables``: ``(owner, local)`` of the TABLE partition (see ``Partition.TABLE``), else None."""
         rows2 = ids2.shape[0]
         local = torch.empty_like(ids2)
         wbf16 = torch.empty(ids2.shape, dtype=torch.bfloat16, device=ids2.device)
         mask = torch.empty(rows2, dtype=torch.int32, device=ids2.device)
+        owner_ptr = local_ptr = 0
+        if tables is not None:
+            owner, local_tab = tables
+            if owner.dtype != torch.int32 or local_tab.dtype != torch.int32 or owner.numel() != EXPERTS \
+                    or local_tab.numel() != EXPERTS:
+                raise ValueError("tep8x2_ep16 table partition: two int32 tensors of 256 entries expected")
+            owner_ptr, local_ptr = owner.data_ptr(), local_tab.data_ptr()
         self.ext.place16(ids2, w2, rows2, self.tp_rank, self.instance, int(self.part is Partition.RING), local, wbf16,
-                         mask, int(self.pdl))
+                         mask, int(self.pdl), owner_ptr, local_ptr)
         return local, wbf16, mask
 
     def finalize(self, gemm2_output: torch.Tensor, indices: torch.Tensor, w2: torch.Tensor, norm_weight, eps: float,

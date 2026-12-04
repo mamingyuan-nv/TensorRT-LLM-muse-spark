@@ -12,8 +12,8 @@
 //           FP4 bytes are carried with nibble 0xF (-6) as 0x8 and -0 as +0, so no 32-bit word of the payload equals
 //           the sentinel; the receiver maps 0x8 back to 0xF (the only change: a -0 FP4 input element reads +0).
 // k_place16 the step's EP16 placement over the 16-rank ring r' = 2 * tp_rank + instance (blocks of 16 experts; the
-//           owner of block b is r' = b): built-in (every expert on its owner) or ring (the balanced owner/successor
-//           flow of ring_buddy_assign on 16 ranks). Writes this rank's ids in the TEP8 two-window stack's id space
+//           owner of block b is r' = b): built-in (every expert on its owner), ring (the balanced owner/successor
+//           flow of ring_buddy_assign on 16 ranks), or table (an external balancer's per-layer tables). Writes this rank's ids in the TEP8 two-window stack's id space
 //           ([own 32 | predecessor's 32], 255 = not here), the BF16 routing weights, and per row the bit mask of the
 //           rank16s that hold a slot of it.
 // k_fin16   the finalize: (1) every row with a slot here: the production per-rank partial (per-slot weight-first
@@ -198,9 +198,12 @@ __global__ void __launch_bounds__(256) k_disp16(const uint4* __restrict__ fp4, c
 }
 
 // One CTA. ring = 0: built-in placement; 1: balanced owner/successor flow on the 16-ring.
+// owner != nullptr (the TABLE partition, an external balancer's tables): expert e runs on ring rank owner[e] and, there,
+// as local_tab[e] of that rank's stack; ring is ignored.
 __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, const float* __restrict__ wts, int rows,
                                                  int my_lr, int my_inst, int ring, int* local_ids,
-                                                 __nv_bfloat16* wbf16, int* mask, int pdl) {
+                                                 __nv_bfloat16* wbf16, int* mask, int pdl,
+                                                 const int* __restrict__ owner, const int* __restrict__ local_tab) {
   __shared__ unsigned int pres[16];
   __shared__ int load[16];
   __shared__ int tmax;
@@ -212,6 +215,7 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
   if (tid == 0) tmax = 0;
   for (int r = tid; r < rows; r += blockDim.x) mask[r] = 0;
   __syncthreads();
+  if (owner != nullptr) ring = 0;
   if (ring) {
     for (int s = tid; s < slots; s += blockDim.x) {
       const int e = ids[s];
@@ -248,7 +252,10 @@ __global__ void __launch_bounds__(512) k_place16(const int* __restrict__ ids, co
       if (above < moved[blk]) exec = (blk + 1) & 15;
     }
     int local = 255;
-    if (exec == me_r) {
+    if (owner != nullptr) {
+      exec = owner[e];
+      if (exec == me_r) local = local_tab[e] < 0 ? 255 : local_tab[e];
+    } else if (exec == me_r) {
       if (blk == me_r) {
         local = 16 * my_inst + i;  // own TEP8 block, its half of this instance
       } else {                     // the ring predecessor's block
@@ -379,10 +386,12 @@ void disp16(torch::Tensor fp4, torch::Tensor sf, torch::Tensor ids, torch::Tenso
 }
 
 void place16(torch::Tensor ids, torch::Tensor wts, int64_t rows, int64_t my_lr, int64_t my_inst, int64_t ring,
-             torch::Tensor local_ids, torch::Tensor wbf16, torch::Tensor mask, int64_t pdl) {
+             torch::Tensor local_ids, torch::Tensor wbf16, torch::Tensor mask, int64_t pdl, int64_t owner,
+             int64_t local_tab) {
   launch(k_place16, 1, 512, pdl != 0, (const int*)ids.data_ptr<int>(), (const float*)wts.data_ptr<float>(), (int)rows,
          (int)my_lr, (int)my_inst, (int)ring, local_ids.data_ptr<int>(),
-         reinterpret_cast<__nv_bfloat16*>(wbf16.data_ptr()), mask.data_ptr<int>(), (int)pdl);
+         reinterpret_cast<__nv_bfloat16*>(wbf16.data_ptr()), mask.data_ptr<int>(), (int)pdl,
+         reinterpret_cast<const int*>(owner), reinterpret_cast<const int*>(local_tab));
 }
 
 void fin16(torch::Tensor gemm, int64_t row_stride_v, int64_t nrows, torch::Tensor idx, torch::Tensor wts,

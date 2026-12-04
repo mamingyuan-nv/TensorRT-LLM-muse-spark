@@ -119,8 +119,13 @@ def _wrap_experts(moe, switch: Ep16Switch, stacks, stacked_call) -> None:
         if selected.dtype != torch.int32 or weights.dtype != torch.float32 or selected.shape != (rows, 8):
             # Decided by the routing's dtypes, the same on both instances.
             return inner(x, router_logits, *args, do_finalize=do_finalize, **kwargs)
+        tables = None
+        if ws.part is _ep16.Partition.TABLE:
+            tables = getattr(moe, "_twin_ep16_tables", None)
+            if tables is None:
+                raise RuntimeError(f"{_ep16.PARTITION_ENV}=table: layer has no _twin_ep16_tables from a balancer")
         x2, ids2, w2 = ws.dispatch(x, selected.contiguous(), weights.contiguous())
-        local, wbf16, mask = ws.place(ids2, w2)
+        local, wbf16, mask = ws.place(ids2, w2, tables)
         outputs = stacked_call(stacks, x2, local, wbf16)
         if outputs is None:
             raise RuntimeError("tep8x2_ep16: the stacked NVFP4 call declined the 2R-row call")
@@ -150,7 +155,7 @@ def install(text_model, mapping) -> Optional[Ep16Switch]:
         state = getattr(layer.feed_forward, "_replicated_experts", None)
         if state is None or state.kind != "nvfp4":
             continue
-        if part is _ep16.Partition.RING and state.windows < 2:
+        if part is not _ep16.Partition.BUILTIN and state.windows < 2:
             raise ValueError("tep8x2_ep16 ring placement needs replicated_experts' two-window stacks")
         layers.append((layer, state))
     if not layers:
