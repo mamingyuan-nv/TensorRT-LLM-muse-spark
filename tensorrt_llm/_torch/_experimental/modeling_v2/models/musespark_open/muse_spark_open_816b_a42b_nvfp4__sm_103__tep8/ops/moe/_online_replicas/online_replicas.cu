@@ -85,6 +85,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     __shared__ unsigned char fillE[kExperts]; // the two-holder selected experts in id order
     __shared__ unsigned char fillH[kExperts]; // and their holders
     __shared__ int warpTwo[kRanks];
+    __shared__ int zs[kExperts]; // the subset-sum transform over the 256 holder masks
     __shared__ int warpMine[kRanks];
     __shared__ unsigned char runHere[kExperts];
     __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
@@ -163,12 +164,6 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         if (lane == 0)
         {
             dmask[owner][h] = m;
-            if (m != 0u)
-            {
-                int const lo = owner < h ? owner : h;
-                int const hi = owner < h ? h : owner;
-                atomicAdd(&pairCnt[lo * kRanks + hi], __popc(m));
-            }
         }
     }
     unsigned const twoMask = __ballot_sync(0xffffffffu, two);
@@ -194,27 +189,38 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         fillH[idx] = static_cast<unsigned char>(holder);
     }
 
-    // T*: thread U (1..255) takes the subset U of ranks.
+    // T* = max over nonempty U of ceil(N(U) / |U|), N(U) = selected experts whose holders all lie in U: a subset-sum
+    // transform over the holder masks (one rank: the owner-only experts; two: the pair's two-holder experts).
+    {
+        int const u = tid;
+        int const pc = __popc(u);
+        int v = 0;
+        if (pc == 1)
+        {
+            v = fixedLoad[__ffs(u) - 1];
+        }
+        else if (pc == 2)
+        {
+            int const g = __ffs(u) - 1;
+            int const h = 31 - __clz(u);
+            v = __popc(dmask[g][h]) + __popc(dmask[h][g]);
+        }
+        zs[u] = v;
+    }
+#pragma unroll
+    for (int b = 0; b < kRanks; ++b)
+    {
+        __syncthreads();
+        if ((tid >> b) & 1)
+        {
+            zs[tid] += zs[tid ^ (1 << b)];
+        }
+    }
     int need = 0;
     if (tid > 0)
     {
-        int n = 0;
-        for (int g = 0; g < kRanks; ++g)
-        {
-            if ((tid >> g) & 1)
-            {
-                n += fixedLoad[g];
-                for (int h = g + 1; h < kRanks; ++h)
-                {
-                    if ((tid >> h) & 1)
-                    {
-                        n += pairCnt[g * kRanks + h];
-                    }
-                }
-            }
-        }
         int const k = __popc(tid);
-        need = (n + k - 1) / k;
+        need = (zs[tid] + k - 1) / k;
     }
     for (int off = 16; off > 0; off >>= 1)
     {
@@ -234,12 +240,13 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             t = max(t, red[w]);
         }
         tStar = t;
-        // The start: owner-only experts on their owner, two-holder experts in id order on the less
-        // loaded holder (ties: the owner). Loads packed 8 bits per rank (a rank holds at most 64 experts).
-        unsigned long long packed = 0ull;
+        // The start: owner-only experts on their owner, two-holder experts in id order on the less loaded holder
+        // (ties: the owner); the loads stay in registers, every decision adds to the residual flow.
+        int ld[kRanks];
+#pragma unroll
         for (int g = 0; g < kRanks; ++g)
         {
-            packed |= static_cast<unsigned long long>(fixedLoad[g]) << (8 * g);
+            ld[g] = fixedLoad[g];
         }
 #pragma unroll 4
         for (int k = 0; k < nTwo; ++k)
@@ -247,31 +254,35 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             int const x = fillE[k];
             int const h = fillH[k];
             int const o = x >> 5;
-            int const lo = static_cast<int>((packed >> (8 * o)) & 0xffull);
-            int const lh = static_cast<int>((packed >> (8 * h)) & 0xffull);
+            int lo = 0;
+            int lh = 0;
+#pragma unroll
+            for (int g = 0; g < kRanks; ++g)
+            {
+                lo = g == o ? ld[g] : lo;
+                lh = g == h ? ld[g] : lh;
+            }
             bool const move = lh < lo;
-            packed += 1ull << (8 * (move ? h : o));
-            toHolder[x] = move ? 1 : 0;
+            int const dst = move ? h : o;
+#pragma unroll
+            for (int g = 0; g < kRanks; ++g)
+            {
+                ld[g] += g == dst ? 1 : 0;
+            }
+            flow[move ? h * kRanks + o : o * kRanks + h] += 1;
         }
-        loadsPacked = packed;
-    }
-    __syncthreads();
-    if (two)
-    {
-        int const from = toHolder[e] ? holder : owner;
-        int const to = toHolder[e] ? owner : holder;
-        atomicAdd(&flow[from * kRanks + to], 1);
-    }
-    __syncthreads();
-    if (tid == 0)
-    {
+        unsigned long long packed = 0ull;
+#pragma unroll
+        for (int g = 0; g < kRanks; ++g)
+        {
+            packed |= static_cast<unsigned long long>(ld[g]) << (8 * g);
+        }
         // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual
         // paths (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier
         // node with an edge to it; the target is the lowest-index rank below T* of the first level that
         // reaches one. Push the path's bottleneck; repeat.
-        int const t = tStar;
-        unsigned long long packed = loadsPacked;
         unsigned long long adj = 0ull; // bit g * 8 + h: flow[g][h] > 0
+#pragma unroll
         for (int k = 0; k < kRanks * kRanks; ++k)
         {
             adj |= static_cast<unsigned long long>(flow[k] > 0) << k;
@@ -442,17 +453,33 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             }
         }
         __syncthreads();
-        if (tid == 0)
+        int const tileShift = __ffs(tile) - 1;
+        if (warp == 0)
         {
-            int acc = 0;
-            for (int l = 0; l < window; ++l)
+            // CTA offsets: an exclusive scan of the local experts' tile counts (two local experts per lane).
+            int const t0 = lane < window ? (lcnt[lane] + tile - 1) >> tileShift : 0;
+            int const t1 = lane + 32 < window ? (lcnt[lane + 32] + tile - 1) >> tileShift : 0;
+            int s0 = t0;
+            int s1 = t1;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1)
             {
-                ctaOff[l] = acc;
-                acc += (lcnt[l] + tile - 1) / tile;
+                int const a0 = __shfl_up_sync(0xffffffffu, s0, off);
+                int const a1 = __shfl_up_sync(0xffffffffu, s1, off);
+                if (lane >= off)
+                {
+                    s0 += a0;
+                    s1 += a1;
+                }
             }
-            ctaOff[window] = acc;
-            *nnc = acc;
-            *tnp = acc * tile;
+            int const total0 = __shfl_sync(0xffffffffu, s0, 31);
+            ctaOff[lane] = s0 - t0;
+            ctaOff[lane + 32] = total0 + s1 - t1;
+            if (lane == 31)
+            {
+                *nnc = total0 + s1;
+                *tnp = (total0 + s1) * tile;
+            }
         }
         __syncthreads();
 #pragma unroll
@@ -473,7 +500,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         }
         if (tid < window)
         {
-            int const tiles = (lcnt[tid] + tile - 1) / tile;
+            int const tiles = (lcnt[tid] + tile - 1) >> tileShift;
             int const end = ctaOff[tid] * tile + lcnt[tid];
             for (int k = 0; k < tiles; ++k)
             {
