@@ -141,8 +141,10 @@ FUSED_SOFT_CAP = os.environ.get("MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP", "0") == "1
 #: its shard's top-k candidates over a multicast exchange; every rank computes the target distributions on the
 #: kept sets and runs the chain kernel's acceptance and residual draw on them), bitwise the built-in tokens and
 #: counts. Every other consumer of such a row gathers it first (``materialize``). Unset: the image's behaviour.
-#: ``1`` / ``full``: rows without top-k / top-p / min-p (the full-vocabulary softmax, as served: T = 1, top_k 0);
-#: ``topk``: rows of top-k <= 64 without top-p / min-p. Rows of the other kind are flagged (``status``).
+#: ``1`` / ``full``: every request -- rows without top-k / top-p / min-p by the full-vocabulary path (as served:
+#: T = 1, top_k 0), a request with a filter by the path's device-side fallback (its rows gathered from the ranks'
+#: staging rows, the built-in target distribution and chain kernel on them; ``sharded_verify.full_verify``);
+#: ``topk``: rows of top-k <= 64 without top-p / min-p; a step with any other request takes the built-in branch.
 _SHARDED_VERIFY_MODE = os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY", "0").strip().lower()
 SHARDED_VERIFY = _SHARDED_VERIFY_MODE not in ("", "0", "off")
 SHARDED_VERIFY_TOPK = _SHARDED_VERIFY_MODE == "topk"
@@ -168,15 +170,20 @@ _SV_REFUSALS_LOGGED: set = set()
 def _sv_filter_refusal(spec_metadata, vocab: int, topk_mode: bool) -> Optional[str]:
     """Why the sharded verify must leave this step to the built-in rejection branch, or None.
 
-    The full path computes every row's unfiltered softmax and the top-k path a top-k (<= ``MAX_TOP_K``)
-    distribution without top-p / min-p; a request outside its set (a filter the path does not apply, as the
-    kernels' own test ``(0 < k < vocab) || top_p < 1 || min_p > 0`` reads it) would get another target
-    distribution. Host facts only: the per-request ``(temperature, top_k, top_p, min_p)`` that
-    ``populate_sampling_params_for_one_model`` recorded for the sampling buffers this step reads
-    (``_sampling_params_signature[0]``, shared by the graph views), so a CUDA graph captures the branch its
+    The full path serves every request: rows without a filter by the full-vocabulary kernels, a request with a
+    filter by their device-side fallback (decided per request on the device, so the step's path does not depend
+    on its sampling parameters and a CUDA graph captured with any parameters serves any other): None.
+
+    The top-k path computes a top-k (<= ``MAX_TOP_K``) distribution without top-p / min-p; a request outside that
+    set (a filter the path does not apply, as the kernels' own test ``(0 < k < vocab) || top_p < 1 || min_p > 0``
+    reads it) would get another target distribution. Host facts only: the per-request ``(temperature, top_k,
+    top_p, min_p)`` that ``populate_sampling_params_for_one_model`` recorded for the sampling buffers this step
+    reads (``_sampling_params_signature[0]``, shared by the graph views), so a CUDA graph captures the branch its
     capture batch's parameters select. Unknown parameters refuse."""
     from ...ops.spec import sharded_verify as _sv
 
+    if not topk_mode:
+        return None
     signature = getattr(spec_metadata, "_sampling_params_signature", None)
     values = signature[0] if isinstance(signature, list) and signature else None
     if not isinstance(values, tuple) or not values:
@@ -186,11 +193,8 @@ def _sv_filter_refusal(spec_metadata, vocab: int, topk_mode: bool) -> Optional[s
         filtered_k = k not in _TOP_K_OFF and 0 < k < vocab
         if top_p < 1.0 or min_p > 0.0:
             return "a request samples with top-p or min-p"
-        if topk_mode:
-            if not filtered_k or k > _sv.MAX_TOP_K:
-                return f"a request's top-k is outside 1..{_sv.MAX_TOP_K}"
-        elif filtered_k:
-            return "a request samples with top-k"
+        if not filtered_k or k > _sv.MAX_TOP_K:
+            return f"a request's top-k is outside 1..{_sv.MAX_TOP_K}"
     return None
 
 
@@ -482,7 +486,10 @@ class TargetHead:
             from ...ops.spec import sharded_verify as _sv
 
             _sv_gather_programs_refusal()
-            self.sv = _sv.ShardedVerifyWorkspace(mapping, SHARDED_VERIFY_MAX_ROWS)
+            # The full path's staging rows (its fallback for requests with a filter); the top-k path has none.
+            self.sv = _sv.ShardedVerifyWorkspace(
+                mapping, SHARDED_VERIFY_MAX_ROWS, shard=None if SHARDED_VERIFY_TOPK else self.shard
+            )
             if SHARDED_VERIFY_CHECK:
                 # checked requests, mismatched requests, then the exchange's status words
                 self.sv_check_dev = torch.zeros(2 + _sv.STATUS_WORDS, dtype=torch.int64, device=self.device)
@@ -944,8 +951,10 @@ class TargetHeadDFlashWorker(DFlashWorker):
         """Whether the built-in ``_accept_draft_tokens`` would take its rejection branch on this step
         with exactly the kernels the sharded verify reproduces: generation rows only, no occurrence
         penalties, the fused sampling mode (the fused sampler's target distribution), uniform
-        verification, draft and target vocabularies equal, the NaN guard off and valid
-        rejection buffers. Host-side facts only: every rank decides alike, and a CUDA graph
+        verification, draft and target vocabularies equal (under the full path also whole draft rows of the
+        slot buffer), the NaN guard off and valid rejection buffers; under the top-k path also sampling
+        parameters inside its set
+        (``_sv_filter_refusal``). Host-side facts only: every rank decides alike, and a CUDA graph
         captures the branch its key selects."""
         from tensorrt_llm._torch.speculative import rs_guard
 
@@ -979,6 +988,9 @@ class TargetHeadDFlashWorker(DFlashWorker):
         if probs is None or probs.dtype != torch.float32 or probs.dim() != 3 or probs.stride(2) != 1:
             return False
         if probs.shape[2] != head.vocab:
+            return False
+        if not SHARDED_VERIFY_TOPK and probs.stride(1) != head.vocab:
+            # The full path's fallback reads a slot's draft rows at a stride of the vocabulary.
             return False
         if not self._stock_methods("_zero_padding_rows", "_compute_probs_from_logits"):
             return False
@@ -1026,6 +1038,7 @@ class TargetHeadDFlashWorker(DFlashWorker):
             else:
                 force = (_sv.FORCE_FIXED, base_total, max_total, 0.0)
         if not SHARDED_VERIFY_TOPK:
+            # full_verify ends with the fallback of the requests with a filter (their rows staged by the fold).
             _sv.fold(
                 ws,
                 ws.rank,
@@ -1037,6 +1050,9 @@ class TargetHeadDFlashWorker(DFlashWorker):
                 head.soft_cap,
                 ws.status,
                 pdl=head.pdl,
+                top_ks=spec_metadata.top_ks[:rows],
+                top_ps=spec_metadata.top_ps[:rows],
+                min_ps=spec_metadata.min_ps[:rows],
             )
             accepted_tokens, num_accepted_tokens, _ = _sv.full_verify(
                 ws,
@@ -1060,6 +1076,7 @@ class TargetHeadDFlashWorker(DFlashWorker):
                 force=force,
                 force_pool=pool,
                 force_counter=counter,
+                dummy_slot=dummy,
             )
         else:
             accepted_tokens, num_accepted_tokens = self._sv_topk(
@@ -1409,7 +1426,12 @@ def install(
         )
         + (
             f"; sharded_verify ({_SHARDED_VERIFY_MODE}): decode steps of 33..{head.sv.max_rows} rows keep the LM-head shard local and "
-            f"rejection-sample from the ranks' shards ({head.sv.nbytes() / 2**20:.1f} MiB exchange)"
+            f"rejection-sample from the ranks' shards ({head.sv.nbytes() / 2**20:.1f} MiB exchange"
+            + (
+                " and staging rows; requests with a filter by the device-side fallback)"
+                if not SHARDED_VERIFY_TOPK
+                else ")"
+            )
             if head.sv is not None
             else ""
         )

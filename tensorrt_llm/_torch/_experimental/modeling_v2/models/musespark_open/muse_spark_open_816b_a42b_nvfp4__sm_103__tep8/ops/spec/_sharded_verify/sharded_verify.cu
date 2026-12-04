@@ -75,6 +75,9 @@
 #include <cuda_bf16.h>
 #include <curand_kernel.h>
 
+// The shipped fused sampler's kernel body (ops/spec/_head_sampler: the library's sources), for the filtered rows.
+#include "fusedSamplingKernelsCommon.cuh"
+
 #include <cfloat>
 #include <cstdint>
 #include <optional>
@@ -175,6 +178,40 @@ __device__ __forceinline__ uint32_t loadRelaxedSys(uint32_t const* address)
     uint32_t v;
     asm volatile("ld.relaxed.sys.global.b32 %0, [%1];" : "=r"(v) : "l"(address) : "memory");
     return v;
+}
+
+__device__ __forceinline__ uint2 loadRelaxedSys2(uint2 const* address)
+{
+    uint2 v;
+    asm volatile("ld.relaxed.sys.global.v2.b32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(address) : "memory");
+    return v;
+}
+
+//! Whether request `req`'s verify rows carry a filter, by the fused sampler's own test (loadRowParams):
+//! top-k with 0 < k < vocab, top-p below 1 or min-p above 0, on any of its rows. Every load is issued before any
+//! is tested (rows past the request's last read the last row again), and the tests combine without short
+//! circuits: one memory latency, not one per load.
+__device__ __forceinline__ bool requestFiltered(
+    int const* topKs, float const* topPs, float const* minPs, int req, int rowsPerRequest, int vocab)
+{
+    int k[kMaxRowsPerRequest];
+    float tp[kMaxRowsPerRequest];
+    float mp[kMaxRowsPerRequest];
+#pragma unroll
+    for (int j = 0; j < kMaxRowsPerRequest; ++j)
+    {
+        int const row = req * rowsPerRequest + min(j, rowsPerRequest - 1);
+        k[j] = __ldg(topKs + row);
+        tp[j] = __ldg(topPs + row);
+        mp[j] = __ldg(minPs + row);
+    }
+    bool filtered = false;
+#pragma unroll
+    for (int j = 0; j < kMaxRowsPerRequest; ++j)
+    {
+        filtered = filtered | ((k[j] > 0) & (k[j] < vocab)) | (tp[j] < 1.0f) | (mp[j] > 0.0f);
+    }
+    return filtered;
 }
 
 __device__ __forceinline__ uint64_t globalTimerNs()
@@ -1492,6 +1529,26 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svVerifyKernel(VerifyParams
 // boundary splits, one by one); every rank rebuilds the chunk sums, their running sum, the
 // uniform and the crossing chunk; the ranks holding that chunk publish its values and every rank
 // runs flashinfer's deterministic scan on it. Tokens and counts are the built-in ones bit for bit.
+//
+// A request with a filter on any of its rows (top-k, top-p or min-p, by the fused sampler's own test) has another
+// target distribution, which the passes above do not compute; such a request is served from its whole rows instead,
+// on every rank, by two kernels after svFullVerify that overwrite its outputs:
+//
+//   * svFold stores the request's rows of this rank's shard, as the BF16 LM-head output, into this rank's staging
+//     rows (peer-readable fabric memory), and fences before handing its fold states on. Every state svFullVerify
+//     reads for the request's rows was handed on by every rank after that rank's fence, so once svFullVerify has
+//     read them (and fenced) every rank's staged rows are complete for whatever runs after it on this rank.
+//   * svFilteredProbs (one CTA per row, the fused sampler's block of the step: 1024 threads up to 128 rows, 512
+//     above; single-CTA, as the built-in is for at least 33 rows) gathers the row from the ranks' staging rows,
+//     applies the soft cap and writes the FP32 capped row the built-in processor produces, then runs the shipped
+//     fusedSamplingBody<float, BLOCK, false, true> on it: the built-in fused_compute_probs_from_logits row.
+//   * filtered_chain.cu (one CTA per request, built with flashinfer's own JIT flags) runs flashinfer's
+//     ChainSpeculativeSampling body on those probabilities and the slot's draft row.
+//
+// Requests without a filter, and CUDA-graph padding requests (whose outputs nobody reads), leave both kernels at
+// once. Staging-row reuse follows the exchange protocol: a rank
+// stores into its staging rows again only in a later call, after a collective that every peer joins only once its
+// fallback kernels of this call have completed.
 
 //! Exchange layout of the full-vocabulary verify (32-bit words after the top-k blocks).
 struct FullLayout
@@ -1569,7 +1626,11 @@ struct FoldParams
     long long base; //!< word offset of the full layout in a copy
     Cap cap;
     float const* temperatures;
+    int const* topKs; //!< [rows]
+    float const* topPs;
+    float const* minPs;
     int const* draftTokens; //!< [requests, K]
+    uint2* staging;                  //!< this rank's staging rows [maxRows][shard / 4] (filtered requests); null: none
     uint32_t* copy;                  //!< this rank's copy
     uint32_t* next;                  //!< rank + 1's copy (unicast), null on the last rank
     uint32_t* publish[kMaxRanks];    //!< the multicast address (or every rank's copy, in tests)
@@ -1592,6 +1653,9 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
     gridDependencyTrigger();
     float const temperature = p.temperatures[row];
     float const tempInv = temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon;
+    // A request with a filter: its rows of this shard go to the staging rows too (the fallback kernels read them).
+    bool const stage = p.staging != nullptr
+        && requestFiltered(p.topKs, p.topPs, p.minPs, row / p.rowsPerRequest, p.rowsPerRequest, p.ranks * p.shard);
     // This shard's vectors of thread t, in order: v = t + B j within [rank * sv, (rank + 1) * sv).
     int const sv = p.shard / 4;
     int const first = p.rank * sv;
@@ -1600,6 +1664,7 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
     float xs[kVecs * 4];
     int nv = 0;
     __nv_bfloat16 const* src = p.local + static_cast<long long>(row) * p.localStride;
+    uint2* const stagingRow = stage ? p.staging + static_cast<long long>(row) * sv : nullptr;
 #pragma unroll
     for (int u = 0; u < kVecs; ++u)
     {
@@ -1607,6 +1672,10 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
         if (v < first + sv)
         {
             uint2 const packed = reinterpret_cast<uint2 const*>(src)[v - first];
+            if (stage)
+            {
+                stagingRow[v - first] = packed;
+            }
             __nv_bfloat16 const* e = reinterpret_cast<__nv_bfloat16 const*>(&packed);
 #pragma unroll
             for (int j = 0; j < 4; ++j)
@@ -1656,6 +1725,12 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
     }
     uint2 const out = make_uint2(__float_as_uint(st.max), __float_as_uint(st.sum));
     long long const slot = (static_cast<long long>(row) * kVerifyThreads + t) * 2;
+    if (stage)
+    {
+        // This rank's staged vectors (and, through the state read above, the earlier ranks') reach every peer
+        // before the state handed on does.
+        __threadfence_system();
+    }
     if (p.next != nullptr)
     {
         *reinterpret_cast<uint2*>(p.next + L.chain + slot) = out;
@@ -1806,6 +1881,8 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
     {
         int const fb = gridDim.x * RPR <= 128 ? 1024 : 512;
         int const groups = fb / 32;
+        // Read before the polls below (the parameters were complete before svFold began).
+        bool const filtered = requestFiltered(p.topKs, p.topPs, p.minPs, req, RPR, V);
         __shared__ cub::WarpReduce<OnlineSoftmax>::TempStorage warpTmpO[kVerifyThreads / 32];
         for (int item = warp; item < RPR * groups; item += kVerifyThreads / 32)
         {
@@ -1822,6 +1899,12 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
                 s.groupAgg[j][g] = agg;
             }
             __syncwarp();
+        }
+        if (filtered)
+        {
+            // The fold states just read were handed on after every rank staged the request's rows: order those
+            // stores before the fallback kernels that read the staging rows after this kernel.
+            __threadfence_system();
         }
         if (tid == 0 && p.forceMode == 2)
         {
@@ -1843,7 +1926,8 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
             int const k = p.topKs[row];
             if ((k > 0 && k < V) || p.topPs[row] < 1.0f || p.minPs[row] > 0.0f)
             {
-                // A filtered row: its target distribution is not the unfiltered softmax this path reproduces.
+                // A filtered row: its target distribution is not the unfiltered softmax this kernel computes; the
+                // fallback kernels after it overwrite its request's outputs.
                 atomicAdd(p.status + kStatusFilteredRows, 1);
             }
             if (tid < K)
@@ -2198,6 +2282,77 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
     gridDependencyTrigger();
 }
 
+struct FilteredProbsParams
+{
+    //! The built-in target-distribution call of the step: logits = the FP32 capped rows [rows, vocab] this kernel
+    //! writes (filtered requests only), outputProbs = [rows, vocab], the step's per-row parameters, numRows = rows.
+    tensorrt_llm::kernels::FusedSamplingParams fs;
+    uint2 const* stagingOf[kMaxRanks]; //!< every rank's staging rows [maxRows][shardVecs], in rank order
+    long long const* slotIds;           //!< [requests]
+    long long dummySlot;                //!< <= 0: no padding requests
+    int shardVecs;
+    int rowsPerRequest;
+    Cap cap;
+};
+
+//! Vectors each thread of svFilteredProbs loads per batch from the ranks' staging rows (all in flight together).
+constexpr int kFilteredGatherBatch = 4;
+
+//! One CTA of the fused sampler's block per row: a row of a filtered request gathered from the ranks' staging rows,
+//! soft-capped into the FP32 row, then the shipped body's target distribution of it (the built-in
+//! fusedSamplingKernel<float, BLOCK, false, true>, which, like this entry point, carries no launch bounds). Every
+//! CTA waits for the kernel before it (svFullVerify, whose reads of the fold states order the staged rows) and lets
+//! the chain kernel after it launch at once (it waits for this grid's completion).
+template <int BLOCK>
+__global__ void svFilteredProbsKernel(FilteredProbsParams p)
+{
+    __shared__ tensorrt_llm::kernels::fusedSampling::FusedSamplingShared<BLOCK> shared;
+    gridDependencyTrigger();
+    int const row = blockIdx.x;
+    int const vocab = p.fs.vocabSize;
+    // The parameters were complete before svFold began: read them before the wait. A CUDA-graph padding request
+    // (nobody reads its outputs; the built-in zeroes its rows) keeps svFullVerify's.
+    int const req = row / p.rowsPerRequest;
+    bool const filtered = requestFiltered(p.fs.topKs, p.fs.topPs, p.fs.minPs, req, p.rowsPerRequest, vocab)
+        && !(p.dummySlot > 0 && p.slotIds[req] == p.dummySlot);
+    gridDependencyWait();
+    if (!filtered)
+    {
+        return;
+    }
+    int const sv = p.shardVecs;
+    int const vecCount = vocab / 4;
+    float4* const dst
+        = reinterpret_cast<float4*>(const_cast<void*>(p.fs.logits)) + static_cast<long long>(row) * vecCount;
+    for (int v0 = threadIdx.x; v0 < vecCount; v0 += kFilteredGatherBatch * BLOCK)
+    {
+        uint2 buf[kFilteredGatherBatch];
+#pragma unroll
+        for (int u = 0; u < kFilteredGatherBatch; ++u)
+        {
+            int const v = v0 + u * BLOCK;
+            if (v < vecCount)
+            {
+                int const r = v / sv;
+                buf[u] = loadRelaxedSys2(p.stagingOf[r] + static_cast<long long>(row) * sv + (v - r * sv));
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kFilteredGatherBatch; ++u)
+        {
+            int const v = v0 + u * BLOCK;
+            if (v < vecCount)
+            {
+                __nv_bfloat16 const* e = reinterpret_cast<__nv_bfloat16 const*>(&buf[u]);
+                dst[v] = make_float4(capOf(__bfloat162float(e[0]), p.cap), capOf(__bfloat162float(e[1]), p.cap),
+                    capOf(__bfloat162float(e[2]), p.cap), capOf(__bfloat162float(e[3]), p.cap));
+            }
+        }
+    }
+    __syncthreads();
+    tensorrt_llm::kernels::fusedSampling::fusedSamplingBody<float, BLOCK, false, true>(p.fs, shared);
+}
+
 // ---------------------------------------------------------------------------------------
 // Host launchers (torch ops).
 
@@ -2339,10 +2494,11 @@ int64_t fullWords(int64_t maxRows, int64_t maxRequests)
     return fullLayout(0, static_cast<int>(maxRows), static_cast<int>(maxRequests)).words;
 }
 
-void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor const& draftTokens, int64_t rank,
-    int64_t ranks, int64_t rowsPerRequest, int64_t maxRows, int64_t maxRequests, int64_t base, double multiplier,
-    double invCap, double cap, int64_t copy, int64_t next, at::IntArrayRef publish, at::Tensor& status,
-    int64_t timeoutMs, std::optional<at::Tensor> const& forceCounter, bool pdl)
+void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
+    at::Tensor const& minPs, at::Tensor const& draftTokens, int64_t rank, int64_t ranks, int64_t rowsPerRequest,
+    int64_t maxRows, int64_t maxRequests, int64_t base, double multiplier, double invCap, double cap, int64_t copy,
+    int64_t next, at::IntArrayRef publish, int64_t staging, at::Tensor& status, int64_t timeoutMs,
+    std::optional<at::Tensor> const& forceCounter, bool pdl)
 {
     TORCH_CHECK(local.is_cuda() && local.scalar_type() == at::kBFloat16 && local.dim() == 2 && local.stride(1) == 1,
         "local: [rows, shard] BF16");
@@ -2351,6 +2507,11 @@ void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor co
     TORCH_CHECK(shard % 4 == 0 && (local.stride(0) % 4) == 0, "shard and row stride must be multiples of 4");
     TORCH_CHECK(rows <= maxRows && rows / rowsPerRequest <= maxRequests, "rows above the exchange's capacity");
     TORCH_CHECK((next == 0) == (rank == ranks - 1), "next copy: every rank but the last");
+    TORCH_CHECK(topKs.scalar_type() == at::kInt && topPs.scalar_type() == at::kFloat && minPs.scalar_type() == at::kFloat
+            && topKs.numel() >= rows && topPs.numel() >= rows && minPs.numel() >= rows && topKs.is_contiguous()
+            && topPs.is_contiguous() && minPs.is_contiguous(),
+        "top_ks int32, top_ps / min_ps FP32, [>= rows] contiguous");
+    TORCH_CHECK(staging % 8 == 0, "staging rows must be 8-byte aligned");
     if (rows == 0)
     {
         return;
@@ -2369,7 +2530,11 @@ void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor co
     p.base = base;
     p.cap = Cap{static_cast<float>(multiplier), static_cast<float>(invCap), static_cast<float>(cap)};
     p.temperatures = temperatures.data_ptr<float>();
+    p.topKs = topKs.data_ptr<int>();
+    p.topPs = topPs.data_ptr<float>();
+    p.minPs = minPs.data_ptr<float>();
     p.draftTokens = draftTokens.data_ptr<int>();
+    p.staging = reinterpret_cast<uint2*>(staging);
     p.copy = reinterpret_cast<uint32_t*>(copy);
     p.next = reinterpret_cast<uint32_t*>(next);
     TORCH_CHECK(publish.size() >= 1 && publish.size() <= static_cast<size_t>(kMaxRanks), "1..8 publish targets");
@@ -2489,6 +2654,76 @@ void fullVerify(at::Tensor const& local, int64_t rank, int64_t ranks, int64_t ro
     cfg.attrs = attr;
     cfg.numAttrs = 1;
     C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFullVerifyKernel, p));
+}
+
+void filteredProbs(at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
+    at::Tensor const& minPs, at::Tensor const& slotIds, int64_t dummySlot, at::IntArrayRef stagingOf, int64_t shard,
+    int64_t rowsPerRequest, int64_t vocab, double multiplier, double invCap, double cap, at::Tensor& capped,
+    at::Tensor& probs, bool pdl)
+{
+    namespace fs = tensorrt_llm::kernels::fusedSampling;
+    int const rows = static_cast<int>(capped.size(0));
+    if (rows == 0)
+    {
+        return;
+    }
+    int const ranks = static_cast<int>(stagingOf.size());
+    TORCH_CHECK(ranks >= 1 && ranks <= kMaxRanks && static_cast<int64_t>(ranks) * shard == vocab && shard % 4 == 0,
+        "one staging address per rank, vocab = ranks * shard, shard a multiple of 4");
+    TORCH_CHECK(capped.scalar_type() == at::kFloat && capped.dim() == 2 && capped.size(1) == vocab
+            && capped.is_contiguous() && probs.scalar_type() == at::kFloat && probs.dim() == 2
+            && probs.size(0) == rows && probs.size(1) == vocab && probs.is_contiguous(),
+        "capped / probs: [rows, vocab] FP32 contiguous");
+    TORCH_CHECK(rows % rowsPerRequest == 0, "whole requests only");
+    TORCH_CHECK(slotIds.scalar_type() == at::kLong && slotIds.is_contiguous() && slotIds.numel() >= rows / rowsPerRequest,
+        "slot ids: [>= requests] int64 contiguous");
+    // The built-in target distribution of more rows than kSmallBatchSplitMaxRows runs the single-CTA family.
+    TORCH_CHECK(rows > fs::kSmallBatchSplitMaxRows || vocab < fs::kSmallBatchSplitMinVocab,
+        "the built-in runs several CTAs per row at this row count");
+    TORCH_CHECK(temperatures.scalar_type() == at::kFloat && topKs.scalar_type() == at::kInt
+            && topPs.scalar_type() == at::kFloat && minPs.scalar_type() == at::kFloat && temperatures.numel() >= rows
+            && topKs.numel() >= rows && topPs.numel() >= rows && minPs.numel() >= rows && temperatures.is_contiguous()
+            && topKs.is_contiguous() && topPs.is_contiguous() && minPs.is_contiguous(),
+        "per-row parameters: [>= rows] contiguous");
+    at::cuda::CUDAGuard guard(capped.device());
+    FilteredProbsParams p{};
+    p.fs.logits = capped.data_ptr<float>();
+    p.fs.temperatures = temperatures.data_ptr<float>();
+    p.fs.topKs = topKs.data_ptr<int>();
+    p.fs.topPs = topPs.data_ptr<float>();
+    p.fs.minPs = minPs.data_ptr<float>();
+    p.fs.outputProbs = probs.data_ptr<float>();
+    p.fs.numRows = rows;
+    p.fs.vocabSize = static_cast<int32_t>(vocab);
+    for (int r = 0; r < ranks; ++r)
+    {
+        TORCH_CHECK(stagingOf[r] % 8 == 0, "staging rows must be 8-byte aligned");
+        p.stagingOf[r] = reinterpret_cast<uint2 const*>(stagingOf[r]);
+    }
+    p.slotIds = reinterpret_cast<long long const*>(slotIds.data_ptr<int64_t>());
+    p.dummySlot = dummySlot;
+    p.shardVecs = static_cast<int>(shard / 4);
+    p.rowsPerRequest = static_cast<int>(rowsPerRequest);
+    p.cap = Cap{static_cast<float>(multiplier), static_cast<float>(invCap), static_cast<float>(cap)};
+    int const block = rows <= fs::kWideBlockMaxRows ? fs::kWideBlock : fs::kNarrowBlock;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(rows);
+    cfg.blockDim = dim3(block);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = at::cuda::getCurrentCUDAStream();
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    if (block == fs::kWideBlock)
+    {
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFilteredProbsKernel<fs::kWideBlock>, p));
+    }
+    else
+    {
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFilteredProbsKernel<fs::kNarrowBlock>, p));
+    }
 }
 
 int64_t blockWords()
@@ -2617,9 +2852,14 @@ TORCH_LIBRARY(musespark_open_sharded_verify, m)
     m.def("dense_chunk_sums(Tensor x) -> Tensor");
     m.def("full_words(int max_rows, int max_requests) -> int", &musespark_sv::fullWords);
     m.def(
-        "fold(Tensor local, Tensor temperatures, Tensor draft_tokens, int rank, int ranks, int rows_per_request, "
-        "int max_rows, int max_requests, int base, float multiplier, float inv_cap, float cap, int copy, int next, "
-        "int[] publish, Tensor(a!) status, int timeout_ms, Tensor? force_counter, bool pdl) -> ()");
+        "fold(Tensor local, Tensor temperatures, Tensor top_ks, Tensor top_ps, Tensor min_ps, Tensor draft_tokens, "
+        "int rank, int ranks, int rows_per_request, int max_rows, int max_requests, int base, float multiplier, "
+        "float inv_cap, float cap, int copy, int next, int[] publish, int staging, Tensor(a!) status, int timeout_ms, "
+        "Tensor? force_counter, bool pdl) -> ()");
+    m.def(
+        "filtered_probs(Tensor temperatures, Tensor top_ks, Tensor top_ps, Tensor min_ps, Tensor slot_ids, "
+        "int dummy_slot, int[] staging_of, int shard, int rows_per_request, int vocab, float multiplier, float inv_cap, float cap, Tensor(a!) capped, "
+        "Tensor(b!) probs, bool pdl) -> ()");
     m.def(
         "full_verify(Tensor local, int rank, int ranks, int rows_per_request, int max_rows, int max_requests, int base, "
         "int vocab, float multiplier, float inv_cap, float cap, Tensor temperatures, Tensor top_ks, Tensor top_ps, "
@@ -2636,4 +2876,5 @@ TORCH_LIBRARY_IMPL(musespark_open_sharded_verify, CUDA, m)
     m.impl("dense_chunk_sums", &musespark_sv::denseChunkSums);
     m.impl("fold", &musespark_sv::fold);
     m.impl("full_verify", &musespark_sv::fullVerify);
+    m.impl("filtered_probs", &musespark_sv::filteredProbs);
 }
