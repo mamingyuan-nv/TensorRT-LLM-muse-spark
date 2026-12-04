@@ -96,6 +96,7 @@ class Config:
     transport: int = 1  # 1: fabric stacks, copy-engine pulls on a side stream, two-phase switch; 0: all-gather rounds
     max_moves: int = 128  # occupied replica slots one update may change (largest gains first); 0: no cap
     switch_delay: int = 16  # transport 1: forwards from an update's unmapping to its new table (< period)
+    select: int = 0  # 0: each owner's top R in the fixed quota layout; 1: the layer's 8R hottest experts, spread
 
 
 def enabled(environ=os.environ) -> bool:
@@ -125,6 +126,8 @@ def config(environ=os.environ) -> Config:
         raise ValueError(f"{TAG}: switch_delay={conf.switch_delay}: within 1..period-1 ({conf.period - 1})")
     if conf.max_moves < 0:
         raise ValueError(f"{TAG}: max_moves={conf.max_moves}: 0 (no cap) or more")
+    if conf.select not in (0, 1):
+        raise ValueError(f"{TAG}: select={conf.select}: 0 (per owner) or 1 (global heat)")
     return conf
 
 
@@ -160,6 +163,8 @@ class Planner:
 
     def plan(self) -> np.ndarray:
         """The next ``slot_expert`` (a new array) from the current window (vectorized ``plan_reference``)."""
+        if self.conf.select == 1:
+            return self.plan_global()
         r, hyst = self.conf.replicas, self.conf.hyst
         layers = self.window.shape[0]
         qh = np.array([[h for h, _ in q] for q in self.quota])  # [owner, r]
@@ -212,8 +217,66 @@ class Planner:
         out[li[drop], h[drop], k[drop]] = oe[drop]
         return out
 
+    def plan_global(self) -> np.ndarray:
+        """``select=1``: per layer the ``8 R`` hottest experts (ties by id) get the replicas, whatever their owners. A
+        current replica stays (same slot) while its expert is among the ``8 (R + hyst)`` hottest; each other wanted
+        expert, hottest first, takes the lowest free slot of the holder (not its owner) with the fewest replicas of
+        its owner, then the most free slots, then the lowest index; slots left free take the next hottest experts no
+        slot holds yet. Then ``cap``."""
+        r, hyst = self.conf.replicas, self.conf.hyst
+        n = RANKS * r
+        ids = np.arange(EXPERTS)
+        new = np.full_like(self.slot_expert, -1)
+        for li in range(self.window.shape[0]):
+            order = np.lexsort((ids, -self.window[li]))
+            keep = np.zeros(EXPERTS, dtype=bool)
+            keep[order[: n + RANKS * hyst]] = True
+            cur = self.slot_expert[li]
+            held = np.zeros(EXPERTS, dtype=bool)
+            held[cur[cur >= 0]] = True
+            kept = (cur >= 0) & keep[np.clip(cur, 0, None)]
+            new[li][kept] = cur[kept]
+            placed = np.zeros(EXPERTS, dtype=bool)
+            placed[cur[kept]] = True
+            free = ~kept
+            nfree = free.sum(axis=1)
+            spread = np.zeros((RANKS, RANKS), dtype=np.int64)  # [holder, owner]
+            np.add.at(spread, (np.nonzero(kept)[0], cur[kept] // BLOCK), 1)
+
+            def put(e: int) -> None:
+                g = e // BLOCK
+                best = None
+                for h in range(RANKS):
+                    if h == g or nfree[h] == 0:
+                        continue
+                    key = (spread[h, g], -nfree[h], h)
+                    if best is None or key < best:
+                        best = key
+                if best is None:
+                    return
+                h = best[2]
+                k = int(np.argmax(free[h]))
+                new[li, h, k] = e
+                free[h, k] = False
+                nfree[h] -= 1
+                spread[h, g] += 1
+                placed[e] = True
+
+            for e in order[:n]:
+                if not placed[e]:
+                    put(int(e))
+            if nfree.sum() > 0:
+                for e in order[n:]:
+                    if nfree.sum() == 0:
+                        break
+                    if not placed[e] and not held[e]:
+                        put(int(e))
+        return self.cap(new)
+
     def plan_reference(self) -> np.ndarray:
         """The next ``slot_expert`` (a new array) from the current window."""
+        if self.conf.select == 1:
+            return self.plan_global()
         r, hyst = self.conf.replicas, self.conf.hyst
         new = np.full_like(self.slot_expert, -1)
         for li in range(self.window.shape[0]):
