@@ -279,6 +279,7 @@ def _compiled_kernel(
     qk_split: bool = False,
     alpha_skip: bool = False,
     lean_sync: bool = False,
+    pv_split: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -310,6 +311,7 @@ def _compiled_kernel(
         qk_split=qk_split,
         alpha_skip=alpha_skip,
         lean_sync=lean_sync,
+        pv_split=pv_split,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -477,6 +479,7 @@ def paged_context_fmha_multi_instance(
     qk_split: Optional[bool] = None,
     alpha_skip: Optional[bool] = None,
     lean_sync: Optional[bool] = None,
+    pv_split: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -512,6 +515,8 @@ def paged_context_fmha_multi_instance(
     if lean_sync is None:
         lean_sync = (lean_requested() and int(s_stages) == 1
                      and not (p_sep or p_smem or ablate_p_in_o or dyn_issue or qk_split))
+    if pv_split is None:
+        pv_split = pvsplit_requested() and lean_sync and plan.tile_n == 64
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -535,6 +540,7 @@ def paged_context_fmha_multi_instance(
         bool(qk_split),
         bool(alpha_skip),
         bool(lean_sync),
+        bool(pv_split),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -653,6 +659,16 @@ LEAN_ENV = "MUSESPARK_OPEN_MI_FMHA_LEAN"
 @functools.lru_cache(maxsize=1)
 def lean_requested() -> bool:
     return _env_flag(LEAN_ENV)
+
+
+#: ``1`` ([t48mi2] D3, needs LEAN_ENV): P stored in two key halves, P.V k-step 0 issued after the first half
+#: (``MultiInstancePagedContextFmha(pv_split=True)``). Bitwise. Default off.
+PVSPLIT_ENV = "MUSESPARK_OPEN_MI_FMHA_PVSPLIT"
+
+
+@functools.lru_cache(maxsize=1)
+def pvsplit_requested() -> bool:
+    return _env_flag(PVSPLIT_ENV)
 
 
 @functools.lru_cache(maxsize=1)
