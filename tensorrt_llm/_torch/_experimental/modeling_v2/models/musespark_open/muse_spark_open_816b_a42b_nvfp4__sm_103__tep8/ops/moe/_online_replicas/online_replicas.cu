@@ -177,41 +177,46 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         // r-th two-holder expert (id order) goes to its holder when the holder's load at the start of the round is
         // below the owner's, else stays (decisions of one round read the loads before any of them; a rank's load
         // then grows by the experts the round placed on it).
+        // Loads in registers (lane g holds rank g's); a round's increments come back in one warp sum of
+        // nibbles (at most 8 experts land on a rank per round).
         unsigned bits = 0u;
         unsigned moved = 0u;
+        int load = 0;
         if (lane < kRanks)
         {
-            ldS[lane] = fixedLoad[lane];
+            load = fixedLoad[lane];
 #pragma unroll
             for (int h = 0; h < kRanks; ++h)
             {
                 bits |= dmask[lane][h];
             }
         }
-        __syncwarp();
         while (__any_sync(0xffffffffu, bits != 0u))
         {
-            int dst = -1;
-            if (bits != 0u)
+            bool const has = bits != 0u;
+            int i = 0;
+            int h = 0;
+            if (has)
             {
-                int const i = __ffs(bits) - 1;
+                i = __ffs(bits) - 1;
                 bits &= bits - 1u;
-                int const x = lane * kBlock + i;
-                int const h = holderOf[x];
-                bool const move = ldS[h] < ldS[lane];
-                dst = move ? h : lane;
-                moved |= static_cast<unsigned>(move) << i;
+                h = holderOf[lane * kBlock + i];
             }
-            __syncwarp(); // every decision of the round read the loads before any update
-            if (dst >= 0)
+            int const holderLoad = __shfl_sync(0xffffffffu, load, h);
+            unsigned add = 0u;
+            if (has)
             {
-                atomicAdd(&ldS[dst], 1);
+                bool const move = holderLoad < load;
+                moved |= static_cast<unsigned>(move) << i;
+                add = 1u << (4 * (move ? h : lane));
             }
-            __syncwarp();
+            unsigned const sum = __reduce_add_sync(0xffffffffu, add);
+            load += lane < kRanks ? static_cast<int>((sum >> (4 * lane)) & 0xfu) : 0;
         }
         if (lane < kRanks)
         {
             movedS[lane] = moved;
+            ldS[lane] = load;
         }
         __syncwarp();
         // flow[g * 8 + h]: g's experts replicated on h that the start left on g, plus h's experts replicated on g
