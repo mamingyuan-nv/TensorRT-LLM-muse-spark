@@ -336,12 +336,18 @@ HELPER_KV_HEADS = 2
 #: cut points, slots and merge order; ``plan_context_fmha``'s ``keep``).
 ODD_KEPT = tuple(k - 1 for k in OWNER_KEPT)
 _ONE_HEAD_FORMS = False
+#: TLLM_HEAD_SPLIT_ONE_HEAD_OWN_CUTS=1 (armed at install, with the one-KV-head forms): a one-head helper share runs the (8, 1)
+#: build on its own split-KV plan (8 query / 1 KV head) instead of the (16, 2) plan's first head. Its output is not bitwise
+#: the two-head share's (other split-KV cut points, the same precision).
+_ONE_HEAD_OWN_CUTS = False
 
 
 def owner_kept_mask() -> int:
     """The kept counts the owner runs MI on, as the plan's kept-count mask (bit K; head_split_plan.owner_ratio):
-    ``OWNER_KEPT``, and ``ODD_KEPT`` with the one-KV-head forms armed."""
-    return sum(1 << k for k in OWNER_KEPT + (ODD_KEPT if _ONE_HEAD_FORMS else ()))
+    ``OWNER_KEPT``, and ``ODD_KEPT`` with the one-KV-head forms armed; bit 0 (head_split_plan.OWN_CUTS_BIT) when one-head
+    helper shares run on their own plan."""
+    return (sum(1 << k for k in OWNER_KEPT + (ODD_KEPT if _ONE_HEAD_FORMS else ()))
+            | (1 if _ONE_HEAD_FORMS and _ONE_HEAD_OWN_CUTS else 0))
 #: Seconds between A+ engagement lines.
 APLUS_REPORT_S = 60.0
 
@@ -435,14 +441,19 @@ def _helper_operands(kernel: MiKernel, n: int, d: int, w: int = HELPER_KV_HEADS
                      ) -> Tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(plan, page table [1, 2, pages] (K sub-pages even, V odd, as ``helper_run``'s compact pool), cu_q, kv_lens) of a
     share of ``n`` new tokens on ``d`` cached ones and ``w`` KV heads, cached per (n, d, w). A one-head share's plan is the
-    (16, 2) helper plan's units of its first KV head (head groups 0 and 1)."""
+    (16, 2) helper plan's units of its first KV head (head groups 0 and 1), or its own (8, 1) plan with
+    ``kernel.one_head_own_cuts``."""
     key = (int(n), int(d), int(w))
     got = kernel._helper_cache.get(key)
     if got is None:
         pages = -(-(d + n) // 32)
-        plan = _plan.plan_context_fmha([n], [d + n], num_ctas=kernel.sms, num_heads=8 * HELPER_KV_HEADS,
-                                       num_kv_heads=HELPER_KV_HEADS, device=kernel.device,
-                                       keep=(lambda b, hg: hg < 2) if int(w) == 1 else None)
+        if int(w) == 1 and getattr(kernel, "one_head_own_cuts", False):
+            plan = _plan.plan_context_fmha([n], [d + n], num_ctas=kernel.sms, num_heads=8, num_kv_heads=1,
+                                           device=kernel.device)
+        else:
+            plan = _plan.plan_context_fmha([n], [d + n], num_ctas=kernel.sms, num_heads=8 * HELPER_KV_HEADS,
+                                           num_kv_heads=HELPER_KV_HEADS, device=kernel.device,
+                                           keep=(lambda b, hg: hg < 2) if int(w) == 1 else None)
         bt = torch.zeros(1, 2, pages, dtype=torch.int32)
         k = torch.arange(0, 2 * pages, 2, dtype=torch.int32)
         bt[0, 0], bt[0, 1] = k, k + 1
@@ -456,12 +467,12 @@ def _helper_operands(kernel: MiKernel, n: int, d: int, w: int = HELPER_KV_HEADS
     return got
 
 
-def _one_head_on_fuse(n: int) -> bool:
+def _one_head_on_fuse(n: int, own_cuts: bool = False) -> bool:
     """Whether a one-KV-head helper share of an ``n``-token chunk runs FUSE (the plan charges the same kernel:
     ``head_split_plan.one_head_share_on_fuse``)."""
     from tensorrt_llm._torch.pyexecutor.head_split_plan import one_head_share_on_fuse
 
-    return one_head_share_on_fuse(n)
+    return one_head_share_on_fuse(n, own_cuts)
 
 
 def run_helper(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int, d: int, words: torch.Tensor,
@@ -477,7 +488,7 @@ def run_helper(kernel: MiKernel, q: torch.Tensor, pool: torch.Tensor, n: int, d:
     elif (pool.dim() != 4 or pool.shape[1] not in ((1, HELPER_KV_HEADS) if getattr(kernel, "one_head", False)
                                                    else (HELPER_KV_HEADS,)) or q.shape[1] != 8 * pool.shape[1]):
         reason = f"width_{pool.shape[1] if pool.dim() == 4 else 'x'}"
-    elif pool.shape[1] == 1 and _one_head_on_fuse(n):
+    elif pool.shape[1] == 1 and _one_head_on_fuse(n, getattr(kernel, "one_head_own_cuts", False)):
         reason = "one_head_fuse"
     if reason:
         _aplus_note(kernel, "helper", False, reason)
@@ -540,21 +551,24 @@ def install_head_split(kernel: MiKernel, runtime: Any) -> str:
     """Arm A+ on an installed MI kernel and the ``ctx_head_split`` runtime: warm the helper form, route the helpers'
     shares through ``run_helper`` (``HeadSplitRuntime.mi_helper``) and the owners' calls through ``decide_owner``
     (``LayerContextFmhaFuse.choose``). Returns the installer's description."""
-    global _ONE_HEAD_FORMS
-    from tensorrt_llm._torch.pyexecutor.head_split_plan import share_heads_from_env
+    global _ONE_HEAD_FORMS, _ONE_HEAD_OWN_CUTS
+    from tensorrt_llm._torch.pyexecutor.head_split_plan import one_head_own_cuts_from_env, share_heads_from_env
 
     kernel.one_head = share_heads_from_env() == 1
+    kernel.one_head_own_cuts = one_head_own_cuts_from_env()
     info = warm_up_helper(kernel)
     if kernel.one_head:   # the (8, 1) build and its H = 8 merge, at install
         info1 = warm_up_helper(kernel, 1)
         info["compile_s"] += info1["compile_s"]
         info["device_bytes"] += info1["device_bytes"]
         _ONE_HEAD_FORMS = True
+        _ONE_HEAD_OWN_CUTS = kernel.one_head_own_cuts
     kernel.aplus = True
     runtime.mi_helper = lambda q, pool, n, d, words, out: run_helper(kernel, q, pool, n, d, words, out)
     return (f"A+ forms: owner = the served (128, 16) build on a kept-head plan, kept K in {list(OWNER_KEPT)} (no compile); "
             f"helper = the ({8 * HELPER_KV_HEADS}, {HELPER_KV_HEADS}) build, compiled and warmed with its merge "
             f"({info['pieces']} pieces) in {info['compile_s']} s, {info['device_bytes'] >> 20} MiB of device memory"
             + (f"; one-KV-head forms (TLLM_HEAD_SPLIT_SHARE_HEADS=1): owner odd K in {list(ODD_KEPT)} on the K + 1 plan, "
-               f"helper (8, 1) on the (16, 2) plan's first head" if kernel.one_head else "")
+               + ("helper (8, 1) on its own (8, 1) plan (TLLM_HEAD_SPLIT_ONE_HEAD_OWN_CUTS=1)" if kernel.one_head_own_cuts
+                  else "helper (8, 1) on the (16, 2) plan's first head") if kernel.one_head else "")
             + "; other forms run FUSE (counted with the reason)")

@@ -86,6 +86,7 @@ ROW_LAYOUT_ID = zlib.crc32(",".join(ROW_FIELDS).encode()) & 0x7FFFFFFF
 PLANNER_ENV = "TLLM_HEAD_SPLIT_PLANNER"
 MULTI_ENV = "TLLM_HEAD_SPLIT_MULTI"
 SHARE_HEADS_ENV = "TLLM_HEAD_SPLIT_SHARE_HEADS"
+ONE_HEAD_OWN_CUTS_ENV = "TLLM_HEAD_SPLIT_ONE_HEAD_OWN_CUTS"
 # The planner id is a bit set: bit 0 search, bit 1 several shares per helper, bit 2 the search scores the owners' wait for their
 # helpers (``path_layers_ms``), bit 3 one KV head per share (else two).
 PLANNER_GREEDY, PLANNER_SEARCH, PLANNER_MULTI, PLANNER_PATH, PLANNER_ONE_HEAD = 0, 1, 2, 4, 8
@@ -130,6 +131,20 @@ def share_heads_from_env(environ=None) -> int:
     if raw not in ("1", "2"):
         raise ValueError(f"{SHARE_HEADS_ENV} must be 1 or 2, got {raw!r}")
     return int(raw)
+
+
+def one_head_own_cuts_from_env(environ=None) -> bool:
+    """``TLLM_HEAD_SPLIT_ONE_HEAD_OWN_CUTS=1``: with ``TLLM_HEAD_SPLIT_SHARE_HEADS=1`` and MI's one-KV-head forms, a one-head
+    helper share runs MI's (8, 1) build on its own split-KV plan (``plan_context_fmha`` with 8 query / 1 KV head) instead of
+    the two-head helper plan's first head; the sink flags it in the kept-count mask (``OWN_CUTS_BIT``). Default off."""
+    import os
+    env = os.environ if environ is None else environ
+    raw = env.get(ONE_HEAD_OWN_CUTS_ENV, "") or "0"
+    if raw not in ("0", "1"):
+        raise ValueError(f"{ONE_HEAD_OWN_CUTS_ENV} must be 0 or 1, got {raw!r}")
+    if raw == "1" and share_heads_from_env(env) != 1:
+        raise ValueError(f"{ONE_HEAD_OWN_CUTS_ENV}=1 needs {SHARE_HEADS_ENV}=1")
+    return raw == "1"
 
 
 def share_heads_of(planner: int) -> int:
@@ -298,31 +313,36 @@ def kernel_efficiency(kv_heads: int, new_len: int) -> float:
 #: The kept-count mask's odd bits: a sink that sets them runs MI's one-KV-head forms (an odd kept count on the K + 1
 #: kept-head plan, a one-head helper share on the (16, 2) helper plan's first KV head, or FUSE per one_head_share_on_fuse).
 ODD_KEPT_BITS = sum(1 << k for k in range(1, 63, 2))
+#: The kept-count mask's bit 0 (no owner keeps 0 heads): the sink's one-head helper shares run on their own split-KV plan.
+OWN_CUTS_BIT = 1
+#: A one-head share on its own plan over a two-head MI share of the same chunk (hs1_own_m0).
+ONE_HEAD_OWN_CUTS_RATIO = 0.53
 #: FUSE's time a query row and head over MI's on a filled grid (the sink's whole-call FUSE / MI ratio; spool build).
 ONE_HEAD_FUSE_ROW_RATIO = 1.19
 MI_UNIT_ROWS = 128     # an MI work unit: 128 query rows x one 4-query-head group; a KV head has two groups
 FUSE_UNIT_ROWS = 32    # a FUSE work unit: 32 query rows x one KV head's 8 query heads
 
 
-def one_head_share_ratios(new_len: int) -> tuple:
+def one_head_share_ratios(new_len: int, own_cuts: bool = False) -> tuple:
     """A one-KV-head helper share's time over a two-head MI share's on the same chunk of ``new_len`` new tokens, as
     (MI one-head form, FUSE):
 
-    - MI runs the two-head plan's first-head units, packed onto the SMs again: the larger of its units over the SMs and
-      its largest piece, which is a whole unit or the two-head plan's per-CTA work, whichever is less;
+    - MI on its own split-KV plan (``own_cuts``): ONE_HEAD_OWN_CUTS_RATIO;
+    - else MI runs the two-head plan's first-head units, packed onto the SMs again: the larger of its units over the SMs
+      and its largest piece, which is a whole unit or the two-head plan's per-CTA work, whichever is less;
     - FUSE runs ceil(new_len / 32) units in whole waves at ONE_HEAD_FUSE_ROW_RATIO times MI's time a row."""
     n = max(int(new_len), 1)
     units = 2 * math.ceil(n / MI_UNIT_ROWS)
     two = 2 * units / SMS
-    mi = max(units / SMS, min(1.0, two)) / two
+    mi = ONE_HEAD_OWN_CUTS_RATIO if own_cuts else max(units / SMS, min(1.0, two)) / two
     fuse = (math.ceil(math.ceil(n / FUSE_UNIT_ROWS) / SMS) * FUSE_UNIT_ROWS * 8 * ONE_HEAD_FUSE_ROW_RATIO) / (16 * n / SMS)
     return mi, fuse
 
 
-def one_head_share_on_fuse(new_len: int) -> bool:
+def one_head_share_on_fuse(new_len: int, own_cuts: bool = False) -> bool:
     """Whether a sink with the MI one-KV-head forms runs a one-head helper share of a ``new_len`` chunk on FUSE (the
     plan charges the same kernel)."""
-    mi, fuse = one_head_share_ratios(new_len)
+    mi, fuse = one_head_share_ratios(new_len, own_cuts)
     return fuse < mi
 
 
@@ -539,7 +559,8 @@ def build_plan(step: int, rows: Sequence[Sequence[int]], policy: HeadSplitPolicy
             if w == 1 and int(rows[o][12]) & ODD_KEPT_BITS:
                 # MI one-KV-head forms: a one-head share runs the faster of MI's one-head form and FUSE
                 # (one_head_share_on_fuse), charged its time over a two-head MI share's
-                rel = kernel_efficiency(2, n) / kernel_efficiency(heads, n) * 0.5 / min(one_head_share_ratios(n))
+                own = bool(int(rows[o][12]) & OWN_CUTS_BIT)
+                rel = kernel_efficiency(2, n) / kernel_efficiency(heads, n) * 0.5 / min(one_head_share_ratios(n, own))
             elif w == 1 and int(rows[o][12]):
                 # the sink runs another kernel than FUSE on this owner's split calls (kept mask set: mi_head_split), whose
                 # helper form takes two-head shares only: a one-head share runs FUSE there, charged the owner's FUSE ratio

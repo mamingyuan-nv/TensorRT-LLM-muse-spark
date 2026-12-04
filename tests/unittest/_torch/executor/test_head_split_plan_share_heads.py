@@ -157,3 +157,35 @@ def test_mi_one_head_forms_price_one_head_shares_without_the_fuse_ratio():
         hsp.build_plan(1, rows, _Policy(), min_gain_ms=0.0, trace=tr)
         chosen[mask] = tr.get("share_heads")
     assert chosen[even] == 2 and chosen[odd] == 1
+
+
+def test_own_cuts_switch_needs_one_head_shares():
+    assert not hsp.one_head_own_cuts_from_env({})
+    assert hsp.one_head_own_cuts_from_env({hsp.ONE_HEAD_OWN_CUTS_ENV: "1", hsp.SHARE_HEADS_ENV: "1"})
+    with pytest.raises(ValueError):
+        hsp.one_head_own_cuts_from_env({hsp.ONE_HEAD_OWN_CUTS_ENV: "1"})
+    with pytest.raises(ValueError):
+        hsp.one_head_own_cuts_from_env({hsp.ONE_HEAD_OWN_CUTS_ENV: "2", hsp.SHARE_HEADS_ENV: "1"})
+
+
+def test_own_cuts_bit_charges_one_head_shares_their_own_plan():
+    # bit 0 of the kept-count mask: one-head helper shares run their own split-KV plan, charged ONE_HEAD_OWN_CUTS_RATIO of a
+    # two-head share instead of the two-head plan's first head (0.59 at 8,192 tokens); full-load steps then pick one-head
+    # shares far more often
+    assert hsp.one_head_share_ratios(8192, own_cuts=True)[0] == hsp.ONE_HEAD_OWN_CUTS_RATIO
+    assert not hsp.one_head_share_on_fuse(4096, own_cuts=True)
+    pid = hsp.PLANNER_MULTI | hsp.PLANNER_ONE_HEAD
+    odd = sum(1 << k for k in range(1, 13))
+    rng = random.Random(11)
+    picked = {odd: 0, odd | hsp.OWN_CUTS_BIT: 0}
+    for _ in range(150):
+        shapes = [(rng.randint(7000, 8192), rng.choice([rng.randint(2_000, 40_000), rng.randint(100_000, 500_000)]))
+                  for _ in range(4)]
+        for mask in picked:
+            rows = [_row(n, d, n, pid, mask=mask, kept=1000, rid=i + 1) for i, (n, d) in enumerate(shapes)]
+            for r in rows:
+                r[F["fuse_ratio_milli"]] = 1190
+            tr = {}
+            hsp.build_plan(1, rows, _Policy(), min_gain_ms=0.0, trace=tr)
+            picked[mask] += tr.get("share_heads") == 1
+    assert picked[odd | hsp.OWN_CUTS_BIT] > 3 * max(1, picked[odd]), picked
