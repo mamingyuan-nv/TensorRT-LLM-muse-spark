@@ -154,6 +154,24 @@ SHARDED_VERIFY_MAX_ROWS = int(os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY
 #: tokens or counts differ; a daemon thread logs the counters (pinned host mirror, no CUDA call) when they change.
 SHARDED_VERIFY_CHECK = os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_CHECK", "0") == "1"
 SHARDED_VERIFY_CHECK_LOG_S = 30.0
+#: The most programs the drafter fc's TP8 gather may launch alongside the sharded verify. Both poll the other
+#: ranks while resident; above this the gather's programs and the verify's fold and verify CTAs can fill the SMs of
+#: two ranks waiting on each other (a cross-rank deadlock, observed at 256 during CUDA-graph warmup).
+SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS = 128
+
+
+def _sv_gather_programs_refusal() -> None:
+    """Raise when ``MUSESPARK_OPEN_TEP8_FC_GATHER_PROGRAMS`` exceeds what the sharded verify runs alongside."""
+    from ... import spec_worker as _spec_worker
+
+    programs = int(getattr(_spec_worker, "TEP8_FC_GATHER_PROGRAMS", 0) or 0)
+    if programs > SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS:
+        raise ValueError(
+            "[musespark_open] MUSESPARK_OPEN_TEP8_SHARDED_VERIFY with MUSESPARK_OPEN_TEP8_FC_GATHER_PROGRAMS="
+            f"{programs}: the fc gather's polling programs above {SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS} and the "
+            "sharded verify's polling kernels can deadlock across ranks; unset it or set it to at most "
+            f"{SHARDED_VERIFY_MAX_FC_GATHER_PROGRAMS}"
+        )
 #: The installed head's ``(multiplier, soft_cap)``, for readers of the BF16 uncapped row these
 #: fast paths return as the step's logits (a drift check caps it with
 #: ``head_sampler.reference_capped``, the built-in processor's chain). None until ``install``.
@@ -420,6 +438,7 @@ class TargetHead:
         if SHARDED_VERIFY:
             from ...ops.spec import sharded_verify as _sv
 
+            _sv_gather_programs_refusal()
             self.sv = _sv.ShardedVerifyWorkspace(mapping, SHARDED_VERIFY_MAX_ROWS)
             if SHARDED_VERIFY_CHECK:
                 # checked requests, mismatched requests, then the exchange's status words
