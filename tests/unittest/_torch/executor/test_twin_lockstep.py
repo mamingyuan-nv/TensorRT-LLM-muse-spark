@@ -10,7 +10,8 @@ import pytest
 from tensorrt_llm._torch.pyexecutor import twin_lockstep as tl
 
 
-def _pair(band=(8, 31)):
+def _pair(band=(8, 31), lockstep_graphs=True):
+    tl.set_lockstep_graphs(lockstep_graphs)
     a_sock, b_sock = socket.socketpair()
     sides = []
     for inst, sock in ((0, a_sock), (1, b_sock)):
@@ -79,3 +80,9 @@ def test_farewell():
     assert not out["b"].lockstep and out["b"].force_eager
     # alone from here on: no exchange
     assert not b.decide(12, 0, True).lockstep
+
+
+def test_no_forced_eager_without_lockstep_graphs():
+    a, b = _pair(lockstep_graphs=False)
+    sa, sb = _decide_both(a, b, (10, 0, True), (20, 2, True))
+    assert not sa.lockstep and not sa.force_eager and not sb.force_eager

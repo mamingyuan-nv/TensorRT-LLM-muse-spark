@@ -14,8 +14,9 @@ row (``exchange``) and both sides decide alike (``decide``):
 * a **lockstep step**: both batches are pure generation (or empty), at least one is not empty, and the larger is
   inside the lockstep band (``TRTLLM_TWIN_BATCH_BAND=lo:hi``, batch sizes). Both forward; an empty side pads its
   batch with one generation dummy, and both pad to the CUDA graph of the larger batch (``Step.pad_batch``).
-* otherwise each instance runs on its own. A pure-generation batch inside the band then runs eagerly
-  (``Step.force_eager``): the band's graphs are captured as lockstep forwards and must not replay alone.
+* otherwise each instance runs on its own. When the model's band graphs exchange rows between the instances
+  (``set_lockstep_graphs``), a pure-generation batch inside the band then runs eagerly (``Step.force_eager``): those
+  graphs are lockstep forwards and must not replay alone.
 
 Both sides see the same pair of rows, so the verdict is the same on both, and every lockstep forward carries the
 same sequence number on both sides (checked at every exchange).
@@ -94,6 +95,18 @@ class Step:
 
 #: The verdict of the iteration whose forward is being launched (``set_step`` / ``current_step``).
 _STEP: Optional[Step] = None
+#: Whether the model's band graphs carry cross-instance exchanges (a model path that exchanges rows inside its lockstep
+#: forwards sets it at load, ``set_lockstep_graphs``): only then must a band batch forwarding alone run eagerly.
+_LOCKSTEP_GRAPHS = False
+
+
+def set_lockstep_graphs(on: bool = True) -> None:
+    global _LOCKSTEP_GRAPHS
+    _LOCKSTEP_GRAPHS = bool(on)
+
+
+def lockstep_graphs() -> bool:
+    return _LOCKSTEP_GRAPHS
 _TWIN: Optional["Twin"] = None
 
 
@@ -259,7 +272,7 @@ class Twin:
         lo, hi = self.band
         if self.gone:
             # The other instance left (shut down): this one runs alone from here on.
-            eager = batch > 0 and context == 0 and lo <= batch <= hi
+            eager = _LOCKSTEP_GRAPHS and batch > 0 and context == 0 and lo <= batch <= hi
             return Step(False, batch, False, eager, self.seq)
         t0 = time.perf_counter()
         try:
@@ -292,7 +305,7 @@ class Twin:
             if self._trace is not None:
                 self._trace.append(f"{self.seq} {self.iterations} {batch} {pb} {big}")
         else:
-            eager = batch > 0 and context == 0 and lo <= batch <= hi
+            eager = _LOCKSTEP_GRAPHS and batch > 0 and context == 0 and lo <= batch <= hi
             self.eager_steps += int(eager)
             self.both_idle += int(big == 0)
             step = Step(False, batch, False, eager, self.seq)

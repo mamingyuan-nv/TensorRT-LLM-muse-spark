@@ -175,5 +175,7 @@ def install(text_model, mapping) -> Optional[Ep16Switch]:
             raise ValueError(f"tep8x2_ep16: layer {layer.layer_idx} calls another finalize workspace")
         setattr(layer.feed_forward, ATTRIBUTE, finalize)
     text_model._twin_ep16 = switch
+    # The band's decode graphs now exchange rows with the other instance: a band step forwarding alone runs eagerly.
+    twin_lockstep.set_lockstep_graphs(True)
     _ep16.log_once(len(layers), part, band, ws)
     return switch
