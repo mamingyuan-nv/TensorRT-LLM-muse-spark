@@ -367,8 +367,9 @@ def fold(
     soft_cap: float,
     status: torch.Tensor,
     pdl: bool = False,
+    force_counter: Optional[torch.Tensor] = None,
 ) -> None:
-    """The full path's first kernel: rank ``rank``'s leg of every (row, thread) online-softmax fold, handed on
+    """The full path's first kernel (``force_counter``, when given, is bumped once, as ``select`` does): rank ``rank``'s leg of every (row, thread) online-softmax fold, handed on
     to the next rank; the last rank publishes every row's (max, total) and each holder its draft-token logits."""
     m, inv, cap = cap_constants(multiplier, soft_cap)
     torch.ops.musespark_open_sharded_verify.fold(
@@ -389,6 +390,7 @@ def fold(
         exchange.publish_of(rank),
         status,
         int(POLL_TIMEOUT_S * 1000),
+        force_counter,
         bool(pdl),
     )
 

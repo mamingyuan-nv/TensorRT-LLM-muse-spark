@@ -1572,6 +1572,7 @@ struct FoldParams
     uint32_t* next;                  //!< rank + 1's copy (unicast), null on the last rank
     uint32_t* publish[kMaxRanks];    //!< the multicast address (or every rank's copy, in tests)
     int numPublish;
+    long long* forceCounter;         //!< the forced acceptance's draw counter, bumped once per call; null: none
     int* status;
     unsigned long long timeoutNs;
 };
@@ -1584,6 +1585,10 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
     int const K = p.rowsPerRequest - 1;
     FullLayout const L = fullLayout(p.base, p.maxRows, p.maxRequests);
     gridDependencyWait();
+    if (p.forceCounter != nullptr && row == 0 && t == 0)
+    {
+        p.forceCounter[0] += 1;
+    }
     float const temperature = p.temperatures[row];
     float const tempInv = temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon;
     // This shard's vectors of thread t, in order: v = t + B j within [rank * sv, (rank + 1) * sv).
@@ -1738,6 +1743,7 @@ struct FullShared
     int lastv[kFullChunks];
     float scanPrefix[kVerifyThreads / 32];
     float chunk[kChunk];
+    unsigned long long stamp[8];
 };
 
 //! The residual relu(target - draft) of this rank's elements of chunk `c`, thread tx's four items
@@ -1789,6 +1795,11 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
     int const numChunks = (V + kChunk - 1) / kChunk;
     FullLayout const L = fullLayout(p.base, p.maxRows, p.maxRequests);
     gridDependencyWait();
+    bool const stamps = p.debugRequest != nullptr;
+    if (stamps && tid == 0)
+    {
+        s.stamp[0] = globalTimerNs();
+    }
 
     // --- Stage 1: the rows' (max, total) and the draft tokens' logits.
     if (tid < RPR)
@@ -1816,6 +1827,10 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
     }
     __syncthreads();
 
+    if (stamps && tid == 0)
+    {
+        s.stamp[1] = globalTimerNs();
+    }
     // --- Stage 2: acceptance, the chain kernel's two loops (warp 0; lane 0 draws).
     long long const slot = p.slotIds[req];
     float const* const draftBase = p.draftProbs + slot * p.draftSlotStride;
@@ -1883,6 +1898,10 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
     float const tempInv = s.tempInv[pos];
     float const* const draftRow = draftBase + (bonus ? 0 : pos) * p.draftStepStride;
 
+    if (stamps && tid == 0)
+    {
+        s.stamp[2] = globalTimerNs();
+    }
     // --- Stage 3: this rank's chunks of the residual: group sums, boundary lanes, last valid index.
     long long const lo = static_cast<long long>(p.rank) * p.shard;
     long long const hiOwn = p.rank == p.ranks - 1 ? static_cast<long long>(numChunks) * kChunk : lo + p.shard;
@@ -1920,30 +1939,12 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
             }
         }
         __syncwarp();
-        // Largest valid index of this rank's part of the chunk.
-        int best = -1;
-#pragma unroll
-        for (int j = 0; j < kVec; ++j)
-        {
-            long long const e = static_cast<long long>(c) * kChunk + tid * kVec + j;
-            if (owned && items[j] > 0 && e < V)
-            {
-                best = static_cast<int>(e);
-            }
-        }
-        int const chunkBest = BlockReduceI(tempI).Reduce(best, MaxIntOp());
-        if (tid == 0)
-        {
-            int const part = (static_cast<long long>(c) * kChunk >= lo) ? 0 : 1;
-            for (int i = 0; i < p.numPublish; ++i)
-            {
-                p.publish[i][L.lastv + (static_cast<long long>(req) * kFullChunks + c) * 2 + part]
-                    = static_cast<uint32_t>(chunkBest + 1);
-            }
-        }
-        __syncthreads();
     }
 
+    if (stamps && tid == 0)
+    {
+        s.stamp[3] = globalTimerNs();
+    }
     // --- Stage 4: every chunk's sum (warp per chunk; lane g reads group g), the running sum, u, the crossing chunk.
     for (int c = warp; c < numChunks; c += kVerifyThreads / 32)
     {
@@ -1983,21 +1984,9 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
             float const a = __shfl_sync(0xffffffffu, agg, g);
             total = g == 0 ? a : total + a;
         }
-        // Last valid index of the chunk: its parts (one, or two across a shard boundary).
-        int lv = 0;
-        long long const ce = cs + kChunk - 1;
-        int const parts = (cs / p.shard != ce / p.shard && ce / p.shard < p.ranks) ? 2 : 1;
-        if (lane < parts)
-        {
-            uint32_t* const w = p.copy + L.lastv + (static_cast<long long>(req) * kFullChunks + c) * 2 + lane;
-            lv = static_cast<int>(await(w, p.status, p.timeoutNs));
-            *w = kSentinel;
-        }
-        lv = max(lv, __shfl_down_sync(0xffffffffu, lv, 1));
         if (lane == 0)
         {
             s.chunkSum[c] = total;
-            s.lastv[c] = lv - 1;
         }
     }
     __syncthreads();
@@ -2013,13 +2002,8 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
         s.u = u;
         float aggregate = 0.0f;
         int cross = -1;
-        int lastValid = -1;
         for (int c = 0; c < numChunks; ++c)
         {
-            if (s.lastv[c] >= 0)
-            {
-                lastValid = s.lastv[c];
-            }
             if (aggregate + s.chunkSum[c] > u)
             {
                 cross = c;
@@ -2029,11 +2013,15 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
         }
         s.aggBefore = aggregate;
         s.crossChunk = cross;
-        s.lastValid = lastValid;
         s.sampled = V;
+        s.lastValid = -1;
     }
     __syncthreads();
 
+    if (stamps && tid == 0)
+    {
+        s.stamp[4] = globalTimerNs();
+    }
     // --- Stage 5: the crossing chunk's values from their holders, then the deterministic scan.
     int const cross = s.crossChunk;
     if (cross >= 0)
@@ -2074,6 +2062,46 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
             {
                 atomicMin(&s.sampled, cross * kChunk + tid * kVec + q);
             }
+        }
+        __syncthreads();
+    }
+    // --- Stage 6 (rare: the scan found no crossing, or u reached the total): the chain kernel falls back to
+    // the last valid index of the chunks it walked; each rank sends its largest one, every rank takes the max.
+    if (s.sampled == V)
+    {
+        int const lastChunk = cross >= 0 ? cross : numChunks - 1;
+        int best = -1;
+        for (int c = cBegin; c <= min(cEnd, lastChunk); ++c)
+        {
+            float items[kVec];
+            bool owned;
+            residualItems(p, posRow, scale, rowMax, tempInv, draftRow, bonus, c, tid, items, owned);
+#pragma unroll
+            for (int j = 0; j < kVec; ++j)
+            {
+                long long const e = static_cast<long long>(c) * kChunk + tid * kVec + j;
+                if (owned && items[j] > 0 && e < V)
+                {
+                    best = static_cast<int>(e);
+                }
+            }
+        }
+        int const rankBest = BlockReduceI(tempI).Reduce(best, MaxIntOp());
+        if (tid == 0)
+        {
+            for (int i = 0; i < p.numPublish; ++i)
+            {
+                p.publish[i][L.lastv + static_cast<long long>(req) * kFullChunks * 2 + p.rank]
+                    = static_cast<uint32_t>(rankBest + 1);
+            }
+        }
+        __syncthreads();
+        if (tid < p.ranks)
+        {
+            uint32_t* const w = p.copy + L.lastv + static_cast<long long>(req) * kFullChunks * 2 + tid;
+            int const v = static_cast<int>(await(w, p.status, p.timeoutNs)) - 1;
+            *w = kSentinel;
+            atomicMax(&s.lastValid, v);
         }
         __syncthreads();
     }
@@ -2122,6 +2150,12 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
             d[3] = __int_as_float(cross);
             d[4] = __int_as_float(pos);
             d[5] = __int_as_float(0);
+            unsigned long long const now = globalTimerNs();
+            d[8] = static_cast<float>(s.stamp[1] - s.stamp[0]);
+            d[9] = static_cast<float>(s.stamp[2] - s.stamp[1]);
+            d[10] = static_cast<float>(s.stamp[3] - s.stamp[2]);
+            d[11] = static_cast<float>(s.stamp[4] - s.stamp[3]);
+            d[12] = static_cast<float>(now - s.stamp[4]);
         }
     }
     gridDependencyTrigger();
@@ -2271,7 +2305,7 @@ int64_t fullWords(int64_t maxRows, int64_t maxRequests)
 void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor const& draftTokens, int64_t rank,
     int64_t ranks, int64_t rowsPerRequest, int64_t maxRows, int64_t maxRequests, int64_t base, double multiplier,
     double invCap, double cap, int64_t copy, int64_t next, at::IntArrayRef publish, at::Tensor& status,
-    int64_t timeoutMs, bool pdl)
+    int64_t timeoutMs, std::optional<at::Tensor> const& forceCounter, bool pdl)
 {
     TORCH_CHECK(local.is_cuda() && local.scalar_type() == at::kBFloat16 && local.dim() == 2 && local.stride(1) == 1,
         "local: [rows, shard] BF16");
@@ -2309,6 +2343,7 @@ void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor co
     }
     p.status = status.data_ptr<int>();
     p.timeoutNs = static_cast<unsigned long long>(timeoutMs) * 1000000ull;
+    p.forceCounter = forceCounter.has_value() ? reinterpret_cast<long long*>(forceCounter->data_ptr<int64_t>()) : nullptr;
     int const block = rows <= 128 ? 1024 : 512;
     TORCH_CHECK((shard / 4 + block - 1) / block <= (block == 1024 ? 8 : 16), "shard too wide for the fold");
     cudaLaunchConfig_t cfg{};
@@ -2545,7 +2580,7 @@ TORCH_LIBRARY(musespark_open_sharded_verify, m)
     m.def(
         "fold(Tensor local, Tensor temperatures, Tensor draft_tokens, int rank, int ranks, int rows_per_request, "
         "int max_rows, int max_requests, int base, float multiplier, float inv_cap, float cap, int copy, int next, "
-        "int[] publish, Tensor(a!) status, int timeout_ms, bool pdl) -> ()");
+        "int[] publish, Tensor(a!) status, int timeout_ms, Tensor? force_counter, bool pdl) -> ()");
     m.def(
         "full_verify(Tensor local, int rank, int ranks, int rows_per_request, int max_rows, int max_requests, int base, "
         "int vocab, float multiplier, float inv_cap, float cap, Tensor temperatures, Tensor top_ks, Tensor top_ps, "

@@ -960,9 +960,6 @@ class TargetHeadDFlashWorker(DFlashWorker):
             else:
                 force = (_sv.FORCE_FIXED, base_total, max_total, 0.0)
         if not SHARDED_VERIFY_TOPK:
-            if counter is not None:
-                # The forced acceptance's per-call counter bump (``_force_accept_rng_counter += 1``).
-                counter += 1
             _sv.fold(
                 ws,
                 ws.rank,
@@ -974,6 +971,7 @@ class TargetHeadDFlashWorker(DFlashWorker):
                 head.soft_cap,
                 ws.status,
                 pdl=head.pdl,
+                force_counter=counter,
             )
             accepted_tokens, num_accepted_tokens, _ = _sv.full_verify(
                 ws,
