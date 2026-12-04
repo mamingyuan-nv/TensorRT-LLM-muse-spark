@@ -60,6 +60,8 @@
 #include <cuda_runtime.h>
 #include <torch/library.h>
 
+#include "place_online.cuh"
+
 namespace
 {
 
@@ -85,18 +87,11 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     int costA, int costB, bool trigger)
 {
     __shared__ int cnt[kExperts];
-    __shared__ unsigned char slotOf[kExperts];
-    __shared__ int holderOf[kExperts];
     __shared__ short dest[kExperts];
-    __shared__ unsigned movedS[kRanks]; // [owner]: its local experts the start put on their holder
-    __shared__ int warpTwo[kRanks];
-    __shared__ int warpMine[kRanks];
-    __shared__ int ldS[kRanks];
     __shared__ short lid[kExperts]; // every selected expert's id in this rank's stack id space
-    __shared__ unsigned dmask[kRanks][kRanks]; // [owner][holder]: present experts of owner's block replicated on holder
-    __shared__ int fixedLoad[kRanks];
-    __shared__ __align__(16) int flow[kRanks * kRanks]; // [g * 8 + h]: two-holder experts on g that may run on h
+    __shared__ int stLoad[kRanks];
     __shared__ int placed[kRanks];
+    __shared__ int warpMine[kRanks];
     __shared__ int costS[kRanks]; // tile pricing: per-rank cost of the placed experts
     __shared__ int wS[kExperts];  // and each present expert's cost
     __shared__ int tStar;
@@ -113,10 +108,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     // long before the kernel this one may overlap (PDL) started.
     int const entry = table[tid];
     cnt[tid] = 0;
-    slotOf[tid] = static_cast<unsigned char>(entry & 0xff);
     if (tid < kRanks)
     {
-        placed[tid] = 0;
         costS[tid] = 0;
     }
     if (tid <= kMaxWindow)
@@ -147,239 +140,59 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
     }
     __syncthreads();
 
-    // One thread per expert; warp w is block w (owner w), lane i its local expert i.
     int const e = tid;
-    int const owner = warp;
     bool const present = cnt[e] > 0;
     if (counts != nullptr && present)
     {
         atomicAdd(&counts[e], 1); // fire and forget
     }
-    int holder = entry < 0 ? -1 : ((entry >> 8) & 0xff);
-    if (holder == owner || holder >= kRanks)
-    {
-        holder = -1;
-    }
-    holderOf[e] = holder;
-    bool const two = present && holder >= 0;
-    unsigned const single = __ballot_sync(0xffffffffu, present && !two);
-    for (int h = 0; h < kRanks; ++h)
-    {
-        unsigned const m = __ballot_sync(0xffffffffu, two && holder == h);
-        if (lane == 0)
-        {
-            dmask[owner][h] = m;
-        }
-    }
-    unsigned const twoMask = __ballot_sync(0xffffffffu, two);
-    if (lane == 0)
-    {
-        fixedLoad[owner] = __popc(single);
-        warpTwo[owner] = __popc(twoMask);
-    }
-    __syncthreads();
-
-    // The start, the flow and the repair run in warp 0 (warp barriers only); the block waits once, after the repair.
+    // Steps 2-5 in warp 0 (place_online.cuh, shared with the fused routing tail); lane l holds experts l + 32 q.
     if (warp == 0)
     {
-        // The start, in rounds (lane g < 8 is owner g): owner-only experts on their owner; in round r every owner's
-        // r-th two-holder expert (id order) goes to its holder when the holder's load at the start of the round is
-        // below the owner's, else stays (decisions of one round read the loads before any of them; a rank's load
-        // then grows by the experts the round placed on it).
-        // Loads in registers (lane g holds rank g's); a round's increments come back in one warp sum of
-        // nibbles (at most 8 experts land on a rank per round).
-        unsigned bits = 0u;
-        unsigned moved = 0u;
-        int load = 0;
-        if (lane < kRanks)
-        {
-            load = fixedLoad[lane];
+        int c[8];
+        int loc[8];
 #pragma unroll
-            for (int h = 0; h < kRanks; ++h)
-            {
-                bits |= dmask[lane][h];
-            }
-        }
-        while (__any_sync(0xffffffffu, bits != 0u))
+        for (int q = 0; q < 8; ++q)
         {
-            bool const has = bits != 0u;
-            int i = 0;
-            int h = 0;
-            if (has)
-            {
-                i = __ffs(bits) - 1;
-                bits &= bits - 1u;
-                h = holderOf[lane * kBlock + i];
-            }
-            int const holderLoad = __shfl_sync(0xffffffffu, load, h);
-            unsigned add = 0u;
-            if (has)
-            {
-                bool const move = holderLoad < load;
-                moved |= static_cast<unsigned>(move) << i;
-                add = 1u << (4 * (move ? h : lane));
-            }
-            unsigned const sum = __reduce_add_sync(0xffffffffu, add);
-            load += lane < kRanks ? static_cast<int>((sum >> (4 * lane)) & 0xfu) : 0;
+            c[q] = cnt[q * kBlock + lane];
         }
-        if (lane < kRanks)
-        {
-            movedS[lane] = moved;
-            ldS[lane] = load;
-        }
-        __syncwarp();
-        // flow[g * 8 + h]: g's experts replicated on h that the start left on g, plus h's experts replicated on g
-        // that it moved to g (lane l writes entries l and l + 32).
+        int const ts = musespark_online::place_online(
+            c, table, rank, window, loc, stLoad, placed, split, member, costA > 0 ? dest : nullptr);
 #pragma unroll
-        for (int q = 0; q < 2; ++q)
+        for (int q = 0; q < 8; ++q)
         {
-            int const idx = lane + 32 * q;
-            int const g = idx >> 3;
-            int const h = idx & 7;
-            flow[idx] = __popc(dmask[g][h] & ~movedS[g]) + __popc(dmask[h][g] & movedS[h]);
+            lid[q * kBlock + lane] = static_cast<short>(loc[q]);
+            if (loc[q] < window)
+            {
+                lcnt[loc[q]] = c[q];
+            }
         }
-        __syncwarp();
-    }
-    if (tid == 0)
-    {
-        unsigned long long packed = 0ull;
-        int nTwo = 0;
-#pragma unroll
-        for (int g = 0; g < kRanks; ++g)
+        if (lane == 0)
         {
-            packed |= static_cast<unsigned long long>(ldS[g]) << (8 * g);
-            nTwo += warpTwo[g];
+            tStar = ts >> 8;
+            augs = ts & 0xff;
         }
-        // T starts at the lower bound ceil(D / 8) and rises by one whenever no augmenting path exists: then the
-        // ranks the search reached all hold at least T and some more, so T is infeasible (Hall); the first T
-        // the repair reaches is the exact optimum T*.
-        int d = nTwo;
-#pragma unroll
-        for (int g = 0; g < kRanks; ++g)
-        {
-            d += fixedLoad[g];
-        }
-        int t = (d + kRanks - 1) / kRanks;
-        // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual
-        // paths (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier
-        // node with an edge to it; the target is the lowest-index rank below T* of the first level that
-        // reaches one. Push the path's bottleneck; repeat.
-        unsigned long long adj = 0ull; // bit g * 8 + h: flow[g][h] > 0
-#pragma unroll
-        for (int k4 = 0; k4 < kRanks * kRanks / 4; ++k4)
-        {
-            int4 const f = reinterpret_cast<int4 const*>(flow)[k4];
-            adj |= (static_cast<unsigned long long>(f.x > 0) << (4 * k4)) | (static_cast<unsigned long long>(f.y > 0) << (4 * k4 + 1))
-                | (static_cast<unsigned long long>(f.z > 0) << (4 * k4 + 2)) | (static_cast<unsigned long long>(f.w > 0) << (4 * k4 + 3));
-        }
-        int n = 0;
-        while (n < kMaxAug)
-        {
-            unsigned over = 0u;
-            unsigned under = 0u;
-#pragma unroll
-            for (int g = 0; g < kRanks; ++g)
-            {
-                int const l = static_cast<int>((packed >> (8 * g)) & 0xffull);
-                over |= static_cast<unsigned>(l > t) << g;
-                under |= static_cast<unsigned>(l < t) << g;
-            }
-            if (over == 0u)
-            {
-                break;
-            }
-            unsigned seen = over;
-            unsigned frontier = over;
-            unsigned prev = 0xffffffffu; // nibble per node: its predecessor (0xf: none)
-            int found = -1;
-            for (int level = 0; level < kRanks && frontier != 0u && found < 0; ++level)
-            {
-                unsigned next = 0u;
-#pragma unroll
-                for (int g = 0; g < kRanks; ++g)
-                {
-                    if ((frontier >> g) & 1u)
-                    {
-                        unsigned nb = static_cast<unsigned>((adj >> (8 * g)) & 0xffull) & ~seen & ~next;
-                        next |= nb;
-                        while (nb != 0u)
-                        {
-                            int const h = __ffs(nb) - 1;
-                            nb &= nb - 1u;
-                            prev = (prev & ~(0xfu << (4 * h))) | (static_cast<unsigned>(g) << (4 * h));
-                        }
-                    }
-                }
-                seen |= next;
-                unsigned const hit = next & under;
-                if (hit != 0u)
-                {
-                    found = __ffs(hit) - 1;
-                }
-                frontier = next;
-            }
-            if (found < 0)
-            {
-                ++t; // no augmenting path: t is infeasible
-                continue;
-            }
-            int d = t - static_cast<int>((packed >> (8 * found)) & 0xffull);
-            int c = found;
-            for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
-            {
-                d = min(d, flow[p * kRanks + c]);
-                c = p;
-            }
-            int const source = c;
-            d = min(d, static_cast<int>((packed >> (8 * source)) & 0xffull) - t);
-            c = found;
-            for (int p = (prev >> (4 * c)) & 0xf; p != 0xf; p = (prev >> (4 * c)) & 0xf)
-            {
-                int const fw = flow[p * kRanks + c] - d;
-                flow[p * kRanks + c] = fw;
-                flow[c * kRanks + p] += d;
-                if (fw == 0)
-                {
-                    adj &= ~(1ull << (p * kRanks + c));
-                }
-                adj |= 1ull << (c * kRanks + p);
-                c = p;
-            }
-            packed -= static_cast<unsigned long long>(d) << (8 * source);
-            packed += static_cast<unsigned long long>(d) << (8 * found);
-            ++n;
-        }
-        augs = n;
-        tStar = t;
     }
     __syncthreads();
-
-    // Which experts of a pair move: of the owner's experts replicated on h, the first
-    // flow[owner][h] by id stay on the owner, the rest run on h.
-    short d = -1;
-    if (present)
-    {
-        if (!two)
-        {
-            d = static_cast<short>(owner);
-        }
-        else
-        {
-            unsigned const mine = dmask[owner][holder];
-            int const rankInSet = __popc(mine & ((1u << lane) - 1u));
-            d = static_cast<short>(rankInSet < flow[owner * kRanks + holder] ? owner : holder);
-        }
-        atomicAdd(&placed[d], 1);
-    }
-    dest[e] = d;
     if (costA > 0)
     {
+        // Step 6 (opt-in tile pricing): single two-holder moves off the costliest rank while they lower it.
+        int holder = entry < 0 ? -1 : ((entry >> 8) & 0xff);
+        if (holder == warp || holder >= kRanks)
+        {
+            holder = -1;
+        }
+        short d = dest[e];
         int const tiles = (cnt[e] + tile - 1) >> (__ffs(tile) - 1);
         int const w = present ? costA + costB * (tiles - 1) : 0;
         wS[e] = w;
         if (present)
         {
             atomicAdd(&costS[d], w);
+        }
+        if (e < kMaxWindow + 1)
+        {
+            lcnt[e] = 0;
         }
         __syncthreads();
         if (warp == 0)
@@ -396,10 +209,15 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
                 for (int j = 0; j < kExperts / 32; ++j)
                 {
                     int const x = j * 32 + lane;
-                    int const h = holderOf[x];
-                    if (h >= 0 && dest[x] == m)
+                    int const ex = table[x];
+                    int hx = ex < 0 ? -1 : ((ex >> 8) & 0xff);
+                    if (hx == j || hx >= kRanks)
                     {
-                        int const o = (x >> 5) == m ? h : (x >> 5);
+                        hx = -1;
+                    }
+                    if (hx >= 0 && dest[x] == m)
+                    {
+                        int const o = j == m ? hx : j;
                         int const wx = wS[x];
                         int const v = max(cm - wx, costS[o] + wx);
                         if (v < cm)
@@ -416,7 +234,8 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
                 if (lane == 0)
                 {
                     int const x = static_cast<int>(best & 0xffu);
-                    int const o = (x >> 5) == m ? holderOf[x] : (x >> 5);
+                    int const ex = table[x];
+                    int const o = (x >> 5) == m ? ((ex >> 8) & 0xff) : (x >> 5);
                     int const wx = wS[x];
                     dest[x] = static_cast<short>(o);
                     costS[m] -= wx;
@@ -428,18 +247,15 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             }
         }
         __syncthreads();
+        // This rank's experts again (EP16: dealt in id order).
         d = dest[e];
-    }
-    // This rank runs the experts placed on it. With split > 1 (EP16: the split ranks of one TEP8 rank hold the same
-    // stack) the experts placed on rank are dealt in id order: the k-th to member k mod split.
-    bool const placedHere = d == rank;
-    unsigned const hereMask = __ballot_sync(0xffffffffu, placedHere);
-    if (lane == 0)
-    {
-        warpMine[warp] = __popc(hereMask);
-    }
-    __syncthreads();
-    {
+        bool const placedHere = d == rank;
+        unsigned const hereMask = __ballot_sync(0xffffffffu, placedHere);
+        if (lane == 0)
+        {
+            warpMine[warp] = __popc(hereMask);
+        }
+        __syncthreads();
         int before = 0;
 #pragma unroll
         for (int w = 0; w < kRanks; ++w)
@@ -448,14 +264,14 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
         }
         int const k = before + __popc(hereMask & ((1u << lane) - 1u));
         bool const runs = placedHere && (split <= 1 || k % split == member);
-        int const here = (e >> 5) == rank ? (e & 31) : kBlock + slotOf[e];
+        int const here = warp == rank ? lane : kBlock + (entry & 0xff);
         lid[e] = static_cast<short>(runs ? here : window + e % (kExperts - window));
-        if (runs && e2p != nullptr)
+        if (runs)
         {
             lcnt[here] = cnt[e];
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     // The step's ids in this rank's stack id space.
     int ls[kMaxPerThread];
@@ -537,12 +353,7 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
 
     if (tid < kRanks)
     {
-        int before = fixedLoad[tid];
-        for (int h = 0; h < kRanks; ++h)
-        {
-            before += __popc(dmask[tid][h]);
-        }
-        stats[tid] = before;
+        stats[tid] = stLoad[tid];
         stats[kRanks + tid] = placed[tid];
     }
     if (tid == 0)
