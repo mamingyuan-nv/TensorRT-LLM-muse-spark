@@ -248,8 +248,10 @@ class MultiInstancePagedContextFmha:
         instance, rounded up to 32, times ``num_inst`` must fit 512), so QK_j(t + 1) is issued
         as soon as softmax ``j`` has read S_j(t), before P.V_j(t); one S buffer.
     :param rescale_tau: the running maximum of a row is raised only when the tile's maximum
-        exceeds it by more than ``rescale_tau`` (log2 units of the scaled score); P then stays
-        below 2^(8 + tau) <= 448 (E4M3), so ``rescale_tau`` <= 0.8. 0 raises on every increase.
+        exceeds it by more than ``rescale_tau`` (log2 units of the scaled score). Only 0 (raise on
+        every increase) is accepted: with ``P_PRESCALE_LOG2`` = log2(448) the row maximum itself
+        maps to P = 448, E4M3's largest value, so any ``rescale_tau`` > 0 lets P exceed 448 and
+        saturate (measured up to 8.5e-2 relative Frobenius error of O); a nonzero value raises.
     :param ex2_emu_every: with k > 0, every k-th group of four scores takes its exponentials on
         the FMA / ALU pipes (``_ex2_poly_f32x2``) instead of MUFU.
     :param rescale_cols: columns of O per TMEM load / store in the O rescale (16, 32 or 64; the
@@ -299,6 +301,10 @@ class MultiInstancePagedContextFmha:
         assert not (p_sep and ablate_p_in_o)
         assert s_stages == 1 or not (p_sep or ablate_p_in_o)
         assert 0.0 <= rescale_tau <= 0.8 and ex2_emu_every >= 0
+        if rescale_tau != 0.0:
+            raise ValueError(
+                f"MultiInstancePagedContextFmha: rescale_tau {rescale_tau} > 0 is not supported: P_PRESCALE_LOG2 = "
+                f"log2(448) maps the row maximum to 448, E4M3's largest value, so a lazy maximum saturates P")
         assert rescale_cols in (16, 32, 64)
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
