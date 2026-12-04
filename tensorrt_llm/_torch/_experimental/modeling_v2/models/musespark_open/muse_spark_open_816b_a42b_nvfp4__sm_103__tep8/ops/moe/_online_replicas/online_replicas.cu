@@ -269,14 +269,27 @@ __global__ void __launch_bounds__(kThreads) assignKernel(int const* __restrict__
             {
                 ld[g] += g == dst ? 1 : 0;
             }
-            flow[move ? h * kRanks + o : o * kRanks + h] += 1;
+            toHolder[x] = move ? 1 : 0;
         }
-        unsigned long long packed = 0ull;
+        unsigned long long packedStart = 0ull;
 #pragma unroll
         for (int g = 0; g < kRanks; ++g)
         {
-            packed |= static_cast<unsigned long long>(ld[g]) << (8 * g);
+            packedStart |= static_cast<unsigned long long>(ld[g]) << (8 * g);
         }
+        loadsPacked = packedStart;
+    }
+    __syncthreads();
+    if (two)
+    {
+        bool const move = toHolder[e] != 0;
+        atomicAdd(&flow[move ? holder * kRanks + owner : owner * kRanks + holder], 1);
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        int const t = tStar;
+        unsigned long long packed = loadsPacked;
         // The repair, level-synchronous on bit masks: from every rank above T*, the shortest residual
         // paths (edge g -> h while flow[g][h] > 0); a node's predecessor is the lowest-index frontier
         // node with an edge to it; the target is the lowest-index rank below T* of the first level that
