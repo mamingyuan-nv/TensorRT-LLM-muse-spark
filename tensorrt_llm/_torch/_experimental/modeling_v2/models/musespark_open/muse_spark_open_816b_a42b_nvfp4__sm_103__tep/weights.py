@@ -11,6 +11,7 @@ perception towers when they are built. The drafter's weights come from the
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenModel
@@ -92,6 +93,13 @@ def install_loaded_features(
                 "transport"
             )
         pool_direct.install_sites(text_model, mapping, wide=plan.enabled("tep8_wide_direct_pool"))
+    # tep4x2_ep8 (TRTLLM_TWIN_EP with the executor's TRTLLM_TWIN_LOCKSTEP; off: nothing is imported): after the expert
+    # paths whose stacks it reads, before next_qkv_prefetch's wrapper, which then wraps it. Collective over both
+    # paired instances.
+    if os.environ.get("TRTLLM_TWIN_EP", "off").strip().lower() not in ("", "off", "0"):
+        from .kernels.twin_ep import install as _twin_ep
+
+        _twin_ep.install(text_model, mapping)
     if plan.enabled("next_qkv_prefetch"):
         from .kernels.next_qkv_prefetch import prefetch as _qkv_prefetch
 
