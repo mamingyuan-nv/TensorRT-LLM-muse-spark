@@ -5,18 +5,19 @@
 // ops/moe/online_replica_assign.py::reference) for the fused route tail's MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST build
 // (route_tail_cuda PLACE_MODE 1 with PLACE_FAST), run by warps 0..7 of the last CTA instead of warp 0 alone. Every
 // output equals place_online's; the steps and their order are place_online's:
-//   pof_stage  (warp 1 of every CTA, while warp 0 selects): the layer's table and its holder bit planes per block --
-//              the experts with a replica (holder h != owner, h < 8), the holder's bits 0, 1, 2;
 //   pof_last   (warps 0..7, named barrier 2): warp 0's "this CTA is the last to arrive" to every warp;
-//   pof_p1     (warp q, block q): the block's present / two-holder masks, the owner x holder masks, each expert's rank
-//              among the block's present experts on its holder, the block's counts;
+//   pof_p1     (warp q, block q; its census counts and table entries loaded together after the arrival): the holder
+//              bit planes (the experts with a replica: holder h != owner, h < 8; the holder's bits 0, 1, 2), the
+//              block's present / two-holder masks, the owner x holder masks, each expert's rank among the block's
+//              present experts on its holder, the block's counts;
 //   pof_p2     (warp 0): the start in rounds (every lane holds all eight loads, a byte each, ranks 0 2 4 6 in one
 //              word, 1 3 5 7 in the other; a round's placements summed by one warp reduction, four bits per rank),
 //              then -- only if a rank is above T -- the flows and the repair (shortest residual paths from the ranks
 //              above T, one node per lane; no path: T + 1);
 //   pof_p3     (warp q): which experts of a pair move (of the owner's experts replicated on h, the first
 //              flow[owner][h] by id stay), the expert's id in this rank's stack, the step's rows per local expert;
-//   pof_count  (warp q, after the placement is out): the block's placed experts per rank (the stats).
+//   pof_count  (warp q, after the placement is out): the block's placed experts per rank (the stats; warp 0 after its
+//              CTA's release).
 // Scratch S (u32, 256 words, the route tail's selection keys, dead after the selection): [0, 8) two-holder masks,
 // [8, 32) holder planes of the present two-holder experts, [32, 40) fixed counts, [40, 48) two-holder counts, [48, 56)
 // moved masks, 56 flows-in-memory flag, [64, 128) owner x holder masks, [128, 192) flows, [192, 256)
@@ -55,34 +56,17 @@ __device__ __forceinline__ bool pof_last(bool v) {
   return r != 0u;
 }
 
-// One warp: tab[e] = table[e]; pl[8 k + q] = plane k of block q (k 0: has a holder, 1..3: the holder's bits 0..2).
-__device__ __forceinline__ void pof_stage(const int* __restrict__ table, int* tab, unsigned* pl) {
-  const int lane = threadIdx.x & 31;
-#pragma unroll
-  for (int q = 0; q < 8; ++q) {
-    const int entry = __ldcg(table + 32 * q + lane);
-    int h = entry < 0 ? -1 : ((entry >> 8) & 0xff);
-    if (h == q || h >= 8) h = -1;
-    tab[32 * q + lane] = entry;
-    const unsigned has = __ballot_sync(0xffffffffu, h >= 0);
-    const unsigned b0 = __ballot_sync(0xffffffffu, h >= 0 && (h & 1));
-    const unsigned b1 = __ballot_sync(0xffffffffu, h >= 0 && (h & 2));
-    const unsigned b2 = __ballot_sync(0xffffffffu, h >= 0 && (h & 4));
-    if (lane == 0) {
-      pl[q] = has;
-      pl[8 + q] = b0;
-      pl[16 + q] = b1;
-      pl[24 + q] = b2;
-    }
-  }
-}
-
-// Warp q, block q (cntv = the census count of expert 32 q + lane).
-__device__ __forceinline__ void pof_p1(int q, int cntv, const unsigned* pl, unsigned* S, unsigned* info) {
+// Warp q, block q (cntv / entry = the census count / table entry of expert 32 q + lane).
+__device__ __forceinline__ void pof_p1(int q, int cntv, int entry, unsigned* S, unsigned* info) {
   const int lane = threadIdx.x & 31;
   const unsigned below = (1u << lane) - 1u;
+  int h = entry < 0 ? -1 : ((entry >> 8) & 0xff);
+  if (h == q || h >= 8) h = -1;
+  const unsigned has = __ballot_sync(0xffffffffu, h >= 0);
+  const unsigned c0 = __ballot_sync(0xffffffffu, h >= 0 && (h & 1));
+  const unsigned c1 = __ballot_sync(0xffffffffu, h >= 0 && (h & 2));
+  const unsigned c2 = __ballot_sync(0xffffffffu, h >= 0 && (h & 4));
   const unsigned pw = __ballot_sync(0xffffffffu, cntv > 0);
-  const unsigned has = pl[q], c0 = pl[8 + q], c1 = pl[16 + q], c2 = pl[24 + q];
   const unsigned tw = has & pw, b0 = c0 & tw, b1 = c1 & tw, b2 = c2 & tw;
   const int hq = static_cast<int>(((c0 >> lane) & 1u) | (((c1 >> lane) & 1u) << 1) | (((c2 >> lane) & 1u) << 2));
   const unsigned mine = tw & pof_match(b0, b1, b2, hq);
@@ -221,7 +205,7 @@ __device__ __forceinline__ int pof_p2(unsigned* S, unsigned long long* tb) {
 
 // Warp q, block q: the expert's placed rank (returned; -1 not present), its id in this rank's stack (*loc), the step's
 // rows per local expert (lcnt, zeroed before).
-__device__ __forceinline__ int pof_p3(int q, int cntv, int rank, int window, const int* tab, const unsigned* S,
+__device__ __forceinline__ int pof_p3(int q, int cntv, int entry, int rank, int window, const unsigned* S,
                                       const unsigned* info, int* lcnt, int* loc) {
   const int lane = threadIdx.x & 31;
   const unsigned v = info[32 * q + lane];
@@ -234,7 +218,7 @@ __device__ __forceinline__ int pof_p3(int q, int cntv, int rank, int window, con
   const int dq = !present ? -1 : (two ? pair : q);
   const int e = 32 * q + lane;
   const int other = 256 - window;  // e % other == (e < other ? e : e - other): e < 256 < 2 other
-  const int l = dq == rank ? (q == rank ? lane : 32 + (tab[e] & 0xff)) : window + (e < other ? e : e - other);
+  const int l = dq == rank ? (q == rank ? lane : 32 + (entry & 0xff)) : window + (e < other ? e : e - other);
   if (l < window) lcnt[l] = cntv;
   *loc = l;
   return dq;
@@ -253,26 +237,25 @@ __device__ __forceinline__ void pof_count(int q, int dq, unsigned* S) {
 // Warp 0 of the last CTA (warps 1..7: pof_p1 / pof_p3 / pof_count of blocks 1..7 around the named barriers 3, 4,
 // 5 (arrive), 6 (arrive)): block 0's ids in this rank's stack (*loc0); lcnt complete on return; returns block 0's
 // placed ranks for pof_after0.
-__device__ __forceinline__ int pof_place0(int cnt0, int rank, int window, const int* tab, const unsigned* pl,
-                                          unsigned* S, unsigned* info, int* lcnt, int* loc0,
-                                          unsigned long long* tb = nullptr) {
+__device__ __forceinline__ int pof_place0(int cnt0, int entry0, int rank, int window, unsigned* S, unsigned* info,
+                                          int* lcnt, int* loc0, unsigned long long* tb = nullptr) {
   const int lane = threadIdx.x & 31;
   POF_T(0);
   lcnt[lane] = 0;
   lcnt[32 + lane] = 0;
-  pof_p1(0, cnt0, pl, S, info);
+  pof_p1(0, cnt0, entry0, S, info);
   asm volatile("bar.sync 3, 256;" ::: "memory");
   POF_T(1);
   pof_p2(S, tb);
   POF_T(3);
   asm volatile("bar.sync 4, 256;" ::: "memory");
-  const int dq = pof_p3(0, cnt0, rank, window, tab, S, info, lcnt, loc0);
+  const int dq = pof_p3(0, cnt0, entry0, rank, window, S, info, lcnt, loc0);
   asm volatile("bar.sync 5, 256;" ::: "memory");
   POF_T(4);
   return dq;
 }
 
-// Warp 0, after the placement is out: the experts placed on rank `lane` (lanes 0..7).
+// Warp 0, after its CTA's release: the experts placed on rank `lane` (lanes 0..7).
 __device__ __forceinline__ int pof_after0(int dq, unsigned* S) {
   const int lane = threadIdx.x & 31;
   pof_count(0, dq, S);

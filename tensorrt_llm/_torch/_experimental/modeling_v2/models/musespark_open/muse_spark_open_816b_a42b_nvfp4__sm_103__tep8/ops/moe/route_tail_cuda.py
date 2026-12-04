@@ -80,9 +80,10 @@ typedef unsigned long long u64;
 #define PLACE_FAST 0
 #endif
 #if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
-// MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST: place_online_fast.cuh (the same placement, run by warps 0..7 of the last CTA);
-// warp 1 stages the table and its bit planes while warp 0 selects, all in the dead logit sums red[]; the scratch is the
-// dead selection keys ords[] (no shared memory beyond the ring build's)
+// MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST: place_online_fast.cuh (the same placement, run by warps 0..7 of the last CTA,
+// each loading its block's census counts and table entries after the arrival); the scratch is the dead logit sums
+// red[] and selection keys ords[] (no shared memory beyond the ring build's); the planner's counts and the stats are
+// written after the last CTA's release
 #define POF_TIMING TIMING
 #include "place_online_fast.cuh"
 #if TIMING
@@ -168,23 +169,20 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   __syncthreads();
   STAMP(1);
 #if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
-  // warps 1..7: warp 1 stages the layer's table and its planes while warp 0 selects; then all wait for warp 0's
-  // arrival (named barrier 2) and, in the last CTA, take blocks 1..7 of the placement
-  int* const pof_tab = reinterpret_cast<int*>(red[0]);
-  unsigned* const pof_pl = reinterpret_cast<unsigned*>(red[1]);
-  unsigned* const pof_info = reinterpret_cast<unsigned*>(red[2]);
+  // warps 1..7 wait for warp 0's arrival (named barrier 2) and, in the last CTA, take blocks 1..7 of the placement
+  unsigned* const pof_info = reinterpret_cast<unsigned*>(red[0]);
   if (t >= 32 && t < 256) {
-    if (t < 64) pof_stage(table, pof_tab, pof_pl);
     if (pof_last(false)) {
-      // block q: the census, the placement, the local ids and the census cleared (released by warp 0's flag after
-      // barrier 5), then the planner's counts and the stats
+      // block q: the census and the table, the placement, the local ids and the census cleared (released by warp 0's
+      // flag after barrier 5), then the planner's counts and the stats
       const int q = t >> 5, e = 32 * q + lane;
       const int cntv = ld_cg_i(ctl + C_COUNTS + e);
-      pof_p1(q, cntv, pof_pl, ords, pof_info);
+      const int entry = ld_cg_i(table + e);
+      pof_p1(q, cntv, entry, ords, pof_info);
       asm volatile("bar.sync 3, 256;" ::: "memory");
       asm volatile("bar.sync 4, 256;" ::: "memory");
       int loc;
-      const int dq = pof_p3(q, cntv, rank, window, pof_tab, ords, pof_info, lcnt, &loc);
+      const int dq = pof_p3(q, cntv, entry, rank, window, ords, pof_info, lcnt, &loc);
       ctl[C_LOCAL + e] = loc;
       ctl[C_COUNTS + e] = 0;
       asm volatile("bar.arrive 5, 256;" ::: "memory");
@@ -260,6 +258,7 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   // the census fence before warps 1..7 read it too
   if (last) __threadfence();
   pof_last(last);
+  int pof_cnt0 = 0, pof_dq0 = -1;  // block 0's census count and placed rank, for the planner's counts and the stats
   if (last) {
 #else
   if (last) {
@@ -269,6 +268,8 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
     int cnt[8];
 #if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
     cnt[0] = ld_cg_i(ctl + C_COUNTS + lane);  // (blocks 1..7: warps 1..7)
+    const int pof_entry0 = ld_cg_i(table + lane);
+    pof_cnt0 = cnt[0];
 #else
 #pragma unroll
     for (int q = 0; q < 8; ++q) cnt[q] = ld_cg_i(ctl + C_COUNTS + lane + 32 * q);
@@ -322,7 +323,7 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
 #else
 #if PLACE_FAST
     int pof_loc0;
-    const int pof_dq0 = pof_place0(cnt[0], rank, window, pof_tab, pof_pl, ords, pof_info, lcnt, &pof_loc0, POF_TB);
+    pof_dq0 = pof_place0(cnt[0], pof_entry0, rank, window, ords, pof_info, lcnt, &pof_loc0, POF_TB);
 #else
     place_online(cnt, table, rank, window, loc, &st_load, &st_after);
 #endif
@@ -365,12 +366,6 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
     __syncwarp();
     if (lane == 0) atomicExch(ctl + C_FLAG, 1);
     STAMP(4);
-#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
-    // block 0's planner counts (read after this kernel, not by FC1) and the stats: after the broadcast
-    if (counts_acc != nullptr && cnt[0] > 0) atomicAdd(counts_acc + lane, 1);
-    st_after = pof_after0(pof_dq0, ords);
-    if (lane < 8) st_load = static_cast<int>(ords[32 + lane] + ords[40 + lane]);
-#endif
     // the CTA tables and stats (read by FC1 only): after the broadcast, before this CTA's release
     for (int k = 0; k < own_t; ++k) {
       const int c = off_o + k;
@@ -386,10 +381,12 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
     for (int k = own_cnt; k < own_t * tile; ++k) p2t[off_o * tile + k] = (off_o * tile + k) % rows;
     for (int k = pred_cnt; k < pred_t * tile; ++k) p2t[off_p * tile + k] = (off_p * tile + k) % rows;
     if (lane == 0) { nnc[0] = total; tnp[0] = total * tile; }
+#if !(PLACE_MODE == PLACE_ONLINE && PLACE_FAST)
     if (lane < 8) {
       stats[lane] = st_load;
       stats[8 + lane] = st_after;
     }
+#endif
   } else {
     if (lane == 0) { while (ld_acq(ctl + C_FLAG) == 0) { } }
     __syncwarp();
@@ -413,6 +410,18 @@ route_tail_wide(const float* __restrict__ partials, int splits, float scale, con
   __syncwarp();
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   STAMP(6);
+#if PLACE_MODE == PLACE_ONLINE && PLACE_FAST
+  if (last) {
+    // after the release (read after this kernel, not by FC1): block 0's planner counts (blocks 1..7: warps 1..7) and
+    // the stats
+    if (counts_acc != nullptr && pof_cnt0 > 0) atomicAdd(counts_acc + lane, 1);
+    const int pof_after = pof_after0(pof_dq0, ords);
+    if (lane < 8) {
+      stats[lane] = static_cast<int>(ords[32 + lane] + ords[40 + lane]);
+      stats[8 + lane] = pof_after;
+    }
+  }
+#endif
   if (lane == 0 && atomicAdd(ctl + C_DEPART, 1) == (int)gridDim.x - 1) {
     ctl[C_ARRIVE] = 0;
     ctl[C_DEPART] = 0;
@@ -555,11 +564,10 @@ PLACE_MODES = {"ring": 0, "online": 1}
 #: ``online``'s S4 (``place_online``), passed to NVRTC as a header.
 ONLINE_HEADER = Path(__file__).resolve().parent / "_route_tail" / "place_online.cuh"
 #: ``MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST=1`` (default off; read at import, rank-uniform): the online build places with
-#: ``_route_tail/place_online_fast.cuh`` (the same placement as ``place_online``, steps 2-5, every output equal): warp 1
-#: of every CTA stages the layer's table and its holder bit planes in shared memory while warp 0 selects, and in the
-#: last CTA warps 0..7 take one block each for the masks and the final assignment, warp 0 alone the start rounds and
-#: the repair; the planner's counts are added after the flag. Off: every build is unchanged (the fast code is behind
-#: ``PLACE_FAST``; README 11.9 M10).
+#: ``_route_tail/place_online_fast.cuh`` (the same placement as ``place_online``, steps 2-5, every output equal): in the
+#: last CTA warps 0..7 take one block each (its census counts and table entries, the masks, the final assignment),
+#: warp 0 alone the start rounds and the repair; the planner's counts and the stats are written after the last CTA's
+#: release. Off: every build is unchanged (the fast code is behind ``PLACE_FAST``; README 11.9 M10 / M11).
 ONLINE_PLACE_FAST_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_PLACE_FAST"
 ONLINE_PLACE_FAST = os.environ.get(ONLINE_PLACE_FAST_ENV, "0").strip() == "1"
 FAST_HEADER = Path(__file__).resolve().parent / "_route_tail" / "place_online_fast.cuh"
