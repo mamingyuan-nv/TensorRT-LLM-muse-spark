@@ -180,6 +180,15 @@ _ENTRY_TRIGGER_VALUE = os.environ.get(SERVED_ENTRY_TRIGGER_ENV, "").strip()
 if _ENTRY_TRIGGER_VALUE not in ("", "0", "1"):
     raise ValueError(f"{SERVED_ENTRY_TRIGGER_ENV}={_ENTRY_TRIGGER_VALUE!r}: expected 0 or 1")
 SERVED_ENTRY_TRIGGER = _ENTRY_TRIGGER_VALUE == "1"
+#: t48 port of VR's ``tep8_direct_hop`` L2_PREFETCH (x82: -0.09 / -0.14 / -0.05 ms at bs10 / 13 / 16, bs4 unchanged):
+#: ``MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_L2_PREFETCH=1`` (default off) makes the direct hop's scatter o_proj producer
+#: (``SplitKScatterKernel``: the 64-row chunks and hop128's one-launch grid / tile128 builds) prefetch its CTA's weight
+#: tile into L2 from its idle warp 3 at kernel entry, before the dependency wait. Loads only: the same bits.
+DIRECT_L2_PREFETCH_ENV = "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_L2_PREFETCH"
+_L2PF_VALUE = os.environ.get(DIRECT_L2_PREFETCH_ENV, "").strip()
+if _L2PF_VALUE not in ("", "0", "1"):
+    raise ValueError(f"{DIRECT_L2_PREFETCH_ENV}={_L2PF_VALUE!r}: expected 0 or 1")
+DIRECT_L2_PREFETCH = _L2PF_VALUE == "1"
 ROW_BYTES = HIDDEN * 2
 #: The cluster boundary's split for 9..32 rows; this entry uses it at every row count.
 CLUSTER = 4
@@ -2891,6 +2900,20 @@ try:
         validate_tactic,
     )
 
+    @dsl_user_op
+    def _prefetch_l2(address, *, loc=None, ip=None):
+        """``prefetch.global.L2`` of the 128-byte line at ``address`` (t48 HOP_DIRECT_L2_PREFETCH)."""
+        llvm.inline_asm(
+            None,
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "prefetch.global.L2 [$0];",
+            "l",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+
     HAS_SCATTER_GEMM = HAS_CUTE_DSL
 except Exception:  # noqa: BLE001 - no scatter producer: the direct transport refuses to build
     HAS_SCATTER_GEMM = False
@@ -2946,6 +2969,11 @@ if HAS_SCATTER_GEMM:
                     f"the scatter epilogue's slots per source are a multiple of 8, got {slots}"
                 )
             self.scatter = True
+            #: ``DIRECT_L2_PREFETCH`` (t48 port of VR's tep8_direct_hop L2_PREFETCH, default off): the idle warp 3 of
+            #: each token-tile-0 CTA prefetches the CTA's whole weight tile into L2 at kernel entry, before the
+            #: activation DMA's dependency wait (the mainloop stages only ab_stages k-tiles there). Loads only: the
+            #: same mainloop, the same bits.
+            self.l2_prefetch = bool(DIRECT_L2_PREFETCH)
             self.fb_layout = bool(fb_layout)
             #: hop128: slots per source of the workspace (max_rows / 8): 8 at 64 rows (the image's constant), 16 at
             #: 128 rows. Only the feature-block stride of the fb layout depends on it.
@@ -3103,6 +3131,18 @@ if HAS_SCATTER_GEMM:
 
             if cutlass.const_expr(self.split_k > 1):
                 cute.arch.cluster_wait()
+
+            # L2_PREFETCH: warp 3 (otherwise idle) streams this CTA's weight tile into L2 first.
+            if cutlass.const_expr(self.l2_prefetch):
+                if warp_idx == 3 and block_idx[1] == 0:
+                    lines = (cute.size(mA, mode=[1]) * 2) // 128
+                    base = mA.iterator.toint() + Int64(
+                        cute.crd2idx((bidx * self.cta_m, 0, l_idx), mA.layout)
+                    ) * 2
+                    row_bytes = Int64(cute.crd2idx((1, 0, 0), mA.layout)) * 2
+                    for i in cutlass.range(cute.arch.lane_idx(), self.cta_m * lines, 32, unroll=1):
+                        r = i // lines
+                        _prefetch_l2(base + Int64(r) * row_bytes + Int64(i - r * lines) * 128)
 
             # Warp 3 is idle; warps 4-7 run the epilogue.
             if warp_idx == 0:
