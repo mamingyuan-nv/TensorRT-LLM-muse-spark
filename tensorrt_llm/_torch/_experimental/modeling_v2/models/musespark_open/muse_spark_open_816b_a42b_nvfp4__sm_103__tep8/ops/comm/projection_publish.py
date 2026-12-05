@@ -933,7 +933,9 @@ class PublishTransport:
                         "transport past its guard without its slot arriving; aborting"
                     )
                     os.abort()
-                self.control[GUARD_WORD] = 0
+                # The guard words were allocated inside the executor's inference mode (inference tensors).
+                with torch.inference_mode():
+                    self.control[GUARD_WORD] = 0
                 now = time.monotonic()
                 if logged is not None and now - logged < relog_s:
                     continue
