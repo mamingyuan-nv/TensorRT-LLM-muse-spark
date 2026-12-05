@@ -2562,6 +2562,8 @@ def scatter_fb_tactic(kernel: Optional[str], rows: int) -> Optional[Tuple[int, i
     if split_k != 1 or mma_m != 64 or mma_n not in SCATTER_FB_MMA_N or rows > mma_n:
         return None
     return fields
+
+
 #: hop128 (sm107_defaults.sm103_tep8_hop_direct128, default off): the direct hop also takes 65..128 rows. Its
 #: workspace holds 128 rows (16 slots per source; same values in the same order, only the slot addresses move) and
 #: o_proj publishes 65..128 rows as two 64-row split_k-1 scatter chunks. The consumer at 65..128 rows keeps no SMEM pad
