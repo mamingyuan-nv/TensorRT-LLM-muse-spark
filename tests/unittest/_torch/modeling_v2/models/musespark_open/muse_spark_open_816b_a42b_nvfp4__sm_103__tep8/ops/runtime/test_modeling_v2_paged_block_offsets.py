@@ -148,7 +148,8 @@ def _staged(manager, dst, request_ids, memo=None, counts=None, attn_metadata=Non
         memo,
     )
     assert stager.block_offsets(manager, dst, request_ids, 1, 0, len(request_ids)), stager.declined
-    assert stager.staging.launch()
+    # With the memo a step whose rows did not change records nothing, and there is nothing to launch.
+    assert stager.staging.launch() == (stager.staging.num > 0)
     torch.cuda.synchronize()
     return stager
 
@@ -201,8 +202,10 @@ def test_every_step_leaves_the_native_table(manager, mode, incremental):
     counts = Counter()
     meta = SimpleNamespace()
     for step, request_ids in enumerate(_steps(manager)):
-        _staged(manager, dst, request_ids, memo, counts, meta)
+        stager = _staged(manager, dst, request_ids, memo, counts, meta)
         assert torch.equal(dst, _native(manager, request_ids)), step
+        # Steps 1 and 4 repeat the step before them: the memo copies nothing.
+        assert (stager.staging.num == 0) == (incremental and step in (1, 4)), step
     if incremental:
         # The repeated steps re-copy nothing: every row of step 1 and of step 4 is unchanged.
         assert counts["block rows unchanged"] >= 2 * 3 * 3
