@@ -278,6 +278,9 @@ PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 # chunk over its cached prefix) -- for the served ctx step model (ROUND6 1.4). Decision-time quantities only; no effect on
 # scheduling.
 _CTX_PAIRS_LOG = os.environ.get("TLLM_CTX_PAIRS_LOG", "0") == "1"
+# DWDP-DEEP: with TRTLLM_DWDP_JIT_FORM_LAYERS, skip the late formation while the forward in flight carries a non-final
+# prompt chunk (its next chunk fills the next pass anyway).
+_JIT_EXEMPT_CHUNKED = os.environ.get("TRTLLM_DWDP_JIT_EXEMPT_CHUNKED", "0") == "1"
 
 # C++ LlmRequest.pause() requires a prompt-length cap. Recompute pause should
 # replay all generated tokens in PyTorch instead of inheriting TRT build-time
@@ -7074,6 +7077,18 @@ class PyExecutor:
             return torch.cuda.stream(self.execution_stream)
         return nullcontext()
 
+    def _inflight_has_open_chunk(self) -> bool:
+        """True if the batch in flight holds a context chunk that is not its prompt's last one. Its requests were moved
+        to their next chunk right after that forward was launched (_update_request_states), so a non-final chunk shows
+        as context left to compute."""
+        prev = self.previous_batch
+        if prev is None or prev.scheduled_requests is None:
+            return False
+        for req in prev.scheduled_requests.context_requests:
+            if req.state != LlmRequestState.GENERATION_COMPLETE and req.context_remaining_length > 0:
+                return True
+        return False
+
     def _executor_loop_overlap(self):
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
@@ -7123,6 +7138,11 @@ class PyExecutor:
                 # modifies the host page table, so wait before scheduling.
                 # This wait is also needed for legacy scheduler, but it can
                 # be pushed later, e.g. before DecoderRunner._prepare_inputs().
+                if self.dwdp_manager is not None and getattr(self.dwdp_manager, "jit_form_enabled", False):
+                    # TRTLLM_DWDP_JIT_FORM_LAYERS: form the next batch near the end of the forward in flight.
+                    # TRTLLM_DWDP_JIT_EXEMPT_CHUNKED=1: not while that forward carries a non-final chunk of a prompt.
+                    if not (_JIT_EXEMPT_CHUNKED and self._inflight_has_open_chunk()):
+                        self.dwdp_manager.wait_near_end()
                 with _host_sub(self, "input_copy_wait"):
                     self._wait_for_model_engine_input_copy()
                 if ht is not None:

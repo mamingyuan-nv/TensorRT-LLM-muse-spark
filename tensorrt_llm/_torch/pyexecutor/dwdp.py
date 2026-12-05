@@ -30,6 +30,8 @@ and is wired up by ``setup_dwdp()`` during ``setup(model)``.
 
 from __future__ import annotations
 
+import os
+import time
 import weakref
 from typing import List, Optional
 
@@ -146,6 +148,12 @@ class DwdpManager:
         self._weight_manager: Optional[DWDPWeightManager] = None
         self._model_ref: Optional[weakref.ReferenceType[nn.Module]] = None
         self._layer_hook = None
+        # TRTLLM_DWDP_JIT_FORM_LAYERS=k (default 0 = off): the overlap executor schedules the next batch only once the
+        # forward in flight has passed its k-th-to-last MoE layer, so requests arriving during that forward join the
+        # next pass instead of the one after it, while the host still prepares the batch before the GPU goes idle.
+        self._jit_layers = int(os.environ.get("TRTLLM_DWDP_JIT_FORM_LAYERS", "0") or 0)
+        self._jit_layer = None
+        self._near_end_event = None
 
     # ------------------------------------------------------------------
     # DWDP MPI group
@@ -279,6 +287,31 @@ class DwdpManager:
         if self._layer_hook is not None:
             self._layer_hook()
         self._weight_manager.record_compute(layer_idx)
+        if self._jit_layers > 0:
+            if self._jit_layer is None:
+                layers = self._weight_manager._moe_layer_indices
+                self._jit_layer = layers[max(0, len(layers) - self._jit_layers)]
+            if layer_idx == self._jit_layer:
+                event = torch.cuda.Event()
+                event.record()
+                self._near_end_event = event
+
+    @property
+    def jit_form_enabled(self) -> bool:
+        return self._jit_layers > 0
+
+    def wait_near_end(self, timeout_s: float = 5.0, poll_s: float = 0.001) -> float:
+        """Block until the forward in flight has passed its JIT layer (or `timeout_s`); returns the seconds waited."""
+        event = self._near_end_event
+        if event is None:
+            return 0.0
+        self._near_end_event = None
+        start = time.monotonic()
+        while not event.query():
+            if time.monotonic() - start >= timeout_s:
+                break
+            time.sleep(poll_s)
+        return time.monotonic() - start
 
     def set_layer_hook(self, hook) -> None:
         """Host callback run at each MoE layer boundary before its prefetch is issued (None clears it).
