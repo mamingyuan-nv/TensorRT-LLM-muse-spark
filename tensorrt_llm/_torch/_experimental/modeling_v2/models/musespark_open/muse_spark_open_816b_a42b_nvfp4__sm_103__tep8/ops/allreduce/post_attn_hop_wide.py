@@ -98,6 +98,7 @@ kernel with the capacity's scatter and gather strides and grid step.
 from __future__ import annotations
 
 import functools
+import os
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -163,6 +164,22 @@ SERVED_SMEM_PAD = int(_sm107_env("MUSESPARK_OPEN_TEP8_HOP_SMEM_PAD", "0"))
 #: every row count); e.g. "9-40" pads the one-row grid only where its clusters fit one CTA per SM.
 _PAD_ROWS = _sm107_env("MUSESPARK_OPEN_TEP8_HOP_PAD_ROWS", "0-1024").split("-")
 SERVED_PAD_ROWS = (int(_PAD_ROWS[0]), int(_PAD_ROWS[1]))
+#: t48 port of VR 7b4c452da3 (gen-code E1, ``tep8_direct_hop``'s ENTRY_TRIGGER): with
+#: ``MUSESPARK_OPEN_SM103_TEP8_HOP_WIDE_ENTRY_TRIGGER=1`` (default off, in no defaults table) every wide hop kernel
+#: (``_WideHopKernel`` one- / two-shot, ``_WideHop2Kernel``, ``_WideHop2wKernel``, ``_WideDirectKernel``) releases its
+#: programmatic dependents right after its cluster setup -- before any global access, its dependency wait and its
+#: transport polls -- instead of past its last transport access. The hop's dependents are the router push (main
+#: stream) and, with ``MUSESPARK_OPEN_TEP8_POOL_PROGRAMMATIC_FORK``, the pool slice GEMM (the MoE preparation stream):
+#: they launch while the hop polls the fabric, so the push stages its weight tile and bias and the split-K pool GEMM
+#: its weight slice before their own ``griddepcontrol.wait``, which still returns only once this grid has completed.
+#: Every read of the hop's outputs follows that wait. The trigger fires once every CTA of the hop has executed it,
+#: i.e. with the whole hop resident. Launch order only: bitwise. (The 8-row hop's own entry trigger is
+#: ``MUSESPARK_OPEN_HOP_ENTRY_TRIGGER`` in ``post_attn_hop``.)
+SERVED_ENTRY_TRIGGER_ENV = "MUSESPARK_OPEN_SM103_TEP8_HOP_WIDE_ENTRY_TRIGGER"
+_ENTRY_TRIGGER_VALUE = os.environ.get(SERVED_ENTRY_TRIGGER_ENV, "").strip()
+if _ENTRY_TRIGGER_VALUE not in ("", "0", "1"):
+    raise ValueError(f"{SERVED_ENTRY_TRIGGER_ENV}={_ENTRY_TRIGGER_VALUE!r}: expected 0 or 1")
+SERVED_ENTRY_TRIGGER = _ENTRY_TRIGGER_VALUE == "1"
 ROW_BYTES = HIDDEN * 2
 #: The cluster boundary's split for 9..32 rows; this entry uses it at every row count.
 CLUSTER = 4
@@ -272,6 +289,8 @@ if HAS_CUTE_DSL:
             self.norm_fp32 = norm_fp32
             self.pdl = pdl
             self.early_launch = early_launch
+            #: ``SERVED_ENTRY_TRIGGER`` (set by the compile functions): dependents released after the cluster setup.
+            self.entry_trigger = False
             self.two_shot = two_shot
             self.slab_bytes = one_shot_rows * ROW_BYTES
             self.scatter_rows = max_rows // ranks
@@ -411,6 +430,9 @@ if HAS_CUTE_DSL:
                 cute.arch.barrier()
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
+                if cutlass.const_expr(self.pdl and self.entry_trigger):
+                    # ENTRY_TRIGGER: the dependents may start their prologues now (see SERVED_ENTRY_TRIGGER).
+                    cute.arch.griddepcontrol_launch_dependents()
                 # Nothing above touches global memory: the projection, the residual,
                 # the coefficients and the transport are all read after this wait.
                 if cutlass.const_expr(self.pdl):
@@ -503,7 +525,7 @@ if HAS_CUTE_DSL:
                         _reset_x4(address, Uint32(rank != p))
                     # Past the last transport access: a dependent may start its prologue now;
                     # its griddepcontrol.wait still returns only once this grid has completed.
-                    if cutlass.const_expr(self.pdl):
+                    if cutlass.const_expr(self.pdl and not self.entry_trigger):
                         cute.arch.griddepcontrol_launch_dependents()
 
                     # The built-in all-reduce sum: FP32 from +0, ranks in order, one RN round.
@@ -648,7 +670,7 @@ if HAS_CUTE_DSL:
                                         reduced[3],
                                     )
                     # Past the last transport access (see the one-shot).
-                    if cutlass.const_expr(self.pdl):
+                    if cutlass.const_expr(self.pdl and not self.entry_trigger):
                         cute.arch.griddepcontrol_launch_dependents()
                     for k in cutlass.range_constexpr(4):
                         low, high = _unpack_bf16x2(reduced[k])
@@ -968,6 +990,9 @@ if HAS_CUTE_DSL:
                 cute.arch.barrier()
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
+                if cutlass.const_expr(self.pdl and self.entry_trigger):
+                    # ENTRY_TRIGGER: the dependents may start their prologues now (see SERVED_ENTRY_TRIGGER).
+                    cute.arch.griddepcontrol_launch_dependents()
                 # Nothing above touches global memory (as in the one-row kernel).
                 if cutlass.const_expr(self.pdl):
                     cute.arch.griddepcontrol_wait()
@@ -1096,7 +1121,7 @@ if HAS_CUTE_DSL:
                 if owner1 != rank:
                     self.gather_wait(receive_address + gather1, reduced1)
                 # Past the last transport access (see the one-row kernel).
-                if cutlass.const_expr(self.pdl):
+                if cutlass.const_expr(self.pdl and not self.entry_trigger):
                     cute.arch.griddepcontrol_launch_dependents()
 
                 xs = []
@@ -1352,6 +1377,9 @@ if HAS_CUTE_DSL:
                 cute.arch.barrier()
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
+                if cutlass.const_expr(self.pdl and self.entry_trigger):
+                    # ENTRY_TRIGGER: the dependents may start their prologues now (see SERVED_ENTRY_TRIGGER).
+                    cute.arch.griddepcontrol_launch_dependents()
                 # Nothing above touches global memory (as in the one-row kernel).
                 if cutlass.const_expr(self.pdl):
                     cute.arch.griddepcontrol_wait()
@@ -1493,7 +1521,7 @@ if HAS_CUTE_DSL:
                                     reduced[3],
                                 )
                 # Past the last transport access (see the one-row kernel).
-                if cutlass.const_expr(self.pdl):
+                if cutlass.const_expr(self.pdl and not self.entry_trigger):
                     cute.arch.griddepcontrol_launch_dependents()
                 for k in cutlass.range_constexpr(4):
                     low, high = _unpack_bf16x2(reduced[k])
@@ -1725,6 +1753,9 @@ if HAS_CUTE_DSL:
                 cute.arch.barrier()
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
+                if cutlass.const_expr(self.pdl and self.entry_trigger):
+                    # ENTRY_TRIGGER: the dependents may start their prologues now (see SERVED_ENTRY_TRIGGER).
+                    cute.arch.griddepcontrol_launch_dependents()
                 if cutlass.const_expr(self.pdl and self.wait_first):
                     cute.arch.griddepcontrol_wait()
                 # Immutable operands (the kernel's whole lifetime): safe before the wait.
@@ -1853,7 +1884,7 @@ if HAS_CUTE_DSL:
                             reduced[0], reduced[1], reduced[2], reduced[3], Uint32(1)
                         )
                     _reset_x4(receive_address + gather, Uint32(1))
-                if cutlass.const_expr(self.pdl):
+                if cutlass.const_expr(self.pdl and not self.entry_trigger):
                     cute.arch.griddepcontrol_launch_dependents()
                 if cutlass.const_expr(self.pdl and not self.wait_first):
                     cute.arch.griddepcontrol_wait()
@@ -1940,6 +1971,7 @@ if HAS_CUTE_DSL:
         smem_pad: int,
         wait_first: bool,
         fb_layout: bool = False,
+        entry_trigger: bool = False,
     ):
         kernel = _WideDirectKernel(
             ranks,
@@ -1955,6 +1987,7 @@ if HAS_CUTE_DSL:
             wait_first,
             fb_layout,
         )
+        kernel.entry_trigger = bool(entry_trigger)
         with torch.cuda.device(device_index):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             return cute.compile(
@@ -1999,6 +2032,7 @@ if HAS_CUTE_DSL:
         max_rows: int = MAX_ROWS,
         rows_per_cta: int = 1,
         smem_pad: int = 0,
+        entry_trigger: bool = False,
     ):
         # rows_per_cta: 1 the image's grid; 2 two rows per thread (_WideHop2Kernel); 3 two rows per
         # 512-thread CTA (_WideHop2wKernel, the key's third value).
@@ -2016,6 +2050,7 @@ if HAS_CUTE_DSL:
             max_rows,
             smem_pad,
         )
+        kernel.entry_trigger = bool(entry_trigger)
         with torch.cuda.device(device_index):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             return cute.compile(
@@ -2216,6 +2251,7 @@ class WideHopWorkspace:
             self.max_rows,
             int(rows_per_cta),
             int(pad),
+            SERVED_ENTRY_TRIGGER,
         )
         # A dry launch loads the module now, not inside a capture (MIN_ROWS: the grid of a dry launch
         # is never run past its dry check, whatever the kernel's rows per CTA).
@@ -2449,6 +2485,7 @@ class WideDirectWorkspace:
             int(pad),
             self.wait_first,
             self.fb_layout,
+            SERVED_ENTRY_TRIGGER,
         )
         dummy = self._fixed[0]
         stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
