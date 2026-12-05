@@ -87,6 +87,9 @@ CHECK_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS_CHECK"
 #: ``=1`` (default off): the per-step placement of the calls without tile pricing runs the eight-warp kernel
 #: (``online_replica_assign`` ``fast``; same outputs, element for element).
 ASSIGN_FAST_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_ASSIGN_FAST"
+#: ``=1`` (diagnostic, default off; adds small device ops per layer and step and a sync per update): the placement's
+#: busiest rank against the ideal ceil(D / 8), summed on the device and logged at every update.
+DIAG_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS_DIAG"
 TAG = "[musespark_open] online_replicas"
 
 EXPERTS = _assign.EXPERTS
@@ -650,6 +653,12 @@ class Controller:
         self.pdl = _sm107_env("MUSESPARK_OPEN_TEP8_RB_PDL", "0") == "1"
         self.trigger = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TRIGGER", "") == "1"
         self.assign_fast = assign_fast()
+        # DIAG_ENV: per layer [calls, sum of the busiest placed load, sum of ceil(D / 8), sum of D]
+        self.diag = (
+            torch.zeros((len(layers), 4), dtype=torch.int64, device=device)
+            if (os.environ.get(DIAG_ENV) or "").strip() == "1"
+            else None
+        )
 
     def takes(self, rows: int) -> bool:
         return self.active and self.conf.min_rows <= rows <= self.conf.max_rows
@@ -755,6 +764,14 @@ class Controller:
                 torch.cuda.synchronize()
                 self._self_check(table)
             how = f"{rounds} staged chunks" if staged else f"{rounds} all-gather rounds"
+        if self.diag is not None:
+            d = self.diag.sum(0).cpu().numpy()
+            self.diag.zero_()
+            if self.rank == 0 and d[0] > 0:
+                logger.info(
+                    f"{TAG} diag since the last update: {int(d[0])} placements, busiest {d[1] / d[0]:.3f}, "
+                    f"ceil(D/8) {d[2] / d[0]:.3f} (excess {(d[1] - d[2]) / d[0]:+.3f} experts), D {d[3] / d[0]:.2f}"
+                )
         if self.rank == 0:
             per_rank = np.bincount([m[1] for m in moves], minlength=RANKS) if moves else np.zeros(RANKS, int)
             logger.info(
@@ -939,6 +956,9 @@ def _patch_routing(layer: _Layer, ctrl: Controller) -> None:
                 fast=ctrl.assign_fast,
             )
             meta = out[3] if len(out) > 3 else None
+            if ctrl.diag is not None:
+                st = out[2].to(torch.int64)
+                ctrl.diag[layer.li].add_(torch.stack((torch.ones_like(st[0]), st[19], (st[18] + 7) // 8, st[18])))
             layer.placement = (router_logits, _ring_buddy._version(router_logits), out[0], out[1], out[2], meta)
         return selected, weights
 
