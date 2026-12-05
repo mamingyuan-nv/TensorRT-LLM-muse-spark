@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import os
 from typing import Any, Optional
 
 import torch
@@ -70,6 +71,20 @@ NORM_GATE_SPLIT = 128
 #: (chunk sized to hide the weight pull), so the cap covers a 32K chunk; the op is a per-row kernel (the dep8
 #: target capped it at its 8,192-token ``max_num_tokens``). Above this the built-in prep runs.
 PREP_MAX_ROWS = 32768
+
+#: DWDP-DEEP ctx_prep_fold (``MUSESPARK_OPEN_CTX_PREP_FOLD=1`` folds, ``=shadow`` compares; default off): a context
+#: call's prep and context-preprocess writes in one launch (``ops/attention/ctx_prep_fold``). Read once at import.
+_CF_MODE = {"1": "fold", "fold": "fold", "shadow": "shadow"}.get(
+    os.environ.get("MUSESPARK_OPEN_CTX_PREP_FOLD", "0").strip().lower(), "off")
+_CF_SHARED: list = []
+
+
+def _ctx_prep_fold_shared():
+    if not _CF_SHARED:
+        from .ops.attention.ctx_prep_fold import CtxPrepFold
+
+        _CF_SHARED.append(CtxPrepFold(_CF_MODE))
+    return _CF_SHARED[0]
 
 
 def builtin_prep_kernel_mismatch() -> Optional[str]:
@@ -215,7 +230,22 @@ class Dep8Attention(MuseSparkOpenAttention):
             folded = self._d8_fold_prep(qkv, position_ids, md)
             if folded is not None:
                 return folded
+        cmd = self._d8_cf_md
+        if cmd is not None:  # ctx_prep_fold: the prep is folded into the context preprocess's call
+            cf = self._d8_cf
+            why = cf.decline(self, qkv, position_ids, cmd)
+            if why is None:
+                placeholder, gate, cfolded = cf.prep(self, qkv, position_ids)
+                self._d8_cf_folded = cfolded
+                return placeholder, None, None, gate
+            cf.declined(why)
         return self._d8_prep_call(qkv, position_ids)
+
+    #: ctx_prep_fold (``_CF_MODE``): the shared ``CtxPrepFold`` (set at the first forward of a module whose prep is
+    #: ``preattn_prep_vec`` with the gate in place); the metadata of the call in progress; the call's folded state.
+    _d8_cf: Any = None
+    _d8_cf_md: Any = None
+    _d8_cf_folded: Any = None
 
     def _d8_prep_call(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]):
         """The catalog ``preattn_prep`` on a projection ``_fits_prep`` took."""
@@ -421,6 +451,21 @@ class Dep8Attention(MuseSparkOpenAttention):
             finally:
                 self._d8_fold_md = self._d8_folded = None
         if call is None:
+            if _CF_MODE != "off" and self._d8_prep_gate_inplace:
+                if self._d8_cf is None:
+                    self._d8_cf = _ctx_prep_fold_shared()
+                self._d8_cf_md = attn_metadata
+                try:
+                    return super().forward(
+                        position_ids,
+                        hidden_states,
+                        attn_metadata,
+                        overlap_sp_output_projection=overlap_sp_output_projection,
+                        pad_sp_output_projection=pad_sp_output_projection,
+                        **kwargs,
+                    )
+                finally:
+                    self._d8_cf_md = self._d8_cf_folded = None
             return super().forward(
                 position_ids,
                 hidden_states,
@@ -535,6 +580,24 @@ class Dep8Attention(MuseSparkOpenAttention):
         call = self._d8_swaf_call
         if call is not None:  # swa_persist planned this call in forward (never under a breakable graph)
             return self._d8_swaf.run(self, q, call), None
+        cfolded = self._d8_cf_folded
+        if cfolded is not None:
+            # ctx_prep_fold: the call below runs with the context preprocess answered by the fold (q is its placeholder)
+            self._d8_cf_folded = None
+            cf = self._d8_cf
+            rest = (attn_metadata, attention_mask, mrope_rotary_cos_sin, mrope_position_deltas, attention_window_size,
+                    attention_mask_data)
+            kw = dict(output=output, output_sf=output_sf, attention_sinks=attention_sinks,
+                      relative_attention_bias=relative_attention_bias,
+                      relative_attention_max_distance=relative_attention_max_distance, has_lora=has_lora)
+            with cf.scope(cfolded):
+                result = self._d8_attn_impl(q, k, v, *rest, **kw)
+            if not cfolded.consumed:
+                # another FMHA path read the placeholder: run the call again on the real prep (rewrites K / V / output)
+                cf.unconsumed(cfolded)
+                result = self._d8_attn_impl(cf.real_prep(cfolded), k, v, *rest, **kw)
+            cf.after(cfolded)
+            return result
         decode, context = self._d8_decode, self._d8_ctx_fmha
         plain = (
             (decode is not None or context is not None)
