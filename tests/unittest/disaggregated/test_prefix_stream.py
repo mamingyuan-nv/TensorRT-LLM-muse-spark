@@ -231,6 +231,7 @@ def test_coordinator_publishes_with_landing_outcome():
         c._unpublished_gen_receives = {}
         c._gen_only_fence_poll = False
         c._prefix_hold = None
+        c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB)
         clock = Clock()
         c._prefix_gate = ps.GenLandingGate(
             FakeLander({1: ps.LandingState.DONE_STAGED, 2: ps.LandingState.PENDING}), 0.2, clock)
