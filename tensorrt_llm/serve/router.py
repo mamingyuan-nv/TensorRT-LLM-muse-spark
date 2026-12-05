@@ -385,6 +385,11 @@ class LoadBalancingMixin:
             if counts.get(server, 0) > 0:
                 counts[server] -= 1
 
+    def server_instance_name(self, server: str) -> Optional[str]:
+        """The id the server's ranks name it by: ``instance_name`` of its /server_info (reported with prefix streaming
+        on), else None."""
+        return (getattr(self, "_server_info", {}).get(server) or {}).get("instance_name") or None
+
     async def hint_rank(self, server: str, num_ranks: int) -> int:
         """E1': the attention-DP rank of ``server`` with the fewest outstanding rank hints (ties: the lowest after a
         rotating start), counted as outstanding until ``drop_rank_hint``. The router sees no per-rank load; the

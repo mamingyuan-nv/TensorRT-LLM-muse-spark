@@ -78,3 +78,19 @@ def test_fields_reach_the_engine_and_only_set_ones_come_back():
     assert back["retry_of"] == 9 and "prefix_stream_blocks" not in back and "gen_server_hint" not in back
     plain = to_disaggregated_params(to_llm_disaggregated_params(DisaggregatedParams(request_type="context_only")))
     assert not {"retry_of", "prefix_stream_blocks"} & set(plain.model_dump(mode="json", exclude_unset=True))
+
+
+def test_server_id_comes_from_server_info_and_reaches_the_engine():
+    """The router names a server by the id its ranks declare (/server_info instance_name, reported with prefix
+    streaming on) next to its address (gen_server_hint stays the address); unknown: no id."""
+    from tensorrt_llm.serve.openai_protocol import to_llm_disaggregated_params
+
+    router = LoadBalancingRouter(server_role=None, servers=["g1", "g2"], use_tokens=False)
+    router._server_info["g1"] = {"instance_name": "uuid-g1", "disaggregated_params": {}}
+    assert router.server_instance_name("g1") == "uuid-g1"
+    assert router.server_instance_name("g2") is None and router.server_instance_name("g3") is None
+    p = DisaggregatedParams(request_type="context_only", gen_server_hint="g1", gen_server_id="uuid-g1", gen_rank_hint=3)
+    llm = to_llm_disaggregated_params(p)
+    assert (llm.gen_server_hint, llm.gen_server_id, llm.gen_rank_hint) == ("g1", "uuid-g1", 3)
+    assert "gen_server_id" not in DisaggregatedParams(request_type="context_only").model_dump(mode="json",
+                                                                                              exclude_unset=True)

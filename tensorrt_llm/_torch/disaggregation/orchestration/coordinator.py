@@ -98,6 +98,13 @@ def attach_ctx_usage(request: LlmRequest, response) -> None:
         response.result.ctx_usage = disagg_params.ctx_usage
     if prefix_stream.enabled():
         request.py_prefix_ctx_responded = True
+        # k of the context request (an external pool may set it there, before prefill end): the engine's clamped k
+        # once it asked the release verdict, else the request's own (the generation side clamps it again)
+        requested = getattr(request, "py_prefix_stream_requested", 0)
+        if not requested and disagg_params is not None and getattr(disagg_params, "retry_of", None) is None:
+            requested = getattr(disagg_params, "prefix_stream_blocks", 0) or 0
+        if requested:
+            response.result.prefix_stream_blocks = int(requested)
         released = getattr(request, "py_prefix_stream_released", 0)
         if released:
             response.result.prefix_stream_released = int(released)
@@ -312,7 +319,19 @@ class DisaggTransferCoordinator:
                 if start is not None:
                     self._prefix_hold.released_ms.append((now - start) * 1e3)
                 self._prefix_hold.released_blocks += int(n)
+                if release is not None:
+                    self._notify_prefix_released(req, int(k))
         self._prefix_log()
+
+    @staticmethod
+    def _notify_prefix_released(req: LlmRequest, k: int) -> None:
+        """kv_hooks.on_prefix_released(req, k) (optional hook): blocks [0, k) of the full-attention groups went back to
+        the cache manager (at receive, or at prefill end)."""
+        from tensorrt_llm._torch.pyexecutor import kv_hooks
+
+        hook = getattr(kv_hooks.active(), "on_prefix_released", None)
+        if hook is not None:
+            hook(req, k)
 
     def _cancel_release_conflicts(self, conflicts: List[int]) -> None:
         """E4': a receiver asked for blocks this context released at prefill end (a generation server that does not
@@ -370,6 +389,7 @@ class DisaggTransferCoordinator:
         k = prefix_stream.requested_blocks(req, int(self._kv_cache_manager.tokens_per_block))
         if k <= 0:
             return
+        req.py_prefix_stream_requested = int(k)
         t0 = time.perf_counter()
         ok = prefix_stream.get_release_verdict().release_ok(req, k)
         us = (time.perf_counter() - t0) * 1e6
@@ -408,6 +428,7 @@ class DisaggTransferCoordinator:
         note = getattr(self._transceiver, "note_prefill_end_release", None)
         if note is not None:
             note(req, int(k))
+        self._notify_prefix_released(req, int(k))
         hold = self._prefix_hold
         hold.prefill_end_releases += 1
         hold.released_blocks += int(n)
@@ -457,7 +478,10 @@ class DisaggTransferCoordinator:
             out += (f"; gen gate admitted {st.admitted} landed {dict(st.landed)} failed->k0 {st.fell_back_failed} "
                     f"timeout->k0 {st.fell_back_timeout} dropped {st.dropped} wait ms {waits}; landed requests' "
                     f"hand-off bytes {st.published_bytes} of {st.full_bytes} for their whole prompt; released at "
-                    f"prefill end but not landed (rung 3) {st.unlanded_after_release}; wait ms by outcome "
+                    f"prefill end but not landed (rung 3) {st.unlanded_after_release}; deadline ms "
+                    f"{prefix_stream.HoldStats._pct(st.deadline_ms)}; cancel -> quiesced ms "
+                    f"{prefix_stream.HoldStats._pct(st.quiesce_ms)} pending {self._prefix_gate.cancels_pending()}; "
+                    f"freed while held {st.freed_while_held}; wait ms by outcome "
                     + "; ".join(f"{k} {prefix_stream.HoldStats._pct(v)}" for k, v in sorted(st.wait_ms_by.items())))
         return out
 
@@ -1249,7 +1273,12 @@ class DisaggTransferCoordinator:
         return False
 
     def request_cancellation(self, request: LlmRequest) -> bool:
-        """Best-effort cancellation that leaves ownership intact on errors."""
+        """Best-effort cancellation that leaves ownership intact on errors. A request the prefix-landing gate still
+        holds (its landing may still write its pages) is cancelled there first and reported not yet safe to free."""
+        gate = self._prefix_gate
+        if gate is not None and gate.holds(request.py_request_id):
+            gate.cancel(request.py_request_id, "dropped")
+            return False
         try:
             return self._transceiver.cancel_request(request)
         except Exception as error:
@@ -1302,6 +1331,13 @@ class DisaggTransferCoordinator:
         gate = getattr(self, "_kv_pool_gate", None)
         if gate is not None:
             gate.forget(request_id)
+        prefix_gate = getattr(self, "_prefix_gate", None)
+        if prefix_gate is not None and prefix_gate.holds(request_id):
+            # Freed by a path that did not ask request_cancellation (a fatal error): counted; its landing is
+            # cancelled and it is dropped, unpublished, once the lander quiesced.
+            prefix_gate.forget(request_id)
+            logger.warning(f"[DisaggCoordinator] request {request_id} freed while its prefix landing may still write "
+                           f"its pages")
         unpublished = self._unpublished_gen_receives.pop(request_id, None)
         if unpublished is not None and not self._gen_only_fence_poll:
             # Freed while its receive waited on the admission fence: never published, so the

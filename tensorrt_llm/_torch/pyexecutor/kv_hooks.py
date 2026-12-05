@@ -57,6 +57,9 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
                        pool (its lookup or its prefix landing); with TLLM_ADP_CTX_LATE_BIND_PARK=<P> it is counted as
                        parked (``adp_router.is_parked_context``): it takes no late-bind room and a rank holds at most
                        P of them (a bounded lookahead that never takes room from ready work)
+``on_prefix_released`` context, prefix streaming (TRTLLM_PREFIX_STREAM=1; declared only then): blocks [0, k) of the
+                       request's full-attention groups went back to the cache manager (evictable or free), at receive
+                       or at prefill end; ``(request, k)``
 =====================  ==============================================================================================
 """
 
@@ -73,7 +76,8 @@ METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulabl
            "on_kv_received", "take_over", "shutdown")
 
 #: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
-OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked")
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked") + (
+    ("on_prefix_released",) if os.environ.get("TRTLLM_PREFIX_STREAM", "0").strip() == "1" else ())
 
 #: uses of the optional methods a pool may need to know this TensorRT-LLM makes (beyond the table above):
 #: ``ctx_page_budget_reclaimable`` = the page-budgeted context admission counts ``reclaimable_pages`` as available
@@ -122,6 +126,10 @@ class KvPoolHooks:
 
     def on_kv_deficit(self, pool_group: int, pages: int, request) -> None:
         """Optional: generation admission lacks ``pages`` in ``pool_group`` for ``request``; make room."""
+
+    def on_prefix_released(self, request, num_blocks: int) -> None:
+        """Optional, context, prefix streaming: blocks [0, num_blocks) of ``request``'s full-attention groups went back
+        to the cache manager (at receive or at prefill end)."""
 
 
 def _spec() -> str:

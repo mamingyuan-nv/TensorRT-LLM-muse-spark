@@ -205,6 +205,11 @@ class OpenAIDisaggregatedService(OpenAIService):
                 ctx_req = self._get_ctx_request(request, disagg_request_id)
                 if gen_hint is not None and ctx_req.disaggregated_params is not None:
                     ctx_req.disaggregated_params.gen_server_hint = gen_hint
+                    # and its id as its ranks name it (instance_name), when it reports one
+                    name_of = getattr(self._gen_router, "server_instance_name", None)
+                    server_id = name_of(gen_hint) if name_of is not None else None
+                    if server_id:
+                        ctx_req.disaggregated_params.gen_server_id = server_id
                     if gen_rank_hint is not None:
                         ctx_req.disaggregated_params.gen_rank_hint = gen_rank_hint
                 routed_id = disagg_request_id

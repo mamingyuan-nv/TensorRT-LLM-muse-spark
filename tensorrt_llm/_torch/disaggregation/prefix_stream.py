@@ -96,6 +96,7 @@ class LandingState(enum.Enum):
     DONE_STAGED = "done_staged"  # rung 1: the staged copy on this node's host, over C2C
     DONE_REMOTE = "done_remote"  # rung 2: the main copy, over the NIC
     FAILED = "failed"  # no landing: k = 0 here (release at receive), or the router's retry (rungs 3 / 4, E4')
+    CANCELLED = "cancelled"  # after cancel(): every transfer the lander posted for the request has ended
 
     @property
     def done(self) -> bool:
@@ -117,7 +118,15 @@ class Lander:
     id): it asks for no landing (the whole prompt travels), and an external pool attaches it to the first attempt's
     landing grant instead of opening another."""
 
-    def start(self, request_id: int, req: Any, k: int, pages: Dict[int, List[int]], ready_event: Any) -> None:
+    #: True: ``cancel`` never blocks, and ``poll`` returns CANCELLED once every transfer posted for the request has
+    #: ended (a cancel before anything was posted: CANCELLED at the next poll). The gate then keeps the request's pages
+    #: until CANCELLED. False (default): the lander is quiesced when ``cancel`` returns.
+    reports_cancelled = False
+
+    def start(self, request_id: int, req: Any, k: int, pages: Dict[int, List[int]],
+              ready_event: Any) -> Optional[float]:
+        """Begin landing; return the expected seconds to completion (the gate's deadline is then max(floor, 1.5 x
+        ETA)), or None (the floor, TRTLLM_PREFIX_STREAM_DEADLINE_MS, default 200 ms)."""
         raise NotImplementedError
 
     def poll(self, request_id: int) -> LandingState:
@@ -271,6 +280,10 @@ class _Entry:
     deadline: float
     fence: Any
     started: float
+    # a cancel was issued (deadline, FAILED, or the request left): the pages stay held until the lander quiesced
+    cancelling: str = ""  # "", "timeout", "failed", "dropped"
+    cancel_at: float = 0.0
+    quiesced: bool = False
 
 
 @dataclass
@@ -285,62 +298,126 @@ class GateStats:
     full_bytes: int = 0  # what their whole prompt would have been
     unlanded_after_release: int = 0  # E4' requests not landed here: failed for the router's retry (rung 3)
     wait_ms_by: Dict[str, List[float]] = field(default_factory=dict)  # admission -> outcome, per outcome
+    quiesce_ms: List[float] = field(default_factory=list)  # cancel -> CANCELLED (quiescing landers)
+    deadline_ms: List[float] = field(default_factory=list)  # each admitted request's deadline (from the lander's ETA)
+    freed_while_held: int = 0  # requests freed while their landing could still write their pages (must stay 0)
 
 
 class GenLandingGate:
     """E3 on the generation side (executor thread, rank-local, never blocks): requests with k > 0 wait here,
-    unpublished, until their landing is done (publish with k) or failed / past the deadline (publish with k = 0)."""
+    unpublished, until their landing is done (publish with k) or failed / past the deadline (publish with k = 0).
+
+    Deadline: ``max(deadline, 1.5 x ETA)`` when the lander's ``start`` returns an ETA in seconds, else ``deadline``.
+
+    Cancel completion. A lander that sets ``reports_cancelled = True`` has a non-blocking ``cancel``, and ``poll``
+    returns ``CANCELLED`` once every transfer it posted for the request has ended. With such a lander, a request whose
+    landing is cancelled (deadline), FAILED (the gate cancels it too), or that left (cancelled, failed elsewhere) stays
+    in the gate until ``CANCELLED``: it is published (k = 0) or handed back as dropped only then, and ``holds`` keeps
+    its pages from being freed (``DisaggTransferCoordinator.request_cancellation``). A lander without the flag is
+    treated as quiesced when ``cancel`` returns, as before.
+    """
+
+    ETA_FACTOR = 1.5
 
     def __init__(self, lander: Any, deadline: float, clock: Callable[[], float] = time.monotonic):
         self.lander = lander
         self.deadline = deadline
         self.clock = clock
+        self.quiesce = bool(getattr(lander, "reports_cancelled", False))
         self.entries: Dict[int, _Entry] = {}
         self.stats = GateStats()
 
     def __contains__(self, request_id: int) -> bool:
         return request_id in self.entries
 
+    def holds(self, request_id: int) -> bool:
+        """The gate still owns this request's pages: its landing may still write them (unpublished, or a cancel that
+        has not quiesced). They must not be freed or reused."""
+        return request_id in self.entries
+
     def admit(self, req: Any, k: int, pages: Dict[int, List[int]], fence: Any) -> None:
         rid = req.py_request_id
         now = self.clock()
-        self.lander.start(rid, req, k, pages, fence)
-        self.entries[rid] = _Entry(req, k, now + self.deadline, fence, now)
+        eta = self.lander.start(rid, req, k, pages, fence)
+        budget = self.deadline
+        if eta is not None:
+            budget = max(self.deadline, self.ETA_FACTOR * float(eta))
+        self.entries[rid] = _Entry(req, k, now + budget, fence, now)
         self.stats.admitted += 1
+        self.stats.deadline_ms.append(budget * 1e3)
+
+    def cancel(self, request_id: int, why: str = "dropped") -> None:
+        """Cancel a held request's landing (once per request); it leaves the gate once the lander quiesced. A request
+        that left (``why`` "dropped") is handed back as dropped even when its landing was cancelled before (deadline,
+        FAILED): it is then not published."""
+        e = self.entries.get(request_id)
+        if e is None:
+            return
+        if e.cancelling:
+            if why == "dropped":
+                e.cancelling = why
+            return
+        self.lander.cancel(request_id)
+        e.cancelling = why
+        e.cancel_at = self.clock()
+        if not self.quiesce:
+            e.quiesced = True
+
+    def forget(self, request_id: int) -> None:
+        """The request's pages were freed by a path that did not wait for the gate (it must not happen: counted, as
+        ``freed_while_held``). Its landing is cancelled; the entry is dropped once the lander quiesced."""
+        if request_id in self.entries:
+            self.stats.freed_while_held += 1
+            self.cancel(request_id, "dropped")
+
+    def cancels_pending(self) -> int:
+        """Cancelled landings the lander has not reported ended yet (their pages stay held)."""
+        return sum(1 for e in self.entries.values() if e.cancelling and not e.quiesced)
 
     def advance(self, live: Callable[[Any], bool]) -> Tuple[List[Tuple[Any, int, Any]], List[Any]]:
-        """(ready, dropped): ready = (req, k to publish with, fence); dropped = requests that left (``live`` false)."""
+        """(ready, dropped): ready = (req, k to publish with, fence); dropped = requests that left (``live`` false),
+        handed back only once nothing can write their pages any more."""
         ready, dropped = [], []
         now = self.clock()
         for rid, e in list(self.entries.items()):
-            if not live(e.req):
-                self.lander.cancel(rid)
+            if not e.cancelling:
+                if not live(e.req):
+                    self.cancel(rid, "dropped")
+                else:
+                    st = self.lander.poll(rid)
+                    if st.done:
+                        self._finish(rid, e, e.k, st.value, now, ready)
+                        continue
+                    if st == LandingState.FAILED:
+                        self.stats.fell_back_failed += 1
+                        self.cancel(rid, "failed")
+                    elif now >= e.deadline:
+                        self.stats.fell_back_timeout += 1
+                        self.cancel(rid, "timeout")
+                    else:
+                        continue
+            # a cancel is out: wait for the lander's CANCELLED (or nothing, for a lander that quiesces in cancel)
+            if self.quiesce and not e.quiesced:
+                if self.lander.poll(rid) != LandingState.CANCELLED:
+                    continue
+                self.stats.quiesce_ms.append((now - e.cancel_at) * 1e3)
+            e.quiesced = True
+            if e.cancelling == "dropped":
                 del self.entries[rid]
                 dropped.append(e.req)
                 self.stats.dropped += 1
-                continue
-            st = self.lander.poll(rid)
-            if st.done:
-                k = e.k
-                self.stats.landed[st.value] += 1
-                outcome = st.value
-            elif st == LandingState.FAILED:
-                k = 0
-                self.stats.fell_back_failed += 1
-                outcome = "failed"
-            elif now >= e.deadline:
-                self.lander.cancel(rid)
-                k = 0
-                self.stats.fell_back_timeout += 1
-                outcome = "timeout"
             else:
-                continue
-            del self.entries[rid]
-            waited = (now - e.started) * 1e3
-            self.stats.wait_ms.append(waited)
-            self.stats.wait_ms_by.setdefault(outcome, []).append(waited)
-            ready.append((e.req, k, e.fence))
+                self._finish(rid, e, 0, e.cancelling, now, ready)
         return ready, dropped
+
+    def _finish(self, rid: int, e: _Entry, k: int, outcome: str, now: float, ready: list) -> None:
+        if k:
+            self.stats.landed[outcome] += 1
+        del self.entries[rid]
+        waited = (now - e.started) * 1e3
+        self.stats.wait_ms.append(waited)
+        self.stats.wait_ms_by.setdefault(outcome, []).append(waited)
+        ready.append((e.req, k, e.fence))
 
 
 # --------------------------------------------------------------------------------------------- context-side queue

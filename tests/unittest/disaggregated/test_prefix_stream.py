@@ -178,6 +178,161 @@ def test_gate_done_failed_timeout_dropped():
     assert st.landed == {"done_staged": 1, "done_remote": 1}
 
 
+
+class PostingLander(FakeLander):
+    """A lander that reports cancel completion: ``cancel`` never blocks, and after it ``poll`` says CANCELLED only once
+    nothing it posted for the request is in flight (``inflight``: a posted write, such as a NIC read, that the test
+    ends). ``start`` returns ``eta`` (a value, or a callable of the request id)."""
+
+    reports_cancelled = True
+
+    def __init__(self, outcome, eta=None):
+        super().__init__(outcome)
+        self.eta = eta
+        self.inflight = set()
+
+    def start(self, rid, req, k, pages, fence):
+        super().start(rid, req, k, pages, fence)
+        return self.eta(rid) if callable(self.eta) else self.eta
+
+    def poll(self, rid):
+        if rid in self.cancelled:
+            return ps.LandingState.PENDING if rid in self.inflight else ps.LandingState.CANCELLED
+        return super().poll(rid)
+
+
+def _ids(ready):
+    return [(req.py_request_id, k) for req, k, _ in ready]
+
+
+def test_timeout_and_failed_publish_only_once_the_lander_quiesced():
+    """Past the deadline, or FAILED, the landing is cancelled and the request stays held (unpublished, its pages
+    neither freed nor written by the hand-off) until the lander reports CANCELLED; a cancel before anything was posted
+    is CANCELLED at the next poll."""
+    clock = Clock()
+    lander = PostingLander({1: ps.LandingState.PENDING, 2: ps.LandingState.FAILED, 3: ps.LandingState.PENDING})
+    gate = ps.GenLandingGate(lander, deadline=0.2, clock=clock)
+    for r in (1, 2, 3):
+        gate.admit(_req(1000, 31, rid=r), 31, {0: list(range(31))}, fence=None)
+    lander.inflight |= {1, 2}  # 1 and 2 have a write in flight; 3 posted nothing
+    clock.t = 0.25
+    ready, dropped = gate.advance(_live)
+    assert _ids(ready) == [(3, 0)] and dropped == []
+    assert sorted(lander.cancelled) == [1, 2, 3] and gate.holds(1) and gate.holds(2) and gate.cancels_pending() == 2
+    clock.t = 0.4
+    assert gate.advance(_live) == ([], [])  # writes in flight: nothing published
+    lander.inflight.discard(2)
+    ready, _ = gate.advance(_live)
+    assert _ids(ready) == [(2, 0)] and gate.holds(1)
+    clock.t = 0.5
+    lander.inflight.discard(1)
+    ready, _ = gate.advance(_live)
+    assert _ids(ready) == [(1, 0)] and not gate.entries
+    st = gate.stats
+    assert st.fell_back_timeout == 2 and st.fell_back_failed == 1 and sorted(lander.cancelled) == [1, 2, 3]
+    assert st.quiesce_ms == pytest.approx([0.0, 150.0, 250.0])
+    assert sorted(st.wait_ms_by) == ["failed", "timeout"] and st.landed == {}
+
+
+def test_a_request_that_left_is_handed_back_only_once_the_lander_quiesced():
+    """A request that left (or one the engine cancels: request_cancellation) is handed back as dropped, never
+    published, and only once the lander reports CANCELLED; a drop after a timeout's cancel still drops it."""
+    clock = Clock()
+    lander = PostingLander({r: ps.LandingState.PENDING for r in (1, 2, 3)})
+    gate = ps.GenLandingGate(lander, deadline=0.2, clock=clock)
+    reqs = {r: _req(1000, 31, rid=r) for r in (1, 2, 3)}
+    for r, req in reqs.items():
+        gate.admit(req, 31, {0: []}, fence=None)
+    lander.inflight |= {1, 3}
+    reqs[1].state = reqs[2].state = "cancelled"
+    ready, dropped = gate.advance(_live)
+    assert ready == [] and [r.py_request_id for r in dropped] == [2] and gate.holds(1)
+    clock.t = 0.25  # 3 times out with its write in flight, then leaves
+    assert gate.advance(_live) == ([], []) and 3 in lander.cancelled
+    gate.cancel(3, "dropped")
+    lander.inflight.clear()
+    ready, dropped = gate.advance(_live)
+    assert ready == [] and sorted(r.py_request_id for r in dropped) == [1, 3] and not gate.entries
+    assert sorted(lander.cancelled) == [1, 2, 3] and gate.stats.dropped == 3
+
+
+def test_deadline_from_the_landers_eta():
+    """The deadline is max(floor, 1.5 x ETA); the floor when start returns None."""
+    clock = Clock()
+    etas = {1: None, 2: 0.05, 3: 0.4}
+    lander = PostingLander({r: ps.LandingState.PENDING for r in etas}, eta=etas.get)
+    gate = ps.GenLandingGate(lander, deadline=0.2, clock=clock)
+    for r in etas:
+        gate.admit(_req(1000, 31, rid=r), 31, {0: []}, fence=None)
+    assert gate.stats.deadline_ms == pytest.approx([200.0, 200.0, 600.0])
+    clock.t = 0.25
+    ready, _ = gate.advance(_live)
+    assert sorted(_ids(ready)) == [(1, 0), (2, 0)] and gate.holds(3)
+    clock.t = 0.61
+    ready, _ = gate.advance(_live)
+    assert _ids(ready) == [(3, 0)]
+
+
+def _gen_coordinator(lander, clock):
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+
+    tx_cancelled, published = [], []
+    c = object.__new__(DisaggTransferCoordinator)
+    c._transceiver = SimpleNamespace(
+        kv_transfer_timeout_ms=None,
+        cancel_request=lambda req: tx_cancelled.append(req.py_request_id) or True,
+        abandon_unpublished_receive=lambda req: True,
+        request_and_receive_async=lambda req: published.append(req.py_request_id))
+    c._defer_unready_gen_receives = False
+    c._unpublished_gen_receives = {}
+    c._gen_only_fence_poll = False
+    c._prefix_hold = None
+    c._abandoned_cancelled_to_ctx = c._abandoned_notify_failed = 0
+    c._timed_out_ctx_cancelled_ids, c._timed_out_gen_cancelled_ids = set(), set()
+    c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB)
+    c._prefix_gate = ps.GenLandingGate(lander, 0.2, clock)
+    return c, tx_cancelled, published
+
+
+def test_request_cancellation_keeps_the_pages_until_the_lander_quiesced():
+    """The executor's cancel path (request_cancellation False = not yet safe to free) for a request the gate holds:
+    its landing is cancelled, and only once CANCELLED is it dropped (the context peer told, nothing published) and
+    the transceiver's cancel reports it safe to free."""
+    from tensorrt_llm.bindings import LlmRequestState
+
+    clock = Clock()
+    lander = PostingLander({1: ps.LandingState.PENDING})
+    c, tx_cancelled, published = _gen_coordinator(lander, clock)
+    req = SimpleNamespace(py_request_id=1, state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS)
+    c._prefix_gate.admit(req, 31, {0: []}, None)
+    lander.inflight.add(1)
+    assert c.request_cancellation(req) is False and lander.cancelled == [1]
+    c._advance_prefix_landings()
+    assert c.request_cancellation(req) is False and lander.cancelled == [1]  # still writing; one cancel
+    lander.inflight.clear()
+    c._advance_prefix_landings()
+    assert not c._prefix_gate.holds(1) and c._abandoned_cancelled_to_ctx == 1 and published == []
+    assert c.request_cancellation(req) is True and tx_cancelled == [1]
+
+
+def test_a_free_that_skipped_the_gate_is_counted_and_never_published():
+    from tensorrt_llm.bindings import LlmRequestState
+
+    clock = Clock()
+    lander = PostingLander({1: ps.LandingState.PENDING})
+    c, _, published = _gen_coordinator(lander, clock)
+    req = SimpleNamespace(py_request_id=1, state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS)
+    c._prefix_gate.admit(req, 31, {0: []}, None)
+    lander.inflight.add(1)
+    c.forget_request(1)
+    assert c._prefix_gate.stats.freed_while_held == 1 and lander.cancelled == [1]
+    lander.inflight.clear()
+    clock.t = 1.0
+    c._advance_prefix_landings()
+    assert published == [] and not c._prefix_gate.entries
+    c.forget_request(2)  # a request the gate never held: nothing counted
+    assert c._prefix_gate.stats.freed_while_held == 1
+
 def test_lockstep_ranks_decide_independently_and_stay_consistent():
     """DEP (attention DP): each rank gates its own requests; TP: one request on every rank, each rank publishing its
     own table. The gate is rank-local and adds no collective, so every rank runs the same collective sequence
@@ -350,13 +505,95 @@ def test_prefill_end_release_on_yes_marks_the_response(e4p):
     resp = SimpleNamespace(result=SimpleNamespace())
     req.py_disaggregated_params.ctx_usage = None
     attach_ctx_usage(req, resp)
-    assert resp.result.prefix_stream_released == 31
+    assert resp.result.prefix_stream_released == 31 and resp.result.prefix_stream_blocks == 31
     # a request whose response already left is never released at prefill end (its generation side would not know)
     late = _req(1000, 31, rid=6)
     late.py_prefix_ctx_responded = True
     c._ask_prefix_release_verdict(late)
     assert released == [(5, 31)] and not getattr(late, "py_prefix_stream_released", 0)
 
+
+
+def test_k_travels_back_before_the_verdict_and_not_for_a_retry():
+    """The context response carries k (prefix_stream_blocks) even when the response is created before the prefill-end
+    verdict ran (the request's own k then); a retry asks for none."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import attach_ctx_usage
+
+    ps._reset_for_tests(True)
+    try:
+        req = _req(1000, 40, rid=5)
+        req.py_disaggregated_params.ctx_usage = None
+        req.py_disaggregated_params.retry_of = None
+        resp = SimpleNamespace(result=SimpleNamespace())
+        attach_ctx_usage(req, resp)
+        assert resp.result.prefix_stream_blocks == 40  # unclamped here; the generation side clamps it
+        req.py_disaggregated_params.retry_of = 5
+        resp = SimpleNamespace(result=SimpleNamespace())
+        attach_ctx_usage(req, resp)
+        assert not hasattr(resp.result, "prefix_stream_blocks")
+    finally:
+        ps._reset_for_tests(None)
+
+
+class _Hooks:
+    def __init__(self):
+        self.released = []
+
+    def on_prefix_released(self, req, k):
+        self.released.append((req.py_request_id, k))
+
+
+@pytest.fixture
+def hooks(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import kv_hooks
+
+    h = _Hooks()
+    monkeypatch.setattr(kv_hooks, "_active", h)
+    return h
+
+
+def test_hook_hears_the_prefill_end_release(e4p, hooks):
+    c, released, _ = _ctx_coordinator()
+    req = _req(1000, 31, rid=5)
+    c._ask_prefix_release_verdict(req)
+    assert released == [(5, 31)] and hooks.released == [(5, 31)]
+
+
+def test_hook_hears_the_release_at_receive(hooks):
+    """E4: the receivers left [0, k) out; the release then calls on_prefix_released(req, k) once."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+    from tensorrt_llm.bindings import LlmRequestState
+
+    req = SimpleNamespace(py_request_id=7, request_id=7, py_disaggregated_params=None,
+                          state=LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS)
+    triggers = [[(7, 25)], [(7, 25)]]
+    released = []
+    c = object.__new__(DisaggTransferCoordinator)
+    c._transceiver = SimpleNamespace(take_prefix_release_triggers=lambda: triggers.pop(0) if triggers else [])
+    c._transfers = SimpleNamespace(requests_in_transfer=lambda: {7: req})
+    c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB,
+                                          release_prefix_blocks=lambda r, k: released.append((r.py_request_id, k)) or k)
+    c._prefix_hold = ps.HoldStats()
+    c._prefix_triggers = {}
+    c._prefix_released = set()
+    c._release_landed_prefixes()
+    c._release_landed_prefixes()  # the same trigger again: released once
+    assert released == [(7, 25)] and hooks.released == [(7, 25)]
+
+
+def test_hook_declared_only_with_prefix_streaming(monkeypatch):
+    import importlib
+
+    from tensorrt_llm._torch.pyexecutor import kv_hooks
+
+    try:
+        monkeypatch.setenv("TRTLLM_PREFIX_STREAM", "1")
+        assert "on_prefix_released" in importlib.reload(kv_hooks).OPTIONAL_METHODS
+        monkeypatch.setenv("TRTLLM_PREFIX_STREAM", "0")
+        assert "on_prefix_released" not in importlib.reload(kv_hooks).OPTIONAL_METHODS
+    finally:
+        monkeypatch.delenv("TRTLLM_PREFIX_STREAM", raising=False)
+        importlib.reload(kv_hooks)
 
 def test_prefill_end_release_off_by_default(monkeypatch):
     ps._reset_for_tests(True)
@@ -374,6 +611,7 @@ def test_prefill_end_release_off_by_default(monkeypatch):
         req.py_disaggregated_params.ctx_usage = None
         attach_ctx_usage(req, resp)
         assert not hasattr(resp.result, "prefix_stream_released")
+        assert resp.result.prefix_stream_blocks == 31  # k still travels back: the generation side lands it
     finally:
         ps.set_release_verdict(old)
         ps._reset_for_tests(None)

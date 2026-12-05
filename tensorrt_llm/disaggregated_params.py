@@ -71,6 +71,9 @@ class DisaggregatedParams:
         gen_rank_hint (int): With gen_server_hint, the attention-DP rank of that generation server the router expects
          the request to be bound to (TRTLLM_DISAGG_GEN_RANK_HINT; no reservation): the generation server's placement
          takes it within a slack (TLLM_ADP_GEN_RANK_HINT=1), and an external KV pool stages toward that rank's node.
+        gen_server_id (str): With gen_server_hint, the hinted generation server's id as its ranks name it (the
+         instance_name its /server_info reports, the same on every rank): an external KV pool matches it, with
+         gen_rank_hint, against what its generation ranks declare. Set only when the server reports one.
     """
 
     request_type: Optional[str] = None
@@ -92,6 +95,7 @@ class DisaggregatedParams:
     retry_of: Optional[int] = None
     prefix_stream_released: Optional[bool] = None
     gen_rank_hint: Optional[int] = None
+    gen_server_id: Optional[str] = None
 
     # E-P Disaggregated Params
     multimodal_embedding_handles: Optional[List[Dict[str, Any]]] = (

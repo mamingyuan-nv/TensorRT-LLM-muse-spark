@@ -682,6 +682,12 @@ class GenerationResultBase:
                 )
                 # Prefix streaming: the context released the first k prefix blocks at prefill end (set on the result
                 # only then); the generation side must land them itself.
+                requested_blocks = getattr(response_result,
+                                           "prefix_stream_blocks", None)
+                if requested_blocks:
+                    self._disaggregated_params = dataclasses.replace(
+                        self._disaggregated_params,
+                        prefix_stream_blocks=int(requested_blocks))
                 released_blocks = getattr(response_result,
                                           "prefix_stream_released", None)
                 if released_blocks:

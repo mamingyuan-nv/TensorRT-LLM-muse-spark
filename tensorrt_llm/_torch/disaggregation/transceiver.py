@@ -1772,12 +1772,22 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # is stamped into ContextPhaseParams by respond_and_send_async() after
         # the prefill is scheduled.
         ctx_dp_rank = None if self._mapping.enable_attention_dp else self._dp_rank
-        return {
+        params = {
             "ctx_dp_rank": ctx_dp_rank,
             "ctx_info_endpoint": [self._context_info_endpoint]
             if self._context_info_endpoint
             else None,
         }
+        if prefix_stream.enabled():
+            # this server's id for prefix streaming's hints (the same string on every rank: instance_name); the
+            # serving front end moves it out of the disaggregated params into /server_info's "instance_name"
+            params["instance_name"] = self._instance_name
+        return params
+
+    @property
+    def instance_name(self) -> str:
+        """This server instance's id, the same on every rank (rank 0's uuid, broadcast at start-up)."""
+        return self._instance_name
 
     def prepare_context_requests(self, requests: List[LlmRequest]) -> None:
         # Place new generation-first context requests into wait state, then

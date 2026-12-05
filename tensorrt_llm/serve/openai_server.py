@@ -3579,9 +3579,13 @@ class OpenAIServer(_VideoRoutesMixin):
         # TRTLLM_KV_L1_GLOBAL: every attention-DP rank's side-channel endpoint,
         # for the orchestrator's donor hints; not a disaggregated param.
         kv_l1_endpoints = disaggregated_params.pop("kv_l1_endpoints", None)
+        # prefix streaming: the instance's id (its ranks declare the same one), for the router's hints
+        instance_name = disaggregated_params.pop("instance_name", None)
         content = {"disaggregated_params": disaggregated_params}
         if kv_l1_endpoints:
             content["kv_l1_endpoints"] = kv_l1_endpoints
+        if instance_name:
+            content["instance_name"] = instance_name
         args = getattr(self.generator, "args", None)
         if args is not None:
             if args.max_batch_size is not None:
