@@ -64,6 +64,14 @@ checks that it was given this step's attention metadata and the fold's own
 output tensors, and raises ``FoldStateError`` otherwise; a step whose fold was
 not taken by all of them raises too. A worker class composed on top of this
 one must pass the accepted tokens and counts through unchanged.
+
+With ``MUSESPARK_OPEN_TEP8_POST_VERIFY_FUSED=1`` (``post_verify.py``, default off) the same
+class also covers the rejection-sampling verify, which the fold does not take: its
+``_sample_and_accept_draft_tokens_rejection`` runs the bookkeeping after the chain kernel
+(the counts, the forced override, the ``_seq_lens_cuda`` copy, the rewind and the
+``kv_lens_cuda`` bump) as one launch, and ``_prepare_attn_metadata_for_dflash`` /
+``_prepare_kv_for_draft_forward`` take its values on a step the fold did not run; on a step
+whose counts the sharded verify produced, those two methods' three launches are one.
 """
 
 from __future__ import annotations
@@ -89,6 +97,7 @@ from ...ops.spec.draft_path_walk_tail import draft_path_walk_tail
 from ..draft_head import head as _draft_head
 from ..drafter_block_decode import block_decode as _block_decode
 from ..replicated_embedding import embedding as _replicated_embedding
+from . import post_verify as _post_verify
 
 #: The drafter block width the fold writes positions for.
 MAX_BLOCK = 64
@@ -178,6 +187,8 @@ class _Step:
     tail: Optional[_Tail] = None
     #: The ``FOLD_CONSUMERS`` that have taken ``fold``.
     consumed: set = field(default_factory=set)
+    #: ``MUSESPARK_OPEN_TEP8_POST_VERIFY_FUSED``: the step's post-verify record (``post_verify.Record``).
+    post_verify: Optional[_post_verify.Record] = None
 
 
 _FORWARD_ARGS = (
@@ -239,6 +250,7 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
                 f"[musespark_open] verify_fold: the step's fold was not taken by {missing}; the step "
                 "does not follow DFlashWorker._forward_impl's order that the fold relies on"
             )
+        _post_verify.finish(step.post_verify)
         return outputs
 
     def _fold_current(self) -> Optional[_Step]:
@@ -386,10 +398,41 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
             self._kv_rewind_pending = True
         return fold.accepted, fold.num_accepted
 
+    # ------------------------------------------------------------------
+    # post_verify_fused: the rejection verify's bookkeeping in one launch
+    # ------------------------------------------------------------------
+    def _sample_and_accept_draft_tokens_rejection(
+        self, logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata
+    ):
+        if _post_verify.ENABLED:
+            step = self._fold_current()
+            plan = _post_verify.rejection_plan(
+                self,
+                SpecLoopFoldDFlashWorker,
+                step,
+                logits,
+                draft_tokens,
+                draft_probs,
+                num_contexts,
+                batch_size,
+                spec_metadata,
+            )
+            if plan is not None:
+                return _post_verify.fused_rejection(
+                    self, step, plan, logits, draft_tokens, draft_probs, batch_size, spec_metadata
+                )
+        return super()._sample_and_accept_draft_tokens_rejection(
+            logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata
+        )
+
     def _prepare_attn_metadata_for_dflash(self, attn_metadata, spec_metadata):
         method = "_prepare_attn_metadata_for_dflash"
         step = self._fold_folded()
         if step is None:
+            if _post_verify.ENABLED and _post_verify.take_attn_metadata(
+                self, SpecLoopFoldDFlashWorker, self._fold_current(), attn_metadata, spec_metadata
+            ):
+                return
             return super()._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)
         if attn_metadata is not step.attn_metadata:
             raise self._fold_refuse(method, "another attention metadata than the step's")
@@ -409,6 +452,15 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
         method = "_prepare_kv_for_draft_forward"
         step = self._fold_folded()
         if step is None:
+            if _post_verify.ENABLED and _post_verify.take_kv(
+                self,
+                self._fold_current(),
+                attn_metadata,
+                num_accepted_tokens,
+                num_contexts,
+                batch_size,
+            ):
+                return
             return super()._prepare_kv_for_draft_forward(
                 attn_metadata, num_accepted_tokens, num_contexts, batch_size
             )
@@ -830,6 +882,9 @@ def install(
     if reason is not None:
         raise ValueError(f"[musespark_open] {','.join(selected)} cannot run here: {reason}")
     preamble = bool(preamble and verify_fold)
+    if _post_verify.CHECK and torch.cuda.is_available():
+        # The comparison's device counters, allocated here, outside any capture.
+        _post_verify.checker(torch.device("cuda", torch.cuda.current_device()))
     if isinstance(spec_worker, SpecLoopFoldDFlashWorker):
         changed = (
             spec_worker._fold_verify,

@@ -120,6 +120,13 @@ FUSED_PREP_EARLY_REFRESH_CHECK = _sm107_env("MUSESPARK_OPEN_TEP8_FUSED_PREP_EARL
 EARLY_REFRESH_CHECK_LOG_S = 30.0
 CTX_KV_GLUE_ENV = "MUSESPARK_OPEN_CTX_KV_GLUE"
 CTX_KV_GLUE = _sm107_env(CTX_KV_GLUE_ENV, "0") == "1"
+#: Opt-in: ``MUSESPARK_OPEN_TEP8_DRAFT_KV_APPEND_FUSED=1`` runs the side chain's paged context-K/V store
+#: (``_store_context_kv_paged``: two ``.contiguous()`` copies and a flashinfer append per drafter layer, after
+#: two int32 casts) as one launch (``ops/spec/draft_kv_append.py``), the same bytes to the same pages, on the
+#: steps the fused paged bookkeeping (``MUSESPARK_OPEN_DRAFTER_FUSED_PREP``) does not take.
+#: ``..._CHECK=1`` keeps the built-in appends and counts on the device the steps the launch would write
+#: otherwise. Unset: the built-in store.
+DRAFT_KV_APPEND_FUSED = os.environ.get("MUSESPARK_OPEN_TEP8_DRAFT_KV_APPEND_FUSED", "0") == "1"
 
 try:
     import triton
@@ -455,6 +462,12 @@ class ContextKvFork:
         self.declined: Optional[Callable[..., None]] = None
         #: The fused paged bookkeeping (``MUSESPARK_OPEN_DRAFTER_FUSED_PREP=1``), or None (default off).
         self.prep = _fused_prep_from_env()
+        if DRAFT_KV_APPEND_FUSED:
+            from ...ops.spec import draft_kv_append as _draft_kv_append
+
+            if _draft_kv_append.CHECK:
+                # The comparison's device counters, allocated here, outside any capture.
+                _draft_kv_append.checker(torch.device("cuda", torch.cuda.current_device()))
         #: ``(id(attn_metadata), requests, capture)`` of a step whose page-table decode ran at ``arm``, or None.
         self._early_refresh: Optional[tuple] = None
         #: FUSED_PREP_EARLY_REFRESH_CHECK's device counters (requests compared, requests differing, steps) and their
@@ -845,6 +858,15 @@ class ContextKvFork:
         gen_hs = spec_metadata.captured_hidden_states[
             : num_gens * (k + 1), : spec_metadata.hidden_size * spec_metadata.num_capture_layers
         ]
+        if DRAFT_KV_APPEND_FUSED and worker._ctx_paged:
+            from ...ops.spec import draft_kv_append as _draft_kv_append
+
+            # The store's per-layer paged appends as one launch (``draft_kv_append``).
+            with _draft_kv_append.scope(worker):
+                worker._store_step_context(
+                    self.draft_model, gen_hs, slots, self.rows[:num_gens], worker._ctx_len[slots]
+                )
+            return gen_hs
         worker._store_step_context(
             self.draft_model, gen_hs, slots, self.rows[:num_gens], worker._ctx_len[slots]
         )
