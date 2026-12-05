@@ -170,6 +170,9 @@ _CL8_TEP8_BASE_MAX_REQUESTS = 8
 #: one-CTA build (the capped build spills and is slower there). Unset or "0" = unchanged.
 _CL8_2CTA = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA", "0") == "1"
 _CL8_SMEM_2CTA = 100 * 1024
+#: MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT=1 (with its MUSESPARK_OPEN_TEP8_SWA_CL8_FAST* knobs): the TEP8 CL8 steps run the exact
+#: CL8 build or its swa_cl8f / f2 restructures (mk_swa_cl8f.py, the t48 SWA family). Unset: unchanged.
+_MK_CL8X = _sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT", "0") == "1"
 #: MUSESPARK_OPEN_TEP8_SWA_CL4_MAX_REQUESTS=M (default 0 = off; 17..31, other positive values clamp into it): TEP8
 #: decode steps of more requests than the layer takes without it (8, or MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS
 #: under the CL8 gate) and at most M run the sliding-window block as CL4: the CL8 source built with a 4-CTA cluster
@@ -1546,8 +1549,9 @@ def _cl8_launch(
     rope,
     cluster: int = 8,
     late: bool = False,
+    rs: int = 1,
 ):
-    """``late`` (``MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS``): no programmatic-serialization attribute (the grid
+    """``rs``: the row split of mk_swa_cl8f's swa_cl8f (clusters per (request, KV head)). ``late`` (``MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS``): no programmatic-serialization attribute (the grid
     starts once its predecessor has completed) while the kernel's ``pdl`` argument stays ``enable_pdl`` (its wait,
     then a no-op, and its early trigger of the dependent)."""
     import ctypes
@@ -1565,7 +1569,7 @@ def _cl8_launch(
     ghs = gate.stride(1) if gate.dim() == 3 else HEAD_DIM
     cfg = cu.CUlaunchConfig()
     # one cluster of ``cluster`` CTAs (8: CL8, 4: CL4) per (request, KV head)
-    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = cluster, hkv, reqs
+    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = cluster, hkv * int(rs), reqs
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 320, 1, 1
     cfg.sharedMemBytes = fn[2]
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream)
@@ -3830,9 +3834,20 @@ class SwaBlockMultiAttention(OpWrapper):
             )
         ):
             # The one-cluster SWA block at TEP8 (MUSESPARK_OPEN_TEP8_SWA_CL8=1).
-            fn = _cl8_tep8_function(
-                qkv.device, rope and positions.dtype == torch.int64, num_kv_heads, reqs
-            )
+            cl8_rs = 1
+            if _MK_CL8X:
+                from . import mk_swa_cl8f
+
+                fn, cl8_rs, _ = mk_swa_cl8f.tep8_function(
+                    qkv.device, rope and positions.dtype == torch.int64, num_kv_heads, reqs
+                )
+            else:
+                fn = None
+            if fn is None:
+                cl8_rs = 1
+                fn = _cl8_tep8_function(
+                    qkv.device, rope and positions.dtype == torch.int64, num_kv_heads, reqs
+                )
             if fn is not None:
                 out = torch.empty(
                     (total, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device
@@ -3855,6 +3870,7 @@ class SwaBlockMultiAttention(OpWrapper):
                     enable_pdl and _CL8_PDL,
                     rope,
                     late=bool(_CL8_TEP8_LATE_MIN_REQUESTS) and reqs >= _CL8_TEP8_LATE_MIN_REQUESTS,
+                    rs=cl8_rs,
                 )
         if (
             _CL4_TEP8_MAX_REQUESTS
