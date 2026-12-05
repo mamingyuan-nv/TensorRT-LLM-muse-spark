@@ -8,6 +8,7 @@ hold a reference to it: services are injected, executor-owned behavior is
 reached through the ``interfaces`` Protocols.
 """
 
+import atexit
 import os
 import time
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
@@ -201,6 +202,8 @@ class DisaggTransferCoordinator:
                 f"prefix streaming on: lander {type(lander).__name__ if lander is not None else None}, "
                 f"landing deadline {prefix_stream.deadline_s() * 1e3:.0f} ms"
             )
+            # the final counts: the periodic line can miss the last events before the process exits
+            atexit.register(lambda: logger.info(f"{self.prefix_stream_summary()} (final)"))
 
     # -- prefix streaming (TRTLLM_PREFIX_STREAM; prefix_stream.py) ----------
 
