@@ -58,6 +58,16 @@ LIBRARY_NAME = "musespark_open_online_replicas"
 _LOCK = threading.Lock()
 _LOADED: Optional[str] = None
 
+#: ``fast=True`` (``MUSESPARK_OPEN_TEP8_ONLINE_ASSIGN_FAST``, default off): the TEP8 calls without tile pricing run
+#: ``assignFastKernel`` (``_online_replicas/online_replicas_fast.cu``), the same outputs with the placement on all eight
+#: warps (the route tail's ``place_online_fast.cuh``, included unchanged). A library of its own: the default library's
+#: sources and build are untouched.
+FAST_SOURCES = ("online_replicas_fast.cu",)
+ROUTE_TAIL_DIR = SOURCE_DIR.parent / "_route_tail"
+FAST_HEADERS = ("place_online_fast.cuh",)
+FAST_LIBRARY_NAME = "musespark_open_online_replicas_fast"
+_FAST_LOADED: Optional[str] = None
+
 
 def arch_target() -> str:
     capability = torch.cuda.get_device_capability()
@@ -102,6 +112,41 @@ def load_library() -> str:
         return _LOADED
 
 
+@functools.lru_cache(maxsize=None)
+def fast_source_digest() -> str:
+    digest = hashlib.sha256()
+    for name in FAST_SOURCES:
+        digest.update(name.encode() + b"\0")
+        digest.update((SOURCE_DIR / name).read_bytes())
+    for name in FAST_HEADERS:
+        digest.update(name.encode() + b"\0")
+        digest.update((ROUTE_TAIL_DIR / name).read_bytes())
+    digest.update("\0".join(NVCC_FLAGS).encode())
+    return digest.hexdigest()[:12]
+
+
+def load_fast_library() -> str:
+    """Build (if needed) and load the fast library once per process; returns its path or name."""
+    global _FAST_LOADED
+    with _LOCK:
+        if _FAST_LOADED is None:
+            from torch.utils.cpp_extension import load
+
+            target = arch_target()
+            name = f"{FAST_LIBRARY_NAME}_sm{target}_{fast_source_digest()}"
+            path = load(
+                name=name,
+                sources=[str(SOURCE_DIR / FAST_SOURCES[0])],
+                extra_cuda_cflags=list(NVCC_FLAGS)
+                + [f"-gencode=arch=compute_{target},code=sm_{target}"],
+                extra_include_paths=[str(ROUTE_TAIL_DIR)],
+                is_python_module=False,
+                verbose=False,
+            )
+            _FAST_LOADED = str(path) if path else name
+        return _FAST_LOADED
+
+
 def meta_sizes(rows: int, window: int, tile: int) -> Dict[str, int]:
     """Element counts of the prerouted op's routing tables (``ring_buddy_assign.meta_sizes``)."""
     slots = rows * TOP_K
@@ -126,6 +171,7 @@ def online_replica_assign(
     split: int = 1,
     member: int = 0,
     cost: Optional[Tuple[int, int]] = None,
+    fast: bool = False,
 ):
     """``(local_ids, weights_bf16, stats[, meta])`` of one step on ``rank`` (see the module docstring).
 
@@ -134,11 +180,16 @@ def online_replica_assign(
     as a dict (``rows`` and ``tile`` included, as ``ring_buddy_assign`` returns them). ``split`` / ``member``
     (EP16: ``split`` ranks share one TEP8 rank's stack): the experts placed on ``rank`` are dealt in id order, the
     k-th to ``member`` k mod ``split``; ``split = 1`` is TEP8. ``cost = (A, B)`` (0.1 us; with ``meta_tile``):
-    tile pricing after the count-optimal placement.
+    tile pricing after the count-optimal placement. ``fast`` (TEP8 without tile pricing: ``split = 1``, no ``cost``;
+    otherwise ignored): the eight-warp kernel of ``FAST_SOURCES``, same outputs.
     """
     if cost is not None and meta_tile is None:
         raise ValueError("online_replica_assign: tile pricing needs the call's meta_tile")
-    load_library()
+    fast = bool(fast) and split == 1 and cost is None
+    if fast:
+        load_fast_library()
+    else:
+        load_library()
     device = selected.device
     local_ids = torch.empty_like(selected)
     weights_bf16 = torch.empty(selected.shape, dtype=torch.bfloat16, device=device)
@@ -150,25 +201,42 @@ def online_replica_assign(
         meta = {
             name: torch.empty(count, dtype=torch.int32, device=device) for name, count in sizes.items()
         }
-    torch.ops.musespark_open_online_replicas.assign(
-        selected,
-        weights,
-        table,
-        counts,
-        local_ids,
-        weights_bf16,
-        stats,
-        *((meta[name] for name in META_FIELDS) if meta is not None else (None,) * len(META_FIELDS)),
-        int(rank),
-        int(window),
-        int(meta_tile or 8),
-        int(split),
-        int(member),
-        int(cost[0]) if cost is not None else 0,
-        int(cost[1]) if cost is not None else 0,
-        bool(pdl),
-        bool(trigger),
-    )
+    if fast:
+        torch.ops.musespark_open_online_replicas_fast.assign(
+            selected,
+            weights,
+            table,
+            counts,
+            local_ids,
+            weights_bf16,
+            stats,
+            *((meta[name] for name in META_FIELDS) if meta is not None else (None,) * len(META_FIELDS)),
+            int(rank),
+            int(window),
+            int(meta_tile or 8),
+            bool(pdl),
+            bool(trigger),
+        )
+    else:
+        torch.ops.musespark_open_online_replicas.assign(
+            selected,
+            weights,
+            table,
+            counts,
+            local_ids,
+            weights_bf16,
+            stats,
+            *((meta[name] for name in META_FIELDS) if meta is not None else (None,) * len(META_FIELDS)),
+            int(rank),
+            int(window),
+            int(meta_tile or 8),
+            int(split),
+            int(member),
+            int(cost[0]) if cost is not None else 0,
+            int(cost[1]) if cost is not None else 0,
+            bool(pdl),
+            bool(trigger),
+        )
     if meta is not None:
         meta["e2p"] = meta["e2p"].view(selected.shape[0], TOP_K)
         meta["rows"] = selected.shape[0]
