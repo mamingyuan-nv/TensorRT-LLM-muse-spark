@@ -327,6 +327,8 @@ class HoldStats:
     def __init__(self) -> None:
         self.released_ms: List[float] = []
         self.to_end_ms: List[float] = []
+        self.saved_ms: List[float] = []  # released at receive: release -> the transfer's end, held no longer
+        self.released_to_end_ms: List[float] = []  # the same requests' prefill end -> transfer end (their hold today)
         self.released_blocks = 0
         self.available_gain = 0  # free + evictable pages the releases added to the GPU pools
         self.triggers = 0  # E4 triggers the transfer worker reported
@@ -343,7 +345,9 @@ class HoldStats:
 
     def summary(self) -> str:
         return (f"prefix_stream ctx hold (prefill end -> prefix pages released) ms: E4 {self._pct(self.released_ms)}; "
-                f"held to transfer end {self._pct(self.to_end_ms)}; released pages {self.released_blocks}, "
+                f"held to transfer end {self._pct(self.to_end_ms)}; E4-released requests' prefill end -> transfer "
+                f"end (their hold without E4) {self._pct(self.released_to_end_ms)}; E4 release -> transfer end (hold "
+                f"saved) {self._pct(self.saved_ms)}; released pages {self.released_blocks}, "
                 f"available pages gained {self.available_gain}; triggers {self.triggers}; release verdict queries us "
                 f"{self._pct(self.verdict_us)}")
 

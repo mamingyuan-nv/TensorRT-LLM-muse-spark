@@ -289,6 +289,7 @@ class DisaggTransferCoordinator:
                 if before is not None and after is not None:
                     self._prefix_hold.available_gain += after - before
                 self._prefix_released.add(req.py_request_id)
+                req.py_prefix_released_at = now
                 start = getattr(req, "py_prefix_prefill_end", None)
                 if start is not None:
                     self._prefix_hold.released_ms.append((now - start) * 1e3)
@@ -332,9 +333,18 @@ class DisaggTransferCoordinator:
                                "which this build does not implement; the prefix is released at receive")
 
     def _note_prefix_transfer_end(self, request: LlmRequest) -> None:
+        """At the transfer's release: a request that kept its prefix records its whole hold (today's); one released at
+        receive records how much earlier than its transfer end the prefix went (what release at receive saves)."""
+        now = time.monotonic()
         start = getattr(request, "py_prefix_prefill_end", None)
-        if start is not None and request.py_request_id not in self._prefix_released:
-            self._prefix_hold.to_end_ms.append((time.monotonic() - start) * 1e3)
+        if request.py_request_id in self._prefix_released:
+            released_at = getattr(request, "py_prefix_released_at", None)
+            if released_at is not None:
+                self._prefix_hold.saved_ms.append((now - released_at) * 1e3)
+            if start is not None:
+                self._prefix_hold.released_to_end_ms.append((now - start) * 1e3)
+        elif start is not None:
+            self._prefix_hold.to_end_ms.append((now - start) * 1e3)
         self._prefix_released.discard(request.py_request_id)
 
     def prefix_stream_summary(self) -> Optional[str]:
