@@ -1010,6 +1010,8 @@ class _StepBoundaryA:
     def __init__(self) -> None:
         self.counts: Counter = Counter()
         self._metadata_classes: set = set()
+        #: ``_BOUNDARY_A_CHECK``: the metadata objects already logged.
+        self._seen_objects: set = set()
         self._worker_ids: set = set()
         #: table data pointer -> (weak reference to the table tensor, the slot ids its leading rows are known to hold);
         #: an entry counts only for the same tensor object (a reallocated table at a reused address starts unknown).
@@ -1021,6 +1023,17 @@ class _StepBoundaryA:
     def attach(self, spec_metadata: Any) -> None:
         if spec_metadata is None:
             return
+        if _BOUNDARY_A_CHECK and id(spec_metadata) not in self._seen_objects:
+            # Which objects share which tables (the record's premise), once per object.
+            self._seen_objects.add(id(spec_metadata))
+            ptr = lambda t: hex(t.data_ptr()) if isinstance(t, torch.Tensor) else None  # noqa: E731
+            logger.info(
+                f"[musespark_open] step_boundary_a check: metadata object {id(spec_metadata):#x} "
+                f"{type(spec_metadata).__name__} is_cuda_graph={getattr(spec_metadata, 'is_cuda_graph', None)} "
+                f"max_num_requests={getattr(spec_metadata, 'max_num_requests', None)} batch_slot_ids "
+                f"{ptr(getattr(spec_metadata, 'batch_slot_ids', None))} draft_probs "
+                f"{ptr(getattr(spec_metadata, 'draft_probs', None))}"
+            )
         cls = type(spec_metadata)
         if cls not in self._metadata_classes and callable(getattr(cls, "_upload_batch_slot_ids", None)):
             self._metadata_classes.add(cls)
