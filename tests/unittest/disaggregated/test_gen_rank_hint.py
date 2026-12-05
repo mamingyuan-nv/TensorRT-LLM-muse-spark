@@ -111,3 +111,38 @@ def test_router_rank_hints_spread_and_are_consumed():
         assert await router.hint_rank("g1", 4) == ranks[0]  # the consumed one is the least hinted again
 
     asyncio.run(go())
+
+
+# ----------------------------------------------------------------------- retries first (TLLM_DISAGG_RETRY_FIRST)
+def _retry_item(rid, retry_of):
+    item = _item(rid, 10)
+    item.request.py_disaggregated_params = DisaggregatedParams(request_type="generation_only", retry_of=retry_of)
+    return item
+
+
+def _queue_after(waiting, new, retries_first):
+    from tensorrt_llm._torch.pyexecutor.request_utils import enqueue_new_requests
+    from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
+
+    q = FCFSWaitingQueue()
+    q.add_requests(waiting)
+    enqueue_new_requests(q, new, retries_first)
+    return [i.id for i in q]
+
+
+def test_retries_go_first_once_in_arrival_order():
+    waiting = [_item(1, 10), _item(2, 10)]
+    new = [_retry_item(5, 50), _item(6, 10), _retry_item(7, 70)]
+    assert _queue_after(waiting, new, retries_first=True) == [5, 7, 1, 2, 6]
+    assert _queue_after(waiting, new, retries_first=False) == [1, 2, 5, 6, 7]  # off: today's order
+
+
+def test_every_rank_orders_retries_the_same_from_the_light_view():
+    waiting = [_item(1, 10), _item(2, 10)]
+    full = _queue_after(waiting, [_retry_item(5, 50), _item(6, 10), _retry_item(7, 70)], True)
+    light_waiting = [light_request_queue_item(i) for i in (_item(1, 10), _item(2, 10))]
+    light_new = [light_request_queue_item(i) for i in (_retry_item(5, 50), _item(6, 10), _retry_item(7, 70))]
+    assert _queue_after(light_waiting, light_new, True) == full
+    view = light_new[0].request.py_disaggregated_params
+    assert view.retry_of == 50 and "retry_of" not in light_new[1].request.py_disaggregated_params.__reduce_ex__(
+        pickle.HIGHEST_PROTOCOL)[2][1]

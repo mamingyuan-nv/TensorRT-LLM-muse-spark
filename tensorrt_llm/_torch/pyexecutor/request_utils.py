@@ -25,14 +25,44 @@ from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_re
 
 class LightDisaggregatedParams:
     """The disaggregated parameters that admission and placement read on every rank (light broadcast): the schedule
-    style, and the generation rank hint when the request has one (set only then)."""
+    style, and the generation rank hint and the retried request's id when the request has them (set only then)."""
 
-    __slots__ = ("schedule_style", "gen_rank_hint")
+    __slots__ = ("schedule_style", "gen_rank_hint", "retry_of")
 
-    def __init__(self, schedule_style, gen_rank_hint=None):
+    def __init__(self, schedule_style, gen_rank_hint=None, retry_of=None):
         self.schedule_style = schedule_style
-        if gen_rank_hint is not None:  # (unset otherwise, so the pickled view is unchanged; read it with getattr)
+        # (unset otherwise, so the pickled view is unchanged; read them with getattr)
+        if gen_rank_hint is not None:
             self.gen_rank_hint = gen_rank_hint
+        if retry_of is not None:
+            self.retry_of = retry_of
+
+
+#: TLLM_DISAGG_RETRY_FIRST=1 (default off; read identically on every rank): a generation request that retries an earlier
+#: attempt (DisaggregatedParams.retry_of: its prefix could not be landed, and it already waited for this server once)
+#: enters the waiting queue at the front instead of the back, once, on arrival.
+RETRY_FIRST_ENV = "TLLM_DISAGG_RETRY_FIRST"
+
+
+def retry_first() -> bool:
+    return (os.environ.get(RETRY_FIRST_ENV, "0") or "0").strip() == "1"
+
+
+def _is_retry(item) -> bool:
+    params = getattr(getattr(item, "request", None), "py_disaggregated_params", None)
+    return params is not None and getattr(params, "retry_of", None) is not None
+
+
+def enqueue_new_requests(waiting_queue, new_requests: List, retries_first: bool) -> None:
+    """Add the round's new requests to the waiting queue: at the back, in arrival order; with ``retries_first`` the
+    retries among them (``retry_of``) go to the front instead, in arrival order. Every rank holds the same items (the
+    light view carries ``retry_of``), so every rank orders its queue the same way."""
+    if retries_first:
+        retries = [item for item in new_requests if _is_retry(item)]
+        if retries:
+            waiting_queue.prepend_requests(retries)
+            new_requests = [item for item in new_requests if not _is_retry(item)]
+    waiting_queue.add_requests(new_requests)
 
 
 class LightExecutorRequest:
@@ -77,7 +107,9 @@ class LightExecutorRequest:
             None
             if disaggregated_params is None
             else LightDisaggregatedParams(
-                disaggregated_params.schedule_style, getattr(disaggregated_params, "gen_rank_hint", None)
+                disaggregated_params.schedule_style,
+                getattr(disaggregated_params, "gen_rank_hint", None),
+                getattr(disaggregated_params, "retry_of", None),
             )
         )
 

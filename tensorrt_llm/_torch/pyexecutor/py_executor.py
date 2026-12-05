@@ -124,7 +124,8 @@ from .profiling import PROFILE_START_STOP_ENV_VAR_NAME, PyExecutorProfileManager
 from .profiling import load_iteration_indexes as _load_iteration_indexes
 from .request_utils import (RequestBroadcaster, attach_py_objects_to_requests,
                             derive_attention_dp_per_rank_request_cap,
-                            get_from_waiting_queue, merge_requests)
+                            enqueue_new_requests, get_from_waiting_queue,
+                            merge_requests, retry_first)
 from .resource_manager import (NoFreeSlotsError, ResourceManager,
                                ResourceManagerType, request_context)
 from .runtime_hooks import runtime_hooks_of
@@ -8036,7 +8037,8 @@ class PyExecutor:
                                    > 1) and self.dist.rank > 0:
             attach_py_objects_to_requests(new_requests, py_request_objects)
 
-        waiting_queue.add_requests(new_requests)
+        # TLLM_DISAGG_RETRY_FIRST (default off): prefix-streaming retries (retry_of) go to the front, once
+        enqueue_new_requests(waiting_queue, new_requests, retry_first())
         return new_requests
 
     #: EARLY_LOOKUP_ENV: queue item ids whose predicted rank is kept (oldest dropped first).
