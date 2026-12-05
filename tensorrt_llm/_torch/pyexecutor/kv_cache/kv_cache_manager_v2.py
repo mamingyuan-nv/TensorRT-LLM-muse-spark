@@ -5013,6 +5013,11 @@ class KVCacheManagerV2(BaseResourceManager):
         success, False if preparation or resize failed (cache is suspended
         on resize failure).
         """
+        _g = getattr(self, "_rt_gate", None)  # EP32-RUNTIME rt_post_budget: allocated in / waiting for a post-launch slot
+        if _g is not None:
+            _r = _g(req)
+            if _r is not None:
+                return _r
         reused = self.prepare_context_cache(req)
         if reused is None:
             return False
@@ -6882,6 +6887,9 @@ class KVCacheManagerV2(BaseResourceManager):
         return len(pending)
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
+        _f = getattr(self, "_rt_forget", None)  # EP32-RUNTIME rt_post_budget
+        if _f is not None:
+            _f(request.py_request_id)
         # A request awaiting preemption can still be cancelled or fail while
         # its saves drain, and a dead entry here would block every later
         # preemption through has_pending_preemption.

@@ -1493,6 +1493,8 @@ class PyExecutor:
         self._disable_mpi = mpi_disabled()
         self._adp_light_broadcast = self._adp_light_broadcast_enabled()
         self._fast_request_build = self._fast_request_build_enabled()
+        from .rt_post_budget import RtPostBudget  # EP32-RUNTIME: TRTLLM_RT_POST_BUDGET_US (default off)
+        self._rt_budget = RtPostBudget.create(self)
         self.request_broadcaster = RequestBroadcaster(
             self.dist,
             self.hang_detector,
@@ -5069,7 +5071,12 @@ class PyExecutor:
         self._l1_scheduling_gate(False)
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
-        new_requests = self._fetch_and_activate_new_requests()
+        if self._rt_budget is not None and self._rt_budget.owns_fetch():
+            new_requests = self._rt_budget.take_new()  # EP32-RUNTIME: fetched in the post-launch slot
+        else:
+            new_requests = self._fetch_and_activate_new_requests()
+            if self._rt_budget is not None:
+                new_requests = self._rt_budget.take_new() + new_requests
         if getattr(self, "_min_batch_waiter", None) is not None and not self.should_stop_processing:
             new_requests = new_requests + self._min_batch_wait()
         if self._stop_processing_together():
@@ -7403,12 +7410,16 @@ class PyExecutor:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
 
-                if self._kv_defer_close_armed:
-                    # Close the caches of requests that finished in the
-                    # previous iteration here, after this iteration's forward
-                    # step is queued and before waiting for the previous one.
-                    self.kv_cache_manager.flush_deferred_closes()
-                self._kv_pool_after_launch()
+                if self._rt_budget is not None and self._rt_budget.on():
+                    # EP32-RUNTIME: preadmit (fetch + gen-init allocation), closes, _kv_pool_after_launch within the budget
+                    self._rt_budget.post_slot(can_queue)
+                else:
+                    if self._kv_defer_close_armed:
+                        # Close the caches of requests that finished in the
+                        # previous iteration here, after this iteration's forward
+                        # step is queued and before waiting for the previous one.
+                        self.kv_cache_manager.flush_deferred_closes()
+                    self._kv_pool_after_launch()
 
                 if (self.previous_batch is not None and should_process_previous_batch
                         and not early_prev_done):
@@ -8674,7 +8685,8 @@ class PyExecutor:
             total_num_live_requests = total_num_active_requests + sum(
                 s.num_retiring_requests for s in all_rank_states)
         else:
-            total_num_active_requests = len(active_requests)
+            total_num_active_requests = len(active_requests) + (
+                self._rt_budget.staged_count() if self._rt_budget is not None else 0)  # EP32-RUNTIME staged requests
             total_num_live_requests = total_num_active_requests
             all_ranks_num_active_requests = None
             all_rank_states = None
@@ -8778,14 +8790,18 @@ class PyExecutor:
 
             new_requests = new_requests_cur_rank
 
-        # 7. Merge requests
-        return merge_requests(new_requests,
+        # 7. Merge requests (EP32-RUNTIME: generation-only requests staged within the post-launch budget)
+        _rt_ready = []
+        if self._rt_budget is not None:
+            new_requests, _rt_ready = self._rt_budget.stage(new_requests)
+        _rt_merged = merge_requests(new_requests,
                               cp_config=self.dist.cp_config,
                               cp_rank=self.dist.cp_rank,
                               cp_size=self.dist.cp_size,
                               exclude_last_generation_logits=self.
                               _should_exclude_last_generation_logits(),
                               fast_input_tokens=self._fast_request_build)
+        return _rt_merged + _rt_ready if _rt_ready else _rt_merged
 
     def _handle_special_queue_items(
             self,
