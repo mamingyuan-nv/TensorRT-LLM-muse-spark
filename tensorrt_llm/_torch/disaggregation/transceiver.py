@@ -27,6 +27,7 @@ import tensorrt_llm.bindings
 from tensorrt_llm import logger
 from tensorrt_llm._torch.disaggregation.base import CacheExtent, CacheKind, Chunk, TokenRange
 from tensorrt_llm._torch.disaggregation.base.agent import use_pure_python_transfer_agent
+from tensorrt_llm._torch.disaggregation import prefix_stream
 from tensorrt_llm._torch.disaggregation.base.transfer import (
     RxSessionBase,
     SessionStatus,
@@ -636,7 +637,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         assert rid is not None
         return CacheExtent(name=rid, local=self._describe_local(req))
 
-    def _describe_local(self, req: LlmRequest) -> Chunk:
+    def _describe_local(self, req: LlmRequest, apply_prefix_stream: bool = True) -> Chunk:
         """The blocks this rank holds, one list per layer group.
 
         Every paged group gets ``ceil(prompt_len / tpb)`` entries indexed by block ordinal: the
@@ -647,7 +648,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         speculative tail and the ctx first-token block (num_extra_kv_tokens slots are not
         transferred; both sides use prompt_len, so the ranges stay consistent). On the receiver
         the already-cached prefix is masked so the sender skips it. A STATE group carries one
-        slot, or nothing when this rank has none.
+        slot, or nothing when this rank has none. With prefix streaming, a receiver whose
+        prefix landed (``py_prefix_stream_k`` blocks) masks it in its full-attention groups as well;
+        ``apply_prefix_stream=False`` describes every block it holds.
         """
         adapter = self._reuse_adapter
         tpb = adapter.tokens_per_block
@@ -661,6 +664,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if is_gen_only
             else [0] * len(layer_groups)
         )
+        landed_blocks = getattr(req, "py_prefix_stream_k", 0) if apply_prefix_stream and is_gen_only else 0
+        if landed_blocks:
+            cached_per_lg = prefix_stream.mask_full_attention(
+                cached_per_lg, layer_groups, int(landed_blocks) * tpb
+            )
 
         empty = np.array([], dtype=np.int64)
         groups = []
@@ -1073,7 +1081,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             page_table = ri.page_table
             tp = int(ri.tp_size_per_dp_group)
             groups = digest.blocks(
-                page_table, self._describe_local(req).block_ids_per_layer_groups, tp=tp,
+                page_table, self._describe_local(req, apply_prefix_stream=False).block_ids_per_layer_groups, tp=tp,
                 tp_rank=int(ri.tp_rank) % max(1, tp),
             )
             st = _dflash_state()
@@ -1118,6 +1126,22 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def pipeline_transfer_enabled(self) -> bool:
         """Whether pipelined prefill-transfer is enabled."""
         return self._enable_pipelined_transfer
+
+    def prefix_block_slots(self, req: LlmRequest, num_blocks: int) -> Dict[int, List[int]]:
+        """Prefix streaming: the slot ids this rank holds for blocks [0, num_blocks) of every full-attention layer
+        group, as the transfer addresses them (``base + slot_id * slot_bytes`` of each pool view)."""
+        tables = self._describe_local(req, apply_prefix_stream=False).block_ids_per_layer_groups
+        layer_groups = self._page_table.layer_groups
+        return {
+            lg: [int(x) for x in tables[lg][:num_blocks]]
+            for lg in prefix_stream.full_attention_layer_groups(layer_groups)
+            if lg < len(tables)
+        }
+
+    def take_prefix_release_triggers(self) -> List[tuple]:
+        """E4 triggers (unique rid, blocks) the transfer worker recorded since the last call (prefix streaming)."""
+        triggers = getattr(self._transfer_worker, "prefix_release_triggers", None)
+        return triggers.drain() if triggers is not None else []
 
     def has_inflight_transfer(self, req: LlmRequest) -> bool:
         """Whether a transfer session still owns this request's resources."""

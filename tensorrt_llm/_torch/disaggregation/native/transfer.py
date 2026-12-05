@@ -42,6 +42,7 @@ except ImportError:
 import tensorrt_llm.bindings
 from tensorrt_llm import logger
 from tensorrt_llm._torch.disaggregation.base import Chunk
+from tensorrt_llm._torch.disaggregation import prefix_stream
 from tensorrt_llm._torch.disaggregation.base.agent import (
     BaseTransferAgent,
     MemoryDescs,
@@ -2603,6 +2604,33 @@ class Sender(SenderBase):
             session = self._get_session(req_info.unique_rid)
             if session is not None and not session.receiver_ready:
                 session.receiver_ready = True
+            if prefix_stream.enabled():
+                self._note_prefix_release(req_info.unique_rid)
+
+    @property
+    def prefix_release_triggers(self) -> "prefix_stream.ReleaseTriggers":
+        triggers = getattr(self, "_prefix_release_triggers", None)
+        if triggers is None:
+            triggers = self._prefix_release_triggers = prefix_stream.ReleaseTriggers()
+        return triggers
+
+    def _note_prefix_release(self, unique_rid: int) -> None:
+        """Prefix streaming E4: once every receiver of ``unique_rid`` published its table, the leading blocks all of
+        their full-attention tables leave out are not needed here any more; the executor thread releases them."""
+        infos = list((self._get_req_info(unique_rid) or {}).values())
+        if not infos:
+            return
+
+        def mapping_of(info):
+            return self._registrar.get_pool_mapping(
+                self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
+            )
+
+        k = prefix_stream.receivers_released_prefix(
+            infos, self._registrar.self_extractor.page_table.layer_groups, mapping_of
+        )
+        if k > 0:
+            self.prefix_release_triggers.push(unique_rid, k)
 
     def has_all_peer_req_infos(self, unique_rid: int) -> bool:
         req_info = self._get_first_req_info(unique_rid)
@@ -5060,6 +5088,12 @@ class TransferWorker:
         self._setup_transfer_engine()
         if self._retirement_watchdog is not None:
             self._retirement_watchdog.start()
+
+    @property
+    def prefix_release_triggers(self):
+        """The sender's prefix-streaming E4 triggers, or None on a worker without a sender."""
+        sender = getattr(self, "_sender", None)
+        return sender.prefix_release_triggers if sender is not None else None
 
     def _on_quiescence_fatal(self, event: QuiescenceFatalEvent) -> None:
         """Forward fatal evidence while rooting all worker-owned resources.

@@ -12,6 +12,7 @@ import os
 import time
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
+from tensorrt_llm._torch.disaggregation import prefix_stream
 from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     is_disagg_inflight_cancel_enabled,
@@ -181,6 +182,154 @@ class DisaggTransferCoordinator:
         ] = {}
         if kv_pool_on():
             self._kv_pool_gate = self._make_kv_pool_gate()
+        # Prefix streaming (TRTLLM_PREFIX_STREAM=1, prefix_stream.py): the generation side's landing gate, the
+        # context side's release triggers waiting for their request ({unique rid: (blocks, first seen)}), and the
+        # context's prefix hold-time record. All None / empty when off.
+        self._prefix_gate: Optional[prefix_stream.GenLandingGate] = None
+        self._prefix_triggers: Dict[int, Tuple[int, float]] = {}
+        self._prefix_released: Set[int] = set()
+        self._prefix_hold: Optional[prefix_stream.HoldStats] = None
+        if prefix_stream.enabled():
+            lander = prefix_stream.get_lander()
+            if lander is not None:
+                bind = getattr(lander, "bind", None)
+                if bind is not None:
+                    bind(kv_cache_manager=kv_cache_manager, transceiver=transceiver)
+                self._prefix_gate = prefix_stream.GenLandingGate(lander, prefix_stream.deadline_s())
+            self._prefix_hold = prefix_stream.HoldStats()
+            logger.info(
+                f"prefix streaming on: lander {type(lander).__name__ if lander is not None else None}, "
+                f"landing deadline {prefix_stream.deadline_s() * 1e3:.0f} ms"
+            )
+
+    # -- prefix streaming (TRTLLM_PREFIX_STREAM; prefix_stream.py) ----------
+
+    def _gate_prefix_landings(
+        self, admitted: List[LlmRequest], fences: Dict[int, Optional["torch.cuda.Event"]]
+    ) -> List[LlmRequest]:
+        """E3: hand each admitted request that asks for a landed prefix (k > 0) to the lander and hold it, unpublished
+        and out of the schedulable range, in the gate; returns the rest, which go on as today."""
+        tpb = int(self._kv_cache_manager.tokens_per_block)
+        rest = []
+        for req in admitted:
+            k = prefix_stream.requested_blocks(req, tpb)
+            if k <= 0:
+                rest.append(req)
+                continue
+            fence = fences.get(req.py_request_id)
+            if req.py_request_id not in fences:
+                take = getattr(self._kv_cache_manager, "take_disagg_receive_ready", None)
+                fence = take(req) if take is not None else None
+            pages = self._transceiver.prefix_block_slots(req, k)
+            self._prefix_gate.admit(req, k, pages, fence)
+            # As a deferred receive: out of DISAGG_GENERATION_INIT, so the scheduler does not admit it again.
+            req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        return rest
+
+    def _advance_prefix_landings(self) -> None:
+        """Publish every gated receive whose landing ended: with its k when it landed, with k = 0 (the whole prompt,
+        today's hand-off) when it failed or ran past the deadline. Rank-local and non-blocking."""
+
+        def live(req: LlmRequest) -> bool:
+            return req.state in (
+                LlmRequestState.DISAGG_GENERATION_INIT,
+                LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            )
+
+        ready, dropped = self._prefix_gate.advance(live)
+        for req in dropped:
+            self._abandon_unpublished_receive(req)
+        if self._prefix_hold is not None:
+            self._prefix_log()
+        if not ready:
+            return
+        defer = self._defer_unready_gen_receives
+        published = []
+        for req, k, fence in ready:
+            req.py_prefix_stream_k = int(k)
+            if defer:
+                self._unpublished_gen_receives[req.py_request_id] = (req, fence)
+            else:
+                self._transceiver.request_and_receive_async(req)
+                published.append(req)
+        if defer:
+            self._publish_ready_gen_receives()
+        else:
+            self._stamp_gen_transfer_start(published)
+
+    def _release_landed_prefixes(self) -> None:
+        """E4 at receive: release the full-attention prefix blocks every receiver of a request left out of its table,
+        once the request is past its prefill (its last commit and its last forward are done) and sending."""
+        now = time.monotonic()
+        for unique_rid, k in self._transceiver.take_prefix_release_triggers():
+            self._prefix_triggers[unique_rid] = (k, now)
+        if self._prefix_triggers:
+            by_rid = {get_unique_rid(r): r for r in self._transfers.requests_in_transfer().values()}
+            for unique_rid, (k, seen) in list(self._prefix_triggers.items()):
+                req = by_rid.get(unique_rid)
+                if req is None or req.state != LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS:
+                    if now - seen > prefix_stream.TRIGGER_TTL_S:
+                        del self._prefix_triggers[unique_rid]
+                    continue
+                del self._prefix_triggers[unique_rid]
+                if req.py_request_id in self._prefix_released:
+                    continue
+                release = getattr(self._kv_cache_manager, "release_prefix_blocks", None)
+                before = self._prefix_available_pages()
+                n = release(req, k) if release is not None else 0
+                after = self._prefix_available_pages()
+                if before is not None and after is not None:
+                    self._prefix_hold.available_gain += after - before
+                self._prefix_released.add(req.py_request_id)
+                start = getattr(req, "py_prefix_prefill_end", None)
+                if start is not None:
+                    self._prefix_hold.released_ms.append((now - start) * 1e3)
+                self._prefix_hold.released_blocks += int(n)
+        self._prefix_log()
+
+    def _prefix_log(self) -> None:
+        """The prefix-streaming summary line, at most every prefix_stream.STATS_EVERY_S."""
+        now = time.monotonic()
+        if now - getattr(self, "_prefix_last_log", 0.0) >= prefix_stream.STATS_EVERY_S:
+            self._prefix_last_log = now
+            logger.info(self.prefix_stream_summary())
+
+    def _prefix_available_pages(self) -> Optional[int]:
+        """Free + evictable pages of the cache manager's GPU pools (None when it cannot tell)."""
+        impl = getattr(self._kv_cache_manager, "impl", None)
+        stats = getattr(impl, "get_storage_statistics", None)
+        if stats is None:
+            return None
+        return sum(int(s.available) for s in stats())
+
+    def _ask_prefix_release_verdict(self, req: LlmRequest) -> None:
+        """E4' seam: at prefill end, ask the external judge whether blocks [0, k) may go at once (two leased copies
+        exist elsewhere). Release at prefill end is not implemented here: a yes is only counted and the request keeps
+        its prefix until its receivers leave it out (release at receive)."""
+        k = prefix_stream.requested_blocks(req, int(self._kv_cache_manager.tokens_per_block))
+        if k > 0 and prefix_stream.get_release_verdict().release_ok(req, k):
+            self._prefix_verdict_ok = getattr(self, "_prefix_verdict_ok", 0) + 1
+            if self._prefix_verdict_ok == 1:
+                logger.warning("prefix streaming: the release verdict allowed a release at prefill end (E4'), "
+                               "which this build does not implement; the prefix is released at receive")
+
+    def _note_prefix_transfer_end(self, request: LlmRequest) -> None:
+        start = getattr(request, "py_prefix_prefill_end", None)
+        if start is not None and request.py_request_id not in self._prefix_released:
+            self._prefix_hold.to_end_ms.append((time.monotonic() - start) * 1e3)
+        self._prefix_released.discard(request.py_request_id)
+
+    def prefix_stream_summary(self) -> Optional[str]:
+        """The hold-time and landing summary (None when prefix streaming is off)."""
+        if self._prefix_hold is None:
+            return None
+        out = self._prefix_hold.summary()
+        if self._prefix_gate is not None:
+            st = self._prefix_gate.stats
+            waits = prefix_stream.HoldStats._pct(st.wait_ms)
+            out += (f"; gen gate admitted {st.admitted} landed {dict(st.landed)} failed->k0 {st.fell_back_failed} "
+                    f"timeout->k0 {st.fell_back_timeout} dropped {st.dropped} wait ms {waits}")
+        return out
 
     # -- the unified KV pool (TRTLLM_KV_POOL; kv_pool/ctx_side.py) -----------
 
@@ -487,6 +636,11 @@ class DisaggTransferCoordinator:
         # does not block this thread on them; publication polls them instead.
         fences = self._take_receive_fences(admitted) if defer_unready else {}
         self._effects.prepare_gen_resources(admitted)
+        if self._prefix_gate is not None and uses_async_gen_transfer() and not is_gen_only_no_context_benchmark():
+            admitted = self._gate_prefix_landings(admitted, fences)
+            if not admitted:
+                self.reap_gen_receives(0)
+                return
 
         # gen_only_no_context has no CTX worker, so mark each request as
         # transmission-complete immediately (with the fence poll: once its
@@ -692,7 +846,18 @@ class DisaggTransferCoordinator:
         self._transceiver.commit_blocks_for_reuse(request)
         request.py_kv_transfer_start_time = None
         request.py_kv_transfer_timed_out = False
+        if self._prefix_gate is not None:
+            self._prefix_after_receive(request)
         return True
+
+    def _prefix_after_receive(self, request: LlmRequest) -> None:
+        """Hand the lander a request whose prompt KV is complete (landed prefix + received blocks), when it asks for
+        them (``after_receive``: a test lander snapshots a prefix there)."""
+        hook = getattr(self._prefix_gate.lander, "after_receive", None)
+        if hook is None:
+            return
+        hook(request, self._transceiver.prefix_block_slots(request, -(-int(request.prompt_len) // int(
+            self._kv_cache_manager.tokens_per_block))))
 
     def send_completed_context(self, requests: List[LlmRequest]) -> None:
         """Start async KV sends for finished context-only requests."""
@@ -725,6 +890,9 @@ class DisaggTransferCoordinator:
                 # sends the final slice and (for the Python transceiver) moves
                 # the request toward completion.
                 self._transfers.start_transfer(req)
+                if self._prefix_hold is not None and getattr(req, "py_prefix_prefill_end", None) is None:
+                    req.py_prefix_prefill_end = time.monotonic()
+                    self._ask_prefix_release_verdict(req)
                 self._transceiver.respond_and_send_async(req)
                 # Bridge validation can reject before a transfer session exists.
                 # Release the claim right away: there is no physical accessor
@@ -746,6 +914,8 @@ class DisaggTransferCoordinator:
                 # means an error path already failed and freed this request, so
                 # its chunk bounds are unset.
                 self._transceiver.respond_and_send_async(req)
+        if self._prefix_hold is not None:
+            self._release_landed_prefixes()
 
     @nvtx_range("reap_context_sends")
     def reap_context_sends(self, at_least: int = 0) -> None:
@@ -800,6 +970,10 @@ class DisaggTransferCoordinator:
     @nvtx_range("reap_gen_receives")
     def reap_gen_receives(self, at_least: int = 0) -> None:
         """Poll receive-side transfers; rank-synchronized inside the transceiver."""
+        if self._prefix_gate is not None and self._prefix_gate.entries:
+            self._advance_prefix_landings()
+        elif self._prefix_hold is not None:
+            self._prefix_log()
         gen_status = self._transceiver.check_gen_transfer_status(at_least)
         if gen_status.cancelled_requests:
             user_canceled_ids = set(self._registry.canceled_request_ids())
@@ -821,6 +995,8 @@ class DisaggTransferCoordinator:
         error path can respond once every owner is done.
         """
         transfer_failed = request.state == LlmRequestState.DISAGG_TRANS_ERROR
+        if self._prefix_hold is not None:
+            self._note_prefix_transfer_end(request)
         if getattr(self, "_kv_pool_gate", None) is not None:
             self._kv_pool_transfer_ended(
                 request, not transfer_failed and not getattr(request, "py_kv_transfer_timed_out", False)

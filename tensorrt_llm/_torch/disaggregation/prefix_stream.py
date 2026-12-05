@@ -1,0 +1,340 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Prefix streaming, phase A prototype (``TRTLLM_PREFIX_STREAM=1``; off by default, and off changes nothing).
+
+The generation server lands a request's cached prefix into its own pages itself (an external lander, e.g. from a
+copy staged on the generation node's host), so the context->generation hand-off carries only the blocks past it.
+
+* E2, hand-off from an offset. ``DisaggregatedParams.prefix_stream_blocks`` asks for k whole blocks of prefix to be
+  landed on the generation side. Once they landed, the generation side publishes its receive with the
+  full-attention groups' ordinals ``[0, k)`` set to -1, so the existing positional intersection on the sender moves
+  only blocks >= k. Sliding-window groups are never masked: the window travels as today.
+* E3, admission waits for the landing. A generation request with k > 0 is held, unpublished and unschedulable, until
+  the injected lander reports its landing ``DONE``; ``FAILED`` or the deadline publishes it with k = 0, which is
+  today's full hand-off. Nothing waits forever, and no collective is added (the gate is rank-local; the transfer
+  consensus that gates TRANS_COMPLETE is unchanged).
+* E4, release at receive. When every receiver of a context request has published its table, the context computes
+  the leading run of -1 its receivers' full-attention tables share, k_ctx, and its executor thread releases those
+  blocks (``KvCache.release_block_pages``) of the full-attention groups. The receivers' tables are the landing
+  confirmation: a receiver publishes k > 0 only after its landing completed.
+* E4' (release at prefill end) is not implemented. Its seams are here: ``ReleaseVerdict`` (the context asks an
+  external judge at prefill end), ``DisaggregatedParams.prefix_stream_blocks`` on the context's response, and the
+  landing ladder levels of ``LandingState``.
+
+The lander is injected: ``set_lander(obj)`` or ``TRTLLM_PREFIX_STREAM_LANDER=module:attr`` (a callable returning the
+lander, or the lander itself).
+"""
+
+from __future__ import annotations
+
+import collections
+import enum
+import importlib
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+ENV = "TRTLLM_PREFIX_STREAM"
+LANDER_ENV = "TRTLLM_PREFIX_STREAM_LANDER"
+DEADLINE_ENV = "TRTLLM_PREFIX_STREAM_DEADLINE_MS"
+DEFAULT_DEADLINE_MS = 200.0
+#: Seconds a release trigger waits for its context request (it may arrive before the prefill ended).
+TRIGGER_TTL_S = 120.0
+#: Seconds between hold-time summary log lines (TRTLLM_PREFIX_STREAM_STATS_S).
+STATS_EVERY_S = float(os.environ.get("TRTLLM_PREFIX_STREAM_STATS_S", "30"))
+
+_ENABLED: Optional[bool] = None
+
+
+def enabled() -> bool:
+    """Whether prefix streaming is on (read once per process)."""
+    global _ENABLED
+    if _ENABLED is None:
+        _ENABLED = os.environ.get(ENV, "0").strip() == "1"
+    return _ENABLED
+
+
+def _reset_for_tests(value: Optional[bool] = None) -> None:
+    global _ENABLED, _LANDER
+    _ENABLED = value
+    _LANDER = None
+
+
+def deadline_s() -> float:
+    try:
+        return float(os.environ.get(DEADLINE_ENV, DEFAULT_DEADLINE_MS)) / 1e3
+    except ValueError:
+        return DEFAULT_DEADLINE_MS / 1e3
+
+
+class LandingState(enum.Enum):
+    """What a lander reports for one request. The DONE / FAILED split by ladder level (E4' seam): a landing that
+    completed from the staged copy over C2C, from the main copy over the NIC, or by recomputation on the generation
+    side, and one that failed after every level it tried."""
+
+    PENDING = "pending"
+    DONE_STAGED = "done_staged"  # level 1: staged copy on this node's host, C2C
+    DONE_REMOTE = "done_remote"  # level 2: main copy, over the NIC
+    DONE_RECOMPUTED = "done_recomputed"  # level 3: recomputed here (not available in this prototype)
+    FAILED = "failed"  # level 4 for E4'; for release-at-receive: publish k = 0
+
+    @property
+    def done(self) -> bool:
+        return self in (LandingState.DONE_STAGED, LandingState.DONE_REMOTE, LandingState.DONE_RECOMPUTED)
+
+
+class Lander:
+    """Interface of an external lander (duck-typed; this class only documents it).
+
+    ``start`` is called on the executor thread once the request's pages exist; ``pages`` maps each full-attention
+    layer group id to the page (slot) index of every block ordinal 0..k-1. ``ready_event`` (a CUDA event or None) is
+    the admission fence: the pages may be written only after it. ``poll`` must not block. ``cancel`` is called when a
+    request leaves the gate unlanded (deadline, cancellation); a lander must stop writing the pages before it returns
+    or before the next ``poll`` of any request, whichever the implementation can guarantee: after ``cancel`` the pages
+    go to the transfer (k = 0). ``after_receive`` (optional) is called when a request's receive completed, with the
+    same page map for blocks 0..n-1 (test hook)."""
+
+    def start(self, request_id: int, req: Any, k: int, pages: Dict[int, List[int]], ready_event: Any) -> None:
+        raise NotImplementedError
+
+    def poll(self, request_id: int) -> LandingState:
+        raise NotImplementedError
+
+    def cancel(self, request_id: int) -> None:
+        raise NotImplementedError
+
+
+_LANDER: Any = None
+
+
+def set_lander(lander: Any) -> None:
+    global _LANDER
+    _LANDER = lander
+
+
+def get_lander() -> Any:
+    """The injected lander, or one built from ``TRTLLM_PREFIX_STREAM_LANDER`` (``module:attr``), or None."""
+    global _LANDER
+    if _LANDER is None:
+        spec = os.environ.get(LANDER_ENV, "").strip()
+        if spec:
+            mod, _, attr = spec.partition(":")
+            obj = getattr(importlib.import_module(mod), attr or "make_lander")
+            _LANDER = obj() if callable(obj) and not hasattr(obj, "poll") else obj
+    return _LANDER
+
+
+class ReleaseVerdict:
+    """E4' seam (not used by release-at-receive): asked at the context's prefill end whether blocks [0, k) of a
+    request may be released right away (two leased copies exist elsewhere). The default says no."""
+
+    def release_ok(self, req: Any, k: int) -> bool:  # noqa: ARG002
+        return False
+
+
+_VERDICT: ReleaseVerdict = ReleaseVerdict()
+
+
+def set_release_verdict(verdict: ReleaseVerdict) -> None:
+    global _VERDICT
+    _VERDICT = verdict
+
+
+def get_release_verdict() -> ReleaseVerdict:
+    return _VERDICT
+
+
+# ----------------------------------------------------------------------------------------------- block arithmetic
+def requested_blocks(req: Any, tokens_per_block: int) -> int:
+    """k the request asks for, clamped so that the block holding the last prompt token always travels: k <=
+    (prompt_len - 1) // tokens_per_block (with P mod tokens_per_block != 0 the boundary block holds prefix and new
+    tokens; the context sends it whole)."""
+    params = getattr(req, "py_disaggregated_params", None)
+    k = getattr(params, "prefix_stream_blocks", None) if params is not None else None
+    if not k:
+        return 0
+    prompt_len = int(getattr(req, "prompt_len", 0) or 0)
+    if prompt_len <= 0 or tokens_per_block <= 0:
+        return 0
+    return max(0, min(int(k), (prompt_len - 1) // int(tokens_per_block)))
+
+
+def is_full_attention_group(layer_group: Any) -> bool:
+    """A paged attention layer group without a sliding window (transceiver page-table layer group)."""
+    from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
+
+    return getattr(layer_group, "kind", None) == CacheKind.PAGED and getattr(
+        layer_group, "sliding_window_size", None
+    ) is None
+
+
+def full_attention_layer_groups(layer_groups: Sequence[Any]) -> List[int]:
+    return [i for i, lg in enumerate(layer_groups) if is_full_attention_group(lg)]
+
+
+def mask_full_attention(cached_tokens_per_lg: List[int], layer_groups: Sequence[Any], landed_tokens: int) -> List[int]:
+    """The receiver's per-layer-group cached-token counts with the full-attention groups raised to ``landed_tokens``
+    (E2): those ordinals become -1 in its published table."""
+    out = list(cached_tokens_per_lg)
+    for i, lg in enumerate(layer_groups):
+        if i < len(out) and is_full_attention_group(lg):
+            out[i] = max(int(out[i]), int(landed_tokens))
+    return out
+
+
+def leading_holes(block_ids: Any) -> int:
+    """Length of the leading run of -1 (negative) entries of a positional block table."""
+    a = np.asarray(block_ids, dtype=np.int64)
+    if a.size == 0:
+        return 0
+    nz = np.flatnonzero(a >= 0)
+    return int(a.size if nz.size == 0 else nz[0])
+
+
+def receivers_released_prefix(
+    infos: Sequence[Any],
+    self_layer_groups: Sequence[Any],
+    pool_mapping_of: Callable[[Any], Dict[Tuple[int, int], Tuple[int, int]]],
+) -> int:
+    """k_ctx: the prefix every receiver's full-attention tables leave out (E4 trigger). ``infos`` are the receivers'
+    RecvReqInfo; ``pool_mapping_of(info)`` maps (self lg, pool) -> (peer lg, pool) as the sender's pairing does. Only
+    the sender's full-attention groups count; 0 when any receiver wants block 0."""
+    full = set(full_attention_layer_groups(self_layer_groups))
+    if not full or not infos:
+        return 0
+    k: Optional[int] = None
+    for info in infos:
+        tables = info.block_ids_per_layer_groups
+        for (self_lg, _pi), (peer_lg, _ppi) in pool_mapping_of(info).items():
+            if self_lg not in full or peer_lg >= len(tables):
+                continue
+            h = leading_holes(tables[peer_lg])
+            k = h if k is None else min(k, h)
+            if k == 0:
+                return 0
+    return int(k or 0)
+
+
+# ------------------------------------------------------------------------------------------- generation-side gate
+@dataclass
+class _Entry:
+    req: Any
+    k: int
+    deadline: float
+    fence: Any
+    started: float
+
+
+@dataclass
+class GateStats:
+    admitted: int = 0
+    landed: Dict[str, int] = field(default_factory=lambda: collections.Counter())
+    fell_back_failed: int = 0
+    fell_back_timeout: int = 0
+    dropped: int = 0
+    wait_ms: List[float] = field(default_factory=list)
+
+
+class GenLandingGate:
+    """E3 on the generation side (executor thread, rank-local, never blocks): requests with k > 0 wait here,
+    unpublished, until their landing is done (publish with k) or failed / past the deadline (publish with k = 0)."""
+
+    def __init__(self, lander: Any, deadline: float, clock: Callable[[], float] = time.monotonic):
+        self.lander = lander
+        self.deadline = deadline
+        self.clock = clock
+        self.entries: Dict[int, _Entry] = {}
+        self.stats = GateStats()
+
+    def __contains__(self, request_id: int) -> bool:
+        return request_id in self.entries
+
+    def admit(self, req: Any, k: int, pages: Dict[int, List[int]], fence: Any) -> None:
+        rid = req.py_request_id
+        now = self.clock()
+        self.lander.start(rid, req, k, pages, fence)
+        self.entries[rid] = _Entry(req, k, now + self.deadline, fence, now)
+        self.stats.admitted += 1
+
+    def advance(self, live: Callable[[Any], bool]) -> Tuple[List[Tuple[Any, int, Any]], List[Any]]:
+        """(ready, dropped): ready = (req, k to publish with, fence); dropped = requests that left (``live`` false)."""
+        ready, dropped = [], []
+        now = self.clock()
+        for rid, e in list(self.entries.items()):
+            if not live(e.req):
+                self.lander.cancel(rid)
+                del self.entries[rid]
+                dropped.append(e.req)
+                self.stats.dropped += 1
+                continue
+            st = self.lander.poll(rid)
+            if st.done:
+                k = e.k
+                self.stats.landed[st.value] += 1
+            elif st == LandingState.FAILED:
+                k = 0
+                self.stats.fell_back_failed += 1
+            elif now >= e.deadline:
+                self.lander.cancel(rid)
+                k = 0
+                self.stats.fell_back_timeout += 1
+            else:
+                continue
+            del self.entries[rid]
+            self.stats.wait_ms.append((now - e.started) * 1e3)
+            ready.append((e.req, k, e.fence))
+        return ready, dropped
+
+
+# --------------------------------------------------------------------------------------------- context-side queue
+class ReleaseTriggers:
+    """Thread-safe hand-off of E4 triggers (unique rid, k_ctx) from the transfer worker to the executor thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._q: Deque[Tuple[int, int]] = collections.deque()
+
+    def push(self, unique_rid: int, k: int) -> None:
+        with self._lock:
+            self._q.append((int(unique_rid), int(k)))
+
+    def drain(self) -> List[Tuple[int, int]]:
+        with self._lock:
+            out = list(self._q)
+            self._q.clear()
+        return out
+
+
+class HoldStats:
+    """How long a context request holds its prefix pages after its prefill ended: to the E4 release (released) or
+    to the transfer's release (held to the end, as today). Logged as percentiles every STATS_EVERY_S."""
+
+    def __init__(self) -> None:
+        self.released_ms: List[float] = []
+        self.to_end_ms: List[float] = []
+        self.released_blocks = 0
+        self.available_gain = 0  # free + evictable pages the releases added to the GPU pools
+        self._last_log = time.monotonic()
+
+    @staticmethod
+    def _pct(v: List[float]) -> str:
+        if not v:
+            return "n=0"
+        a = np.asarray(v)
+        return (f"n={a.size} p50={np.percentile(a, 50):.1f} p90={np.percentile(a, 90):.1f} "
+                f"p99={np.percentile(a, 99):.1f} max={a.max():.1f} mean={a.mean():.1f}")
+
+    def summary(self) -> str:
+        return (f"prefix_stream ctx hold (prefill end -> prefix pages released) ms: E4 {self._pct(self.released_ms)}; "
+                f"held to transfer end {self._pct(self.to_end_ms)}; released pages {self.released_blocks}, "
+                f"available pages gained {self.available_gain}")
+
+    def maybe_log(self, log: Callable[[str], None], force: bool = False) -> None:
+        now = time.monotonic()
+        if force or now - self._last_log >= STATS_EVERY_S:
+            self._last_log = now
+            log(self.summary())

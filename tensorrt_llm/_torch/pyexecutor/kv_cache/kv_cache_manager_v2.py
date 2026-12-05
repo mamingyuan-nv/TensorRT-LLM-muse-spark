@@ -6802,6 +6802,31 @@ class KVCacheManagerV2(BaseResourceManager):
         if request.context_remaining_length == 0:
             kv_cache.stop_committing()
 
+    def full_attention_layer_group_ids(self) -> List[int]:
+        """Layer groups of attention layers without a sliding window (the groups prefix streaming lands and releases)."""
+        ids = []
+        for layer_group_id, layer_ids in enumerate(self.impl.layer_grouping):
+            layer_config = self.kv_cache_manager_py_config.layers[int(layer_ids[0])]
+            if isinstance(layer_config, AttentionLayerConfig) and (
+                getattr(layer_config, "sliding_window_size", None) is None
+            ):
+                ids.append(int(layer_group_id))
+        return ids
+
+    def release_prefix_blocks(self, request: LlmRequest, num_blocks: int) -> int:
+        """Prefix streaming E4: give back this request's pages of blocks [0, num_blocks) of every full-attention layer
+        group while it keeps the rest (``KvCache.release_block_pages``: committed pages become evictable, the others
+        free; pages other requests hold stay theirs). The caller guarantees no reader of those blocks remains: the
+        request's prefill (its last commit, stop_committing and forward) is done and its receivers left the blocks out.
+        Afterwards the cache may only be closed. Returns the number of pages released."""
+        kv_cache = self.kv_cache_map.get(request.py_request_id)
+        if kv_cache is None or num_blocks <= 0 or not kv_cache.is_active:
+            return 0
+        released = 0
+        for layer_group_id in self.full_attention_layer_group_ids():
+            released += int(kv_cache.release_block_pages(layer_group_id, 0, int(num_blocks)))
+        return released
+
     def release_index_slot(self, request_id: int) -> None:
         """Release IndexMapper slot early while keeping KV cache blocks allocated.
 

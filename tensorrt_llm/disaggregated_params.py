@@ -48,6 +48,9 @@ class DisaggregatedParams:
          usage accounting on the generation server.
         multimodal_embedding_handles (List[Dict[str, Any]]): The resulting multimodal embedding handles from ViT.
         multimodal_hashes (List[List[int]]): The multimodal hashes of each multimodal item in the request.
+        prefix_stream_blocks (int): Prefix streaming (TRTLLM_PREFIX_STREAM=1): the number of whole leading prompt
+         blocks the generation server lands itself; its receive then leaves them out of the context hand-off.
+         None or 0: the whole prompt travels, as without prefix streaming.
     """
 
     request_type: Optional[str] = None
@@ -64,6 +67,7 @@ class DisaggregatedParams:
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None
     ctx_usage: Optional[Dict[str, Any]] = None
+    prefix_stream_blocks: Optional[int] = None
 
     # E-P Disaggregated Params
     multimodal_embedding_handles: Optional[List[Dict[str, Any]]] = (

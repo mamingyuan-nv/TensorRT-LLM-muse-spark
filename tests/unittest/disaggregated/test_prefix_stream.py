@@ -1,0 +1,346 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Prefix streaming (TRTLLM_PREFIX_STREAM): E2 offset masking, the E3 landing gate, the E4 release trigger and the
+release itself on the native KV cache manager v2."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from tensorrt_llm._torch.disaggregation import prefix_stream as ps
+from tensorrt_llm._torch.disaggregation.native.transfer import Sender
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    AttentionLayerGroup,
+    CacheKind,
+    LayerGroup,
+)
+from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+TPB = 32
+
+
+def _groups():
+    """Full attention, sliding window, state: the three kinds a page table can hold."""
+    full = AttentionLayerGroup(pool_group_idx=0, sliding_window_size=None)
+    swa = AttentionLayerGroup(pool_group_idx=1, sliding_window_size=2048)
+    state = LayerGroup(pool_group_idx=2, kind=CacheKind.STATE)
+    return [full, swa, state]
+
+
+def _req(prompt_len, k=None, rid=1):
+    params = SimpleNamespace(prefix_stream_blocks=k)
+    return SimpleNamespace(py_request_id=rid, prompt_len=prompt_len, py_disaggregated_params=params,
+                           state="gen_init")
+
+
+# ------------------------------------------------------------------------------------------------ E2, arithmetic
+@pytest.mark.parametrize(
+    "prompt_len,k,want",
+    [
+        (1000, 31, 31),  # P mod 32 = 8: the boundary block 31 holds prefix and new tokens and travels
+        (1000, 40, 31),  # clamped: the block holding the last prompt token is never masked
+        (1024, 32, 31),  # P mod 32 = 0: still clamped below the last prompt token's block
+        (1000, 0, 0),  # k = 0: today's hand-off
+        (1000, None, 0),
+        (1, 5, 0),
+    ],
+)
+def test_requested_blocks_clamps_to_last_prompt_block(prompt_len, k, want):
+    assert ps.requested_blocks(_req(prompt_len, k), TPB) == want
+
+
+def test_mask_touches_full_attention_only():
+    groups = _groups()
+    assert ps.full_attention_layer_groups(groups) == [0]
+    assert ps.mask_full_attention([0, 64, 0], groups, 31 * TPB) == [31 * TPB, 64, 0]
+    # a larger existing reuse count wins
+    assert ps.mask_full_attention([40 * TPB, 0, 0], groups, 31 * TPB)[0] == 40 * TPB
+
+
+def test_masked_table_pairs_only_blocks_past_k():
+    """The receiver's positional table with the landed prefix masked: the sender's intersection moves blocks >= k
+    of the full-attention group, the sliding-window group unchanged, and the byte count drops by exactly k blocks."""
+    prompt_len, k = 1000, 31
+    blocks = -(-prompt_len // TPB)
+    groups = _groups()
+    cached = ps.mask_full_attention([0, 0, 0], groups, k * TPB)
+    gen_slots = np.arange(100, 100 + blocks, dtype=np.int64)
+    gen_full = KvCacheTransceiverV2._positional_window(gen_slots, blocks, cached[0] // TPB)
+    gen_swa = KvCacheTransceiverV2._positional_window(gen_slots, blocks, cached[1] // TPB)
+    ctx_slots = np.arange(7, 7 + blocks, dtype=np.int64)
+    assert ps.leading_holes(gen_full) == k and int((gen_full >= 0).sum()) == blocks - k
+    assert ps.leading_holes(gen_swa) == 0
+    src, dst = Sender._pair_ordinals(ctx_slots, gen_full)
+    assert src.tolist() == ctx_slots[k:].tolist() and dst.tolist() == gen_slots[k:].tolist()
+    src_w, _ = Sender._pair_ordinals(ctx_slots, gen_swa)
+    assert src_w.size == blocks
+
+
+def test_k_zero_table_is_unchanged():
+    blocks = 32
+    slots = np.arange(blocks, dtype=np.int64)
+    groups = _groups()
+    cached = ps.mask_full_attention([0, 0, 0], groups, 0)
+    assert np.array_equal(KvCacheTransceiverV2._positional_window(slots, blocks, cached[0] // TPB), slots)
+
+
+# --------------------------------------------------------------------------------------------- E4 trigger (sender)
+def _info(tables):
+    return SimpleNamespace(block_ids_per_layer_groups=[np.asarray(t, dtype=np.int64) for t in tables])
+
+
+def _mapping(_info):
+    return {(0, 0): (0, 0), (1, 0): (1, 0)}  # self lg -> peer lg, one pool each
+
+
+def test_release_trigger_is_the_prefix_every_receiver_left_out():
+    groups = _groups()
+    n = 40
+    swa = [-1] * 20 + list(range(20))  # a window group's stale blocks: never counted
+    a = _info([[-1] * 31 + list(range(n - 31)), swa])
+    b = _info([[-1] * 25 + list(range(n - 25)), swa])  # a TP peer that landed less
+    assert ps.receivers_released_prefix([a], groups, _mapping) == 31
+    assert ps.receivers_released_prefix([a, b], groups, _mapping) == 25
+    full = _info([list(range(n)), swa])  # a peer that fell back to k = 0
+    assert ps.receivers_released_prefix([a, full], groups, _mapping) == 0
+    assert ps.receivers_released_prefix([], groups, _mapping) == 0
+
+
+# ---------------------------------------------------------------------------------------------- E3, landing gate
+class FakeLander:
+    def __init__(self, outcome):
+        self.outcome = outcome  # rid -> LandingState, or a callable(rid) -> LandingState
+        self.started, self.cancelled = {}, []
+
+    def start(self, rid, req, k, pages, fence):
+        self.started[rid] = (k, pages, fence)
+
+    def poll(self, rid):
+        o = self.outcome[rid]
+        return o() if callable(o) else o
+
+    def cancel(self, rid):
+        self.cancelled.append(rid)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _live(req):
+    return req.state != "cancelled"
+
+
+def test_gate_done_failed_timeout_dropped():
+    clock = Clock()
+    lander = FakeLander({
+        1: ps.LandingState.DONE_STAGED,
+        2: ps.LandingState.FAILED,
+        3: ps.LandingState.PENDING,
+        4: ps.LandingState.PENDING,
+        5: ps.LandingState.DONE_REMOTE,
+    })
+    gate = ps.GenLandingGate(lander, deadline=0.2, clock=clock)
+    reqs = {r: _req(1000, 31, rid=r) for r in range(1, 6)}
+    for r, req in reqs.items():
+        gate.admit(req, 31, {0: list(range(31))}, fence=f"fence{r}")
+    reqs[4].state = "cancelled"
+    ready, dropped = gate.advance(_live)
+    got = {req.py_request_id: (k, fence) for req, k, fence in ready}
+    assert got == {1: (31, "fence1"), 2: (0, "fence2"), 5: (31, "fence5")}
+    assert [r.py_request_id for r in dropped] == [4] and lander.cancelled == [4]
+    assert 3 in gate
+    clock.t = 0.1
+    assert gate.advance(_live) == ([], [])  # still before its deadline: nothing, and no blocking
+    clock.t = 0.25
+    ready, _ = gate.advance(_live)
+    assert [(r.py_request_id, k) for r, k, _ in ready] == [(3, 0)] and 3 in lander.cancelled
+    assert not gate.entries
+    st = gate.stats
+    assert st.fell_back_failed == 1 and st.fell_back_timeout == 1 and st.dropped == 1
+    assert st.landed == {"done_staged": 1, "done_remote": 1}
+
+
+def test_lockstep_ranks_decide_independently_and_stay_consistent():
+    """DEP (attention DP): each rank gates its own requests; TP: one request on every rank, each rank publishing its
+    own table. The gate is rank-local and adds no collective, so every rank runs the same collective sequence
+    whatever its landings do; a rank that falls back (k = 0) makes the sender's release trigger 0, never wrong."""
+    collectives = []
+
+    class Dist:
+        def allgather(self, x):
+            collectives.append(x)
+            return [x]
+
+    clocks = [Clock(), Clock()]
+    landers = [FakeLander({7: ps.LandingState.DONE_STAGED}), FakeLander({7: ps.LandingState.PENDING})]
+    gates = [ps.GenLandingGate(landers[i], 0.2, clocks[i]) for i in range(2)]
+    req_on = [_req(1000, 31, rid=7), _req(1000, 31, rid=7)]
+    for g, r in zip(gates, req_on):
+        g.admit(r, 31, {0: list(range(31))}, None)
+    out = [g.advance(_live)[0] for g in gates]
+    assert [(r.py_request_id, k) for r, k, _ in out[0]] == [(7, 31)] and out[1] == []
+    clocks[1].t = 1.0
+    out1 = gates[1].advance(_live)[0]
+    assert [(r.py_request_id, k) for r, k, _ in out1] == [(7, 0)]
+    assert collectives == []  # the gate never synchronizes ranks
+    blocks = -(-1000 // TPB)
+    tables = []
+    for k in (31, 0):
+        cached = ps.mask_full_attention([0, 0, 0], _groups(), k * TPB)
+        tables.append(_info([KvCacheTransceiverV2._positional_window(np.arange(blocks), blocks, cached[0] // TPB),
+                             np.arange(blocks)]))
+    assert ps.receivers_released_prefix(tables, _groups(), _mapping) == 0
+
+
+def test_coordinator_publishes_with_landing_outcome():
+    """The coordinator's gate integration: deferred and direct publication, k recorded on the request."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+    from tensorrt_llm.bindings import LlmRequestState
+
+    published = []
+
+    class Tx:
+        kv_transfer_timeout_ms = None
+
+        def request_and_receive_async(self, req):
+            published.append((req.py_request_id, req.py_prefix_stream_k))
+
+    for defer in (False, True):
+        published.clear()
+        c = object.__new__(DisaggTransferCoordinator)
+        c._transceiver = Tx()
+        c._defer_unready_gen_receives = defer
+        c._unpublished_gen_receives = {}
+        c._gen_only_fence_poll = False
+        c._prefix_hold = None
+        clock = Clock()
+        c._prefix_gate = ps.GenLandingGate(
+            FakeLander({1: ps.LandingState.DONE_STAGED, 2: ps.LandingState.PENDING}), 0.2, clock)
+        reqs = []
+        for rid in (1, 2):
+            r = SimpleNamespace(py_request_id=rid, state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS)
+            c._prefix_gate.admit(r, 31, {0: []}, None)
+            reqs.append(r)
+        c._advance_prefix_landings()
+        assert published == [(1, 31)]
+        clock.t = 1.0
+        c._advance_prefix_landings()
+        assert published == [(1, 31), (2, 0)], defer
+
+
+# --------------------------------------------------------------------- E4 release on the native KV cache manager v2
+kv = pytest.importorskip("tensorrt_llm.runtime.kv_cache_manager_v2")
+torch = pytest.importorskip("torch")
+KB = 1024
+
+
+def _stats(m):
+    s = m.get_storage_statistics()
+    return {f: sum(int(getattr(x, f)) for x in s) for f in ("free", "evictable", "unavailable")}
+
+
+@pytest.fixture
+def native():
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    torch.zeros(1, device="cuda")
+    layers = [
+        kv.AttentionLayerConfig(layer_id=0, buffers=[kv.BufferConfig(role="key", size=KB),
+                                                     kv.BufferConfig(role="value", size=KB)]),
+        kv.AttentionLayerConfig(layer_id=1, buffers=[kv.BufferConfig(role="key", size=KB),
+                                                     kv.BufferConfig(role="value", size=KB)],
+                                sliding_window_size=2048),
+    ]
+    cfg = kv.KVCacheManagerConfig(tokens_per_block=TPB, cache_tiers=[kv.GpuCacheTierConfig(quota=8 << 20)],
+                                  layers=layers, enable_stats=False)
+    m = kv.KVCacheManager(cfg)
+    stream = kv.CudaStream(torch.cuda.Stream().cuda_stream)
+    yield m, cfg, stream
+    m.shutdown()
+
+
+def _manager_stub(m, cfg, caches):
+    """What KVCacheManagerV2.release_prefix_blocks / full_attention_layer_group_ids read of the manager."""
+    return SimpleNamespace(impl=m, kv_cache_manager_py_config=cfg, kv_cache_map=caches)
+
+
+def _open(m, stream, tokens):
+    c = m.create_kv_cache(None, tokens)
+    assert c.resume(stream)
+    assert c.resize(len(tokens), len(tokens))
+    return c
+
+
+@pytest.mark.parametrize("prefix_len,new_len", [(1000, 200), (1024, 64)])
+def test_release_prefix_blocks_native(native, prefix_len, new_len):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    m, cfg, stream = native
+    base = _stats(m)
+    tokens = list(range(5_000_000, 5_000_000 + prefix_len + new_len))
+    a = _open(m, stream, tokens)
+    req = SimpleNamespace(py_request_id=11, prompt_len=len(tokens), py_disaggregated_params=SimpleNamespace(
+        prefix_stream_blocks=prefix_len // TPB))
+    stub = _manager_stub(m, cfg, {11: a})
+    full = KVCacheManagerV2.full_attention_layer_group_ids(stub)
+    k = ps.requested_blocks(req, TPB)
+    assert k == prefix_len // TPB
+    swa = [lg for lg in range(2) if lg not in full]
+    assert len(full) == 1 and len(swa) == 1
+    swa_before = list(a.get_base_page_indices(swa[0]))
+    full_before = list(a.get_base_page_indices(full[0]))
+    live = _stats(m)
+    n = KVCacheManagerV2.release_prefix_blocks(stub, req, k)
+    after = _stats(m)
+    assert n == k  # one page per block of the full-attention group, nothing of the window group
+    assert after["unavailable"] == live["unavailable"] - k
+    assert after["free"] - live["free"] == k  # uncommitted pages: free at once
+    full_after = list(a.get_base_page_indices(full[0]))
+    assert full_after[k:] == full_before[k:] and len(set(full_after[:k])) == 1
+    assert list(a.get_base_page_indices(swa[0])) == swa_before
+    assert KVCacheManagerV2.release_prefix_blocks(stub, req, 0) == 0
+    a.close()
+    assert _stats(m)["unavailable"] == base["unavailable"]
+
+
+def test_release_prefix_blocks_shared_and_committed(native):
+    """A committed prefix also held by another live request: releasing it on one request keeps the slots (the other
+    request's share); after the other closes they are evictable, never lost."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    m, cfg, stream = native
+    prefix = list(range(7_000_000, 7_000_000 + 31 * TPB))
+    w = _open(m, stream, prefix)
+    w.commit(prefix)
+    w.stop_committing()
+    w.close()
+    a = _open(m, stream, prefix + list(range(8_000_000, 8_000_000 + 100)))
+    b = _open(m, stream, prefix + list(range(9_000_000, 9_000_000 + 100)))
+    assert int(a.num_committed_tokens) == len(prefix)
+    req = SimpleNamespace(py_request_id=1)
+    stub = _manager_stub(m, cfg, {1: a})
+    live = _stats(m)
+    assert KVCacheManagerV2.release_prefix_blocks(stub, req, 31) == 31
+    assert _stats(m)["unavailable"] == live["unavailable"]
+    b.close()
+    s = _stats(m)
+    assert s["evictable"] >= 31
+    a.close()
