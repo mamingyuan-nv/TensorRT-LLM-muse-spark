@@ -402,7 +402,8 @@ class GenLandingGate:
             if self.quiesce and not e.quiesced:
                 if self.lander.poll(rid) != LandingState.CANCELLED:
                     continue
-                self.stats.quiesce_ms.append((now - e.cancel_at) * 1e3)
+                # (a cancel issued in this same pass is stamped after ``now``)
+                self.stats.quiesce_ms.append(max(0.0, now - e.cancel_at) * 1e3)
             e.quiesced = True
             if e.cancelling == "dropped":
                 del self.entries[rid]
