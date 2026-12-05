@@ -75,6 +75,23 @@ PLACEMENT_STATS_INTERVAL = 500
 GEN_KV_BALANCE = os.environ.get("TRTLLM_GEN_ROUTER_KV_BALANCE", "").strip() == "1"
 
 
+def _env_positive_float(name: str) -> Optional[float]:
+    try:
+        value = float(os.environ.get(name, "").strip() or 0)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+# ``TRTLLM_GEN_ROUTER_KV_FIT=<age_s>`` (default off; frontend only, scheduling only, no numerics): with
+# ``max_inflight_per_server`` set, when a generation server has room and two or more requests are held, the server takes
+# the held request whose context prompt tokens bring its in-flight tokens closest to the domain mean (mean in-flight
+# tokens per server plus the mean held request), instead of the oldest. A request held ``age_s`` or longer is placed
+# first, oldest first, so no request waits much past ``age_s`` for being a poor fit. Lockstep EP32 groups step at the
+# speed of the group with the most KV, so filling freed slots to even out KV shortens the shared step.
+GEN_KV_FIT_AGE_S = _env_positive_float("TRTLLM_GEN_ROUTER_KV_FIT")
+
+
 def _ctx_prompt_tokens(request) -> int:
     """A generation request's KV weight: its context's prompt tokens, 0 when unknown."""
     params = getattr(request, "disaggregated_params", None)
@@ -882,6 +899,14 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         if self._kv_balance:
             logger.info(f"LoadBalancingRouter[{server_role}]: KV-balanced placement "
                         "(TRTLLM_GEN_ROUTER_KV_BALANCE=1: fewest in-flight context tokens among servers below the cap)")
+        # TRTLLM_GEN_ROUTER_KV_FIT: a freed generation server takes the held request that best evens out in-flight KV.
+        self._kv_fit_age_s = (GEN_KV_FIT_AGE_S if max_inflight_per_server is not None
+                              and server_role == ServerRole.GENERATION else None)
+        self._kv_fit_picks = 0
+        if self._kv_fit_age_s is not None:
+            logger.info(f"LoadBalancingRouter[{server_role}]: KV-fit held placement "
+                        f"(TRTLLM_GEN_ROUTER_KV_FIT={self._kv_fit_age_s}: a freed server takes the held request "
+                        "closest to the mean in-flight tokens; held >= age_s goes first, oldest first)")
         if max_inflight_per_server is not None:
             from tensorrt_llm.serve.responses_utils import PeriodicLatencyLogger
             self._hold_wait_lat = PeriodicLatencyLogger(
@@ -981,8 +1006,40 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             self._dispatch_held()
         return True
 
+    def _dispatch_held_kv_fit(self) -> None:
+        """TRTLLM_GEN_ROUTER_KV_FIT: while two or more requests are held, fill a free server with the held request
+        that brings its in-flight tokens closest to the domain mean; requests held for age_s or longer go first."""
+        now = time.monotonic()
+        while len(self._held) >= 2:
+            live = [(key, waiter) for key, waiter in self._held.items() if not waiter.future.done()]
+            if len(live) < 2:
+                return
+            key, waiter = live[0]
+            if now - waiter.enqueued_at >= self._kv_fit_age_s:
+                server = self._hold_pick_server(waiter.exclude_server)
+            else:
+                server = self._hold_pick_server(None)
+                if server is None:
+                    return
+                states = [self._server_state[s] for s in self._servers if s in self._server_state]
+                target = (sum(state._num_active_tokens for state in states) / max(len(states), 1) +
+                          sum(w.num_tokens for _, w in live) / len(live))
+                current = self._server_state[server]._num_active_tokens
+                fits = [(k, w) for k, w in live if w.exclude_server != server]
+                if not fits:
+                    return
+                key, waiter = min(fits, key=lambda kw: (abs(current + kw[1].num_tokens - target), kw[1].enqueued_at))
+            if server is None:
+                return
+            del self._held[key]
+            self._hold_commit(server, key, waiter.num_tokens)
+            self._kv_fit_picks += 1
+            waiter.future.set_result(server)
+
     def _dispatch_held(self) -> None:
         """Place held requests, oldest first, while servers have room."""
+        if self._kv_fit_age_s is not None:
+            self._dispatch_held_kv_fit()
         for key, waiter in list(self._held.items()):
             if waiter.future.done():
                 del self._held[key]
@@ -1052,6 +1109,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                         f"below_cap={below_cap} "
                         f"held={self._hold_held_placements} "
                         f"timeout_fallbacks={self._hold_fallbacks} "
+                        f"kv_fit_picks={self._kv_fit_picks} "
                         f"held_now={len(self._held)} in_flight={in_flight}")
 
     def _place_after_hold_timeout(self, key: int,
@@ -1095,7 +1153,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
         if self._max_inflight_per_server is not None:
-            num_tokens = (_ctx_prompt_tokens(request) if self._kv_balance else
+            num_tokens = (_ctx_prompt_tokens(request) if self._kv_balance or self._kv_fit_age_s is not None else
                           get_request_num_tokens(request)
                           if self._use_tokens else 0)
             server = await self._place_with_hold(id(request), exclude_server,
@@ -1131,7 +1189,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         """Return the request's load weight for coordinator-side placement."""
         return {
             "num_tokens":
-            _ctx_prompt_tokens(request) if self._kv_balance else
+            _ctx_prompt_tokens(request) if self._kv_balance or self._kv_fit_age_s is not None else
             get_request_num_tokens(request) if self._use_tokens else 0,
         }
 
