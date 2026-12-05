@@ -906,6 +906,10 @@ def _build_wide_direct(
                 f"layer {layer.layer_idx}: the dispatcher's role is {dispatcher.site.role}"
             )
             continue
+        narrow = _direct_narrow_refusal(dispatcher)
+        if narrow is not None:
+            reasons.append(f"layer {layer.layer_idx}: {narrow}")
+            continue
         dispatchers.append(dispatcher)
     refusal = _tp_agreement.agreed_refusal(
         mapping,
@@ -937,6 +941,29 @@ def _build_wide_direct(
         f"SMEM pad {_wide.SERVED_DIRECT_PAD} B"
     )
     return publication
+
+
+def _direct_narrow_refusal(dispatcher) -> Optional[str]:
+    """Direct hop from 9..32 rows (``MUSESPARK_OPEN_TEP8_HOP_DIRECT_ROWS`` below 33): why ``dispatcher`` (an o_proj
+    site) cannot publish the 9..32-row steps the rows take, or ``None``. Their producer is the dispatcher's own
+    9..32-row call (``DenseGemmDispatcher._direct_narrow``), so the plan must give o_proj a split_k-1 split-K kernel
+    at each of those rows (``wide_dense_gemms`` naming o_proj); otherwise every such call would reach the consumer
+    as a copied partial."""
+    from .kernels.dense_gemms import dispatcher as dense_gemms
+    from .ops.gemm.dense_gemm import parse_kernel
+
+    lo, hi = _wide.SERVED_DIRECT_ROWS
+    first, last = max(lo, _wide.MIN_ROWS), min(hi, dense_gemms.WIDE_MAX_ROWS)
+    table = dispatcher.site.plan.wide.get("o_proj")
+    for rows in range(first, last + 1):
+        kernel = None if table is None else table[rows - dense_gemms.WIDE_MIN_ROWS]
+        family, fields = parse_kernel(kernel) if kernel else (None, ())
+        if family != dense_gemms.SPLITK or fields[2] != 1:
+            return (
+                f"o_proj runs {kernel} at {rows} rows, not a split_k-1 split-K kernel (the direct hop takes "
+                f"{lo}..{hi} rows; MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS must name o_proj)"
+            )
+    return None
 
 
 def _build_direct_publish(
