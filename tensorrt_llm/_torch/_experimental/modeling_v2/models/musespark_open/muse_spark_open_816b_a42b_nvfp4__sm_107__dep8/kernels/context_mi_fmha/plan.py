@@ -86,6 +86,47 @@ def kernel_name() -> str:
     return _KERNEL
 
 
+#: Calls of at least this many requests get their units packed onto the CTAs again (ctx lever ``mi_repack``,
+#: ``set_repack``); 0 = never (the served plans).
+_REPACK_MIN_REQUESTS = 0
+#: ... and whose planned cost per CTA (``ideal``, key tiles plus overheads) is at least this. GB300, 4 GPUs at once, 21
+#: calls, served / spool builds, repacked without the gate (opt README 22.19): every call of ideal >= 10k (8k-10k rows,
+#: 2-5 requests) 1.8-6.9 % / 2.5-8.0 % faster; between 1.3k and 3.3k ideal six of seven 0.6-2.9 % / 1.1-5.7 % faster and one
+#: (4 requests, ideal 3,232) 1.2 % / 1.3 % slower; below 1k up to 10.9 % / 8.4 % slower. The gate sits above the slowest
+#: measured case.
+REPACK_MIN_IDEAL = 4000.0
+
+
+def set_repack(min_requests: int) -> None:
+    """From now on a plan of a call with at least ``min_requests`` requests packs its units onto the CTAs again,
+    longest first to the CTA with the least work (``plan_context_fmha``); 0 turns it off."""
+    global _REPACK_MIN_REQUESTS
+    if int(min_requests) < 0:
+        raise ValueError(f"context_mi_fmha: repack min_requests {min_requests} < 0")
+    _REPACK_MIN_REQUESTS = int(min_requests)
+
+
+def repack_min_requests() -> int:
+    """``set_repack``'s value (0: off)."""
+    return _REPACK_MIN_REQUESTS
+
+
+def _repack(per_cta, num_ctas, item_overhead, piece_overhead):
+    """The same units on the CTAs again: longest first (a unit costs its key tiles plus the whole-item or the piece
+    overhead), each to the CTA with the least work. Every unit keeps its tile range, piece flag and workspace slot, and a
+    unit's result does not depend on the CTA that runs it or on the units before it, so the output is bitwise the
+    plan's."""
+    units = [u for c in per_cta for u in c]
+    cost = [(u[4] - u[3]) + (piece_overhead if u[5] else item_overhead) for u in units]
+    out = [[] for _ in range(num_ctas)]
+    heap = [(0.0, k) for k in range(num_ctas)]
+    for j in sorted(range(len(units)), key=lambda j: (-cost[j], j)):
+        load, k = heap[0]
+        out[k].append(units[j])
+        heapq.heapreplace(heap, (load + cost[j], k))
+    return out
+
+
 @dataclass
 class MultiInstancePlan:
     """Work units on the device plus what the merge needs."""
@@ -239,6 +280,11 @@ def plan_context_fmha(
     The plan's int32 arrays reach ``device`` in one copy: from pinned host memory without a host wait when ``device``
     is a CUDA device (the copy is ordered on the current stream, so a kernel launched after this call on that stream
     reads it), synchronously otherwise.
+
+    With ``set_repack(n)`` (n > 0), a call of at least n requests with work and a planned cost per CTA of at least
+    ``REPACK_MIN_IDEAL`` gets its units packed onto the CTAs again (``_repack``): the same units, so the output is
+    bitwise; ``makespan`` and ``ideal`` stay the plan's before the repack (the cost model that picks MI for a call sees
+    the served plan, so the same calls take MI).
     """
     arrays = _item_arrays(q_lens, kv_lens, num_heads, num_inst, tile_n, kept_groups)
     if arrays is None:
@@ -265,6 +311,9 @@ def plan_context_fmha(
             per_cta, loads, pieces, num_slots = sk
     if per_cta is None:
         per_cta, loads, pieces, num_slots = _lpt(items, num_ctas, item_overhead)
+    if (_REPACK_MIN_REQUESTS and items and ideal >= REPACK_MIN_IDEAL
+            and len({it[0] for it in items}) >= _REPACK_MIN_REQUESTS):
+        per_cta = _repack(per_cta, num_ctas, item_overhead, piece_overhead)
     counts = [len(c) for c in per_cta]
     num_listed = sum(counts)
     cta_off = [0] + list(itertools.accumulate(counts))

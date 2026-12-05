@@ -82,6 +82,12 @@ each is gated by a bitwise unit cell before any served run).
   pool shared by the four instances, so QK_j(t + 1) is computed while softmax ``j`` works on S_j(t); two QK-issue
   warps and one P.V warp). The plan, the cost model and so which calls take MI are unchanged. Set before
   ``context_mi_fmha`` compiles and warms the kernel.
+* ``mi_repack`` (needs ``context_mi_fmha``): an MI plan of a call with at least ``MI_REPACK_MIN_REQUESTS`` requests and a
+  planned cost per CTA of at least ``plan.REPACK_MIN_IDEAL`` packs its units onto the CTAs again, longest first to the CTA
+  with the least work (``kernels/context_mi_fmha/plan._repack``).
+  The units (tile ranges, pieces, workspace slots, merges) are the plan's, so O is bitwise; the plan's makespan, which
+  the cost model reads, is the one before the repack, so the same calls take MI. Set before ``context_mi_fmha`` compiles
+  and warms the kernel; applies to every MI call form (owner, helper, unsplit).
 * ``fuse_regbal``: the K = 64 build of the ``context_fuse_fmha`` library (the 16 global layers' owned FMHA) carries
   the REGBAL register split (``ops/attention/_fuse_fmha/library.py`` ``REGBAL_DEFINES``; ``setmaxnreg`` 224 / 56):
   the same instructions and math, bitwise equal to the served build (s6d_rb RB-B, 78 rows). The library reads the
@@ -173,9 +179,13 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
                            "context_mi_fmha", "mi_head_split", "dense_lt", "ctx_fc2_n192", "ctx_tile_pick", "ctx_tile_pick_gen",
-                           "ctx_prep_fold", "mi_fmha_lean", "mi_fmha_spool")
+                           "ctx_prep_fold", "mi_fmha_lean", "mi_fmha_spool", "mi_repack")
 #: The MI kernel build each MI build lever selects (``kernels/context_mi_fmha/plan.set_kernel``).
 MI_BUILDS: Dict[str, str] = {"mi_fmha_lean": "lean", "mi_fmha_spool": "spool"}
+#: ``mi_repack``: the fewest requests of a call whose MI plan is packed onto the CTAs again (a single-request call keeps the
+#: stream-K placement: repacked it measured 0.4-1.2 % slower; two to five requests of 8k-10k rows 1.8-6.9 % faster, with the
+#: spool build 2.5-8.0 % on top of spool's own gain; small calls stay below ``plan.REPACK_MIN_IDEAL``).
+MI_REPACK_MIN_REQUESTS = 2
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -912,6 +922,8 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         raise ValueError(f"{_dispatch.TAG} dep8 ctx levers {mi_builds} select the MI kernel build: they need context_mi_fmha")
     if len(mi_builds) > 1:
         raise ValueError(f"{_dispatch.TAG} dep8 ctx levers {mi_builds}: name at most one MI kernel build")
+    if "mi_repack" in names and "context_mi_fmha" not in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 ctx lever mi_repack packs MI's plans: it needs context_mi_fmha")
     if "mi_head_split" in names and not ("context_mi_fmha" in names and "ctx_head_split" in names):
         raise ValueError(
             f"{_dispatch.TAG} dep8 ctx lever mi_head_split runs MI on ctx_head_split's owner and helper calls: it needs "
@@ -1007,6 +1019,13 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         done.append(mi_builds[0])
         logger.info(f"{_dispatch.TAG} dep8 ctx lever {mi_builds[0]}: MI calls run the {_mi_plan.kernel_name()} build "
                     "(O bitwise the served build's)")
+    if "mi_repack" in names:
+        from .kernels.context_mi_fmha import plan as _mi_plan
+
+        _mi_plan.set_repack(MI_REPACK_MIN_REQUESTS)
+        done.append("mi_repack")
+        logger.info(f"{_dispatch.TAG} dep8 ctx lever mi_repack: MI plans of calls with >= {MI_REPACK_MIN_REQUESTS} requests "
+                    "pack their units onto the CTAs again (bitwise; the cost model reads the plan before the repack)")
     if "context_mi_fmha" in names:
         described = install_context_mi_fmha(text_model, plan)
         done.append("context_mi_fmha")
