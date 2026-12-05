@@ -1648,6 +1648,7 @@ class PyExecutor:
         # External KV pool hooks (TRTLLM_KV_HOOKS, kv_hooks.py; e.g. atrium); None when off.
         from . import kv_hooks
         self._kv_hooks = kv_hooks.load(self)
+        self._wire_kv_pool_lockstep()
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
         # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
         # (_dispatch_parked_prefix_loads). Off by default.
@@ -2862,6 +2863,38 @@ class PyExecutor:
     def should_stop_processing(self):
         return self.is_shutdown and len(self.active_requests) == 0 and \
             len(self.waiting_queue) == 0 and not self._has_pending_connector_transfers()
+
+    def _wire_kv_pool_lockstep(self) -> None:
+        """An external KV pool on an attention-TP server (TEP / TP, no pipeline parallelism) changes the ranks' KV
+        cache managers only at a lockstep point: rank 0's payload rides the per-iteration request-count broadcast
+        and every rank applies it there (RequestBroadcaster._lockstep_point). Only with TRTLLM_KV_POOL_LOCKSTEP=1
+        (kv_hooks.lockstep_declared); off, the broadcast is unchanged."""
+        from . import kv_hooks
+        if not kv_hooks.lockstep_declared():
+            return
+        hooks = self._kv_hooks
+        if hooks is None or self.enable_attention_dp or self.dist.tp_size <= 1 or self.dist.has_pp:
+            logger.info(f"{kv_hooks.LOCKSTEP_ENV}=1: no lockstep channel on this server (it needs KV pool hooks on "
+                        "an attention-TP server without pipeline parallelism)")
+            return
+        payload_fn = getattr(hooks, "lockstep_payload", None)
+        apply_fn = getattr(hooks, "apply_lockstep", None)
+        if not (callable(payload_fn) and callable(apply_fn)):
+            logger.warning(f"{kv_hooks.LOCKSTEP_ENV}=1: the KV pool hooks lack lockstep_payload / apply_lockstep; "
+                           "no lockstep channel")
+            return
+
+        def payload(_fn=payload_fn):
+            with _host_sub(self, "kv_pool.lockstep_payload"):  # (TLLM_HOST_PHASE_TIMING: a sub of its phase)
+                return _fn()
+
+        def apply(data, _fn=apply_fn):
+            with _host_sub(self, "kv_pool.lockstep_apply"):
+                _fn(data)
+
+        self.request_broadcaster.lockstep = (payload, apply)
+        self.request_broadcaster.lockstep_sub = lambda: _host_sub(self, "kv_pool.lockstep_bcast")
+        logger.info("KV pool lockstep channel on the request-count broadcast (attention TP)")
 
     def _stop_processing_together(self) -> bool:
         """should_stop_processing, decided by the attention-DP ranks together once shutdown is requested.

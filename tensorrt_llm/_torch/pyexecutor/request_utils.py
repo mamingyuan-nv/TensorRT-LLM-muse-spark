@@ -5,6 +5,7 @@
 
 import dataclasses
 import os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
@@ -459,6 +460,11 @@ class RequestBroadcaster:
         self.hang_detector = hang_detector
         self.send_requests_handler = None
         self.light_broadcast = light_broadcast
+        # (payload_fn on rank 0, apply_fn on every rank) of an external KV pool's lockstep channel (attention TP,
+        # no pipeline parallelism); None: off, the count probe carries one value as always. lockstep_sub: a context
+        # factory that times the payload's broadcast (the executor's host phase timer), or None
+        self.lockstep = None
+        self.lockstep_sub = None
 
     def broadcast(self, new_requests: List) -> Tuple[List, Optional[Tuple]]:
         """Broadcast requests and Python objects across ranks."""
@@ -466,7 +472,10 @@ class RequestBroadcaster:
         # Idle non-root ranks can wait here while rank 0 blocks in the
         # pause-wrapped request queue fetch, so keep the probe pause-wrapped too.
         with self.hang_detector.pause():
-            request_count = self._broadcast_request_count(request_count)
+            if self.lockstep is None:
+                request_count = self._broadcast_request_count(request_count)
+            else:
+                request_count = self._lockstep_point(request_count)
 
         if request_count == 0:
             return [], None
@@ -542,6 +551,21 @@ class RequestBroadcaster:
             item.request = request
         if py_request_objects:
             attach_py_objects_to_requests(items, py_request_objects)
+
+    def _lockstep_point(self, request_count: int) -> int:
+        """The count probe with an external KV pool's lockstep channel: rank 0 sends its payload's length with the
+        count (one more int64, no extra collective) and the payload only when there is one; then every rank applies
+        it at this same point."""
+        payload_fn, apply_fn = self.lockstep
+        payload = payload_fn() if self.dist.rank == 0 else None
+        n = len(payload) if payload else 0
+        request_count, n = (int(x) for x in self.dist.broadcast_int64([request_count, n], root=0))
+        if n:
+            sub = self.lockstep_sub
+            with nvtx_range("tp_broadcast_kv_pool_lockstep"), (sub() if sub is not None else nullcontext()):
+                payload = self.dist.broadcast(payload if self.dist.rank == 0 else None, root=0)
+        apply_fn(payload if n else None)
+        return request_count
 
     def _broadcast_request_count(self, request_count: int) -> int:
         """Broadcast rank 0's request count using the same PP route as requests."""

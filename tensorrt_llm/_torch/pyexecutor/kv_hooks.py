@@ -57,14 +57,24 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
                        pool (its lookup or its prefix landing); with TLLM_ADP_CTX_LATE_BIND_PARK=<P> it is counted as
                        parked (``adp_router.is_parked_context``): it takes no late-bind room and a rank holds at most
                        P of them (a bounded lookahead that never takes room from ready work)
+``lockstep_payload``   attention TP, rank 0, once per iteration: bytes every TP rank applies at this iteration's
+                       lockstep point (None: nothing); declared and run only with ``TRTLLM_KV_POOL_LOCKSTEP=1``
+``apply_lockstep``     attention TP, every rank at the same point of the same iteration (the request-count broadcast)
+                       with rank 0's bytes: the only place a pool changes a TP rank's KV cache manager on its own
 =====================  ==============================================================================================
+
+The lockstep channel (``TRTLLM_KV_POOL_LOCKSTEP=1``, default off). The ranks of an attention-TP server (TEP / TP, no
+pipeline parallelism) schedule independently from the same inputs, so a pool must change every rank's KV cache manager
+identically at the same point of the same iteration. With the switch on, ``OPTIONAL_METHODS`` declares the two methods
+and the executor carries rank 0's payload with the per-iteration request-count broadcast. With it off, neither is
+declared (a pool that needs the channel stays off on an attention-TP server) and the executor's broadcast is unchanged.
 """
 
 import importlib
 import os
 from typing import Optional
 
-__all__ = ["CAPABILITIES", "KvPoolHooks", "PRESETS", "active", "load", "shutdown"]
+__all__ = ["CAPABILITIES", "KvPoolHooks", "PRESETS", "active", "load", "lockstep_declared", "shutdown"]
 
 #: TRTLLM_KV_HOOKS presets
 PRESETS = {"atrium": "atrium.adapters.trtllm:make_hooks"}
@@ -72,8 +82,14 @@ PRESETS = {"atrium": "atrium.adapters.trtllm:make_hooks"}
 METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulable", "before_commit", "after_prefill",
            "on_kv_received", "take_over", "shutdown")
 
-#: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
-OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked")
+#: the lockstep channel's switch and methods (attention TP; see the module docstring)
+LOCKSTEP_ENV = "TRTLLM_KV_POOL_LOCKSTEP"
+LOCKSTEP_METHODS = ("lockstep_payload", "apply_lockstep")
+
+#: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has); the lockstep
+#: methods only with the switch on
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked") + (
+    LOCKSTEP_METHODS if os.environ.get(LOCKSTEP_ENV, "").strip() == "1" else ())
 
 #: uses of the optional methods a pool may need to know this TensorRT-LLM makes (beyond the table above):
 #: ``ctx_page_budget_reclaimable`` = the page-budgeted context admission counts ``reclaimable_pages`` as available
@@ -123,6 +139,16 @@ class KvPoolHooks:
     def on_kv_deficit(self, pool_group: int, pages: int, request) -> None:
         """Optional: generation admission lacks ``pages`` in ``pool_group`` for ``request``; make room."""
 
+    def lockstep_payload(self) -> Optional[bytes]:
+        """Optional, attention TP: rank 0's bytes for this iteration's lockstep point (None: nothing). The executor
+        broadcasts them with the iteration's request count."""
+        return None
+
+    def apply_lockstep(self, payload: Optional[bytes]) -> None:
+        """Optional, attention TP: the lockstep point, on every TP rank at the same point of the same iteration with
+        rank 0's payload (None when it had nothing). The only place a pool may change a TP rank's KV cache manager
+        outside the engine's own calls: every rank then changes it identically, and their schedules stay equal."""
+
 
 def _spec() -> str:
     spec = os.environ.get("TRTLLM_KV_HOOKS", "").strip()
@@ -151,6 +177,12 @@ def load(executor) -> Optional[object]:
         _active.shutdown()
     _active = hooks
     return hooks
+
+
+def lockstep_declared() -> bool:
+    """True when this TensorRT-LLM declares the lockstep channel (``TRTLLM_KV_POOL_LOCKSTEP=1`` at import): the
+    executor runs it exactly when a pool can see it declared."""
+    return set(LOCKSTEP_METHODS) <= set(OPTIONAL_METHODS)
 
 
 def active() -> Optional[object]:
