@@ -165,7 +165,8 @@ def test_gate_done_failed_timeout_dropped():
     ready, dropped = gate.advance(_live)
     got = {req.py_request_id: (k, fence) for req, k, fence in ready}
     assert got == {1: (31, "fence1"), 2: (0, "fence2"), 5: (31, "fence5")}
-    assert [r.py_request_id for r in dropped] == [4] and lander.cancelled == [4]
+    # the FAILED landing (2) is cancelled too (a lander without reports_cancelled is quiesced when cancel returns)
+    assert [r.py_request_id for r in dropped] == [4] and sorted(lander.cancelled) == [2, 4]
     assert 3 in gate
     clock.t = 0.1
     assert gate.advance(_live) == ([], [])  # still before its deadline: nothing, and no blocking
@@ -574,6 +575,7 @@ def test_hook_hears_the_release_at_receive(hooks):
     c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB,
                                           release_prefix_blocks=lambda r, k: released.append((r.py_request_id, k)) or k)
     c._prefix_hold = ps.HoldStats()
+    c._prefix_gate = None  # a context server
     c._prefix_triggers = {}
     c._prefix_released = set()
     c._release_landed_prefixes()
