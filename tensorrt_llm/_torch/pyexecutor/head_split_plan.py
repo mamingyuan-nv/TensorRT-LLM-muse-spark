@@ -33,7 +33,9 @@ An owner ships k = min(H / 2 - 1, round((FA - mean) / share)) shares, one per he
 (mean - FA, ties: lower rank), never the owner, and only while the helper's receive bytes stay within the smallest gathered
 cap; an owner ships at most as many shares as its gather staging (share_kv_bytes each) and its O staging (o_bytes each) hold. A helper
 runs a share at the 2-head efficiency, so its room drops by share / rel. The j-th share of an owner carries KV heads
-H - 2 (j + 1) and H - 2 (j + 1) + 1, so the owner always keeps the contiguous heads 0 .. H - 2 * shares - 1.
+H - 2 (j + 1) and H - 2 (j + 1) + 1, so the owner always keeps the contiguous heads 0 .. H - 2 * shares - 1. With
+TLLM_HEAD_SPLIT_SHARE_HEADS=1 (planner id bit 3) a share is one KV head: the j-th carries head H - (j + 1), the owner keeps
+0 .. H - shares - 1, and an owner's excess is rounded to half the pairs.
 
 Planner v2 (``TLLM_HEAD_SPLIT_PLANNER=search``, default ``greedy`` = everything above, unchanged). The greedy rule rounds each owner's
 excess to whole shares one owner at a time; the rounding error of one share (P_chunk / 8, up to +- half a share = tens of ms on a
@@ -52,6 +54,14 @@ whole remaining call (the call's FUSE ratio); for the kept-head counts the sink 
 the dep8 ``mi_head_split`` lever runs MI on certified kept counts), that kernel's ratio. The ratio is a COST INPUT keyed by
 the candidate's kept count; the plan's search and decision rule are the same for every K. Where the charged kernel is
 predicted slower than the context route, the owner's remaining work costs that much more; where faster, nothing is credited.
+
+Owner wait (``TLLM_HEAD_SPLIT_PLANNER=search_path``: the search with planner bit ``PLANNER_PATH``; default off). The objective above
+puts every rank's attention and its local work in one max, as if an owner's local work could trade against its helpers' attention.
+An owner cannot go on before its helpers return the moved heads' O, so with the bit the search scores each global layer as
+``path_layers_ms`` does: an owner pushes after the pre-attention part of its local work (``PATH_PRE_FRACTION``), runs its kept heads,
+waits for the last of its helpers, then runs the rest of its local work; a helper runs its own attention and then its shares back
+to back. The plan's constraints, moves and gain gate are the search's; only the score of a state changes. With one KV head a share
+(bit 3) the score keeps the width: an owner keeps ``heads - w x shares`` KV heads.
 """
 
 from __future__ import annotations
@@ -65,7 +75,7 @@ from tensorrt_llm.logger import logger
 
 # rank_row fields, in the order they travel in the all-gather (after the batch size the executor puts first).
 ROW_FIELDS = ("req_id", "new_len", "prefix_len", "fuse_ok", "fa_pairs", "tokens", "num_kv_heads", "rx_cap", "stg_cap",
-              "o_cap", "fuse_ratio_milli", "kept_ratio_milli", "kept_mask", "planner", "push_path", "row_layout")
+              "o_cap", "fuse_ratio_milli", "kept_ratio_milli", "kept_mask_k", "planner", "push_path", "row_layout")
 # Trailing fields are read by NAME (two optional trailing fields of two branches must never be read at each other's index).
 PLANNER = ROW_FIELDS.index("planner")
 PUSH_PATH = ROW_FIELDS.index("push_path")
@@ -75,8 +85,12 @@ ROW_LAYOUT = ROW_FIELDS.index("row_layout")
 ROW_LAYOUT_ID = zlib.crc32(",".join(ROW_FIELDS).encode()) & 0x7FFFFFFF
 PLANNER_ENV = "TLLM_HEAD_SPLIT_PLANNER"
 MULTI_ENV = "TLLM_HEAD_SPLIT_MULTI"
-PLANNER_GREEDY, PLANNER_SEARCH, PLANNER_MULTI = 0, 1, 2   # the planner id is a bit set: bit 0 search, bit 1 several shares per helper
-PLANNER_IDS = frozenset(range(4))
+SHARE_HEADS_ENV = "TLLM_HEAD_SPLIT_SHARE_HEADS"
+ONE_HEAD_OWN_CUTS_ENV = "TLLM_HEAD_SPLIT_ONE_HEAD_OWN_CUTS"
+# The planner id is a bit set: bit 0 search, bit 1 several shares per helper, bit 2 the search scores the owners' wait for their
+# helpers (``path_layers_ms``), bit 3 one KV head per share (else two).
+PLANNER_GREEDY, PLANNER_SEARCH, PLANNER_MULTI, PLANNER_PATH, PLANNER_ONE_HEAD = 0, 1, 2, 4, 8
+PLANNER_IDS = frozenset(range(16))
 SEARCH_SHARE_COST_MS = 1.5      # critical-path cost charged per share by the search (gather + push + flag waits; K3 DES: 0.5-2 ms)
 SEARCH_SWEEPS = 4               # coordinate sweeps over the owners' share counts
 RATIO_SCALE = 1000              # the FUSE ratio travels as an int64 in thousandths
@@ -91,18 +105,51 @@ NUM_LAYERS = 62
 MIN_GAIN_MS = 5.0
 MIN_SPLIT_NEW_TOKENS = 1024     # an owner's split chunk: more new tokens than this, on a prefix > 0 (else FUSE ratio >= 1.16)
 SMS = 152                       # GB300 SMs: the fused kernel's work units per wave
+PATH_PRE_FRACTION = 0.33        # the pre-attention part of a rank's local layer work (QKV projection + prep; c570x trace 1.3 of 3.9 ms)
 
 
 def planner_from_env(environ=None) -> int:
-    """The planner id from ``TLLM_HEAD_SPLIT_PLANNER`` (greedy = today's plan | search) and ``TLLM_HEAD_SPLIT_MULTI`` (1: a helper may
-    take several shares of one owner; the sink and the runtime must be armed the same way, ``multi_share_from_env``). Bit 0 search,
-    bit 1 multi. Read on every rank; the value travels in the gathered rows, so a rank that read another one yields no plan."""
+    """The planner id from ``TLLM_HEAD_SPLIT_PLANNER`` (greedy = today's plan | search | search_path: the search scoring the owners'
+    wait for their helpers), ``TLLM_HEAD_SPLIT_MULTI`` (1: a helper may take several shares of one owner; the sink and the runtime
+    must be armed the same way, ``multi_share_from_env``) and ``TLLM_HEAD_SPLIT_SHARE_HEADS``. Bit 0 search, bit 1 multi, bit 2 owner
+    wait, bit 3 one head. Read on every rank; the value travels in the gathered rows, so a rank that read another one yields no plan."""
     import os
     env = os.environ if environ is None else environ
     raw = env.get(PLANNER_ENV, "") or "greedy"
-    if raw not in ("greedy", "search"):
-        raise ValueError(f"{PLANNER_ENV} must be 'greedy' or 'search', got {raw!r}")
-    return (PLANNER_SEARCH if raw == "search" else PLANNER_GREEDY) | (PLANNER_MULTI if multi_share_from_env(env) else 0)
+    if raw not in ("greedy", "search", "search_path"):
+        raise ValueError(f"{PLANNER_ENV} must be 'greedy', 'search' or 'search_path', got {raw!r}")
+    planner = {"greedy": PLANNER_GREEDY, "search": PLANNER_SEARCH, "search_path": PLANNER_SEARCH | PLANNER_PATH}[raw]
+    return (planner | (PLANNER_MULTI if multi_share_from_env(env) else 0)
+            | (PLANNER_ONE_HEAD if share_heads_from_env(env) == 1 else 0))
+
+
+def share_heads_from_env(environ=None) -> int:
+    """``TLLM_HEAD_SPLIT_SHARE_HEADS`` (1 or 2, default 2): the KV heads of one share. 1 halves the plan's rounding of an owner's
+    excess; the sink and the runtime must be armed the same way. The width travels in the planner id (bit 3)."""
+    import os
+    raw = (os.environ if environ is None else environ).get(SHARE_HEADS_ENV, "") or "2"
+    if raw not in ("1", "2"):
+        raise ValueError(f"{SHARE_HEADS_ENV} must be 1 or 2, got {raw!r}")
+    return int(raw)
+
+
+def one_head_own_cuts_from_env(environ=None) -> bool:
+    """``TLLM_HEAD_SPLIT_ONE_HEAD_OWN_CUTS=1``: with ``TLLM_HEAD_SPLIT_SHARE_HEADS=1`` and MI's one-KV-head forms, a one-head
+    helper share runs MI's (8, 1) build on its own split-KV plan (``plan_context_fmha`` with 8 query / 1 KV head) instead of
+    the two-head helper plan's first head; the sink flags it in the kept-count mask (``OWN_CUTS_BIT``). Default off."""
+    import os
+    env = os.environ if environ is None else environ
+    raw = env.get(ONE_HEAD_OWN_CUTS_ENV, "") or "0"
+    if raw not in ("0", "1"):
+        raise ValueError(f"{ONE_HEAD_OWN_CUTS_ENV} must be 0 or 1, got {raw!r}")
+    if raw == "1" and share_heads_from_env(env) != 1:
+        raise ValueError(f"{ONE_HEAD_OWN_CUTS_ENV}=1 needs {SHARE_HEADS_ENV}=1")
+    return raw == "1"
+
+
+def share_heads_of(planner: int) -> int:
+    """The KV heads of one share under planner id ``planner``."""
+    return 1 if int(planner) & PLANNER_ONE_HEAD else 2
 
 
 def multi_share_from_env(environ=None) -> bool:
@@ -136,18 +183,18 @@ class HeadSplitPolicy(Protocol):
         policy without it reports 1.0."""
 
     def kept_ratio(self, q_lens: tuple, kv_lens: tuple) -> tuple:
-        """``(ratio, mask)``: the kept-head counts K (bit K // 2 of ``mask``) whose split owner runs another kernel than
+        """``(ratio, mask)``: the kept-head counts K (bit K of ``mask``) whose split owner runs another kernel than
         FUSE on this call, and that kernel's ratio over the context route's; every other K is charged ``fuse_ratio``.
         Asked only for a call ``fuse_takes`` accepts. Optional: a policy without it reports (1.0, 0) (FUSE for every K)."""
 
-    def rx_bytes(self, new_len: int, prefix_len: int) -> int:
-        """A helper's receive-buffer bytes for one 2-head share of this chunk, per layer parity."""
+    def rx_bytes(self, new_len: int, prefix_len: int, heads: int = 2) -> int:
+        """A helper's receive-buffer bytes for one share (``heads`` KV heads) of this chunk, per layer parity."""
 
-    def share_kv_bytes(self, new_len: int, prefix_len: int) -> int:
-        """The owner's local gather-staging bytes for one share of this chunk."""
+    def share_kv_bytes(self, new_len: int, prefix_len: int, heads: int = 2) -> int:
+        """The owner's local gather-staging bytes for one share (``heads`` KV heads) of this chunk."""
 
-    def o_bytes(self, new_len: int) -> int:
-        """The owner's O-staging bytes for one share of this chunk (aligned as the sink lays it out)."""
+    def o_bytes(self, new_len: int, heads: int = 2) -> int:
+        """The owner's O-staging bytes for one share (``heads`` KV heads) of this chunk (aligned as the sink lays it out)."""
 
 
 @dataclass(frozen=True)
@@ -240,9 +287,9 @@ def rank_row(context_requests: Sequence, policy: HeadSplitPolicy, pure_context: 
 
 def owner_ratio(row: Sequence[int], kept_heads: int) -> float:
     """The ratio a split owner's remaining work is charged at when it keeps ``kept_heads`` KV heads: its row's kept ratio
-    where the row's mask has bit kept_heads // 2 (the sink runs another kernel than FUSE there), else its FUSE ratio. A cost
-    input keyed by the candidate's kept count (``build_plan`` applies max(1, ratio))."""
-    if (int(row[12]) >> (int(kept_heads) // 2)) & 1:
+    where the row's mask has bit kept_heads (the sink runs another kernel than FUSE there), else its FUSE ratio. A cost input
+    keyed by the candidate's kept count (``build_plan`` applies max(1, ratio))."""
+    if (int(row[12]) >> int(kept_heads)) & 1:
         return int(row[11]) / RATIO_SCALE
     return int(row[10]) / RATIO_SCALE
 
@@ -263,6 +310,54 @@ def kernel_efficiency(kv_heads: int, new_len: int) -> float:
     return min(1.0, kv_heads * math.ceil(max(new_len, 1) / 32) / SMS) * 0.98
 
 
+#: The kept-count mask's odd bits: a sink that sets them runs MI's one-KV-head forms (an odd kept count on the K + 1
+#: kept-head plan, a one-head helper share on the (16, 2) helper plan's first KV head, or FUSE per one_head_share_on_fuse).
+ODD_KEPT_BITS = sum(1 << k for k in range(1, 63, 2))
+#: The kept-count mask's bit 0 (no owner keeps 0 heads): the sink's one-head helper shares run on their own split-KV plan.
+OWN_CUTS_BIT = 1
+#: A one-head share on its own plan over a two-head MI share of the same chunk (opt README 23.11: 0.51-0.54 on 2k-12k new
+#: tokens over 60k-150k keys, both builds).
+ONE_HEAD_OWN_CUTS_RATIO = 0.52
+#: A one-head share on the two-head plan's first-head units over a two-head MI share, by new tokens (spool build, 100k-300k
+#: keys; opt README 23.8 / 23.11): one unit of the two-head plan caps it at or below 4,864 tokens, packing granularity above.
+ONE_HEAD_MI_RATIOS = ((2048, 0.98), (4864, 0.99), (6144, 0.79), (8192, 0.605), (12288, 0.61), (16384, 0.575))
+#: FUSE's time a query row and head over MI's on a filled grid (spool build; fits FUSE one-head shares at 2k-16k new tokens
+#: within 2 %, opt README 23.11).
+ONE_HEAD_FUSE_ROW_RATIO = 1.21
+FUSE_UNIT_ROWS = 32    # a FUSE work unit: 32 query rows x one KV head's 8 query heads
+
+
+def _interp(points, x: float) -> float:
+    """Piecewise-linear ``points`` ((x, y) by ascending x) at ``x``, flat beyond the ends."""
+    if x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return points[-1][1]
+
+
+def one_head_share_ratios(new_len: int, own_cuts: bool = False) -> tuple:
+    """A one-KV-head helper share's time over a two-head MI share's on the same chunk of ``new_len`` new tokens, as
+    (MI one-head form, FUSE):
+
+    - MI on its own split-KV plan (``own_cuts``): ONE_HEAD_OWN_CUTS_RATIO;
+    - else MI runs the two-head plan's first-head units, packed onto the SMs again: ONE_HEAD_MI_RATIOS, linear between
+      its points and flat beyond them;
+    - FUSE runs ceil(new_len / 32) units in whole waves at ONE_HEAD_FUSE_ROW_RATIO times MI's time a row."""
+    n = max(int(new_len), 1)
+    mi = ONE_HEAD_OWN_CUTS_RATIO if own_cuts else _interp(ONE_HEAD_MI_RATIOS, n)
+    fuse = (math.ceil(math.ceil(n / FUSE_UNIT_ROWS) / SMS) * FUSE_UNIT_ROWS * 8 * ONE_HEAD_FUSE_ROW_RATIO) / (16 * n / SMS)
+    return mi, fuse
+
+
+def one_head_share_on_fuse(new_len: int, own_cuts: bool = False) -> bool:
+    """Whether a sink with the MI one-KV-head forms runs a one-head helper share of a ``new_len`` chunk on FUSE (the
+    plan charges the same kernel)."""
+    mi, fuse = one_head_share_ratios(new_len, own_cuts)
+    return fuse < mi
+
+
 def global_layers_ms(fa_pairs: Sequence[float], tokens: Sequence[int]) -> float:
     """The global layers' share of the per-layer lockstep step model, in ms."""
     total = sum(tokens)
@@ -272,7 +367,40 @@ def global_layers_ms(fa_pairs: Sequence[float], tokens: Sequence[int]) -> float:
                                    for f, t in zip(fa_pairs, tokens))
 
 
-def _planned(helpers, info, fa, heads, rows):
+def path_layers_ms(helpers, info, fa: Sequence[float], tokens: Sequence[int], heads: int, rows, w: int = 2) -> float:
+    """The global layers' share of the per-layer step with the owners waiting for their helpers (planner bit ``PLANNER_PATH``), in
+    ms: ``helpers`` maps an owner to its helper ranks (one entry per share of ``w`` KV heads). Per layer, a helper runs its own
+    attention and then every share it received, back to back; an owner pushes after the pre-attention part of its local work, runs
+    its kept heads (``heads - w`` x shares, charged its kept-head ratio, as ``_planned``), waits for the last of its helpers (whose
+    shares start no earlier than the push) and then runs the rest of its local work; every other rank runs its local work and its
+    attention. Without shares this is ``global_layers_ms``."""
+    ranks = len(fa)
+    total = sum(tokens)
+    rate = FA_MS_PER_PAIR / NUM_GLOBAL_LAYERS
+    local = [(LOCAL_MS_PER_TOKEN * t + EXPERT_MS_PER_TOKEN * total / ranks) / NUM_LAYERS for t in tokens]
+    own = [float(f) * rate for f in fa]
+    received = [0.0] * ranks
+    kept = list(own)
+    for o, hs in helpers.items():
+        if not hs:
+            continue
+        _, _, _, share, rel, _, _, _ = info[o]
+        for h in hs:
+            received[h] += share / rel * rate
+        kept[o] = (float(fa[o]) - len(hs) * share) * rate * max(1.0, owner_ratio(rows[o], heads - w * len(hs)))
+    layer = []
+    for r in range(ranks):
+        hs = helpers.get(r) or []
+        if hs:
+            pre = PATH_PRE_FRACTION * local[r]
+            done = max([pre + kept[r]] + [max(PATH_PRE_FRACTION * local[h] + own[h], pre) + received[h] for h in set(hs)])
+            layer.append(local[r] - pre + done)
+        else:
+            layer.append(local[r] + own[r] + received[r])
+    return NUM_GLOBAL_LAYERS * max(layer)
+
+
+def _planned(helpers, info, fa, heads, rows, w=2):
     """The planned pairs per rank for ``helpers`` (owner -> list of helper ranks, one share each; shares of an owner go to distinct
     helpers): the owner sheds one share per helper, a helper adds a share at the 2-head efficiency, the owner's remaining call is
     charged its kept-head ratio. Same arithmetic as the greedy plan's."""
@@ -284,7 +412,7 @@ def _planned(helpers, info, fa, heads, rows):
         for h in hs:
             after[h] += share / rel
         after[o] -= len(hs) * share
-        after[o] *= max(1.0, owner_ratio(rows[o], heads - 2 * len(hs)))
+        after[o] *= max(1.0, owner_ratio(rows[o], heads - w * len(hs)))
     return after
 
 
@@ -302,18 +430,24 @@ def _feasible(helpers, info, rx_cap, multi=False):
     return True
 
 
-def _improve_shares(helpers, info, fa, tokens, heads, rx_cap, rows, objective, multi=False):
+def _improve_shares(helpers, info, fa, tokens, heads, rx_cap, rows, objective, multi=False, w=2, state_objective=None):
     """Planner v2: local search over the greedy plan's (owner -> helpers) assignment. Moves: ship one more share to the lightest
     legal helper, drop one share, move a share to another legal helper; first improvement, a few rounds, lexicographic on
     (objective, sum of squared deviations from the mean: breaks the plateaus a max-objective has). Every state it visits is legal
-    (``_feasible``: the sink's rules); deterministic (candidates in rank order)."""
+    (``_feasible``: the sink's rules); deterministic (candidates in rank order). ``state_objective`` (planner bit ``PLANNER_PATH``)
+    scores a state from its (owner -> helpers) map in place of ``objective`` on the planned pairs."""
     ranks = len(fa)
     mean = sum(fa) / ranks
 
     def score(state):
-        after = _planned(state, info, fa, heads, rows)
+        after = _planned(state, info, fa, heads, rows, w)
         nsh = sum(len(v) for v in state.values())
-        return (round(objective(after, nsh), 6), sum((a - mean) ** 2 for a in after) / (mean * mean + 1.0)), after
+        value = state_objective(state) if state_objective is not None else objective(after, nsh)
+        return (round(value, 6), sum((a - mean) ** 2 for a in after) / (mean * mean + 1.0)), after
+
+    # helpers tried per move: the two lightest by planned pairs; with a state score every legal helper (a helper's own attention
+    # delays its shares, which the pairs do not show)
+    width = 2 if state_objective is None else ranks
 
     state = {o: list(hs) for o, hs in helpers.items()}
     best, after = score(state)
@@ -325,14 +459,14 @@ def _improve_shares(helpers, info, fa, tokens, heads, rx_cap, rows, objective, m
             cands = []
             if len(hs) < info[o][5]:      # one more share, to the lightest legal helper
                 for h in sorted((r for r in range(ranks) if r != o and (multi or r not in hs) and r not in owners_now),
-                                key=lambda r: (after[r], r))[:2]:
+                                key=lambda r: (after[r], r))[:width]:
                     cands.append(hs + [h])
             for i in range(len(hs)):      # drop a share
                 cands.append(hs[:i] + hs[i + 1:])
             if hs:                        # move the share on the heaviest helper to the lightest other legal one
                 hi = max(range(len(hs)), key=lambda i: (after[hs[i]], -i))
                 for h in sorted((r for r in range(ranks) if r != o and (multi or r not in hs) and r not in owners_now),
-                                key=lambda r: (after[r], r))[:2]:
+                                key=lambda r: (after[r], r))[:width]:
                     cands.append(hs[:hi] + [h] + hs[hi + 1:])
             for cand in cands:
                 trial = dict(state)
@@ -348,15 +482,15 @@ def _improve_shares(helpers, info, fa, tokens, heads, rx_cap, rows, objective, m
     return {o: v for o, v in state.items() if v}
 
 
-def _materialise(helpers, info, fa, heads, rows):
+def _materialise(helpers, info, fa, heads, rows, w=2):
     recs, srecs = [], []
     for o in sorted(helpers, key=lambda r: r):
         hs = helpers[o]
         rid, n, d = info[o][0], info[o][1], info[o][2]
         recs.append((o, rid, d, n))
         for j, h in enumerate(hs):
-            srecs.append((o, rid, h, heads - 2 * (j + 1)))
-    return recs, srecs, _planned(helpers, info, fa, heads, rows)
+            srecs.append((o, rid, h, heads - w * (j + 1)))
+    return recs, srecs, _planned(helpers, info, fa, heads, rows, w)
 
 
 
@@ -404,102 +538,148 @@ def build_plan(step: int, rows: Sequence[Sequence[int]], policy: HeadSplitPolicy
         return None
     planner = planners.pop()
     multi = bool(planner & PLANNER_MULTI)
-    heads = int(rows[0][6])
-    rx_cap = min(int(r[7]) for r in rows)
-    stg_cap = min(int(r[8]) for r in rows)
-    o_cap = min(int(r[9]) for r in rows)
-    max_shares = heads // 2 - 1
-    fa = [int(r[4]) for r in rows]
-    tokens = [int(r[5]) for r in rows]
-    total = sum(fa)
-    if total <= 0 or max_shares < 1:
-        return None
-    mean = total / ranks
-    owners = sorted((r for r in range(ranks)
-                     if ranks * fa[r] > total and rows[r][3] and splittable(rows[r][1], rows[r][2])),
-                    key=lambda r: (-fa[r], r))
-    if not owners:
-        return None
-    # Per owner: its share size in pairs, the helper's efficiency ratio, the share counts it may ship (caps) and the greedy count.
-    info = {}
-    for o in owners:
-        rid, n, d = int(rows[o][0]), int(rows[o][1]), int(rows[o][2])
-        share = chunk_pairs(n, d) / (heads // 2)
-        if share <= 0:
-            continue
-        rel = kernel_efficiency(2, n) / kernel_efficiency(heads, n)
-        cap = min(max_shares, stg_cap // max(1, int(policy.share_kv_bytes(n, d))), o_cap // max(1, int(policy.o_bytes(n))))
-        want = min(cap, int(math.floor((fa[o] - mean) / share + 0.5)))
-        info[o] = (rid, n, d, share, rel, cap, want, int(policy.rx_bytes(n, d)))
+    path = bool(planner & PLANNER_PATH) and bool(planner & PLANNER_SEARCH)
 
-    def assign(wants, rep=False):
-        """The shares for per-owner share counts ``wants`` (owner -> count; owners in descending-FA order, helpers by room as
-        before): ``(owner records, share records, planned pairs per rank)``."""
-        room = [mean - f for f in fa]
-        after = [float(f) for f in fa]
-        rx_used = [0] * ranks
-        recs, srecs = [], []
+    def _for_width(w):
+        """The plan at share width ``w`` (KV heads a share): (chunks, shares, planned pairs, objective, fa, tokens, gated step), or
+        None; the gated step is the plan's global-layer time the gain gate compares with today's (the owner-wait path with bit
+        ``PLANNER_PATH``, else ``global_layers_ms`` of the planned pairs)."""
+        heads = int(rows[0][6])
+        rx_cap = min(int(r[7]) for r in rows)
+        stg_cap = min(int(r[8]) for r in rows)
+        o_cap = min(int(r[9]) for r in rows)
+        max_shares = heads // w - 1
+        fa = [int(r[4]) for r in rows]
+        tokens = [int(r[5]) for r in rows]
+        total = sum(fa)
+        if total <= 0 or max_shares < 1:
+            return None
+        mean = total / ranks
+        owners = sorted((r for r in range(ranks)
+                         if ranks * fa[r] > total and rows[r][3] and splittable(rows[r][1], rows[r][2])),
+                        key=lambda r: (-fa[r], r))
+        if not owners:
+            return None
+        # Per owner: its share size in pairs, the helper's efficiency ratio, the share counts it may ship (caps) and the greedy count.
+        info = {}
         for o in owners:
-            if o not in info or wants.get(o, 0) < 1:
+            rid, n, d = int(rows[o][0]), int(rows[o][1]), int(rows[o][2])
+            share = chunk_pairs(n, d) / (heads // w)
+            if share <= 0:
                 continue
-            rid, n, d, share, rel, _, _, rb = info[o]
-            want, sent = wants[o], 0
-            if rep:   # several shares of one owner may go to one helper: each share to the helper of most room that still fits
-                while sent < want:
-                    cand = [r for r in range(ranks) if r != o and room[r] > 0 and rx_used[r] + rb <= rx_cap]
-                    if not cand:
+            rel = kernel_efficiency(w, n) / kernel_efficiency(heads, n)
+            if w == 1 and int(rows[o][12]) & ODD_KEPT_BITS:
+                # MI one-KV-head forms: a one-head share runs the faster of MI's one-head form and FUSE
+                # (one_head_share_on_fuse), charged its time over a two-head MI share's
+                own = bool(int(rows[o][12]) & OWN_CUTS_BIT)
+                rel = kernel_efficiency(2, n) / kernel_efficiency(heads, n) * 0.5 / min(one_head_share_ratios(n, own))
+            elif w == 1 and int(rows[o][12]):
+                # the sink runs another kernel than FUSE on this owner's split calls (kept mask set: mi_head_split), whose
+                # helper form takes two-head shares only: a one-head share runs FUSE there, charged the owner's FUSE ratio
+                rel /= max(1.0, int(rows[o][10]) / RATIO_SCALE)
+            wk = {} if w == 2 else {"heads": w}   # policies without the width argument keep today's 2-head sizes
+            cap = min(max_shares, stg_cap // max(1, int(policy.share_kv_bytes(n, d, **wk))),
+                      o_cap // max(1, int(policy.o_bytes(n, **wk))))
+            want = min(cap, int(math.floor((fa[o] - mean) / share + 0.5)))
+            info[o] = (rid, n, d, share, rel, cap, want, int(policy.rx_bytes(n, d, **wk)))
+
+        def assign(wants, rep=False):
+            """The shares for per-owner share counts ``wants`` (owner -> count; owners in descending-FA order, helpers by room as
+            before): ``(owner records, share records, planned pairs per rank)``."""
+            room = [mean - f for f in fa]
+            after = [float(f) for f in fa]
+            rx_used = [0] * ranks
+            recs, srecs = [], []
+            for o in owners:
+                if o not in info or wants.get(o, 0) < 1:
+                    continue
+                rid, n, d, share, rel, _, _, rb = info[o]
+                want, sent = wants[o], 0
+                if rep:   # several shares of one owner may go to one helper: each share to the helper of most room that still fits
+                    while sent < want:
+                        cand = [r for r in range(ranks) if r != o and room[r] > 0 and rx_used[r] + rb <= rx_cap]
+                        if not cand:
+                            break
+                        h = max(cand, key=lambda r: (room[r], -r))
+                        srecs.append((o, rid, h, heads - w * (sent + 1)))
+                        room[h] -= share / rel
+                        after[h] += share / rel
+                        after[o] -= share
+                        rx_used[h] += rb
+                        sent += 1
+                for h in ([] if rep else sorted((r for r in range(ranks) if r != o and room[r] > 0), key=lambda r: (-room[r], r))):
+                    if sent >= want:
                         break
-                    h = max(cand, key=lambda r: (room[r], -r))
-                    srecs.append((o, rid, h, heads - 2 * (sent + 1)))
+                    if rx_used[h] + rb > rx_cap:
+                        continue
+                    srecs.append((o, rid, h, heads - w * (sent + 1)))
                     room[h] -= share / rel
                     after[h] += share / rel
                     after[o] -= share
                     rx_used[h] += rb
                     sent += 1
-            for h in ([] if rep else sorted((r for r in range(ranks) if r != o and room[r] > 0), key=lambda r: (-room[r], r))):
-                if sent >= want:
-                    break
-                if rx_used[h] + rb > rx_cap:
-                    continue
-                srecs.append((o, rid, h, heads - 2 * (sent + 1)))
-                room[h] -= share / rel
-                after[h] += share / rel
-                after[o] -= share
-                rx_used[h] += rb
-                sent += 1
-            if sent:
-                recs.append((o, rid, d, n))
-                # the owner's remaining call, charged at the ratio of the kernel its kept heads run (owner_ratio: FUSE's unless
-                # the sink reports another kernel for this kept count), never credited below 1
-                after[o] *= max(1.0, owner_ratio(rows[o], heads - 2 * sent))
-        return recs, srecs, after
+                if sent:
+                    recs.append((o, rid, d, n))
+                    # the owner's remaining call, charged at the ratio of the kernel its kept heads run (owner_ratio: FUSE's unless
+                    # the sink reports another kernel for this kept count), never credited below 1
+                    after[o] *= max(1.0, owner_ratio(rows[o], heads - w * sent))
+            return recs, srecs, after
 
-    wants = {o: v[6] for o, v in info.items()}
-    recs, srecs, after = assign(wants)
+        wants = {o: v[6] for o, v in info.items()}
+        recs, srecs, after = assign(wants)
 
-    def objective(after_, nshares):
-        return global_layers_ms(after_, tokens) + SEARCH_SHARE_COST_MS * nshares
-    if multi:   # repeats only where they help: the better of the one-per-helper and the repeating assignment of the same counts
-        alt = assign(wants, True)
-        if objective(alt[2], len(alt[1])) < objective(after, len(srecs)) - 1e-9:
-            recs, srecs, after = alt
-    if trace is not None:  # tests / offline replay: the objective of the greedy plan and of the chosen plan
-        trace["greedy_objective"] = trace["objective"] = objective(after, len(srecs))
-    if planner & PLANNER_SEARCH and srecs:
-        helpers = {}
-        for o, _, h, _ in srecs:
-            helpers.setdefault(o, []).append(h)
-        helpers = _improve_shares(helpers, info, fa, tokens, heads, rx_cap, rows, objective, multi)
-        recs, srecs, after = _materialise(helpers, info, fa, heads, rows)
+        def objective(after_, nshares):
+            return global_layers_ms(after_, tokens) + SEARCH_SHARE_COST_MS * nshares
+
+        def state_of(srecs_):
+            state = {}
+            for o_, _, h_, _ in srecs_:
+                state.setdefault(o_, []).append(h_)
+            return state
+
+        def path_objective(state):
+            return (path_layers_ms(state, info, fa, tokens, heads, rows, w)
+                    + SEARCH_SHARE_COST_MS * sum(len(v) for v in state.values()))
+
+        def score_of(after_, srecs_):
+            return path_objective(state_of(srecs_)) if path else objective(after_, len(srecs_))
+        if multi:   # repeats only where they help: the better of the one-per-helper and the repeating assignment of the same counts
+            alt = assign(wants, True)
+            if score_of(alt[2], alt[1]) < score_of(after, srecs) - 1e-9:
+                recs, srecs, after = alt
+        if trace is not None:  # tests / offline replay: the objective of the greedy plan and of the chosen plan
+            trace["greedy_objective"] = trace["objective"] = objective(after, len(srecs))
+        if planner & PLANNER_SEARCH and srecs:
+            helpers = {}
+            for o, _, h, _ in srecs:
+                helpers.setdefault(o, []).append(h)
+            helpers = _improve_shares(helpers, info, fa, tokens, heads, rx_cap, rows, objective, multi, w,
+                                      path_objective if path else None)
+            recs, srecs, after = _materialise(helpers, info, fa, heads, rows, w)
+            if trace is not None:
+                trace["objective"] = score_of(after, srecs)
         if trace is not None:
-            trace["objective"] = objective(after, len(srecs))
+            trace["after"] = after
+        chunks = [Chunk(*r) for r in recs]
+        shares = [Share(o, rid, h, first, w) for o, rid, h, first in srecs]
+        gated = (path_layers_ms(state_of(srecs), info, fa, tokens, heads, rows, w) if path
+                 else global_layers_ms(after, tokens))
+        return chunks, shares, after, score_of(after, srecs), fa, tokens, gated
+
+    # One KV head a share (planner id bit 3) is a candidate next to two: the plan of lower objective wins (a one-head share of
+    # a short chunk fills fewer SMs on its helper, kernel_efficiency, and every share pays SEARCH_SHARE_COST_MS).
+    cands = [c for c in ([_for_width(2)] + ([_for_width(1)] if planner & PLANNER_ONE_HEAD else [])) if c is not None]
+    if not cands:
+        return None
+    chunks, shares, after, obj, fa, tokens, gated = min(cands, key=lambda c: (c[3], -c[1][0].num_kv_heads if c[1] else 0))
     if trace is not None:
         trace["after"] = after
-    chunks = [Chunk(*r) for r in recs]
-    shares = [Share(o, rid, h, first, 2) for o, rid, h, first in srecs]
+        trace["objective"] = obj
+        trace["share_heads"] = shares[0].num_kv_heads if shares else 0
     if not shares:
         return None
-    if global_layers_ms(fa, tokens) - global_layers_ms(after, tokens) < min_gain_ms:
+    # the gain gate: today's step minus the plan's (the owner-wait path with bit PLANNER_PATH), without the share charge
+    if global_layers_ms(fa, tokens) - gated < min_gain_ms:
         return None
     chunks.sort(key=lambda c: (c.owner_rank, c.req_id))
     shares.sort(key=lambda s: (s.owner_rank, s.req_id, s.first_kv_head))

@@ -21,13 +21,21 @@ context load. The admission holds every rank's context requests -- never a gener
 request -- until every rank has a full context step (``AdmissionLimits.min_tokens``)
 or cannot take more, or a limit is hit, so a burst runs as one full step per rank.
 Every rank takes the same decision from one all-gather of nine integers per schedule.
-Its limits are this target's constants (``DEP8_ADMISSION``); nothing reads the
-environment.
+Its limits are this target's constants (``DEP8_ADMISSION``).
+
+Under disaggregated serving the admission is inactive, except on a context server that
+opts in (``MUSESPARK_OPEN_DEP8_CTX_ADMISSION=1`` with ``MUSESPARK_OPEN_DEP8_SERVER_ROLE=ctx``):
+a context server runs no generation work, so a hold never delays a decode, and at partial
+load its steps otherwise run with one or two ranks carrying context while the others pad
+(each step pays the full fixed cost of the attention-DP forward). It then uses
+``DISAGG_CTX_ADMISSION``, or the fields ``MUSESPARK_OPEN_DEP8_CTX_ADMISSION_LIMITS`` names
+(comma-separated ``field=value`` of ``AdmissionLimits``). Off (the default), nothing changes.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -106,6 +114,63 @@ DEP8_ADMISSION = AdmissionLimits(
     max_wait_ms_mixed=0.0,
     empty_rank_ms=None,
 )
+
+#: The opt-in that arms the admission on a disaggregated context server (see the module docstring).
+DISAGG_CTX_ENV = "MUSESPARK_OPEN_DEP8_CTX_ADMISSION"
+#: ``field=value`` overrides of ``DISAGG_CTX_ADMISSION``, comma-separated.
+DISAGG_CTX_LIMITS_ENV = "MUSESPARK_OPEN_DEP8_CTX_ADMISSION_LIMITS"
+#: The server role variable the renders set (``weights.ROLE_ENV``).
+_ROLE_ENV = "MUSESPARK_OPEN_DEP8_SERVER_ROLE"
+
+#: The hold on a disaggregated context server. Requests arrive one by one there (a few a
+#: second per server), so a hold ends mostly by its wall-clock or stall limit, not by full
+#: ranks: 300 ms bounds what the first request of a hold waits (a few percent of a time to
+#: first token whose p50 is seconds), 250 ms of no arrivals ends a hold that cannot grow.
+#: 6,000 compute tokens make a rank full (a step of four full ranks costs about a quarter
+#: per token of a one-rank step on this target). Never mixed (no generation work there).
+DISAGG_CTX_ADMISSION = AdmissionLimits(
+    min_tokens=6000,
+    max_wait_iters=2000,
+    max_wait_ms=300.0,
+    stall_ms=250.0,
+    idle_sleep_ms=2.0,
+    max_wait_ms_mixed=0.0,
+    empty_rank_ms=None,
+)
+
+
+def disagg_ctx_limits(environ: Any = os.environ) -> Optional[AdmissionLimits]:
+    """The limits of the opt-in hold on a disaggregated context server, or None when it is off.
+
+    On only with ``DISAGG_CTX_ENV=1`` and the server role ``ctx``. ``DISAGG_CTX_LIMITS_ENV``
+    overrides fields of ``DISAGG_CTX_ADMISSION`` (``min_tokens`` and ``max_wait_iters`` as
+    integers, the times in milliseconds, ``empty_rank_ms=off`` for None).
+
+    Raises:
+        ValueError: for an unknown field or a value the field does not take.
+    """
+    if (environ.get(DISAGG_CTX_ENV) or "0").strip() != "1":
+        return None
+    if (environ.get(_ROLE_ENV) or "").strip().lower() != "ctx":
+        return None
+    raw = (environ.get(DISAGG_CTX_LIMITS_ENV) or "").strip()
+    if not raw:
+        return DISAGG_CTX_ADMISSION
+    fields = {f.name for f in dataclasses.fields(AdmissionLimits)}
+    changes: Dict[str, Any] = {}
+    for item in raw.split(","):
+        name, _, value = item.partition("=")
+        name, value = name.strip(), value.strip()
+        if name not in fields or not value:
+            raise ValueError(f"{_dispatch.TAG} dep8 {DISAGG_CTX_LIMITS_ENV}: bad item {item!r} (fields {sorted(fields)})")
+        if name == "empty_rank_ms" and value.lower() == "off":
+            changes[name] = None
+        elif name in ("min_tokens", "max_wait_iters"):
+            changes[name] = int(value)
+        else:
+            changes[name] = float(value)
+    return dataclasses.replace(DISAGG_CTX_ADMISSION, **changes)
+
 
 #: The nine integers every rank contributes per schedule, in order.
 ROW_FIELDS: Tuple[str, ...] = (
@@ -191,6 +256,7 @@ class _Hold:
     idle_iters: int = 0
     gaps: List[float] = dataclasses.field(default_factory=list)  # arrival gaps in this hold, s
     dummies_dropped: int = 0
+    limits: Optional[AdmissionLimits] = None  # this executor's limits (the disaggregated context server's, or None)
 
 
 def inactive_reason(executor: Any) -> Optional[str]:
@@ -201,8 +267,9 @@ def inactive_reason(executor: Any) -> Optional[str]:
         return "pp_size > 1 (only the first pipeline rank schedules)"
     if executor.is_encoder_decoder:
         return "encoder-decoder model"
-    if executor.kv_cache_transceiver is not None:
-        return "disaggregated serving (a KV cache transceiver is present)"
+    if executor.kv_cache_transceiver is not None and disagg_ctx_limits() is None:
+        return (f"disaggregated serving (a KV cache transceiver is present; a context server opts in with "
+                f"{DISAGG_CTX_ENV}=1)")
     return None
 
 
@@ -265,9 +332,13 @@ class AdpContextAdmission:
             why = inactive_reason(executor)
             hold.active = why is None
             if why is None:
+                if executor.kv_cache_transceiver is not None:
+                    hold.limits = disagg_ctx_limits()
+                limits = hold.limits or self.limits
                 self._log.info(
-                    f"{_dispatch.TAG} dep8 adp_context_admission armed on this executor: "
-                    f"{self.limits.describe()}"
+                    f"{_dispatch.TAG} dep8 adp_context_admission armed on this executor"
+                    + (" (disaggregated context server)" if hold.limits is not None else "")
+                    + f": {limits.describe()}"
                 )
             else:
                 self._log.warning(
@@ -278,7 +349,7 @@ class AdpContextAdmission:
         return self._admit(executor, hold, context_requests, scheduler_output)
 
     def _admit(self, executor: Any, hold: _Hold, context_requests: list, scheduler_output: Any) -> list:
-        limits = self.limits
+        limits = hold.limits or self.limits
         now = self._clock()
         if executor.num_fetch_requests != hold.fetched:  # the same counter on every rank
             if hold.iters > 0:
@@ -368,8 +439,9 @@ class AdpContextAdmission:
             unscheduled = ScheduledRequests()
             unscheduled.generation_requests = pad
             executor._revert_gen_alloc(unscheduled)
-        if self.limits.idle_sleep_ms > 0:
-            self._sleep(self.limits.idle_sleep_ms * 1e-3)
+        limits = hold.limits or self.limits
+        if limits.idle_sleep_ms > 0:
+            self._sleep(limits.idle_sleep_ms * 1e-3)
         return []
 
     def _release(self, executor: Any, hold: _Hold, rows: list, reason: str) -> None:

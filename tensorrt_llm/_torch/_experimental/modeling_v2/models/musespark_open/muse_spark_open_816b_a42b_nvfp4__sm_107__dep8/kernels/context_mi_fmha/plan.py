@@ -65,6 +65,66 @@ PIECE_OVERHEAD = 13.0
 NUM_INST = 4
 TILE_N = 64
 KV_STAGE = 12
+#: The kernel builds a call can run, all with O bitwise the served build's: ``served`` (``cute_kernel``'s default),
+#: ``lean`` (``cute_kernel`` with ``lean_sync``: fewer synchronisations) and ``spool`` (``spool_kernel``: Q and P in their own
+#: TMEM columns, a two-buffer S pool, QK_j(t + 1) under softmax j's work on S_j(t)). ``set_kernel`` picks one per
+#: process (ctx levers ``mi_fmha_lean`` / ``mi_fmha_spool``, before the MI lever compiles and warms the kernel).
+KERNELS = ("served", "lean", "spool")
+_KERNEL = "served"
+
+
+def set_kernel(name: str) -> None:
+    """Every later MI call of this process runs build ``name`` (one of ``KERNELS``)."""
+    global _KERNEL
+    if name not in KERNELS:
+        raise ValueError(f"context_mi_fmha: kernel {name!r} is not one of {KERNELS}")
+    _KERNEL = name
+
+
+def kernel_name() -> str:
+    """The build MI calls run (``set_kernel``)."""
+    return _KERNEL
+
+
+#: Calls of at least this many requests get their units packed onto the CTAs again (ctx lever ``mi_repack``,
+#: ``set_repack``); 0 = never (the served plans).
+_REPACK_MIN_REQUESTS = 0
+#: ... and whose planned cost per CTA (``ideal``, key tiles plus overheads) is at least this. GB300, 4 GPUs at once, 21
+#: calls, served / spool builds, repacked without the gate (opt README 22.19): every call of ideal >= 10k (8k-10k rows,
+#: 2-5 requests) 1.8-6.9 % / 2.5-8.0 % faster; between 1.3k and 3.3k ideal six of seven 0.6-2.9 % / 1.1-5.7 % faster and one
+#: (4 requests, ideal 3,232) 1.2 % / 1.3 % slower; below 1k up to 10.9 % / 8.4 % slower. The gate sits above the slowest
+#: measured case.
+REPACK_MIN_IDEAL = 4000.0
+
+
+def set_repack(min_requests: int) -> None:
+    """From now on a plan of a call with at least ``min_requests`` requests packs its units onto the CTAs again,
+    longest first to the CTA with the least work (``plan_context_fmha``); 0 turns it off."""
+    global _REPACK_MIN_REQUESTS
+    if int(min_requests) < 0:
+        raise ValueError(f"context_mi_fmha: repack min_requests {min_requests} < 0")
+    _REPACK_MIN_REQUESTS = int(min_requests)
+
+
+def repack_min_requests() -> int:
+    """``set_repack``'s value (0: off)."""
+    return _REPACK_MIN_REQUESTS
+
+
+def _repack(per_cta, num_ctas, item_overhead, piece_overhead):
+    """The same units on the CTAs again: longest first (a unit costs its key tiles plus the whole-item or the piece
+    overhead), each to the CTA with the least work. Every unit keeps its tile range, piece flag and workspace slot, and a
+    unit's result does not depend on the CTA that runs it or on the units before it, so the output is bitwise the
+    plan's."""
+    units = [u for c in per_cta for u in c]
+    cost = [(u[4] - u[3]) + (piece_overhead if u[5] else item_overhead) for u in units]
+    out = [[] for _ in range(num_ctas)]
+    heap = [(0.0, k) for k in range(num_ctas)]
+    for j in sorted(range(len(units)), key=lambda j: (-cost[j], j)):
+        load, k = heap[0]
+        out[k].append(units[j])
+        heapq.heapreplace(heap, (load + cost[j], k))
+    return out
 
 
 @dataclass
@@ -214,12 +274,23 @@ def plan_context_fmha(
     min_piece: int = 16,
     device: Optional[torch.device] = None,
     kept_groups: Optional[Sequence[int]] = None,
+    keep=None,
 ) -> MultiInstancePlan:
     """The work units of one context call; see the module docstring.
+
+    ``keep(request, head_group) -> bool``: after the split, only the units and merges of the items it keeps stay, each
+    with its cut points and workspace slots from the whole plan (a kept item's pieces and their merge are the whole
+    plan's, so every kept head's output is bitwise that plan's); the kept units are then packed onto the CTAs again,
+    longest first to the CTA with the least work (a unit's result does not depend on the CTA that runs it).
 
     The plan's int32 arrays reach ``device`` in one copy: from pinned host memory without a host wait when ``device``
     is a CUDA device (the copy is ordered on the current stream, so a kernel launched after this call on that stream
     reads it), synchronously otherwise.
+
+    With ``set_repack(n)`` (n > 0), a call of at least n requests with work and a planned cost per CTA of at least
+    ``REPACK_MIN_IDEAL`` gets its units packed onto the CTAs again (``_repack``): the same units, so the output is
+    bitwise; ``makespan`` and ``ideal`` stay the plan's before the repack (the cost model that picks MI for a call sees
+    the served plan, so the same calls take MI).
     """
     arrays = _item_arrays(q_lens, kv_lens, num_heads, num_inst, tile_n, kept_groups)
     if arrays is None:
@@ -246,6 +317,22 @@ def plan_context_fmha(
             per_cta, loads, pieces, num_slots = sk
     if per_cta is None:
         per_cta, loads, pieces, num_slots = _lpt(items, num_ctas, item_overhead)
+    if keep is not None:
+        kept = [u for units in per_cta for u in units if keep(u[0], u[2])]
+        pieces = {i: sl for i, sl in pieces.items() if keep(items[i][0], items[i][2])}
+        # a unit (b, m, hg, a, end, piece, slot) costs its key tiles plus the whole-item or the piece overhead
+        cost = [(u[4] - u[3]) + (piece_overhead if u[5] else item_overhead) for u in kept]
+        per_cta = [[] for _ in range(num_ctas)]
+        loads = [0.0] * num_ctas
+        heap = [(0.0, k) for k in range(num_ctas)]
+        for j in sorted(range(len(kept)), key=lambda j: (-cost[j], j)):
+            load, k = heapq.heappop(heap)
+            per_cta[k].append(kept[j])
+            loads[k] = load + cost[j]
+            heapq.heappush(heap, (loads[k], k))
+    elif (_REPACK_MIN_REQUESTS and items and ideal >= REPACK_MIN_IDEAL
+            and len({it[0] for it in items}) >= _REPACK_MIN_REQUESTS):
+        per_cta = _repack(per_cta, num_ctas, item_overhead, piece_overhead)
     counts = [len(c) for c in per_cta]
     num_listed = sum(counts)
     cta_off = [0] + list(itertools.accumulate(counts))
@@ -301,8 +388,9 @@ def plan_context_fmha(
 
 @functools.lru_cache(maxsize=8)
 def compiled_kernel(device_index: int, num_heads: int, num_kv_heads: int, num_inst: int = NUM_INST,
-                    tile_n: int = TILE_N, kv_stage: int = KV_STAGE):
-    """The compiled kernel of the served build on one device (every size is a runtime argument)."""
+                    tile_n: int = TILE_N, kv_stage: int = KV_STAGE, kernel_name: str = "served"):
+    """The compiled kernel of build ``kernel_name`` (``KERNELS``) on one device (every size is a runtime argument).
+    ``spool``'s call has no statistics pointer."""
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -310,8 +398,18 @@ def compiled_kernel(device_index: int, num_heads: int, num_kv_heads: int, num_in
 
     from . import cute_kernel
 
-    kernel = cute_kernel.MultiInstancePagedContextFmha(num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n,
-                                                       kv_stage=kv_stage)
+    if kernel_name == "spool":
+        from . import spool_kernel
+
+        if num_inst != NUM_INST or tile_n != TILE_N:
+            raise ValueError(f"context_mi_fmha: the spool build serves num_inst {NUM_INST} / tile_n {TILE_N} only")
+        kernel = spool_kernel.MultiInstancePagedContextFmha(num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n,
+                                                            kv_stage=kv_stage)
+    elif kernel_name in ("served", "lean"):
+        kernel = cute_kernel.MultiInstancePagedContextFmha(num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n,
+                                                           kv_stage=kv_stage, lean_sync=kernel_name == "lean")
+    else:
+        raise ValueError(f"context_mi_fmha: kernel {kernel_name!r} is not one of {KERNELS}")
     gmem = cute.AddressSpace.gmem
     ptrs = [
         make_ptr(cutlass.Float8E4M3FN, 16, gmem, assumed_align=16),  # q
@@ -328,6 +426,8 @@ def compiled_kernel(device_index: int, num_heads: int, num_kv_heads: int, num_in
         make_ptr(cutlass.Float32, 16, gmem, assumed_align=4),  # scale_log2
         make_ptr(cutlass.Float32, 16, gmem, assumed_align=4),  # scale_out
     ]
+    if kernel_name == "spool":
+        del ptrs[10]  # no statistics pointer
     with torch.cuda.device(device_index):
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         return cute.compile(
@@ -509,8 +609,9 @@ def paged_context_fmha_multi_instance(
 
     heads, kv_heads = q.shape[1], kv_pool.shape[1]
     dev = q.device
+    name = _KERNEL
     compiled = compiled_kernel(dev.index if dev.index is not None else torch.cuda.current_device(), heads, kv_heads,
-                               plan.num_inst, plan.tile_n)
+                               plan.num_inst, plan.tile_n, KV_STAGE, name)
     if plan.num_slots and (workspace.part_o is None
                            or workspace.part_o.numel() < plan.num_slots * plan.num_inst * M_TILE * HEAD_DIM):
         raise RuntimeError("context_mi_fmha: the workspace is smaller than the plan's partials (reserve it first)")
@@ -527,7 +628,7 @@ def paged_context_fmha_multi_instance(
         plan.cta_off.data_ptr(),
         part_o.data_ptr(),
         part_ml.data_ptr(),
-        part_ml.data_ptr(),
+        *(() if name == "spool" else (part_ml.data_ptr(),)),
         scale_log2.data_ptr(),
         scale_out.data_ptr(),
         q.shape[0],

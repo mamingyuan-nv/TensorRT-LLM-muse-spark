@@ -23,7 +23,7 @@ from ...dispatch import TAG
 
 #: KV heads of a global layer, query heads per KV head, head width (bytes, e4m3), tokens per KV page.
 KV_HEADS, Q_PER_KV, HEAD_BYTES, PAGE = 16, 8, 64, 32
-#: Bytes of one 2-head share of one sub-page (K or V): 2 heads x 32 tokens x 64 B.
+#: Bytes of one 2-head share of one sub-page (K or V): 2 heads x 32 tokens x 64 B (a 1-head share: half).
 SHARE_SUB_BYTES = 2 * PAGE * HEAD_BYTES
 #: Receive capacity per layer parity (r7 harness: helper rx per layer p50 131-164 MiB, p99 336-394 MiB).
 RX_CAP = 512 << 20
@@ -117,25 +117,26 @@ def push_census_from_env(environ=None) -> bool:
     return raw == "1"
 
 
-def share_kv_bytes(new_len: int, prefix_len: int) -> int:
-    """K and V of one 2-head share in the compact receive layout: every page of the chunk, K and V sub-page, 4 KiB each."""
+def share_kv_bytes(new_len: int, prefix_len: int, heads: int = 2) -> int:
+    """K and V of one share of ``heads`` KV heads in the compact receive layout: every page of the chunk, K and V sub-page,
+    heads x 2 KiB each."""
     pages = -(-(int(prefix_len) + int(new_len)) // PAGE)
-    return 2 * pages * SHARE_SUB_BYTES
+    return 2 * pages * int(heads) * PAGE * HEAD_BYTES
 
 
-def share_q_bytes(new_len: int) -> int:
-    """The share's folded e4m3 queries: new tokens x 16 query heads x 64 B."""
-    return int(new_len) * 2 * Q_PER_KV * HEAD_BYTES
+def share_q_bytes(new_len: int, heads: int = 2) -> int:
+    """The share's folded e4m3 queries: new tokens x (8 x heads) query heads x 64 B."""
+    return int(new_len) * int(heads) * Q_PER_KV * HEAD_BYTES
 
 
-def share_rx_bytes(new_len: int, prefix_len: int) -> int:
+def share_rx_bytes(new_len: int, prefix_len: int, heads: int = 2) -> int:
     """A helper's receive bytes for one share, per layer parity (K / V then queries, 4 KiB aligned)."""
-    return _align(share_kv_bytes(new_len, prefix_len) + share_q_bytes(new_len) + SCALE_PAD)
+    return _align(share_kv_bytes(new_len, prefix_len, heads) + share_q_bytes(new_len, heads) + SCALE_PAD)
 
 
-def share_o_bytes(new_len: int) -> int:
-    """The share's returned O rows: new tokens x 16 query heads x 64 BF16 values."""
-    return int(new_len) * 2 * Q_PER_KV * 64 * 2
+def share_o_bytes(new_len: int, heads: int = 2) -> int:
+    """The share's returned O rows: new tokens x (8 x heads) query heads x 64 BF16 values."""
+    return int(new_len) * int(heads) * Q_PER_KV * 64 * 2
 
 
 def _align(n: int, a: int = 4096) -> int:
@@ -180,6 +181,8 @@ class Role:
     outgoing: Tuple[Outgoing, ...]
     #: Helper side, in plan order.
     incoming: Tuple[Incoming, ...]
+    #: KV heads of every share of the plan (head_split_plan.share_heads_of: 2, or 1 with TLLM_HEAD_SPLIT_SHARE_HEADS=1).
+    share_heads: int = 2
 
 
 class HeadSplitSink:
@@ -236,7 +239,7 @@ class HeadSplitSink:
         return float(self._fuse_ratio(tuple(int(x) for x in q_lens), tuple(int(x) for x in kv_lens)))
 
     def kept_ratio(self, q_lens: tuple, kv_lens: tuple) -> Tuple[float, int]:
-        """(ratio, mask): the kept-head counts K (bit K // 2) whose split owner runs another kernel than FUSE on this call
+        """(ratio, mask): the kept-head counts K (bit K) whose split owner runs another kernel than FUSE on this call
         and that kernel's ratio over the context route's (head_split_plan.owner_ratio charges it for those K, the FUSE
         ratio for every other K). (1.0, 0) without a function: FUSE for every K."""
         if self._kept_ratio is None:
@@ -250,16 +253,16 @@ class HeadSplitSink:
         plan): the gather's CTA count, plus PUSH_PATH_DIRECT when the owner gathers straight into the helpers."""
         return self.gather_ctas | (PUSH_PATH_DIRECT if self.direct_gather else 0)
 
-    def rx_bytes(self, new_len: int, prefix_len: int) -> int:
-        return share_rx_bytes(new_len, prefix_len)
+    def rx_bytes(self, new_len: int, prefix_len: int, heads: int = 2) -> int:
+        return share_rx_bytes(new_len, prefix_len, heads)
 
-    def share_kv_bytes(self, new_len: int, prefix_len: int) -> int:
+    def share_kv_bytes(self, new_len: int, prefix_len: int, heads: int = 2) -> int:
         """One share's K / V in the owner's gather staging (``stg_cap`` counts these per owner)."""
-        return share_kv_bytes(new_len, prefix_len)
+        return share_kv_bytes(new_len, prefix_len, heads)
 
-    def o_bytes(self, new_len: int) -> int:
+    def o_bytes(self, new_len: int, heads: int = 2) -> int:
         """One share's slot in the owner's O staging (``o_cap`` counts these per owner)."""
-        return _align(share_o_bytes(new_len))
+        return _align(share_o_bytes(new_len, heads))
 
     def set_plan(self, plan: Optional[Any]) -> None:
         self.role = None
@@ -302,16 +305,20 @@ class HeadSplitSink:
             return "multi-chunk owner: v1 splits one chunk per owner"
         heads: Dict[int, list] = collections.defaultdict(list)
         rx: Dict[int, int] = collections.defaultdict(int)
+        widths = {int(s.num_kv_heads) for s in plan.shares}
+        if len(widths) > 1 or not widths <= {1, 2}:
+            return f"share widths {sorted(widths)}: one width of 1 or 2 KV heads a plan"
+        w = widths.pop() if widths else 2
         for s in plan.shares:
             c = chunks.get((s.owner_rank, s.req_id))
             if c is None:
                 return "orphan share: no chunk for its owner / request"
             if not (0 <= s.helper_rank < self.world) or s.helper_rank == s.owner_rank:
                 return f"bad helper: {s.helper_rank} for owner {s.owner_rank}"
-            if s.num_kv_heads != 2 or s.first_kv_head % 2 or not (0 <= s.first_kv_head <= KV_HEADS - 2):
+            if s.first_kv_head % w or not (0 <= s.first_kv_head <= KV_HEADS - w):
                 return f"bad heads: {s.first_kv_head} x {s.num_kv_heads}"
             heads[s.owner_rank].append(s.first_kv_head)
-            rx[s.helper_rank] += share_rx_bytes(c.new_len, c.prefix_len)
+            rx[s.helper_rank] += share_rx_bytes(c.new_len, c.prefix_len, w)
         helpers_of: Dict[int, list] = collections.defaultdict(list)
         for s in plan.shares:
             helpers_of[s.owner_rank].append(s.helper_rank)
@@ -323,19 +330,20 @@ class HeadSplitSink:
             return f"owner also helper: ranks {sorted(both)} (an owner's collect waits ahead of its helper launches)"
         for owner, firsts in heads.items():
             k = len(firsts)
-            if sorted(firsts) != list(range(KV_HEADS - 2 * k, KV_HEADS, 2)):
-                return f"head map: owner {owner} ships {sorted(firsts)}, not the top {k} pairs"
-            if KV_HEADS - 2 * k < 2:
-                return f"head map: owner {owner} keeps fewer than 2 heads"
+            if sorted(firsts) != list(range(KV_HEADS - w * k, KV_HEADS, w)):
+                return f"head map: owner {owner} ships {sorted(firsts)}, not the top {k} shares of {w} heads"
+            if KV_HEADS - w * k < w:
+                return f"head map: owner {owner} keeps fewer than {w} heads"
         for helper, b in rx.items():
             if b > self.rx_cap:
                 return f"rx cap: helper {helper} {b} > {self.rx_cap} bytes"
         for c in plan.chunks:
             k = len(heads.get(c.owner_rank, ()))
-            if k * _align(share_o_bytes(c.new_len)) > self.o_cap:
-                return f"o cap: owner {c.owner_rank} {k} x {share_o_bytes(c.new_len)} > {self.o_cap} bytes"
-            if k * share_kv_bytes(c.new_len, c.prefix_len) > self.stg_cap:
-                return f"staging cap: owner {c.owner_rank} {k} x {share_kv_bytes(c.new_len, c.prefix_len)} > {self.stg_cap} bytes"
+            if k * _align(share_o_bytes(c.new_len, w)) > self.o_cap:
+                return f"o cap: owner {c.owner_rank} {k} x {share_o_bytes(c.new_len, w)} > {self.o_cap} bytes"
+            if k * share_kv_bytes(c.new_len, c.prefix_len, w) > self.stg_cap:
+                return (f"staging cap: owner {c.owner_rank} {k} x {share_kv_bytes(c.new_len, c.prefix_len, w)} > "
+                        f"{self.stg_cap} bytes")
         return None
 
 
@@ -352,11 +360,12 @@ def role_of(plan: Any, rank: int) -> Role:
     seen_by_owner: Dict[int, int] = collections.defaultdict(int)       # (this helper's) owner -> shares seen so far
     total_by_owner = collections.Counter(s.owner_rank for s in plan.shares if s.helper_rank == rank)
     n_out = 0
+    w = int(plan.shares[0].num_kv_heads) if plan.shares else 2
     for s in plan.shares:  # plan order: (owner, req, first head)
         c = chunks[(s.owner_rank, s.req_id)]
         rx_off, o_off = rx_next[s.helper_rank], o_next[s.owner_rank]
-        rx_next[s.helper_rank] += share_rx_bytes(c.new_len, c.prefix_len)
-        o_next[s.owner_rank] += _align(share_o_bytes(c.new_len))
+        rx_next[s.helper_rank] += share_rx_bytes(c.new_len, c.prefix_len, w)
+        o_next[s.owner_rank] += _align(share_o_bytes(c.new_len, w))
         if s.owner_rank == rank:
             outgoing.append(Outgoing(s.helper_rank, s.first_kv_head, rx_off, o_off, last_out[s.helper_rank] == n_out))
             n_out += 1
@@ -368,7 +377,7 @@ def role_of(plan: Any, rank: int) -> Role:
     k = len(outgoing)
     return Role(step=int(plan.step), digest=int(plan.digest),
                 chunk=(own.req_id, own.prefix_len, own.new_len) if own is not None and k else None,
-                kept_heads=KV_HEADS - 2 * k, outgoing=tuple(outgoing), incoming=tuple(incoming))
+                kept_heads=KV_HEADS - w * k, outgoing=tuple(outgoing), incoming=tuple(incoming), share_heads=w)
 
 
 def counters_line(sink: HeadSplitSink) -> str:
