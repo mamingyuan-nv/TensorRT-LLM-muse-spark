@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import os
 import pathlib
 from typing import (
     Any,
@@ -1278,8 +1279,14 @@ class StructuralRules:
     requires: Mapping[str, Tuple[str, ...]]
 
 
+#: Default off: the step-input stager stages the attention-op tables of a paged drafter context
+#: (``runtime._PrepareStager.block_offsets``), and a paged arena keeps ``incremental_block_offsets``.
+PAGED_BLOCK_OFFSETS_ENV = "MUSESPARK_OPEN_SM103_TEP8_PAGED_BLOCK_OFFSETS"
+
+
 def structural_rules(served: FrozenSet[str], deployment: "_levers.Deployment") -> StructuralRules:
-    """The structural rules of ``deployment`` for the levers of ``served``. Pure.
+    """The structural rules of ``deployment`` for the levers of ``served``. Pure but for one
+    environment read (``PAGED_BLOCK_OFFSETS_ENV``).
 
     * Over a windowed arena, on an architecture outside ``WINDOWED_COMMIT_SMS``, the
       arena-writing paths (``FULL_CONTEXT_ARENA_PATHS``) need this target's compaction
@@ -1289,7 +1296,9 @@ def structural_rules(served: FrozenSet[str], deployment: "_levers.Deployment") -
     * ``windowed_commit_parallel`` runs inside the windowed commit of an architecture of
       ``WINDOWED_COMMIT_SMS``, so it needs a windowed arena there.
     * A paged arena leaves out ``incremental_block_offsets``: the step-input stager
-      declines the block-table copy while a draft KV cache manager is attached.
+      declines the block-table copy while a draft KV cache manager is attached; unless
+      ``MUSESPARK_OPEN_SM103_TEP8_PAGED_BLOCK_OFFSETS=1`` (read here), with which the
+      stager stages the attention-op tables of that manager.
     * ``TRTLLM_KV_DEFER_CLOSE=1`` leaves out ``step_loop_on_execution_stream``, which is
       not validated with the deferred close.
     """
@@ -1327,7 +1336,11 @@ def structural_rules(served: FrozenSet[str], deployment: "_levers.Deployment") -
             f"compacts (sm{', sm'.join(str(sm) for sm in sorted(WINDOWED_COMMIT_SMS))}); this "
             f"is a {arena.value} arena on sm{deployment.sm}"
         )
-    if arena is _levers.Arena.PAGED and "incremental_block_offsets" in served:
+    # MUSESPARK_OPEN_SM103_TEP8_PAGED_BLOCK_OFFSETS=1 (default off) lifts this exclusion: the stager
+    # then stages a paged drafter context's attention-op tables (runtime._PrepareStager.block_offsets),
+    # so the lever's own rule decides (MAX_BATCH).
+    paged_blocks = os.environ.get(PAGED_BLOCK_OFFSETS_ENV, "") == "1"
+    if arena is _levers.Arena.PAGED and "incremental_block_offsets" in served and not paged_blocks:
         exclusions["incremental_block_offsets"] = (
             "the step-input stager declines the block-table copy over a paged drafter context"
         )

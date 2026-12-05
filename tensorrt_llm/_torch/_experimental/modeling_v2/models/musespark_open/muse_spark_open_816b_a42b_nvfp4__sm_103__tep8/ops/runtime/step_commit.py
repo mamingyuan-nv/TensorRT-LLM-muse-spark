@@ -169,6 +169,18 @@ def _step_commit_kernel_v2(desc_addr, BLOCK: tl.constexpr):
 #: ``MUSESPARK_OPEN_TEP8_STAGE_OP_POOL_BLOCKS=1`` (read at import): the launches use the kernels below, which also
 #: execute ``KIND_OP_BLOCKS`` descriptors (``StepStaging.op_blocks``); unset, the kernels above, unchanged.
 STAGE_OP_POOL_BLOCKS = _sm107_env("MUSESPARK_OPEN_TEP8_STAGE_OP_POOL_BLOCKS", "0").strip() == "1"
+#: ``MUSESPARK_OPEN_SM103_TEP8_PAGED_BLOCK_OFFSETS=1`` (read at import): the stager writes the attention-op tables
+#: of a paged drafter context with ``KIND_OP_BLOCKS`` descriptors that read the manager's host page-index rows
+#: (``runtime._PrepareStager.block_offsets``), so the launches take the kernels below as well. The two switches
+#: are two ways of writing the same tables; set one of them.
+PAGED_BLOCK_OFFSETS = _sm107_env("MUSESPARK_OPEN_SM103_TEP8_PAGED_BLOCK_OFFSETS", "0").strip() == "1"
+if STAGE_OP_POOL_BLOCKS and PAGED_BLOCK_OFFSETS:
+    raise ValueError(
+        "MUSESPARK_OPEN_TEP8_STAGE_OP_POOL_BLOCKS=1 and MUSESPARK_OPEN_SM103_TEP8_PAGED_BLOCK_OFFSETS=1 both "
+        "stage the attention-op block tables; set one of them"
+    )
+#: The launches use ``_step_commit_op_kernel(_v2)``.
+_OP_KERNELS = STAGE_OP_POOL_BLOCKS or PAGED_BLOCK_OFFSETS
 
 
 @triton.jit
@@ -450,13 +462,13 @@ class StepStaging:
         else:
             chunks = triton.cdiv(self._max_count, _BLOCK)
             if STEP_COMMIT_V2:
-                (_step_commit_op_kernel_v2 if STAGE_OP_POOL_BLOCKS else _step_commit_kernel_v2)[(pending, chunks)](
+                (_step_commit_op_kernel_v2 if _OP_KERNELS else _step_commit_kernel_v2)[(pending, chunks)](
                     self._desc_base + self.launched * _DESC_BYTES,
                     BLOCK=_BLOCK,
                     num_warps=_V2_NUM_WARPS,
                 )
             else:
-                (_step_commit_op_kernel if STAGE_OP_POOL_BLOCKS else _step_commit_kernel)[(pending, chunks)](
+                (_step_commit_op_kernel if _OP_KERNELS else _step_commit_kernel)[(pending, chunks)](
                     self._desc_base + self.launched * _DESC_BYTES,
                     BLOCK=_BLOCK,
                     num_warps=_NUM_WARPS,
@@ -489,7 +501,7 @@ class StepStaging:
         start = self._pieces_used
         self._pieces_np[start : start + n] = pieces
         self._pieces_used = start + n
-        (_step_commit_op_kernel_v2 if STAGE_OP_POOL_BLOCKS else _step_commit_kernel_v2)[(n, 1)](
+        (_step_commit_op_kernel_v2 if _OP_KERNELS else _step_commit_kernel_v2)[(n, 1)](
             self._pieces.data_ptr() + start * _DESC_BYTES, BLOCK=_BLOCK, num_warps=_V2_NUM_WARPS
         )
 
