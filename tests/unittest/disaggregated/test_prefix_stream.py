@@ -246,6 +246,59 @@ def test_coordinator_publishes_with_landing_outcome():
         assert published == [(1, 31), (2, 0)], defer
 
 
+def test_retry_asks_for_no_landing_and_tells_the_lander():
+    """A request with retry_of (the router's retry after a failed landing) takes the whole prompt: requested_blocks is
+    0 whatever prefix_stream_blocks says, the gate does not hold it, and the lander's optional on_retry hears of it at
+    admission so an external pool attaches it to the first attempt's grant."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+
+    retry = _req(1000, 31, rid=7)
+    retry.py_disaggregated_params.retry_of = 7
+    assert ps.requested_blocks(retry, TPB) == 0
+
+    class RetryLander(FakeLander):
+        def __init__(self):
+            super().__init__({})
+            self.retries = []
+
+        def on_retry(self, rid, req):
+            self.retries.append(rid)
+
+    lander = RetryLander()
+    c = object.__new__(DisaggTransferCoordinator)
+    c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB)
+    c._prefix_gate = ps.GenLandingGate(lander, 0.2, Clock())
+    first = _req(1000, None, rid=3)
+    assert c._gate_prefix_landings([retry, first], {}) == [retry, first]
+    assert lander.retries == [7] and lander.started == {}
+
+
+def test_release_verdict_is_timed_on_the_caller():
+    """The prefill-end verdict query runs inline (the executor thread) and its time is recorded."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+
+    asked = []
+
+    class Verdict(ps.ReleaseVerdict):
+        def release_ok(self, req, k):
+            asked.append((req.py_request_id, k))
+            return False
+
+    old = ps.get_release_verdict()
+    ps.set_release_verdict(Verdict())
+    try:
+        c = object.__new__(DisaggTransferCoordinator)
+        c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB)
+        c._prefix_hold = ps.HoldStats()
+        c._ask_prefix_release_verdict(_req(1000, 31, rid=5))
+        c._ask_prefix_release_verdict(_req(1000, None, rid=6))  # k = 0: not asked
+    finally:
+        ps.set_release_verdict(old)
+    assert asked == [(5, 31)]
+    assert len(c._prefix_hold.verdict_us) == 1 and c._prefix_hold.verdict_us[0] < ps.VERDICT_BUDGET_US
+    assert "release verdict queries us n=1" in c._prefix_hold.summary()
+
+
 # --------------------------------------------------------------------- E4 release on the native KV cache manager v2
 kv = pytest.importorskip("tensorrt_llm.runtime.kv_cache_manager_v2")
 torch = pytest.importorskip("torch")

@@ -14,8 +14,10 @@
 
 import asyncio
 import os
+import time
 from typing import Callable, Optional
 
+from tensorrt_llm.disaggregated_params import PREFIX_STREAM_RETRY_MARKER
 from tensorrt_llm.llmapi.disagg_utils import ConditionalDisaggConfig, DisaggServerConfig, ServerRole
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.anthropic_protocol import (
@@ -23,7 +25,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicCountTokensResponse,
 )
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinator
-from tensorrt_llm.serve.openai_client import OpenAIClient
+from tensorrt_llm.serve.openai_client import OpenAIClient, PrefixStreamRetry
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     CompletionRequest,
@@ -81,6 +83,16 @@ class OpenAIDisaggregatedService(OpenAIService):
         # TRTLLM_DISAGG_GEN_HINT_SLACK of the least loaded server.
         self._gen_hint_on = os.environ.get("TRTLLM_DISAGG_GEN_HINT", "0") == "1"
         self._gen_hint_slack = int(os.environ.get("TRTLLM_DISAGG_GEN_HINT_SLACK", "1"))
+        # TRTLLM_DISAGG_PREFIX_RETRY=1 (off by default; prefix streaming's release at prefill end needs it): when the
+        # generation server could not land a request's prefix after the context released it
+        # (PREFIX_STREAM_RETRY_MARKER, before any token), run the request once more through a context server with
+        # the whole prompt in the hand-off, under the same disaggregated request id and with retry_of set. It stays
+        # one client request: its TTFT includes the retry. Counted and logged every TRTLLM_PREFIX_STREAM_STATS_S
+        # seconds and at teardown.
+        self._prefix_retry_on = os.environ.get("TRTLLM_DISAGG_PREFIX_RETRY", "0") == "1"
+        self._prefix_retry_stats = {"requests": 0, "k_requests": 0, "retries": 0, "retry_failures": 0}
+        self._prefix_retry_every_s = float(os.environ.get("TRTLLM_PREFIX_STREAM_STATS_S", "30"))
+        self._prefix_retry_last_log = time.monotonic()
 
         match self._config.schedule_style:
             case "generation_first":
@@ -171,6 +183,8 @@ class OpenAIDisaggregatedService(OpenAIService):
         ctx_response = None
         gen_req = request
         gen_hint = None
+        # (a copy the generation request's in-place edits do not reach, for a prefix-streaming retry)
+        retry_base = self._retry_base(request) if self._prefix_retry_on else None
         if need_ctx and not gen_server and self._gen_hint_on and hasattr(self._gen_router, "hint_server"):
             gen_hint = await self._gen_router.hint_server()
         if need_ctx:
@@ -226,6 +240,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                         gen_req, exclude_server=ctx_server, req_id=disagg_request_id
                     )
                 gen_reservation_id = disagg_request_id
+            if retry_base is not None and ctx_response is not None:
+                return await self._send_gen_or_retry(
+                    gen_req, gen_server, hooks, gen_reservation_id, retry_base, disagg_request_id, ctx_response
+                )
             gen_response = await self._gen_client.send_request(
                 gen_req, server=gen_server, hooks=hooks, req_id=gen_reservation_id
             )
@@ -242,6 +260,122 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # make up for this by returning a done generator
                 return done_generator()
             return ctx_response
+
+    # -- prefix streaming: the router's retry through a context with the whole prompt (TRTLLM_DISAGG_PREFIX_RETRY) --
+
+    @staticmethod
+    def _retry_base(request: UCompletionRequest) -> UCompletionRequest:
+        """A copy of the client request out of reach of the generation request's in-place edits.
+
+        (_get_gen_request rewrites the prompt, messages and disaggregated params; the subagent affinity is cleared.)
+        """
+        update = {}
+        if request.conversation_params is not None:
+            update["conversation_params"] = request.conversation_params.model_copy()
+        return request.model_copy(update=update)
+
+    async def _send_gen_or_retry(
+        self, gen_req, gen_server, hooks, gen_reservation_id, retry_base, disagg_request_id, ctx_response
+    ) -> UCompletionResponseOrGenerator:
+        """Send the generation request, or run the request again through a context server.
+
+        The second happens when the generation server answers with PREFIX_STREAM_RETRY_MARKER: an HTTP error, or the
+        first event of a stream.
+        """
+        stats = self._prefix_retry_stats
+        stats["requests"] += 1
+        if getattr(ctx_response.choices[0].disaggregated_params, "prefix_stream_blocks", None):
+            stats["k_requests"] += 1
+        self._prefix_retry_log()
+        try:
+            gen_response = await self._gen_client.send_request(
+                gen_req, server=gen_server, hooks=hooks, req_id=gen_reservation_id
+            )
+        except PrefixStreamRetry as e:
+            return await self._prefix_retry(retry_base, disagg_request_id, hooks, str(e))
+        if not gen_req.stream:
+            return gen_response
+        peeked = await self._peek_stream(gen_response)
+        if peeked is None:
+            return await self._prefix_retry(retry_base, disagg_request_id, hooks, "stream")
+        return peeked
+
+    @staticmethod
+    async def _peek_stream(gen_response):
+        """The stream with its first chunk put back, or None when that chunk is the retry marker's error event.
+
+        On the marker the stream is closed. The client gets nothing before the first token anyway, so TTFT does not
+        change.
+        """
+        try:
+            first = await gen_response.__anext__()
+        except StopAsyncIteration:
+            first = None
+        text = first.decode(errors="ignore") if isinstance(first, (bytes, bytearray)) else str(first or "")
+        if PREFIX_STREAM_RETRY_MARKER in text and '"error"' in text:
+            await gen_response.aclose()
+            return None
+
+        async def chained():
+            try:
+                if first is not None:
+                    yield first
+                async for chunk in gen_response:
+                    yield chunk
+            finally:
+                await gen_response.aclose()
+
+        return chained()
+
+    async def _prefix_retry(self, base, disagg_request_id, hooks, why: str) -> UCompletionResponseOrGenerator:
+        """Run ``base`` again through a context server with the whole prompt in the hand-off, at most once.
+
+        The same disaggregated request id, ``retry_of`` set on the context and generation requests, no generation
+        hint.
+        """
+        stats = self._prefix_retry_stats
+        stats["retries"] += 1
+        logger.warning(f"prefix streaming: request {disagg_request_id} retried through a context server ({why})")
+        try:
+            request = self._retry_base(base)
+            ctx_req = self._get_ctx_request(request, disagg_request_id)
+            ctx_req.disaggregated_params.retry_of = disagg_request_id
+            ctx_server, ctx_info = await self._ctx_router.get_next_server(ctx_req, req_id=disagg_request_id)
+            self._attach_kv_l1_hint(ctx_req, ctx_info)
+            ctx_response = await self._ctx_client.send_request(
+                ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
+            )
+            await self._verify_ctx_response(ctx_response)
+            if not self._need_gen(ctx_response):
+                if hooks:
+                    hooks.on_resp_done("", request, ctx_response)
+                return done_generator() if request.stream else ctx_response
+            # (the context client's own HTTP retry may have re-issued the id for the KV-transfer handshake)
+            rid = ctx_response.choices[0].disaggregated_params.disagg_request_id
+            rid = disagg_request_id if rid is None else rid
+            gen_req = self._get_gen_request(request, ctx_response, rid)
+            gen_req.disaggregated_params.retry_of = disagg_request_id
+            self._strip_gen_subagent_affinity(gen_req)
+            gen_server, _ = await self._gen_router.get_next_server(gen_req, exclude_server=ctx_server, req_id=rid)
+            return await self._gen_client.send_request(gen_req, server=gen_server, hooks=hooks, req_id=rid)
+        except Exception:
+            stats["retry_failures"] += 1
+            raise
+        finally:
+            self._prefix_retry_log()
+
+    def _prefix_retry_summary(self) -> str:
+        st = self._prefix_retry_stats
+        share = 100.0 * st["retries"] / st["k_requests"] if st["k_requests"] else 0.0
+        return (f"prefix_stream router: generation requests {st['requests']}, with a landed prefix (k>0) "
+                f"{st['k_requests']}, retries through a context (rung 3) {st['retries']} ({share:.3f} % of k>0), "
+                f"retries failed (rung 4) {st['retry_failures']}")
+
+    def _prefix_retry_log(self) -> None:
+        now = time.monotonic()
+        if now - self._prefix_retry_last_log >= self._prefix_retry_every_s:
+            self._prefix_retry_last_log = now
+            logger.info(self._prefix_retry_summary())
 
     @staticmethod
     def _attach_kv_l1_hint(ctx_req: UCompletionRequest, ctx_info) -> None:
@@ -417,6 +551,8 @@ class OpenAIDisaggregatedService(OpenAIService):
         await self._coordinator.start()
 
     async def teardown(self) -> None:
+        if self._prefix_retry_on:
+            logger.info(f"{self._prefix_retry_summary()} (final)")
         await self._ctx_client.shutdown()
         await self._gen_client.shutdown()
         await self._coordinator.stop()

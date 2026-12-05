@@ -36,6 +36,7 @@ import msgspec
 from pydantic import BaseModel
 
 from tensorrt_llm._utils import AdjustedSteadyClock
+from tensorrt_llm.disaggregated_params import PREFIX_STREAM_RETRY_MARKER
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.disagg_auth import (
@@ -88,6 +89,14 @@ _ResponseT = TypeVar("_ResponseT", bound=BaseModel)
 
 def _metrics_phase(role: ServerRole) -> str:
     return "ctx" if role is ServerRole.CONTEXT else "gen"
+
+
+class PrefixStreamRetry(Exception):
+    """The generation server could not land the request's prefix after the context released it.
+
+    Its answer carries ``PREFIX_STREAM_RETRY_MARKER``: the request must run again through a context server with the
+    whole prompt in the hand-off. Never retried at the HTTP level: the same generation request cannot succeed.
+    """
 
 
 class OpenAIClient(ABC):
@@ -412,6 +421,12 @@ class OpenAIHttpClient(OpenAIClient):
                         )
                 break  # break and skip retries if the whole response is processed without exception
             except (aiohttp.ClientError, OSError) as e:
+                if (
+                    isinstance(e, aiohttp.ClientResponseError)
+                    and 400 <= e.status < 500
+                    and PREFIX_STREAM_RETRY_MARKER in (e.message or "")
+                ):
+                    raise PrefixStreamRetry(e.message) from e
                 if lines_yielded > 0:
                     logger.error(
                         f"Client error to {url}: {e} - cannot retry since {lines_yielded} lines were yielded",

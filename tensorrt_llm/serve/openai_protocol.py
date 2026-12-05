@@ -330,6 +330,9 @@ class DisaggregatedParams(OpenAIBaseModel):
     # Orchestrator -> context worker (TRTLLM_DISAGG_GEN_HINT): the generation server the router expects to serve this
     # request, chosen when the context request is dispatched (no reservation). Set only when used.
     gen_server_hint: Optional[str] = None
+    # Router -> context and generation workers (TRTLLM_DISAGG_PREFIX_RETRY): the disaggregated request id this
+    # request retries with the whole prompt in the hand-off. Set only on a retry.
+    retry_of: Optional[int] = None
 
 
 class ConversationParams(OpenAIBaseModel):
@@ -1979,8 +1982,11 @@ def to_disaggregated_params(
         ctx_info_endpoint=tllm_disagg_params.ctx_info_endpoint,
         schedule_style=tllm_disagg_params.schedule_style,
         ctx_usage=ctx_usage,
-        **({"prefix_stream_blocks": tllm_disagg_params.prefix_stream_blocks}
-           if getattr(tllm_disagg_params, "prefix_stream_blocks", None) is not None else {}),
+        **{
+            name: getattr(tllm_disagg_params, name)
+            for name in ("prefix_stream_blocks", "retry_of")
+            if getattr(tllm_disagg_params, name, None) is not None
+        },
     )
 
 
@@ -2006,6 +2012,8 @@ def to_llm_disaggregated_params(
         schedule_style=disaggregated_params.schedule_style,
         ctx_usage=None if ctx_usage is None else ctx_usage.model_dump(),
         prefix_stream_blocks=disaggregated_params.prefix_stream_blocks,
+        gen_server_hint=disaggregated_params.gen_server_hint,
+        retry_of=disaggregated_params.retry_of,
     )
 
 

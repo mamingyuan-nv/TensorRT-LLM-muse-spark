@@ -18,8 +18,10 @@ copy staged on the generation node's host), so the context->generation hand-off 
   blocks (``KvCache.release_block_pages``) of the full-attention groups. The receivers' tables are the landing
   confirmation: a receiver publishes k > 0 only after its landing completed.
 * E4' (release at prefill end) is not implemented. Its seams are here: ``ReleaseVerdict`` (the context asks an
-  external judge at prefill end), ``DisaggregatedParams.prefix_stream_blocks`` on the context's response, and the
-  landing ladder levels of ``LandingState``.
+  external judge at prefill end, on its executor thread, timed), ``DisaggregatedParams.prefix_stream_blocks`` on the
+  context's response, and the landing ladder's rungs in ``LandingState`` (1: the staged copy over C2C, 2: the main
+  copy over the NIC; then 3: the router's retry through a context with k = 0, 4: an error). A retry carries
+  ``DisaggregatedParams.retry_of``: it asks for no landing, and the lander hears of it through ``on_retry``.
 
 The lander is injected: ``set_lander(obj)`` or ``TRTLLM_PREFIX_STREAM_LANDER=module:attr`` (a callable returning the
 lander, or the lander itself).
@@ -46,6 +48,9 @@ DEFAULT_DEADLINE_MS = 200.0
 TRIGGER_TTL_S = 120.0
 #: Seconds between hold-time summary log lines (TRTLLM_PREFIX_STREAM_STATS_S).
 STATS_EVERY_S = float(os.environ.get("TRTLLM_PREFIX_STREAM_STATS_S", "30"))
+#: a ReleaseVerdict query runs on the context's executor thread at prefill end and must answer from rank-local
+#: state; one slower than this is logged (once)
+VERDICT_BUDGET_US = 100.0
 
 _ENABLED: Optional[bool] = None
 
@@ -72,19 +77,19 @@ def deadline_s() -> float:
 
 
 class LandingState(enum.Enum):
-    """What a lander reports for one request. The DONE / FAILED split by ladder level (E4' seam): a landing that
-    completed from the staged copy over C2C, from the main copy over the NIC, or by recomputation on the generation
-    side, and one that failed after every level it tried."""
+    """What a lander reports for one request, by the failure ladder's rung that served it: the staged copy over C2C
+    (rung 1), the main copy over the NIC (rung 2), or neither (FAILED). After FAILED, release at receive publishes
+    k = 0 (the context still holds the prefix); after an E4' release the router retries the request through a
+    context with k = 0 (rung 3), and a retry that fails is an error (rung 4)."""
 
     PENDING = "pending"
-    DONE_STAGED = "done_staged"  # level 1: staged copy on this node's host, C2C
-    DONE_REMOTE = "done_remote"  # level 2: main copy, over the NIC
-    DONE_RECOMPUTED = "done_recomputed"  # level 3: recomputed here (not available in this prototype)
-    FAILED = "failed"  # level 4 for E4'; for release-at-receive: publish k = 0
+    DONE_STAGED = "done_staged"  # rung 1: the staged copy on this node's host, over C2C
+    DONE_REMOTE = "done_remote"  # rung 2: the main copy, over the NIC
+    FAILED = "failed"  # no landing: k = 0 here (release at receive), or the router's retry (rungs 3 / 4, E4')
 
     @property
     def done(self) -> bool:
-        return self in (LandingState.DONE_STAGED, LandingState.DONE_REMOTE, LandingState.DONE_RECOMPUTED)
+        return self in (LandingState.DONE_STAGED, LandingState.DONE_REMOTE)
 
 
 class Lander:
@@ -95,8 +100,12 @@ class Lander:
     the admission fence: the pages may be written only after it. ``poll`` must not block. ``cancel`` is called when a
     request leaves the gate unlanded (deadline, cancellation); a lander must stop writing the pages before it returns
     or before the next ``poll`` of any request, whichever the implementation can guarantee: after ``cancel`` the pages
-    go to the transfer (k = 0). ``after_receive`` (optional) is called when a request's receive completed, with the
-    same page map for blocks 0..n-1 (test hook)."""
+    go to the transfer (k = 0). A page id of -1 is a block this rank already holds (its own prefix-cache hit): it is
+    not written. ``after_receive`` (optional) is called when a request's receive completed, with the same page map for
+    blocks 0..n-1 (test hook). ``on_retry(request_id, req)`` (optional, must not block) is called at admission for a
+    request that retries an earlier attempt (``DisaggregatedParams.retry_of`` = that attempt's disaggregated request
+    id): it asks for no landing (the whole prompt travels), and an external pool attaches it to the first attempt's
+    landing grant instead of opening another."""
 
     def start(self, request_id: int, req: Any, k: int, pages: Dict[int, List[int]], ready_event: Any) -> None:
         raise NotImplementedError
@@ -155,7 +164,7 @@ def requested_blocks(req: Any, tokens_per_block: int) -> int:
     tokens; the context sends it whole)."""
     params = getattr(req, "py_disaggregated_params", None)
     k = getattr(params, "prefix_stream_blocks", None) if params is not None else None
-    if not k:
+    if not k or getattr(params, "retry_of", None) is not None:  # a retry takes the whole prompt in the hand-off
         return 0
     prompt_len = int(getattr(req, "prompt_len", 0) or 0)
     if prompt_len <= 0 or tokens_per_block <= 0:
@@ -321,6 +330,7 @@ class HoldStats:
         self.released_blocks = 0
         self.available_gain = 0  # free + evictable pages the releases added to the GPU pools
         self.triggers = 0  # E4 triggers the transfer worker reported
+        self.verdict_us: List[float] = []  # each prefill-end ReleaseVerdict query, on the executor thread
         self._last_log = time.monotonic()
 
     @staticmethod
@@ -334,7 +344,8 @@ class HoldStats:
     def summary(self) -> str:
         return (f"prefix_stream ctx hold (prefill end -> prefix pages released) ms: E4 {self._pct(self.released_ms)}; "
                 f"held to transfer end {self._pct(self.to_end_ms)}; released pages {self.released_blocks}, "
-                f"available pages gained {self.available_gain}; triggers {self.triggers}")
+                f"available pages gained {self.available_gain}; triggers {self.triggers}; release verdict queries us "
+                f"{self._pct(self.verdict_us)}")
 
     def maybe_log(self, log: Callable[[str], None], force: bool = False) -> None:
         now = time.monotonic()

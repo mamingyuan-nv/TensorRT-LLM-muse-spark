@@ -214,9 +214,13 @@ class DisaggTransferCoordinator:
         and out of the schedulable range, in the gate; returns the rest, which go on as today."""
         tpb = int(self._kv_cache_manager.tokens_per_block)
         rest = []
+        on_retry = getattr(self._prefix_gate.lander, "on_retry", None)
         for req in admitted:
             k = prefix_stream.requested_blocks(req, tpb)
             if k <= 0:
+                params = req.py_disaggregated_params
+                if on_retry is not None and getattr(params, "retry_of", None) is not None:
+                    on_retry(req.py_request_id, req)
                 rest.append(req)
                 continue
             fence = fences.get(req.py_request_id)
@@ -311,7 +315,17 @@ class DisaggTransferCoordinator:
         exist elsewhere). Release at prefill end is not implemented here: a yes is only counted and the request keeps
         its prefix until its receivers leave it out (release at receive)."""
         k = prefix_stream.requested_blocks(req, int(self._kv_cache_manager.tokens_per_block))
-        if k > 0 and prefix_stream.get_release_verdict().release_ok(req, k):
+        if k <= 0:
+            return
+        t0 = time.perf_counter()
+        ok = prefix_stream.get_release_verdict().release_ok(req, k)
+        us = (time.perf_counter() - t0) * 1e6
+        self._prefix_hold.verdict_us.append(us)
+        if us > prefix_stream.VERDICT_BUDGET_US and not getattr(self, "_prefix_verdict_slow_logged", False):
+            self._prefix_verdict_slow_logged = True
+            logger.warning(f"prefix streaming: a release verdict took {us:.0f} us on the executor thread (budget "
+                           f"{prefix_stream.VERDICT_BUDGET_US:.0f} us); it must answer from rank-local state")
+        if ok:
             self._prefix_verdict_ok = getattr(self, "_prefix_verdict_ok", 0) + 1
             if self._prefix_verdict_ok == 1:
                 logger.warning("prefix streaming: the release verdict allowed a release at prefill end (E4'), "

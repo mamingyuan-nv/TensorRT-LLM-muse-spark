@@ -59,6 +59,22 @@ async def _hint_honored_within_slack_broken_beyond():
 def test_protocol_fields_absent_unless_set():
     p = DisaggregatedParams(request_type="context_only")
     dumped = p.model_dump(mode="json", exclude_unset=True)
-    assert "gen_server_hint" not in dumped and "prefix_stream_blocks" not in dumped
+    assert not {"gen_server_hint", "prefix_stream_blocks", "retry_of"} & set(dumped)
     p.gen_server_hint = "g1"
-    assert p.model_dump(mode="json", exclude_unset=True)["gen_server_hint"] == "g1"
+    p.retry_of = 42
+    dumped = p.model_dump(mode="json", exclude_unset=True)
+    assert dumped["gen_server_hint"] == "g1" and dumped["retry_of"] == 42
+
+
+def test_fields_reach_the_engine_and_only_set_ones_come_back():
+    """The context worker's engine gets the hint and retry_of (LLM-API params); a response carries retry_of /
+    prefix_stream_blocks back only when they are set, so the wire is unchanged otherwise."""
+    from tensorrt_llm.serve.openai_protocol import to_disaggregated_params, to_llm_disaggregated_params
+
+    p = DisaggregatedParams(request_type="context_only", disagg_request_id=9, gen_server_hint="g2", retry_of=9)
+    llm = to_llm_disaggregated_params(p)
+    assert (llm.gen_server_hint, llm.retry_of, llm.prefix_stream_blocks) == ("g2", 9, None)
+    back = to_disaggregated_params(llm).model_dump(mode="json", exclude_unset=True)
+    assert back["retry_of"] == 9 and "prefix_stream_blocks" not in back and "gen_server_hint" not in back
+    plain = to_disaggregated_params(to_llm_disaggregated_params(DisaggregatedParams(request_type="context_only")))
+    assert not {"retry_of", "prefix_stream_blocks"} & set(plain.model_dump(mode="json", exclude_unset=True))
