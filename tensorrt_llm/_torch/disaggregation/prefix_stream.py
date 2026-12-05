@@ -284,6 +284,7 @@ class GateStats:
     published_bytes: int = 0  # hand-off bytes the landed requests' receives asked for
     full_bytes: int = 0  # what their whole prompt would have been
     unlanded_after_release: int = 0  # E4' requests not landed here: failed for the router's retry (rung 3)
+    wait_ms_by: Dict[str, List[float]] = field(default_factory=dict)  # admission -> outcome, per outcome
 
 
 class GenLandingGate:
@@ -322,17 +323,22 @@ class GenLandingGate:
             if st.done:
                 k = e.k
                 self.stats.landed[st.value] += 1
+                outcome = st.value
             elif st == LandingState.FAILED:
                 k = 0
                 self.stats.fell_back_failed += 1
+                outcome = "failed"
             elif now >= e.deadline:
                 self.lander.cancel(rid)
                 k = 0
                 self.stats.fell_back_timeout += 1
+                outcome = "timeout"
             else:
                 continue
             del self.entries[rid]
-            self.stats.wait_ms.append((now - e.started) * 1e3)
+            waited = (now - e.started) * 1e3
+            self.stats.wait_ms.append(waited)
+            self.stats.wait_ms_by.setdefault(outcome, []).append(waited)
             ready.append((e.req, k, e.fence))
         return ready, dropped
 

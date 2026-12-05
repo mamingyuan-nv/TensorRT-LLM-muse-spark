@@ -444,7 +444,8 @@ class DisaggTransferCoordinator:
             out += (f"; gen gate admitted {st.admitted} landed {dict(st.landed)} failed->k0 {st.fell_back_failed} "
                     f"timeout->k0 {st.fell_back_timeout} dropped {st.dropped} wait ms {waits}; landed requests' "
                     f"hand-off bytes {st.published_bytes} of {st.full_bytes} for their whole prompt; released at "
-                    f"prefill end but not landed (rung 3) {st.unlanded_after_release}")
+                    f"prefill end but not landed (rung 3) {st.unlanded_after_release}; wait ms by outcome "
+                    + "; ".join(f"{k} {prefix_stream.HoldStats._pct(v)}" for k, v in sorted(st.wait_ms_by.items())))
         return out
 
     # -- the unified KV pool (TRTLLM_KV_POOL; kv_pool/ctx_side.py) -----------
