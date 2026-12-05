@@ -184,6 +184,43 @@ def _prerouted_tile(rows: int) -> int:
     return _PREROUTED_TILE if rows <= 64 else 2 * _PREROUTED_TILE
 
 
+#: ``MUSESPARK_OPEN_TEP8_PREROUTED_TILE_PIN=1`` (default off; with ``MUSESPARK_OPEN_TEP8_EXPERT_PIN`` and a table entry
+#: for the row count): the 9..128-row two-window prerouted tables are written at the tile of the row count's window-64
+#: pin (``decode_expert_tactics.tep8_pin_tactic``) instead of ``_prerouted_tile``'s fixed 8 / 16, so the call runs the
+#: pin at any tile (an expert whose tokens span several 8-token tiles streams its weights once per tile). The tile
+#: placement still prices experts at ``_prerouted_tile`` (``ring_buddy_assign``'s ``cost_tile``), so the placement is
+#: the stock one; every config of every tile computes each expert row bitwise, so every expert row stays the stock
+#: call's. Unset: the tables keep ``_prerouted_tile``.
+_TEP8_TILE_PIN = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TILE_PIN", "") == "1"
+
+
+def _prerouted_table_tile(moe, stacks, rows: int) -> int:
+    """The tile ``ring_buddy_assign`` writes a ``rows``-row two-window call's prerouted tables at: the window-64 pin's
+    tile under ``_TEP8_TILE_PIN`` when the row count has a valid pin, else ``_prerouted_tile`` (cached per row count)."""
+    tile = _prerouted_tile(rows)
+    if not _TEP8_TILE_PIN:
+        return tile
+    key = ("table_tile", rows)
+    cached = _prerouted_state.get(key)
+    if cached is None:
+        from ...ops.moe import decode_expert_tactics as _decode_tactics
+
+        backend = _backend(moe)
+        w1 = stacks["w3_w1_weight"]
+        pin = _decode_tactics.tep8_pin_tactic(
+            w1.device,
+            _act_type(backend),
+            TOP_K,
+            2 * w1.shape[-1],
+            backend.w3_w1_weight.shape[-2] // 2,
+            2 * BLOCK,
+            rows,
+        )
+        cached = int(pin[0]) if pin is not None else tile
+        _prerouted_state[key] = cached
+    return cached
+
+
 def _stock_tactic(
     x,
     x_sf,
@@ -319,7 +356,7 @@ def _tep8_prerouted_call(
         (rows not in _TEP8_PREROUTED_ROWS and not wide)
         or meta.get("rows") != rows
         or (window != 2 * BLOCK and window not in _EXTRA_PREROUTED_WINDOWS)
-        or (window == 2 * BLOCK and meta.get("tile") != _prerouted_tile(rows) and not wide)
+        or (window == 2 * BLOCK and meta.get("tile") != _prerouted_tile(rows) and not wide and not _TEP8_TILE_PIN)
     ):
         return None
     if tactic is None:
@@ -723,6 +760,21 @@ def _route_tail_tile(moe, stacks, window: int, rows: int) -> Optional[int]:
     tuning. The same rule for every placement mode (``route_tail.Placement.tile``)."""
     backend = _backend(moe)
     w1 = stacks["w3_w1_weight"]
+    from ...ops.moe import decode_expert_tactics as _decode_tactics
+
+    # tep8_expert_pin (MUSESPARK_OPEN_TEP8_EXPERT_PIN, default off): the tables are written at the pin's tile, so the
+    # prerouted call runs the pinned config
+    pin = _decode_tactics.tep8_pin_tactic(
+        w1.device,
+        _act_type(backend),
+        TOP_K,
+        2 * w1.shape[-1],
+        backend.w3_w1_weight.shape[-2] // 2,
+        window,
+        rows,
+    )
+    if pin is not None:
+        return int(pin[0])
     x = types.SimpleNamespace(
         fp4_tensor=torch.empty((rows, w1.shape[-1]), dtype=torch.uint8, device=w1.device)
     )
@@ -846,7 +898,8 @@ def _patch_routing(moe, state: _State) -> None:
                     state.static_from,
                     ranks=state.ranks,
                     half=state.half,
-                    meta_tile=_prerouted_tile(router_logits.shape[0]),
+                    meta_tile=_prerouted_table_tile(moe, state.stacks, router_logits.shape[0]),
+                    **({"cost_tile": _prerouted_tile(router_logits.shape[0])} if _TEP8_TILE_PIN else {}),
                 )
             else:
                 local_ids, weights_bf16, stats = ring_buddy_assign(
@@ -1010,6 +1063,24 @@ def _nvfp4_call(
                 window,
                 x.fp4_tensor.shape[0],
             )
+            if tactic is None:
+                # tep8_expert_pin (MUSESPARK_OPEN_TEP8_EXPERT_PIN, default off): a prerouted call takes a pin only on
+                # its tables' tile (the route tail's 129..256-row tables are written at the pin's tile,
+                # ``_route_tail_tile``); the routed call any tile.
+                rows = x.fp4_tensor.shape[0]
+                wide = _route_tail is not None and _route_tail.wide_takes(rows)
+                prerouted = meta is not None and _TEP8_PREROUTED and (rows in _TEP8_PREROUTED_ROWS or wide)
+                tactic = _decode_tactics.tep8_pin_tactic(
+                    x.fp4_tensor.device,
+                    act_type,
+                    TOP_K,
+                    2 * x.fp4_tensor.shape[1],
+                    intermediate,
+                    window,
+                    rows,
+                    meta.get("tile") if prerouted else None,
+                )
+                tactic = list(tactic) if tactic is not None else None
         if meta is not None and _TEP8_PREROUTED and not AutoTuner.get().is_tuning_mode:
             outputs = _tep8_prerouted_call(
                 stacks,
