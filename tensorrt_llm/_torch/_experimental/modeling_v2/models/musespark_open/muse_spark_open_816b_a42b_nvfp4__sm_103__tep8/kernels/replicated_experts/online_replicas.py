@@ -74,6 +74,9 @@ from . import ring_buddy as _ring_buddy
 ENV = "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS"
 CONF_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS_CONF"
 CHECK_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS_CHECK"
+#: ``=1`` (default off): the per-step placement of the calls without tile pricing runs the eight-warp kernel
+#: (``online_replica_assign`` ``fast``; same outputs, element for element).
+ASSIGN_FAST_ENV = "MUSESPARK_OPEN_TEP8_ONLINE_ASSIGN_FAST"
 TAG = "[musespark_open] online_replicas"
 
 EXPERTS = _assign.EXPERTS
@@ -103,6 +106,10 @@ class Config:
 
 def enabled(environ=os.environ) -> bool:
     return (environ.get(ENV) or "").strip() == "1"
+
+
+def assign_fast(environ=os.environ) -> bool:
+    return (environ.get(ASSIGN_FAST_ENV) or "").strip() == "1"
 
 
 def config(environ=os.environ) -> Config:
@@ -536,6 +543,7 @@ class Controller:
         self.stalls = 0
         self.pdl = _sm107_env("MUSESPARK_OPEN_TEP8_RB_PDL", "0") == "1"
         self.trigger = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TRIGGER", "") == "1"
+        self.assign_fast = assign_fast()
 
     def takes(self, rows: int) -> bool:
         return self.active and self.conf.min_rows <= rows <= self.conf.max_rows
@@ -821,6 +829,7 @@ def _patch_routing(layer: _Layer, ctrl: Controller) -> None:
                 cost=cost,
                 pdl=ctrl.pdl and meta_tile is not None,
                 trigger=ctrl.trigger and meta_tile is not None,
+                fast=ctrl.assign_fast,
             )
             meta = out[3] if len(out) > 3 else None
             layer.placement = (router_logits, _ring_buddy._version(router_logits), out[0], out[1], out[2], meta)
@@ -1033,6 +1042,8 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
 
     def build():
         _assign.load_library()
+        if assign_fast():
+            _assign.load_fast_library()
 
     _tp_agreement.agreed_install(mapping, build, (ValueError, RuntimeError, OSError))
     store = ReplicaStore(stacks_all, mapping, conf.replicas, fabric=fabric)
