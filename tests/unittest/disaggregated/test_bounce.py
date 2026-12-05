@@ -1223,3 +1223,28 @@ class TestNonBlockingStreams:
         )
         assert t._send_stream == 22 and t._scatter_stream == 22
         assert fake.calls == [("with_flags", 1), ("with_flags", 1)]
+
+    @pytest.mark.parametrize("value", [None, "1"])
+    def test_scatter_allocates_on_its_stream_only_with_the_switch(self, monkeypatch, value):
+        """A non-blocking scatter stream owns its copy metadata (alloc_on_stream).
+
+        The default call is the one before the switch existed.
+        """
+        if value is None:
+            monkeypatch.delenv("TRTLLM_KV_BOUNCE_NONBLOCKING_STREAMS", raising=False)
+        else:
+            monkeypatch.setenv("TRTLLM_KV_BOUNCE_NONBLOCKING_STREAMS", value)
+        t = _make_transport(monkeypatch, block_bytes_per_group=[100])
+        calls = []
+
+        def fake_scatter(src_base, dst_ptrs, sizes, offsets, *, stream, **kwargs):
+            calls.append(kwargs)
+
+        monkeypatch.setattr(btr, "scatter_contiguous", fake_scatter)
+        monkeypatch.setattr(
+            btr, "cudart", SimpleNamespace(cudaStreamSynchronize=lambda stream: (0,))
+        )
+        monkeypatch.setattr(btr, "CUASSERT", lambda ret: ret)
+        t._scatter_stream = 0
+        t._scatter_blocking([(100, np.array([10], dtype=np.int64), np.array([8], dtype=np.int64))])
+        assert calls == ([{}] if value is None else [{"alloc_on_stream": True}])

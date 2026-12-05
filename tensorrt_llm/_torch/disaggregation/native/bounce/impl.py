@@ -97,7 +97,9 @@ _JIT_FALLBACKS = ("budget", "no", "timeout", "error", "shutdown")
 # (~one prefill step, ~150 ms median on TEP4 8k chunks) once nothing blocks the host during
 # the forward. Ordering does not need that wait: the sender hands off a request only after
 # the host synchronized on the sampler event of the step that wrote its KV, and the scatter
-# syncs its own stream before it reports completion.
+# syncs its own stream before it reports completion. A non-blocking stream allocates its
+# copy metadata with itself current (``alloc_on_stream``), so the caching allocator never
+# hands it a block that work still queued on the legacy default stream may use.
 _NONBLOCKING_STREAMS_ENV = "TRTLLM_KV_BOUNCE_NONBLOCKING_STREAMS"
 
 
@@ -195,6 +197,9 @@ class VmmBounceTransport(BounceTransport):
         # Opt-in (TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING): 0 keeps the blocking stream. Parsed
         # before any region is allocated or registered, so a bad value leaks nothing.
         self._send_stream_mode = send_stream_mode_from_env()
+        # Opt-in (TRTLLM_KV_BOUNCE_NONBLOCKING_STREAMS): mode-0 streams (the scatter stream, and
+        # the send stream unless a send stream mode is set) are created non-blocking.
+        self._nonblocking_streams = nonblocking_streams_enabled()
 
         # One registered region each for sending and receiving, or only the one the role uses
         # (TRTLLM_KV_BOUNCE_DIRECTION).
@@ -221,7 +226,7 @@ class VmmBounceTransport(BounceTransport):
             )
             if self._send_stream_mode != SEND_STREAM_BLOCKING:
                 logger.info(f"[kv-bounce] send stream mode={self._send_stream_mode}")
-        if nonblocking_streams_enabled():
+        if self._nonblocking_streams:
             logger.info("[kv-bounce] non-blocking gather/scatter streams")
 
         self._init_recv_state()
@@ -334,7 +339,9 @@ class VmmBounceTransport(BounceTransport):
                 plan.offsets,
                 stream=self._send_stream,
                 # a non-blocking stream must own its metadata block in the caching allocator
-                alloc_on_stream=(self._send_stream_mode != SEND_STREAM_BLOCKING),
+                alloc_on_stream=(
+                    self._send_stream_mode != SEND_STREAM_BLOCKING or self._nonblocking_streams
+                ),
             )
             event = CUASSERT(cudart.cudaEventCreate())[0]
             try:
@@ -737,6 +744,8 @@ class VmmBounceTransport(BounceTransport):
             np.concatenate(frag_sizes),
             np.concatenate(srcs),
             stream=self._scatter_stream,
+            # a non-blocking stream must own its metadata block in the caching allocator
+            **({"alloc_on_stream": True} if self._nonblocking_streams else {}),
         )
         CUASSERT(cudart.cudaStreamSynchronize(self._scatter_stream))
 
