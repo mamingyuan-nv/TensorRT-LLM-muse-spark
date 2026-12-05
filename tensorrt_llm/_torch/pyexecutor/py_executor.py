@@ -741,11 +741,18 @@ DEFAULT_ADP_VERDICT_REPORT_S = 0.0
 
 
 def _queue_item_prompt_len(item) -> int:
-    """A queue item's prompt tokens (0 when it carries none here)."""
+    """A queue item's prompt tokens, the same on every attention-DP rank: ``num_input_tokens``, which both the full
+    executor request and its light view (``LightExecutorRequest``, no token ids) carry; else the length of the token
+    ids it carries here (0 when none)."""
     req = getattr(item, "request", None)
-    tokens = getattr(req, "input_token_ids", None) if req is not None else None
+    if req is None:
+        return 0
+    num = getattr(req, "num_input_tokens", None)
+    if num is not None:
+        return int(num)
+    tokens = getattr(req, "input_token_ids", None)
     if tokens is None or len(tokens) == 0:
-        tokens = getattr(req, "input_token_ids_array", None) if req is not None else None
+        tokens = getattr(req, "input_token_ids_array", None)
     return 0 if tokens is None else len(tokens)
 
 
