@@ -14,6 +14,7 @@
 
 import asyncio
 import math
+import os
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -64,6 +65,27 @@ PLACEMENT_EARLY_RELEASE_TTL_S = 600.0
 PLACEMENT_EARLY_RELEASE_MAX = 16384
 # Held placement: log the placement counters every this many placements.
 PLACEMENT_STATS_INTERVAL = 500
+
+# ``TRTLLM_GEN_ROUTER_KV_BALANCE=1`` (default off; frontend only, no numerics): with ``max_inflight_per_server`` set,
+# a generation placement goes to the server below the cap with the fewest in-flight KV tokens (each request weighs its
+# context's prompt tokens, ``disaggregated_params.ctx_usage.prompt_tokens``), then the fewest requests, then the one
+# whose oldest in-flight request started last. Shared-EP (EP32) generation groups step in lockstep, so the group with
+# the most KV sets every group's attention time; placing by KV whenever two or more groups have room evens it out.
+# Unset: today's ranking (requests first).
+GEN_KV_BALANCE = os.environ.get("TRTLLM_GEN_ROUTER_KV_BALANCE", "").strip() == "1"
+
+
+def _ctx_prompt_tokens(request) -> int:
+    """A generation request's KV weight: its context's prompt tokens, 0 when unknown."""
+    params = getattr(request, "disaggregated_params", None)
+    usage = getattr(params, "ctx_usage", None) if params is not None else None
+    tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
+    if tokens is None and isinstance(usage, dict):
+        tokens = usage.get("prompt_tokens")
+    try:
+        return max(int(tokens or 0), 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 class HeldPlacementCancelled(ValueError):
@@ -854,6 +876,12 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         self._hold_placements = 0
         self._hold_held_placements = 0
         self._hold_wait_lat = None
+        # TRTLLM_GEN_ROUTER_KV_BALANCE: generation placements under the cap rank servers by in-flight KV tokens.
+        self._kv_balance = (GEN_KV_BALANCE and max_inflight_per_server is not None
+                            and server_role == ServerRole.GENERATION)
+        if self._kv_balance:
+            logger.info(f"LoadBalancingRouter[{server_role}]: KV-balanced placement "
+                        "(TRTLLM_GEN_ROUTER_KV_BALANCE=1: fewest in-flight context tokens among servers below the cap)")
         if max_inflight_per_server is not None:
             from tensorrt_llm.serve.responses_utils import PeriodicLatencyLogger
             self._hold_wait_lat = PeriodicLatencyLogger(
@@ -905,7 +933,14 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             if server is not None and started < oldest_start.get(
                     server, math.inf):
                 oldest_start[server] = started
-        if self._hold_rank_tokens:
+        if self._kv_balance:
+            ranks = {
+                server: (self._server_state[server]._num_active_tokens,
+                         self._server_state[server]._num_active_requests,
+                         -oldest_start.get(server, math.inf))
+                for server in eligible
+            }
+        elif self._hold_rank_tokens:
             ranks = {
                 server: (self._get_server_load(server),
                          -oldest_start.get(server, math.inf),
@@ -1060,7 +1095,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
         if self._max_inflight_per_server is not None:
-            num_tokens = (get_request_num_tokens(request)
+            num_tokens = (_ctx_prompt_tokens(request) if self._kv_balance else
+                          get_request_num_tokens(request)
                           if self._use_tokens else 0)
             server = await self._place_with_hold(id(request), exclude_server,
                                                  num_tokens)
@@ -1095,6 +1131,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         """Return the request's load weight for coordinator-side placement."""
         return {
             "num_tokens":
+            _ctx_prompt_tokens(request) if self._kv_balance else
             get_request_num_tokens(request) if self._use_tokens else 0,
         }
 
