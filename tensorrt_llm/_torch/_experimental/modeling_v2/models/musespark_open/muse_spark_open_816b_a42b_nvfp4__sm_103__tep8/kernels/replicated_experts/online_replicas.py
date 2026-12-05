@@ -65,6 +65,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ... import dispatch as _tp_agreement
+from ...ops.moe import decode_expert_tactics as _decode_tactics
 from ...ops.moe import online_replica_assign as _assign
 from ...ops.moe import ring_buddy_assign as _ring_buddy_assign
 from ...ops.moe import prerouted_experts as _prerouted
@@ -484,13 +485,22 @@ class _Layer:
         self.placement = None
         # (intermediate, act type, routing method type): the stock tactic's key besides device, window and rows
         self.tactic_key = None
+        self.hidden: Optional[int] = None  # the expert call's hidden size (2 x the packed FP4 activation's columns)
         self.route_tail_slot: Optional[int] = None  # the route tail's control block (wide band), if installed
 
     def meta_tile(self, rows: int, window: int, device_index: int) -> int:
         """The token tile of the prerouted tables: the tile of the tactic the stock call runs for this call
         (ring_buddy._stock_tactic's cached choice, known after the call's first eager run), else the op's
         fallback tile nextPowerOfTwo(rows * top_k / window), at least 8 and at most 64. A call whose tactic has
-        another tile than its tables keeps the stock call (_tep8_prerouted_call)."""
+        another tile than its tables keeps the stock call (_tep8_prerouted_call). With the window's expert pin
+        (``decode_expert_tactics.tep8_pin_tactic``, default off) the pin's tile, so the prerouted call runs the pin."""
+        if self.tactic_key is not None and self.hidden is not None:
+            intermediate, act_type, _ = self.tactic_key
+            pin = _decode_tactics.tep8_pin_tactic(
+                torch.device("cuda", device_index), act_type, _assign.TOP_K, self.hidden, intermediate, window, rows
+            )
+            if pin is not None:
+                return int(pin[0])
         if self.tactic_key is not None:
             key = (device_index, window, rows, *self.tactic_key)
             cached = _ring_buddy._prerouted_state.get(("tactic", key))
@@ -1006,6 +1016,7 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
                     _ring_buddy._act_type(backend),
                     moe.experts.routing_method.routing_method_type,
                 )
+                layer.hidden = 2 * backend.w3_w1_weight.shape[-1]
                 if persistent_call:
                     # The persistent kernel on the 32 + R window for the calls it serves (<= 8 rows, <= 16 with
                     # wide_persistent_experts); larger calls take the prerouted / stock TRTLLM-gen call.
