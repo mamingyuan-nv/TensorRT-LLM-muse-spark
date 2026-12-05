@@ -717,6 +717,15 @@ KF_ENV = "MUSESPARK_OPEN_MI_FMHA_KF"
 
 
 @functools.lru_cache(maxsize=1)
+def _swa_requested() -> bool:
+    """MUSESPARK_OPEN_MI_FMHA_SWA=1 (with KF): sliding-window context calls run the KF kernel with the window."""
+    if not kf_requested():
+        return False
+    from . import multi_instance_context_kf as _kf
+
+    return _kf.swa_requested()
+
+
 def kf_requested() -> bool:
     return _env_flag(KF_ENV)
 
@@ -818,7 +827,7 @@ def _decline_reason(
         return "a CUDA graph capture is in progress"
     if params.is_cross or not causal:
         return "a mask other than causal self-attention"
-    if window_left >= 0:
+    if window_left >= 0 and not _swa_requested():
         return "a sliding window shorter than the context"
     if attention_chunk_size != 0:
         return "chunked attention"
@@ -954,6 +963,24 @@ def maybe_run_context(
     attn = params.attn
     q_lens, kv_lens = lengths
     device = q.device
+    if window_left >= 0:
+        # MUSESPARK_OPEN_MI_FMHA_SWA: the KF kernel with the window (whole units, no merge).
+        from . import multi_instance_context_kf as _kf
+
+        units, cta_off = _kf.plan_window(q_lens, kv_lens, window_left, attn.num_heads, num_ctas, device)
+        _kf.served_launch_window(
+            q, kv_pool, block_tables, cu_q, params.sequence_lengths[: params.batch_size], bmm1_scale.reshape(-1)[1:2],
+            bmm2_scale.reshape(-1)[0:1], units, cta_off, window_left,
+            params.output.view(params.num_tokens, attn.num_heads, HEAD_DIM),
+        )
+        calls["ran"] += 1
+        logger.info_once(
+            f"[{ENV}] MUSESPARK_OPEN_MI_FMHA_SWA: the multi-instance KF kernel ran a sliding-window context call "
+            f"(layer {getattr(attn, 'layer_idx', '?')}, window_left {window_left}, {params.batch_size} requests, "
+            f"{params.num_tokens} rows, {cta_off.shape[0] - 1} CTAs)",
+            key=f"{ENV}.ran_swa",
+        )
+        return True
     plan = _PLANS.get(q_lens, kv_lens, attn.num_heads, attn.num_kv_heads, num_ctas, device)
     workspace = _reserved_workspace(device, num_ctas)
     paged_context_fmha_multi_instance(

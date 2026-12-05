@@ -225,7 +225,16 @@ class MultiInstancePagedContextFmha:
         kv_stage: int = 12,
         rescale_cols: int = 16,
         ex2_f16: bool = False,
+        window_left: int = -1,
+        early_q: bool = False,
     ):
+        #: window_left >= 0 (MUSESPARK_OPEN_MI_FMHA_SWA): sliding-window attention, row at position p sees keys
+        #: p - window_left .. p; the host plan (plan_window) gives each 128-row block its first tile, and tiles that cross a
+        #: row's left edge take the masked step with a lower bound as well.
+        self.window_left = int(window_left)
+        #: early_q: softmax j loads the next unit's Q rows during this unit and writes Q_j right after its last P of this
+        #: unit (every QK_j of the unit has completed: it loaded their S), before the drain and epilogue. Bitwise.
+        self.early_q = early_q
         #: ex2_f16 (MUSESPARK_OPEN_MI_FMHA_EX2F16): exp2 as packed MUFU.EX2.F16x2 with f16x2 per-step partial row sums.
         self.ex2_f16 = ex2_f16
         assert num_heads % num_kv_heads == 0
@@ -790,6 +799,11 @@ class MultiInstancePagedContextFmha:
         # waited so far (parity).
         n0 = Int32(0)
         pe_ph = Int32(0)
+        rQn = cute.make_rmem_tensor(tTMEM_STOREcP.shape, Float32)
+        rQn_i32 = cute.make_tensor(cute.recast_ptr(rQn.iterator, dtype=Int32), cute.make_layout(D // 4))
+        if cutlass.const_expr(self.early_q):
+            if u_begin < u_end:
+                self.load_q_row(rQn_i32, units, u_begin, cu_q, q_raw, total_q, row, inst)
         for u in cutlass.range(u_begin, u_end, 1, unroll=1):
             b = units[u * UNIT_FIELDS + 0]
             m = units[u * UNIT_FIELDS + 1]
@@ -810,22 +824,31 @@ class MultiInstancePagedContextFmha:
             rQ_i32 = cute.make_tensor(cute.recast_ptr(rQ.iterator, dtype=Int32),
                                       cute.make_layout(D // 4))
             q_row = q0 + r_req
-            if q_row < total_q:
-                src = cute.make_tensor(
-                    cute.recast_ptr(
-                        (q_raw + (q_row * self.num_heads + hg * self.ni + inst) * D).align(16),
-                        dtype=Int32,
-                    ),
-                    cute.make_layout(D // 4),
-                )
-                cute.autovec_copy(src, rQ_i32)
+            if cutlass.const_expr(self.early_q):
+                if u == u_begin:
+                    cute.copy(tiled_tmem_store, rQn, tTMEM_STOREtQ)
+                    cute.arch.fence_view_async_tmem_store()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(q_ready + inst)
+                if u + 1 < u_end:
+                    self.load_q_row(rQn_i32, units, u + 1, cu_q, q_raw, total_q, row, inst)
             else:
-                for i in cutlass.range_constexpr(D // 4):
-                    rQ_i32[i] = Int32(0)
-            cute.copy(tiled_tmem_store, rQ, tTMEM_STOREtQ)
-            cute.arch.fence_view_async_tmem_store()
-            with cute.arch.elect_one():
-                cute.arch.mbarrier_arrive(q_ready + inst)
+                if q_row < total_q:
+                    src = cute.make_tensor(
+                        cute.recast_ptr(
+                            (q_raw + (q_row * self.num_heads + hg * self.ni + inst) * D).align(16),
+                            dtype=Int32,
+                        ),
+                        cute.make_layout(D // 4),
+                    )
+                    cute.autovec_copy(src, rQ_i32)
+                else:
+                    for i in cutlass.range_constexpr(D // 4):
+                        rQ_i32[i] = Int32(0)
+                cute.copy(tiled_tmem_store, rQ, tTMEM_STOREtQ)
+                cute.arch.fence_view_async_tmem_store()
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive(q_ready + inst)
             # Row r keeps keys k <= min(off + r, kv_len - 1); tiles from first_masked on need it.
             key_limit = cutlass.min(off + r_req, kv_len - 1)
             first_masked = (off + m * M_TILE + 1) // n
@@ -833,28 +856,69 @@ class MultiInstancePagedContextFmha:
             row_max = -Float32.inf
             row_sum = Float32(0.0)
             row_sum_b = Float32(0.0)
-            if t0 < t_mid:
-                row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
-                    False, True, t0, key_limit, row_max, row_sum, row_sum_b, n0, pe_ph, scale,
-                    inst, sbars, atoms,
-                )  # fmt: skip
-                for t in cutlass.range(t0 + 1, t_mid, 1, unroll=2):
+            key_lo = Int32(0)
+            if cutlass.const_expr(self.window_left >= 0):
+                wl = self.window_left
+                key_lo = cutlass.max(Int32(0), off + r_req - wl)
+                # Tiles before t_left may hold keys left of some row's window (the block's last row has the highest bound).
+                lo_last = off + m * M_TILE + (M_TILE - 1) - wl
+                t_left = cutlass.max(t0, cutlass.min(t_mid, (cutlass.max(lo_last, Int32(0)) + n - 1) // n))
+                if (t0 < t_left) | (t0 >= t_mid):
                     row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
-                        False, False, t, key_limit, row_max, row_sum, row_sum_b,
+                        True, True, t0, key_limit, key_lo, row_max, row_sum, row_sum_b, n0, pe_ph, scale,
+                        inst, sbars, atoms,
+                    )  # fmt: skip
+                else:
+                    row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                        False, True, t0, key_limit, key_lo, row_max, row_sum, row_sum_b, n0, pe_ph, scale,
+                        inst, sbars, atoms,
+                    )  # fmt: skip
+                for t in cutlass.range(t0 + 1, t_left, 1, unroll=1):
+                    row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                        True, False, t, key_limit, key_lo, row_max, row_sum, row_sum_b,
                         n0 + t - t0, pe_ph, scale, inst, sbars, atoms,
                     )  # fmt: skip
-            masked_begin = t_mid
-            if t0 == t_mid:
-                row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
-                    True, True, t0, key_limit, row_max, row_sum, row_sum_b, n0, pe_ph, scale,
-                    inst, sbars, atoms,
-                )  # fmt: skip
-                masked_begin = t0 + 1
-            for t in cutlass.range(masked_begin, t1, 1, unroll=2):
-                row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
-                    True, False, t, key_limit, row_max, row_sum, row_sum_b,
-                    n0 + t - t0, pe_ph, scale, inst, sbars, atoms,
-                )  # fmt: skip
+                for t in cutlass.range(cutlass.max(t0 + 1, t_left), t_mid, 1, unroll=2):
+                    row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                        False, False, t, key_limit, key_lo, row_max, row_sum, row_sum_b,
+                        n0 + t - t0, pe_ph, scale, inst, sbars, atoms,
+                    )  # fmt: skip
+                for t in cutlass.range(cutlass.max(t0 + 1, t_mid), t1, 1, unroll=1):
+                    row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                        True, False, t, key_limit, key_lo, row_max, row_sum, row_sum_b,
+                        n0 + t - t0, pe_ph, scale, inst, sbars, atoms,
+                    )  # fmt: skip
+            else:
+                if t0 < t_mid:
+                    row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                        False, True, t0, key_limit, key_lo, row_max, row_sum, row_sum_b, n0, pe_ph, scale,
+                        inst, sbars, atoms,
+                    )  # fmt: skip
+                    for t in cutlass.range(t0 + 1, t_mid, 1, unroll=2):
+                        row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                            False, False, t, key_limit, key_lo, row_max, row_sum, row_sum_b,
+                            n0 + t - t0, pe_ph, scale, inst, sbars, atoms,
+                        )  # fmt: skip
+                masked_begin = t_mid
+                if t0 == t_mid:
+                    row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                        True, True, t0, key_limit, key_lo, row_max, row_sum, row_sum_b, n0, pe_ph, scale,
+                        inst, sbars, atoms,
+                    )  # fmt: skip
+                    masked_begin = t0 + 1
+                for t in cutlass.range(masked_begin, t1, 1, unroll=2):
+                    row_max, row_sum, row_sum_b, pe_ph = self.softmax_step(
+                        True, False, t, key_limit, key_lo, row_max, row_sum, row_sum_b,
+                        n0 + t - t0, pe_ph, scale, inst, sbars, atoms,
+                    )  # fmt: skip
+            if cutlass.const_expr(self.early_q):
+                # The next unit's Q_j now (this unit's QK_j all completed), so its first QKs overlap the drain and
+                # the epilogue.
+                if u + 1 < u_end:
+                    cute.copy(tiled_tmem_store, rQn, tTMEM_STOREtQ)
+                    cute.arch.fence_view_async_tmem_store()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(q_ready + inst)
             # Drain: the unit's last P.V of this instance has completed.
             cute.arch.mbarrier_wait(p_empty_j, pe_ph)
             pe_ph ^= 1
@@ -877,12 +941,30 @@ class MultiInstancePagedContextFmha:
                 ml[1] = row_sum
 
     @cute.jit
+    def load_q_row(self, dst_i32, units, u, cu_q, q_raw, total_q, row, inst):
+        """early_q: this thread's Q row (64 bytes) of unit ``u`` into ``dst_i32`` (zero past the tensor)."""
+        b = units[u * UNIT_FIELDS + 0]
+        m = units[u * UNIT_FIELDS + 1]
+        hg = units[u * UNIT_FIELDS + 2]
+        q_row = cu_q[b] + m * M_TILE + row
+        if q_row < total_q:
+            src = cute.make_tensor(
+                cute.recast_ptr((q_raw + (q_row * self.num_heads + hg * self.ni + inst) * D).align(16), dtype=Int32),
+                cute.make_layout(D // 4),
+            )
+            cute.autovec_copy(src, dst_i32)
+        else:
+            for i in cutlass.range_constexpr(D // 4):
+                dst_i32[i] = Int32(0)
+
+    @cute.jit
     def softmax_step(
         self,
         masked: cutlass.Constexpr,
         is_first: cutlass.Constexpr,
         t,
         key_limit,
+        key_lo,
         row_max,
         row_sum,
         row_sum_b,
@@ -916,8 +998,13 @@ class MultiInstancePagedContextFmha:
         if cutlass.const_expr(masked):
             # Register i of a 32x32b TMEM load holds column i of this thread's row.
             lim = key_limit - t * n
-            for i in cutlass.range_constexpr(cute.size(rS)):
-                rS[i] = cutlass.select_(lim < i, -Float32.inf, rS[i])
+            if cutlass.const_expr(self.window_left >= 0):
+                lo = key_lo - t * n
+                for i in cutlass.range_constexpr(cute.size(rS)):
+                    rS[i] = cutlass.select_((lim < i) | (i < lo), -Float32.inf, rS[i])
+            else:
+                for i in cutlass.range_constexpr(cute.size(rS)):
+                    rS[i] = cutlass.select_(lim < i, -Float32.inf, rS[i])
             tile_max = rS.load().reduce(cute.ReductionOp.MAX, -Float32.inf, 0)
         else:
             tile_max = rMax.load().reduce(cute.ReductionOp.MAX, -Float32.inf, 0)
@@ -1083,12 +1170,14 @@ def ex2f16_requested() -> bool:
 
 
 @functools.lru_cache(maxsize=8)
-def _compiled_kernel(device_index, num_heads, num_kv_heads, num_inst, tile_n, kv_stage, ex2_f16=False):
+def _compiled_kernel(device_index, num_heads, num_kv_heads, num_inst, tile_n, kv_stage, ex2_f16=False, window_left=-1,
+                     early_q=False):
     import cuda.bindings.driver as cuda
     from cutlass.cute.runtime import make_ptr
 
     kernel = MultiInstancePagedContextFmha(
-        num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n, kv_stage=kv_stage, ex2_f16=ex2_f16
+        num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n, kv_stage=kv_stage, ex2_f16=ex2_f16,
+        window_left=window_left, early_q=early_q,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -1216,3 +1305,75 @@ def run(q, kv_pool, table, cu_q, kv_lens, q_lens_host, kv_lens_host, scale_log2,
 
 
 
+
+
+# ============================================================================================
+# Sliding-window context calls (MUSESPARK_OPEN_MI_FMHA_SWA=1, default off): the KF kernel with window_left, f16x2 exp and
+# early_q, on a host plan of whole units (one per (request, 128-row block, head group) over the block's window tiles,
+# contiguous runs per CTA balanced by tile count; no partial units, no merge).
+# ============================================================================================
+@functools.lru_cache(maxsize=1)
+def swa_requested() -> bool:
+    import os
+
+    return os.environ.get("MUSESPARK_OPEN_MI_FMHA_SWA", "0") == "1"
+
+
+@functools.lru_cache(maxsize=256)
+def _window_plan_host(q_lens, kv_lens, window_left, num_heads, num_ctas):
+    units, work = [], []
+    for b, (ql, kl) in enumerate(zip(q_lens, kv_lens)):
+        off, T = kl - ql, (kl + TILE_N - 1) // TILE_N
+        for hg in range(num_heads // NUM_INST):
+            for m in range((ql + M_TILE - 1) // M_TILE):
+                p0 = off + M_TILE * m
+                t0 = max(0, (p0 - window_left) // TILE_N)
+                t1 = min(T, min(p0 + M_TILE - 1, kl - 1) // TILE_N + 1)
+                units += [b, m, hg, t0, t1, 0, 0, 0]
+                work.append(t1 - t0)
+    tot, cta_off, acc = sum(work), [0], 0
+    for i, w in enumerate(work):
+        acc += w
+        if acc >= tot * len(cta_off) / num_ctas and len(cta_off) < num_ctas:
+            cta_off.append(i + 1)
+    while len(cta_off) < num_ctas + 1:
+        cta_off.append(len(work))
+    return units, cta_off
+
+
+_WPLANS = {}
+
+
+def plan_window(q_lens, kv_lens, window_left, num_heads, num_ctas, device):
+    key = (tuple(q_lens), tuple(kv_lens), int(window_left), num_heads, num_ctas, str(device))
+    p = _WPLANS.get(key)
+    if p is None:
+        units, cta_off = _window_plan_host(tuple(q_lens), tuple(kv_lens), int(window_left), num_heads, num_ctas)
+        p = (torch.tensor(units, dtype=torch.int32).to(device, non_blocking=True),
+             torch.tensor(cta_off, dtype=torch.int32).to(device, non_blocking=True))
+        if len(_WPLANS) > 512:
+            _WPLANS.clear()
+        _WPLANS[key] = p
+    return p
+
+
+def served_launch_window(q, kv_pool, table, cu_q, kv_lens, scale_log2, scale_out, units, cta_off, window_left, out):
+    """A sliding-window context call: no partials, so no merge."""
+    import cuda.bindings.driver as cuda
+
+    dev = q.device
+    num_ctas = cta_off.shape[0] - 1
+    compiled = _compiled_kernel(
+        dev.index if dev.index is not None else torch.cuda.current_device(),
+        q.shape[1], kv_pool.shape[1], NUM_INST, TILE_N, 12, True, int(window_left), True,
+    )
+    part_o, part_ml = _workspace(dev, num_ctas)
+    compiled(
+        q.data_ptr(), kv_pool.data_ptr(), table.data_ptr(), cu_q.data_ptr(), kv_lens.data_ptr(),
+        out.data_ptr(), units.data_ptr(), cta_off.data_ptr(), part_o.data_ptr(), part_ml.data_ptr(),
+        scale_log2.data_ptr(), scale_out.data_ptr(),
+        q.shape[0], kv_lens.shape[0], kv_pool.shape[0], table.stride(0), table.stride(1),
+        max(units.shape[0], 1), num_ctas,
+        cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream),
+    )
+    return out
