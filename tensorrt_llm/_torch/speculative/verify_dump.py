@@ -147,22 +147,35 @@ def _prompt_hash(req) -> tuple:
     return got
 
 
-def write_step(slot: tuple, steps: list, width: int) -> None:
+def write_step(slot: tuple, steps: list, width: int, windows: Optional[list] = None) -> None:
     """``update_requests``, after the step's event: ``steps`` = [(request, base, tokens)] in batch order (``base`` the
-    committed length before this step, ``tokens`` the tokens it committed); ``width`` rows a request's verify window."""
+    committed length before this step, ``tokens`` the tokens it committed); ``width`` rows a request's verify window;
+    ``windows`` the executed windows per request when the worker chose them (their rows are packed when the head wrote
+    exactly their sum, else every request holds ``width`` rows)."""
     if slot is None or _WRITER is None:
         return
     rows = int(slot[3][0])
-    if rows == 0 or rows % width:
+    if rows == 0:
+        return
+    if windows is not None and len(windows) == len(steps) and rows == sum(int(w) for w in windows):
+        starts, sizes = [], []
+        acc = 0
+        for w in windows:
+            starts.append(acc)
+            sizes.append(int(w))
+            acc += int(w)
+    elif rows % width == 0:
+        starts, sizes = [k * width for k in range(len(steps))], [width] * len(steps)
+    else:
         return
     vals, ids, lse = slot[0], slot[1], slot[2]
     lines = []
     for k, (req, base, toks) in enumerate(steps):
-        if (k + 1) * width > rows:
+        if starts[k] + sizes[k] > rows:
             break
         ph, plen = _prompt_hash(req)
-        for i, tok in enumerate(toks):
-            r = k * width + i
+        for i, tok in enumerate(toks[:sizes[k]]):
+            r = starts[k] + i
             lines.append(json.dumps({"rank": _RANK, "rid": int(req.py_request_id), "ph": ph, "plen": plen, "pos": base + i,
                                      "tok": int(tok), "ids": ids[r].tolist(),
                                      "lv": vals[r].tolist(), "lse": float(lse[r])}) + "\n")

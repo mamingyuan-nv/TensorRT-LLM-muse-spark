@@ -413,6 +413,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_num_draft_tokens_verified = min(drafted_len, verified_len)
             req.py_rewind_len = verified_len - req.py_num_accepted_draft_tokens
             self._request_common_handling(req, next_draft_tokens_list, runtime_draft_len)
+        if dump_steps is not None:
+            _verify_dump.write_step(state.verify_dump, dump_steps, runtime_draft_len + 1, token_windows)
 
     def sample_async(
         self,
