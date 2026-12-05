@@ -42,6 +42,10 @@ how much of this runs:
   only the block-table columns whose host page index changed since its last
   copy of that row (``_BlockOffsetsMemo``, which states when the memo is
   trusted); the readable columns hold the same words as with the full copy.
+  With ``MUSESPARK_OPEN_SM103_TEP8_PAGED_BLOCK_OFFSETS=1`` (default off) a manager
+  with attention-op pool groups (a paged drafter context: the target and the
+  drafter in one ``KVCacheManagerV2``) is staged too, one table per group, as the
+  manager's own copy writes it, and the lever is served over such a context.
 
 Steps that do not qualify -- prefill or mixed batches, eager steps, graph
 capture, dummies, any configuration outside the one ``StepInputStaging.ineligible``
@@ -116,8 +120,8 @@ class _BlockOffsetsMemo:
 
     A ``BLOCKS`` descriptor writes ``K[i] = f(page[i])`` and ``V[i] = f(page[i]) +
     kv_offset`` into the device block table from the host page-index row, a pure
-    function of the page index, the pool's scale and its offset. So when a device
-    row ``(pool, seq)`` last received ``f`` of the host row ``row`` over columns
+    function of the page index, the table's scale and its offset. So when a device
+    row ``(table, seq)`` last received ``f`` of the host row ``row`` over columns
     ``[0, n)`` with the same scale and offset, and nothing else has written the
     device table since, re-copying a column whose page index is unchanged writes
     the word already there; ``changed_runs`` lists the others.
@@ -139,13 +143,35 @@ class _BlockOffsetsMemo:
 
     def __init__(self):
         self._scope: Optional[tuple] = None
-        #: (pool, seq) -> (host row, scale, kv_offset, page indices of columns [0, n)).
-        self._rows: dict[tuple[int, int], tuple[int, int, int, np.ndarray]] = {}
+        #: Per device row (table, seq): the page indices of columns [0, width) the recorded
+        #: copies wrote (``_pages``), that width (``_width``; -1: nothing recorded) and the row's
+        #: (host row, scale, kv_offset) (``_keys``). Arrays, so ``table_runs`` compares all of a
+        #: step's rows at once; they grow to the largest (tables, seqs, columns) seen.
+        self._pages = np.zeros((0, 0, 0), dtype=np.int32)
+        self._width = np.zeros((0, 0), dtype=np.int64)
+        self._keys = np.zeros((0, 0, 3), dtype=np.int64)
+
+    def _clear(self) -> None:
+        self._width[...] = -1
+
+    def _reserve(self, tables: int, seqs: int, cols: int) -> None:
+        """Grow the arrays to hold (tables, seqs) rows of ``cols`` columns, keeping their content."""
+        t0, s0, c0 = self._pages.shape
+        if tables <= t0 and seqs <= s0 and cols <= c0:
+            return
+        t1, s1, c1 = max(tables, t0), max(seqs, s0), max(cols, c0)
+        pages = np.zeros((t1, s1, c1), dtype=np.int32)
+        width = np.full((t1, s1), -1, dtype=np.int64)
+        keys = np.zeros((t1, s1, 3), dtype=np.int64)
+        pages[:t0, :s0, :c0] = self._pages
+        width[:t0, :s0] = self._width
+        keys[:t0, :s0] = self._keys
+        self._pages, self._width, self._keys = pages, width, keys
 
     def forget(self) -> None:
         """Drop everything: the next recording copies every readable column."""
         self._scope = None
-        self._rows.clear()
+        self._clear()
 
     def open(self, manager: Any, dst: torch.Tensor, attn_metadata: Any) -> None:
         """Start a recording for ``dst``; resets the memo unless it last recorded this very table."""
@@ -157,39 +183,94 @@ class _BlockOffsetsMemo:
             or last[1] is not attn_metadata
             or last[2:] != scope[2:]
         ):
-            self._rows.clear()
+            self._clear()
         self._scope = scope
 
+    def width(self, table: int, seq: int) -> Optional[int]:
+        """Columns of device row ``(table, seq)`` the recorded copies wrote, or None if unknown.
+
+        Past them the row holds the words its writer left there: the bad-page word for an
+        attention-op table, whose copy clears what its previous width covered.
+        """
+        if table >= self._width.shape[0] or seq >= self._width.shape[1]:
+            return None
+        width = int(self._width[table, seq])
+        return None if width < 0 else width
+
     def changed_runs(
-        self, pool: int, seq: int, row: int, scale: int, kv_offset: int, pages: np.ndarray
+        self, table: int, seq: int, row: int, scale: int, kv_offset: int, pages: np.ndarray
     ) -> list[tuple[int, int]]:
         """Column runs ``[lo, hi)`` of ``pages`` (this step's first ``n`` page indices) to copy.
 
         Remembers ``pages`` as what the device row holds once the recorded copies have run.
         """
         n = pages.shape[0]
-        entry = self._rows.get((pool, seq))
-        if entry is None or entry[:3] != (row, scale, kv_offset):
+        self._reserve(table + 1, seq + 1, n)
+        width = int(self._width[table, seq])
+        if width < 0 or tuple(int(v) for v in self._keys[table, seq]) != (row, scale, kv_offset):
             runs = [(0, n)] if n else []
         else:
-            old = entry[3]
-            m = min(old.shape[0], n)
-            diff = np.flatnonzero(pages[:m] != old[:m])
-            runs = []
-            if diff.size:
-                cuts = np.flatnonzero(np.diff(diff) > 1)
-                starts = np.concatenate(([diff[0]], diff[cuts + 1]))
-                ends = np.concatenate((diff[cuts], [diff[-1]])) + 1
-                runs = [(int(a), int(b)) for a, b in zip(starts, ends)]
-            if n > m:
-                if runs and runs[-1][1] == m:
-                    runs[-1] = (runs[-1][0], n)
-                else:
-                    runs.append((m, n))
-            if len(runs) > _MAX_BLOCK_RUNS:
-                runs = [(runs[0][0], runs[-1][1])]
-        self._rows[(pool, seq)] = (row, scale, kv_offset, pages.copy())
+            m = min(width, n)
+            runs = _runs_of(np.flatnonzero(pages[:m] != self._pages[table, seq, :m]), m, n)
+        self._pages[table, seq, :n] = pages
+        self._width[table, seq] = n
+        self._keys[table, seq] = (row, scale, kv_offset)
         return runs
+
+    def table_runs(
+        self, keys: np.ndarray, pages: np.ndarray
+    ) -> tuple[np.ndarray, list[list[list[tuple[int, int]]]]]:
+        """``width`` and ``changed_runs`` of every (table, seq) row of one step at once.
+
+        Args:
+            keys: int64 ``[tables, seqs, 3]``, each row's (host row, scale, kv_offset).
+            pages: int32 ``[tables, seqs, n]``, each row's first ``n`` host page indices.
+
+        Returns:
+            ``(widths, runs)``: int64 ``[tables, seqs]`` widths before this step (-1: none, as
+            ``width``'s None) and ``runs[table][seq]``, ``changed_runs``' list for the row; the
+            same values as calling ``width`` then ``changed_runs`` row by row, which this
+            replaces: the rows are compared in one array operation and only the rows that
+            changed build runs. Remembers ``pages`` as ``changed_runs`` does.
+        """
+        tables, seqs, n = pages.shape
+        self._reserve(tables, seqs, n)
+        widths = self._width[:tables, :seqs].copy()
+        known = (widths >= 0) & (self._keys[:tables, :seqs] == keys).all(axis=-1)
+        m = np.minimum(widths, n)
+        diff = (pages != self._pages[:tables, :seqs, :n]) & (np.arange(n) < m[..., None])
+        touched = ~known | diff.any(axis=-1) | (n > m)
+        runs: list[list[list[tuple[int, int]]]] = [[[] for _ in range(seqs)] for _ in range(tables)]
+        for t, q in zip(*np.nonzero(touched)):
+            t, q = int(t), int(q)
+            if not known[t, q]:
+                runs[t][q] = [(0, n)] if n else []
+            else:
+                runs[t][q] = _runs_of(np.flatnonzero(diff[t, q]), int(m[t, q]), n)
+        self._pages[:tables, :seqs, :n] = pages
+        self._width[:tables, :seqs] = n
+        self._keys[:tables, :seqs] = keys
+        return widths, runs
+
+
+def _runs_of(diff: np.ndarray, m: int, n: int) -> list[tuple[int, int]]:
+    """``changed_runs``' runs of a known row: the changed columns ``diff`` below ``m`` as runs,
+    ``[m, n)`` appended (or merged into a run ending at ``m``) when the row grew, one span past
+    ``_MAX_BLOCK_RUNS`` runs."""
+    runs = []
+    if diff.size:
+        cuts = np.flatnonzero(np.diff(diff) > 1)
+        starts = np.concatenate(([diff[0]], diff[cuts + 1]))
+        ends = np.concatenate((diff[cuts], [diff[-1]])) + 1
+        runs = [(int(a), int(b)) for a, b in zip(starts, ends)]
+    if n > m:
+        if runs and runs[-1][1] == m:
+            runs[-1] = (runs[-1][0], n)
+        else:
+            runs.append((m, n))
+    if len(runs) > _MAX_BLOCK_RUNS:
+        runs = [(runs[0][0], runs[-1][1])]
+    return runs
 
 
 def _op_pool_mode(manager: Any):
@@ -529,6 +610,12 @@ class _PrepareStager:
         first ``ceil(capacity / tokens_per_block) + 1`` columns (the batch maximum)
         carry everything read; the built-in copy moves all ``max_blocks_per_seq``.
 
+        The device table has one table per pool, or, with ``PAGED_BLOCK_OFFSETS`` for a
+        manager with attention-op pool groups (life cycles that mix page sizes, as a target
+        and a drafter in one manager), one per group: its life cycle's host rows at the
+        group's scale and K/V offset, with ``BAD_PAGE_INDEX`` kept, as the manager's own copy
+        writes them.
+
         Returns:
             True if the copy is recorded; False if it is declined (the caller
             copies), which it is after an earlier decline.
@@ -545,12 +632,16 @@ class _PrepareStager:
                     manager, dst, request_ids, beam_width, num_contexts, num_seqs
                 )
         host = getattr(manager, "host_kv_cache_block_offsets", None)
+        # The attention-op pool groups of a paged drafter context; staged only with PAGED_BLOCK_OFFSETS.
+        groups = (
+            getattr(manager, "_attention_op_pool_groups", None) if _sc.PAGED_BLOCK_OFFSETS else None
+        )
         if (
             host is None
             or getattr(manager, "sparse_metadata_batch", None) is not None
             or getattr(manager, "_use_per_layer_page_tables", True)
             # Shared attention-op tables are not the life cycles' SHARED-path tables.
-            or getattr(manager, "_attention_op_pool_groups", None) is not None
+            or (groups is None and getattr(manager, "_attention_op_pool_groups", None) is not None)
             or not dst.is_cuda
             or dst.dtype != torch.int32
             or host.dtype != torch.int32
@@ -558,7 +649,8 @@ class _PrepareStager:
             or not host.is_contiguous()
             or dst.dim() != 4
             or host.dim() != 4
-            or dst.shape[0] != host.shape[0]
+            or (groups is None and dst.shape[0] != host.shape[0])
+            or (groups is not None and dst.shape[0] != len(groups))
             or dst.shape[2] != 2
             or dst.shape[3] != host.shape[3]
             or num_seqs > dst.shape[1]
@@ -582,55 +674,98 @@ class _PrepareStager:
         rows = copy_idx.tolist()
         if len(rows) != num_seqs:
             return self._decline_blocks("block offsets: copy index length")
-        scales = [int(s) for s in manager._index_scale_ints]
-        kv_offsets = [int(o) for o in manager.kv_offset.tolist()]
-        host_rows, dst_rows = host.shape[1], dst.shape[1]
-        # (pool, seq, host row, column runs): one full-width run per row without a memo.
-        memo = self.blocks_memo
-        if memo is None:
-            plan = [
-                (pool, seq, row, [(0, cols)])
-                for pool in range(host.shape[0])
-                for seq, row in enumerate(rows)
-            ]
+        # Per device table: (host pool, scale, K/V offset, word for a BAD_PAGE_INDEX page).
+        if groups is None:
+            scales = [int(s) for s in manager._index_scale_ints]
+            kv_offsets = [int(o) for o in manager.kv_offset.tolist()]
+            tables = [(pool, scales[pool], kv_offsets[pool], 0) for pool in range(host.shape[0])]
         else:
-            memo.open(manager, dst, self.attn_metadata)
-            pages = host.numpy()
-            plan = [
-                (
-                    pool,
-                    seq,
-                    row,
-                    memo.changed_runs(
-                        pool, seq, row, scales[pool], kv_offsets[pool], pages[pool, row, 0, :cols]
-                    ),
-                )
-                for pool in range(host.shape[0])
-                for seq, row in enumerate(rows)
+            from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
+
+            tables = [
+                (int(g.pool_id), int(g.scale), int(g.kv_offset), BAD_PAGE_INDEX) for g in groups
             ]
-        if not self.staging.room(sum(len(runs) for *_, runs in plan)):
+        host_rows, dst_rows = host.shape[1], dst.shape[1]
+        # A drafter in the manager reads its rows past the readable columns for their extent,
+        # so attention-op tables hold the bad-page word there, as the manager's own copy writes.
+        clear_tail = groups is not None
+        memo = self.blocks_memo
+        if memo is not None:
+            memo.open(manager, dst, self.attn_metadata)
+            # Every row of the step at once (table_runs): the widths and runs width /
+            # changed_runs give row by row.
+            pools = np.array([pool for pool, *_ in tables], dtype=np.int64)
+            index = np.array(rows, dtype=np.int64)
+            step_pages = host.numpy()[pools[:, None], index[None, :], 0, :cols]
+            step_keys = np.empty((len(tables), len(rows), 3), dtype=np.int64)
+            step_keys[..., 0] = index
+            step_keys[..., 1] = np.array([scale for _, scale, _, _ in tables])[:, None]
+            step_keys[..., 2] = np.array([kv_offset for _, _, kv_offset, _ in tables])[:, None]
+            widths, step_runs = memo.table_runs(step_keys, step_pages)
+        # (table, seq, host row, column runs, columns past them to clear): one full-width run
+        # per row without a memo.
+        plan = []
+        unchanged = 0
+        for table in range(len(tables)):
+            for seq, row in enumerate(rows):
+                if memo is None:
+                    runs, written = [(0, cols)], None
+                else:
+                    width = int(widths[table, seq])
+                    written = None if width < 0 else width
+                    runs = step_runs[table][seq]
+                    unchanged += not runs
+                tail = (cols, num_blocks if written is None else written) if clear_tail else (0, 0)
+                plan.append((table, seq, row, runs, tail))
+        # An attention-op table's run is two KIND_OP_BLOCKS descriptors (K, then V at its offset).
+        per_run = 1 if groups is None else 2
+        num_descriptors = sum(per_run * len(runs) + 2 * (hi > lo) for *_, runs, (lo, hi) in plan)
+        if not self.staging.room(num_descriptors):
             return self._decline_blocks("staging block full")
         st = self.staging
         copied = 0
-        for pool, seq, row, runs in plan:
+        for table, seq, row, runs, (lo_tail, hi_tail) in plan:
+            pool, scale, kv_offset, bad_page = tables[table]
             src = _addr(host, (pool * host_rows + row) * 2 * num_blocks)
-            k = _addr(dst, (pool * dst_rows + seq) * 2 * num_blocks)
-            v = _addr(dst, ((pool * dst_rows + seq) * 2 + 1) * num_blocks)
+            k = _addr(dst, (table * dst_rows + seq) * 2 * num_blocks)
+            v = _addr(dst, ((table * dst_rows + seq) * 2 + 1) * num_blocks)
             for lo, hi in runs:
-                st.blocks(
-                    self._dst(k + lo * 4, (hi - lo) * 4),
-                    self._dst(v + lo * 4, (hi - lo) * 4),
-                    src + lo * 4,
-                    hi - lo,
-                    scales[pool],
-                    kv_offsets[pool],
-                )
+                if groups is None:
+                    st.blocks(
+                        self._dst(k + lo * 4, (hi - lo) * 4),
+                        self._dst(v + lo * 4, (hi - lo) * 4),
+                        src + lo * 4,
+                        hi - lo,
+                        scale,
+                        kv_offset,
+                    )
+                else:
+                    # ``page == BAD_PAGE_INDEX ? BAD_PAGE_INDEX : page * scale + offset`` per lane.
+                    st.op_blocks_at(
+                        self._dst(k + lo * 4, (hi - lo) * 4), src + lo * 4, hi - lo, scale, 0
+                    )
+                    st.op_blocks_at(
+                        self._dst(v + lo * 4, (hi - lo) * 4),
+                        src + lo * 4,
+                        hi - lo,
+                        scale,
+                        kv_offset,
+                    )
                 copied += hi - lo
+            if hi_tail > lo_tail:
+                n = hi_tail - lo_tail
+                st.fill(self._dst(k + lo_tail * 4, n * 4), 1, n, bad_page)
+                st.fill(self._dst(v + lo_tail * 4, n * 4), 1, n, bad_page)
         if memo is not None:
             self.counts["block columns copied"] += copied
             self.counts["block columns kept"] += cols * len(plan) - copied
+            if _sc.PAGED_BLOCK_OFFSETS:
+                self.counts["block rows unchanged"] += unchanged
+                self.counts["block rows"] += len(plan)
         self.block_cols = cols
         self.block_seqs = num_seqs
+        if _OP_POOL_CHECK and groups is not None:
+            self._op_pool_check = (manager, dst, list(request_ids), copy_idx, num_seqs, len(tables))
         return True
 
     def _op_pool_block_offsets(
@@ -753,6 +888,18 @@ class _PrepareStager:
         self.counts["prepare staged"] += 1
         if self.counts["prepare staged"] % _COUNTS_EVERY == 0:
             logger.debug(f"[musespark_open] step input staging counts {dict(self.counts)}")
+            rows_total = self.counts["block rows"]
+            if rows_total:
+                kept, copied = (
+                    self.counts["block columns kept"],
+                    self.counts["block columns copied"],
+                )
+                logger.info(
+                    f"[musespark_open] block-offset memo: {self.counts['prepare staged']} prepares, "
+                    f"rows unchanged {self.counts['block rows unchanged']}/{rows_total} "
+                    f"({100.0 * self.counts['block rows unchanged'] / rows_total:.1f} %), "
+                    f"columns kept {kept}/{kept + copied}"
+                )
 
     def discard(self) -> None:
         """Close the window after a failed prepare; what it recorded and has not launched is

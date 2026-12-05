@@ -144,7 +144,7 @@ def _launch_batched_copy(
     """Run the single batched copy on the stream. Returns False when the caller must use the loop
     fallback. ``alloc_on_stream`` allocates the metadata buffers with the stream current, so the
     caching allocator ties the device block to that stream and not to the legacy default stream;
-    the non-blocking send stream needs this, the default keeps the legacy allocation site."""
+    a non-blocking stream needs this, the default keeps the legacy allocation site."""
     if not _HAVE_TRITON or not torch.cuda.is_available():
         return False
 
@@ -229,14 +229,16 @@ def scatter_contiguous(
     offsets: np.ndarray,
     *,
     stream,
+    alloc_on_stream: bool = False,
 ) -> None:
     """The inverse of gather: scatter each piece of the contiguous buffer back to its destination
-    fragment, asynchronously. The caller syncs before signaling completion."""
+    fragment, asynchronously. The caller syncs before signaling completion. ``alloc_on_stream`` is
+    forwarded to the batched copy (see _launch_batched_copy)."""
     dst_addrs = np.asarray(dst_ptrs, dtype=np.int64)
     src_addrs = np.int64(src_base) + np.asarray(offsets, dtype=np.int64)
     sizes = np.asarray(sizes, dtype=np.int64)
 
-    if _launch_batched_copy(dst_addrs, src_addrs, sizes, stream):
+    if _launch_batched_copy(dst_addrs, src_addrs, sizes, stream, alloc_on_stream=alloc_on_stream):
         return
 
     _copy_frags(
