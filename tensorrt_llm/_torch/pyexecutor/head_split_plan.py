@@ -315,12 +315,26 @@ def kernel_efficiency(kv_heads: int, new_len: int) -> float:
 ODD_KEPT_BITS = sum(1 << k for k in range(1, 63, 2))
 #: The kept-count mask's bit 0 (no owner keeps 0 heads): the sink's one-head helper shares run on their own split-KV plan.
 OWN_CUTS_BIT = 1
-#: A one-head share on its own plan over a two-head MI share of the same chunk (hs1_own_m0).
-ONE_HEAD_OWN_CUTS_RATIO = 0.53
-#: FUSE's time a query row and head over MI's on a filled grid (the sink's whole-call FUSE / MI ratio; spool build).
-ONE_HEAD_FUSE_ROW_RATIO = 1.19
-MI_UNIT_ROWS = 128     # an MI work unit: 128 query rows x one 4-query-head group; a KV head has two groups
+#: A one-head share on its own plan over a two-head MI share of the same chunk (opt README 23.11: 0.51-0.54 on 2k-12k new
+#: tokens over 60k-150k keys, both builds).
+ONE_HEAD_OWN_CUTS_RATIO = 0.52
+#: A one-head share on the two-head plan's first-head units over a two-head MI share, by new tokens (spool build, 100k-300k
+#: keys; opt README 23.8 / 23.11): one unit of the two-head plan caps it at or below 4,864 tokens, packing granularity above.
+ONE_HEAD_MI_RATIOS = ((2048, 0.98), (4864, 0.99), (6144, 0.79), (8192, 0.605), (12288, 0.61), (16384, 0.575))
+#: FUSE's time a query row and head over MI's on a filled grid (spool build; fits FUSE one-head shares at 2k-16k new tokens
+#: within 2 %, opt README 23.11).
+ONE_HEAD_FUSE_ROW_RATIO = 1.21
 FUSE_UNIT_ROWS = 32    # a FUSE work unit: 32 query rows x one KV head's 8 query heads
+
+
+def _interp(points, x: float) -> float:
+    """Piecewise-linear ``points`` ((x, y) by ascending x) at ``x``, flat beyond the ends."""
+    if x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return points[-1][1]
 
 
 def one_head_share_ratios(new_len: int, own_cuts: bool = False) -> tuple:
@@ -328,13 +342,11 @@ def one_head_share_ratios(new_len: int, own_cuts: bool = False) -> tuple:
     (MI one-head form, FUSE):
 
     - MI on its own split-KV plan (``own_cuts``): ONE_HEAD_OWN_CUTS_RATIO;
-    - else MI runs the two-head plan's first-head units, packed onto the SMs again: the larger of its units over the SMs
-      and its largest piece, which is a whole unit or the two-head plan's per-CTA work, whichever is less;
+    - else MI runs the two-head plan's first-head units, packed onto the SMs again: ONE_HEAD_MI_RATIOS, linear between
+      its points and flat beyond them;
     - FUSE runs ceil(new_len / 32) units in whole waves at ONE_HEAD_FUSE_ROW_RATIO times MI's time a row."""
     n = max(int(new_len), 1)
-    units = 2 * math.ceil(n / MI_UNIT_ROWS)
-    two = 2 * units / SMS
-    mi = ONE_HEAD_OWN_CUTS_RATIO if own_cuts else max(units / SMS, min(1.0, two)) / two
+    mi = ONE_HEAD_OWN_CUTS_RATIO if own_cuts else _interp(ONE_HEAD_MI_RATIOS, n)
     fuse = (math.ceil(math.ceil(n / FUSE_UNIT_ROWS) / SMS) * FUSE_UNIT_ROWS * 8 * ONE_HEAD_FUSE_ROW_RATIO) / (16 * n / SMS)
     return mi, fuse
 

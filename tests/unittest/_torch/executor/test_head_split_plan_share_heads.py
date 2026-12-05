@@ -130,13 +130,13 @@ def test_one_head_shares_pay_the_fuse_ratio_where_the_sink_runs_another_kernel()
     assert chosen[(1 << 8, 3000)][0] == 2          # a far faster kernel on the two-head helper form keeps two-head shares
 
 
-def test_one_head_share_ratios_follow_the_mi_units():
-    # MI one-head form over a two-head MI share: 0.59 at 8,192 new tokens (a whole unit caps it), 1.0 at or below 4,864
-    # (the two-head plan's per-CTA piece caps it), 0.5 far above
-    mi, _ = hsp.one_head_share_ratios(8192)
-    assert abs(mi - 0.594) < 0.01
-    assert hsp.one_head_share_ratios(2048)[0] == 1.0 and hsp.one_head_share_ratios(4864)[0] == 1.0
-    assert hsp.one_head_share_ratios(32768)[0] == 0.5
+def test_one_head_share_ratios_follow_the_measured_times():
+    # MI one-head form over a two-head MI share (measured, spool): 0.605 at 8,192 new tokens, about 1 at or below 4,864,
+    # 0.575 at 16,384 and beyond; FUSE one head over a two-head MI share: 0.72 at 4,096 / 8,192, 0.95 at 6,144
+    assert hsp.one_head_share_ratios(8192)[0] == 0.605 and hsp.one_head_share_ratios(40000)[0] == 0.575
+    assert 0.98 <= hsp.one_head_share_ratios(4096)[0] <= 0.99
+    for n, fuse in ((4096, 0.713), (6144, 0.947), (8192, 0.718), (12288, 0.718)):
+        assert abs(hsp.one_head_share_ratios(n)[1] - fuse) < 0.02 * fuse
     # FUSE's 32-row units fill one wave where MI's one-head form is capped by its pieces
     assert hsp.one_head_share_on_fuse(4096) and not hsp.one_head_share_on_fuse(8192) and not hsp.one_head_share_on_fuse(2048)
 
