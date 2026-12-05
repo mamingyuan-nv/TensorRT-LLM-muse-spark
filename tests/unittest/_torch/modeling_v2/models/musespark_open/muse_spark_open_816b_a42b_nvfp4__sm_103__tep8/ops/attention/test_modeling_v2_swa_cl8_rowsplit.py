@@ -6,7 +6,8 @@ same bits.
 * Every request's output and every K/V byte of a swa_cl8r step equal swa_cl8's on the same step (2..9 requests: the
   one-CTA build up to 3 requests, the two-CTA build above), eagerly and replayed from a CUDA graph behind the projection
   GEMM, with the PDL and the late launch.
-* The one-CTA build keeps 2 x 3 x 2 KV heads clusters co-resident on an idle device, the two-CTA build 2 x 9 x 2.
+* The one-CTA build keeps 2 x 3 x 2 KV heads clusters co-resident on an idle device, the two-CTA build 2 x 9 x 2;
+  the one-CTA build spills at most one 8-byte slot.
 Unset, the knob is off.
 """
 
@@ -68,22 +69,26 @@ def _step(reqs: int, seed: int):
     angles = torch.rand(CONTEXT + 64, D // 2, generator=g, device=dev) * 6.28
     cos_sin = torch.stack([angles.cos(), angles.sin()], dim=1).contiguous()
     qkv = torch.empty(reqs * M, 2 * (HQ + HKV) * D, dtype=torch.bfloat16, device=dev)
-    return dict(pool=pool, table=table, lens=lens, positions=positions, x=x, w=w, qkv=qkv, cos_sin=cos_sin)
+    # the KV scale is read before the kernels' dependency wait: like the model's, a tensor no kernel of the step writes
+    # (made outside any capture; one built inside the graph right before the launch could still be in flight)
+    kv_scale = torch.ones(1, dtype=torch.float32, device=dev)
+    return dict(pool=pool, table=table, lens=lens, positions=positions, x=x, w=w, qkv=qkv, cos_sin=cos_sin,
+                kv_scale=kv_scale)
 
 
-def _call(sb, qkv, pool, table, lens, positions, cos_sin):
+def _call(sb, qkv, pool, table, lens, positions, cos_sin, kv_scale):
     pda = importlib.import_module(f"{TARGET}.ops.attention.paged_decode_attention")
     rows = qkv.shape[0]
     gate = qkv[:, : 2 * HQ * D].view(rows, HQ, 2 * D)[..., D:]
     return sb.swa_block_multi_attention(
-        qkv, pool, table, lens, torch.ones(1, dtype=torch.float32, device=pool.device), HQ, HKV, WINDOW,
+        qkv, pool, table, lens, kv_scale, HQ, HKV, WINDOW,
         pda.window_splits(WINDOW), True, fused_prep=True, cos_sin=cos_sin, position_ids=positions, prep_eps=1e-6,
         q_scale=0.125, qkv_permuted=False, gate=gate, gate_eps=1e-6, enable_pdl=True,
     )
 
 
 def _block(sb, s, pool):
-    return _call(sb, s["qkv"], pool, s["table"], s["lens"], s["positions"], s["cos_sin"])
+    return _call(sb, s["qkv"], pool, s["table"], s["lens"], s["positions"], s["cos_sin"], s["kv_scale"])
 
 
 def _run(sb, s, graph: bool):
@@ -136,6 +141,20 @@ def test_rowsplit_same_bits(monkeypatch, reqs, graph, late):
     assert torch.equal(out_a.view(torch.int16), out_b.view(torch.int16))
     assert torch.equal(pool_a.view(torch.uint8), pool_b.view(torch.uint8))
     assert not torch.equal(pool_a.view(torch.uint8), s["pool"].view(torch.uint8))  # the step's K/V were appended
+
+
+@SM103
+def test_rowsplit_one_cta_local_memory():
+    from cuda.bindings import driver as cu
+
+    sb = _sb()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    torch.zeros(1, device=dev)
+    err, lmem = cu.cuFuncGetAttribute(
+        cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, sb._cl8r_function(dev, False, HKV)[0]
+    )
+    # the QK accumulators live across the dependency wait (the mask as their initial value): one 8-byte spill slot
+    assert int(err) == 0 and lmem <= 8
 
 
 @SM103

@@ -30,9 +30,11 @@ would not take run exactly as without these features. Every value is the one
 the four-kernel chain computes.
 
 Memory order (what the split reads before its wait, and why nothing in flight
-writes it): ``seq_lens``, the block table (``kv_cache_block_offsets``, a view)
-and the positions are inputs written before the graph launch and not inside
-the step before the target's layers; the cached K/V of keys before the step
+writes it): the block table (``kv_cache_block_offsets``, a view) is written
+before the graph launch; ``seq_lens`` and the positions are too, and with the
+overlap scheduler the captured forward first adds the previous step's offsets
+to both (``_preprocess_inputs``: plain, non-PDL torch kernels ahead of layer 0,
+i.e. a full dependency before every split grid); the cached K/V of keys before the step
 (``j < past``) were written by earlier graphs, which complete before this one
 starts, and this layer's only cache writer in the step is the split grid's
 ``(0, h, 0)`` program, which writes positions ``>= past`` after its wait. The
@@ -51,8 +53,10 @@ grid starts: it must reach layer 0's QKV GEMM through a full dependency (a
 plain launch or a stream join), not only through programmatic edges, and must
 not run on a stream that joins the main chain after the attention. (A chain of
 programmatic edges is safe only while every kernel on it waits before it
-triggers, as the QKV GEMM does; a kernel that triggers at entry, such as prep
-launched with its entry trigger, passes its predecessor's progress on unfinished.) Whoever adds
+triggers; the split-K GEMMs (QKV, o_proj, pool) trigger once their weight
+loads are issued, independently of their own wait, and a kernel that triggers
+at entry, such as prep launched with its entry trigger, likewise passes its
+predecessor's progress on unfinished.) Whoever adds
 such a writer re-runs the captured-graph edge census of
 ``test_modeling_v2_musespark_open_schedule.py`` and the pre-wait
 window and late-predecessor tests of ``attention/test_modeling_v2_swa_block.py``.
