@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
 from collections import Counter
 from typing import Any, Optional
 
@@ -984,7 +985,11 @@ class _PrepareStager:
 #: (1) ``SpecMetadata._upload_batch_slot_ids`` (one pinned host-to-device copy of the batch's slot ids per step, issued
 #: before the step's input window opens) is not reissued when it would write the words the table already holds: the
 #: same slot ids into the same rows of the same table, which nothing else writes; the earlier copy of those words
-#: precedes every reader on the same stream. (2) ``DFlashWorker._poll_alloc_refusals`` (one device-to-host copy of the
+#: precedes every reader on the same stream. The record of what a table holds is kept per table (its data pointer),
+#: not per metadata object: the CUDA-graph copies of a speculative metadata object (``create_cuda_graph_metadata``, a
+#: shallow copy) share one ``batch_slot_ids`` table with the eager object, and each of them writes it. The upload is
+#: wrapped on the metadata class, so every object's write goes through the record; a capture, an exception in the native
+#: write or the first sight of a class forgets the table's record. (2) ``DFlashWorker._poll_alloc_refusals`` (one device-to-host copy of the
 #: drafter's refused-rows counter per step) runs every ``_BOUNDARY_A_POLL_STEPS`` steps and on every change of the
 #: worker's request set instead of every step: the same counter, the same reads and warnings, at most that many steps
 #: later. Both are installed per object the first time a step's window is asked for (``StepInputStaging``).
@@ -999,13 +1004,16 @@ _BOUNDARY_A_LOG_EVERY = 200 if _BOUNDARY_A_CHECK else 20000
 
 
 class _StepBoundaryA:
-    """``MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A``: wraps the slot-id upload of each speculative metadata object and the
-    refused-rows poll of the DFlash worker, once each (instance attributes; the classes are untouched)."""
+    """``MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A``: wraps the slot-id upload of each speculative metadata class (every
+    instance, the CUDA-graph copies included) and the refused-rows poll of the DFlash worker (instance attribute)."""
 
     def __init__(self) -> None:
         self.counts: Counter = Counter()
-        self._metadata_ids: set = set()
+        self._metadata_classes: set = set()
         self._worker_ids: set = set()
+        #: table data pointer -> (weak reference to the table tensor, the slot ids its leading rows are known to hold);
+        #: an entry counts only for the same tensor object (a reallocated table at a reused address starts unknown).
+        self._known: dict = {}
         #: ``_BOUNDARY_A_CHECK``: [checked steps, steps whose table differed] on the device, and its pinned mirror.
         self._check: Optional[torch.Tensor] = None
         self._check_host: Optional[torch.Tensor] = None
@@ -1013,11 +1021,11 @@ class _StepBoundaryA:
     def attach(self, spec_metadata: Any) -> None:
         if spec_metadata is None:
             return
-        if id(spec_metadata) not in self._metadata_ids and callable(
-            getattr(spec_metadata, "_upload_batch_slot_ids", None)
-        ):
-            self._metadata_ids.add(id(spec_metadata))
-            self._wrap_slot_ids(spec_metadata)
+        cls = type(spec_metadata)
+        if cls not in self._metadata_classes and callable(getattr(cls, "_upload_batch_slot_ids", None)):
+            self._metadata_classes.add(cls)
+            if not getattr(cls._upload_batch_slot_ids, "_step_boundary_a", False):  # a wrapped base class covers it
+                self._wrap_slot_ids(cls)
         worker = getattr(spec_metadata, "_dflash_worker", None)
         if (
             worker is not None
@@ -1049,31 +1057,41 @@ class _StepBoundaryA:
         self._check[0] += 1
         self._check[1] += (table[: len(slot_ids)] != ref).any().to(torch.int64)
 
-    def _wrap_slot_ids(self, metadata: Any) -> None:
-        native = metadata._upload_batch_slot_ids  # the bound method
-        last: list = [None]
+    def _wrap_slot_ids(self, cls: type) -> None:
+        native = cls._upload_batch_slot_ids  # the class's function
+        known = self._known
+        # Writes issued before this wrapper existed are not in the record: start from nothing known.
+        known.clear()
 
-        def upload(slot_ids: list) -> None:
+        def upload(metadata: Any, slot_ids: list) -> None:
             table = getattr(metadata, "batch_slot_ids", None)
-            if table is None or torch.cuda.is_current_stream_capturing():
-                last[0] = None
-                return native(slot_ids)
-            key = (table.data_ptr(), tuple(int(s) for s in slot_ids))
-            if key == last[0]:
+            if table is None:
+                return native(metadata, slot_ids)
+            ptr = table.data_ptr()
+            if torch.cuda.is_current_stream_capturing():
+                known.pop(ptr, None)
+                return native(metadata, slot_ids)
+            values = [int(s) for s in slot_ids]
+            entry = known.pop(ptr, None)  # re-entered only once the native write is issued
+            held = entry[1] if entry is not None and entry[0]() is table else None
+            n = len(values)
+            if held is not None and len(held) >= n and held[:n] == values:
+                known[ptr] = entry
                 if _BOUNDARY_A_CHECK:
                     self._check_skip(table, slot_ids)
                 self._note("slot-id uploads skipped")
                 return None
-            last[0] = None  # set only once the native write is issued
-            native(slot_ids)
-            last[0] = key
+            native(metadata, slot_ids)
+            # The rows past this write keep what they held.
+            known[ptr] = (weakref.ref(table), values + (held[n:] if held is not None and len(held) > n else []))
             self._note("slot-id uploads issued")
             return None
 
-        metadata._upload_batch_slot_ids = upload
+        upload._step_boundary_a = True
+        cls._upload_batch_slot_ids = upload
         logger.info(
-            f"[musespark_open] step_boundary_a: {type(metadata).__name__}._upload_batch_slot_ids skips a rewrite of "
-            "the slot ids its table already holds"
+            f"[musespark_open] step_boundary_a: {cls.__name__}._upload_batch_slot_ids skips a rewrite of the slot ids "
+            "its table already holds (record per table, shared by the CUDA-graph copies)"
         )
 
     def _wrap_refusal_poll(self, worker: Any) -> None:
