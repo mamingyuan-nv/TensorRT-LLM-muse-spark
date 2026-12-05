@@ -39,6 +39,11 @@ def test_defaults_off():
         assert _sb()._CL8R_REQUESTS == frozenset()
 
 
+def test_maskinit_default_off():
+    if os.environ.get("MUSESPARK_OPEN_SM103_TEP8_SWA_CL8_MASKINIT") is None:
+        assert _sb()._CL8_MASKINIT is False
+
+
 def test_requests():
     sb = _sb()
     assert sb._cl8r_requests("") == frozenset() and sb._cl8r_requests("0") == frozenset()
@@ -141,6 +146,25 @@ def test_rowsplit_same_bits(monkeypatch, reqs, graph, late):
     assert torch.equal(out_a.view(torch.int16), out_b.view(torch.int16))
     assert torch.equal(pool_a.view(torch.uint8), pool_b.view(torch.uint8))
     assert not torch.equal(pool_a.view(torch.uint8), s["pool"].view(torch.uint8))  # the step's K/V were appended
+
+
+@SM103
+@pytest.mark.parametrize("reqs", [2, 4, 6, 8, 12, 16])
+@pytest.mark.parametrize("graph", [False, True])
+def test_cl8_maskinit_same_bits(monkeypatch, reqs, graph):
+    """MUSESPARK_OPEN_SM103_TEP8_SWA_CL8_MASKINIT: swa_cl8's one-CTA build (up to 7 requests) with the mask as the QK
+    initial value gives swa_cl8's bits; the two-CTA build (8+) is untouched."""
+    sb = _sb()
+    _scored(sb, monkeypatch)
+    monkeypatch.setattr(sb, "_CL8R_REQUESTS", frozenset())
+    s = _step(reqs, seed=401 + reqs)
+    out_a, pool_a = _run(sb, s, graph)
+    monkeypatch.setattr(sb, "_CL8_MASKINIT", True)
+    out_b, pool_b = _run(sb, s, graph)
+    if reqs <= 7:
+        assert any(k[-1] == "maskinit" for k in sb._CL8_FN), "the MASKINIT build did not run"
+    assert torch.equal(out_a.view(torch.int16), out_b.view(torch.int16))
+    assert torch.equal(pool_a.view(torch.uint8), pool_b.view(torch.uint8))
 
 
 @SM103
