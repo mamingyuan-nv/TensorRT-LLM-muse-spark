@@ -378,6 +378,7 @@ class HoldStats:
         self.prefill_end_releases = 0  # E4': releases at prefill end (ctx)
         self.release_conflicts = 0  # E4': receivers that asked for released blocks; their transfer was cancelled
         self.unlanded_no_lander = 0  # E4': released requests a generation rank without a lander could not land
+        self.unlanded_reached_generation = 0  # E4': must stay 0 (an unlanded request is failed, never decoded)
         self._last_log = time.monotonic()
 
     @staticmethod
@@ -395,7 +396,8 @@ class HoldStats:
                 f"saved) {self._pct(self.saved_ms)}; released pages {self.released_blocks}, "
                 f"available pages gained {self.available_gain}; triggers {self.triggers}; release verdict queries us "
                 f"{self._pct(self.verdict_us)}; released at prefill end {self.prefill_end_releases}, conflicts "
-                f"{self.release_conflicts}, unlanded without a lander {self.unlanded_no_lander}")
+                f"{self.release_conflicts}, unlanded without a lander {self.unlanded_no_lander}, unlanded reaching "
+                f"generation {self.unlanded_reached_generation}")
 
     def maybe_log(self, log: Callable[[str], None], force: bool = False) -> None:
         now = time.monotonic()

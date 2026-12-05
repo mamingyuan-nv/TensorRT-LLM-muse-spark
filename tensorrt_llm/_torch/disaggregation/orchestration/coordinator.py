@@ -346,6 +346,14 @@ class DisaggTransferCoordinator:
             self._prefix_last_log = now
             logger.info(self.prefix_stream_summary())
 
+    def _prefix_pages_in_use(self) -> Optional[int]:
+        """Pages of the cache manager's GPU pools held by live requests (total - free - evictable), or None."""
+        impl = getattr(self._kv_cache_manager, "impl", None)
+        stats = getattr(impl, "get_storage_statistics", None)
+        if stats is None:
+            return None
+        return sum(int(s.total) - int(s.available) for s in stats())
+
     def _prefix_available_pages(self) -> Optional[int]:
         """Free + evictable pages of the cache manager's GPU pools (None when it cannot tell)."""
         impl = getattr(self._kv_cache_manager, "impl", None)
@@ -434,10 +442,15 @@ class DisaggTransferCoordinator:
         self._prefix_released.discard(request.py_request_id)
 
     def prefix_stream_summary(self) -> Optional[str]:
-        """The hold-time and landing summary (None when prefix streaming is off)."""
+        """The hold-time and landing summary (None when prefix streaming is off), with the GPU pools' pages in use now
+        and at the first summary (a leak check: at idle the two match)."""
         if self._prefix_hold is None:
             return None
         out = self._prefix_hold.summary()
+        in_use = self._prefix_pages_in_use()
+        if in_use is not None:
+            first = self.__dict__.setdefault("_prefix_first_in_use", in_use)
+            out += f"; GPU pages in use {in_use} (first summary {first})"
         if self._prefix_gate is not None:
             st = self._prefix_gate.stats
             waits = prefix_stream.HoldStats._pct(st.wait_ms)
@@ -956,6 +969,14 @@ class DisaggTransferCoordinator:
         terminated it). Errors from the transfer side propagate.
         """
         if not request.is_disagg_generation_transmission_complete:
+            return False
+        if getattr(request, "py_prefix_stream_unlanded", False):
+            # E4': never reached (an unlanded receive is reported failed); if it were, its [0, k) pages hold no KV:
+            # fail it rather than decode it or commit those pages to the reuse tree.
+            self._prefix_hold.unlanded_reached_generation += 1
+            logger.error(f"prefix streaming: request {request.py_request_id} reached generation without its released "
+                         "prefix landed; failed, not committed")
+            request.state = LlmRequestState.DISAGG_TRANS_ERROR
             return False
         request.state = LlmRequestState.GENERATION_IN_PROGRESS
         # commit_blocks_for_reuse requires the position to be at the prompt end.
