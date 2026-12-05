@@ -293,6 +293,9 @@ void* kernel(bool skip) {
   return skip ? (void*)k_fincp<__nv_bfloat16, __nv_bfloat16, kStages, kMinBlocks, true, false>
               : (void*)k_fincp<__nv_bfloat16, __nv_bfloat16, kStages, kMinBlocks, false, false>;
 }
+// DWDP-DEEP 12-05: FP32 routing weights (the DWDP target's top-8 routing writes float32; the Triton kernel widens any
+// weight dtype to fp32 before the FMA, so the same body with ldf<float> is the same arithmetic).
+void* kernel_f32w() { return (void*)k_fincp<float, __nv_bfloat16, kStages, kMinBlocks, false, false>; }
 size_t smem_bytes() { return (size_t)kStages * ROWB + (size_t)kTokensPerCta * 8 * 16; }
 thread_local char g_error[256] = "";
 int fail(int code, const char* what) {
@@ -319,11 +322,17 @@ int info(bool skip, long long* out, int n) {
   return 0;
 }
 int launch(bool skip, const void* g2, long long g2_stride, int g2_rows, const void* index, const void* weights,
-           const void* gain, void* out, int T, float eps, void* stream) {
+           const void* gain, void* out, int T, float eps, void* stream, bool f32w = false) {
   if (T <= 0) return 0;
   if (((uintptr_t)g2 % 16) != 0 || (g2_stride * 2) % 16 != 0 || ((uintptr_t)index % 16) != 0 || ((uintptr_t)out % 16) != 0)
     return fail(3, "dep8_fin_c14: g2 rows, index and out must be 16-B aligned");
-  if (int rc = prepare(skip)) return rc;
+  if (f32w) {
+    cudaError_t e0 = cudaFuncSetAttribute(kernel_f32w(), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes());
+    if (e0 == cudaSuccess) e0 = cudaFuncSetAttribute(kernel_f32w(), cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if (e0 != cudaSuccess) return fail(2, cudaGetErrorString(e0));
+  } else if (int rc = prepare(skip)) {
+    return rc;
+  }
   const __nv_bfloat16* pg2 = (const __nv_bfloat16*)g2;
   long long st = g2_stride;
   int rows = g2_rows;
@@ -336,7 +345,8 @@ int launch(bool skip, const void* g2, long long g2_stride, int g2_rows, const vo
   void* args[] = {(void*)&pg2, (void*)&st, (void*)&rows, (void*)&pidx, (void*)&pw, (void*)&pn, (void*)&po, (void*)&Ti,
                   (void*)&Ki, (void*)&e};
   const unsigned grid = (unsigned)((T + Ki - 1) / Ki);
-  cudaError_t err = cudaLaunchKernel(kernel(skip), dim3(grid), dim3(NTH), args, smem_bytes(), (cudaStream_t)stream);
+  cudaError_t err = cudaLaunchKernel(f32w ? kernel_f32w() : kernel(skip), dim3(grid), dim3(NTH), args, smem_bytes(),
+                                     (cudaStream_t)stream);
   if (err != cudaSuccess) return fail(4, cudaGetErrorString(err));
   return 0;
 }
@@ -356,4 +366,9 @@ extern "C" int dep8_fin_c14(const void* g2, long long g2_stride, int g2_rows, co
 extern "C" int dep8_fin_c14_skip(const void* g2, long long g2_stride, int g2_rows, const void* index, const void* weights,
                                  const void* gain, void* out, int T, float eps, void* stream) {
   return launch(true, g2, g2_stride, g2_rows, index, weights, gain, out, T, eps, stream);
+}
+
+extern "C" int dep8_fin_c14_f32w(const void* g2, long long g2_stride, int g2_rows, const void* index, const void* weights,
+                                 const void* gain, void* out, int T, float eps, void* stream) {
+  return launch(false, g2, g2_stride, g2_rows, index, weights, gain, out, T, eps, stream, true);
 }

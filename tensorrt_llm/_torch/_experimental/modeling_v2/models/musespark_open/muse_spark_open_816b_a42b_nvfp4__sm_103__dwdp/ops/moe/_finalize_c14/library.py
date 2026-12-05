@@ -52,7 +52,7 @@ def _bind(path: str) -> SimpleNamespace:
     lib.dep8_fin_c14_info.argtypes = [ctypes.POINTER(c_ll), c_i]
     lib.dep8_fin_c14_info_skip.restype = c_i
     lib.dep8_fin_c14_info_skip.argtypes = [ctypes.POINTER(c_ll), c_i]
-    for fn in (lib.dep8_fin_c14, lib.dep8_fin_c14_skip):
+    for fn in (lib.dep8_fin_c14, lib.dep8_fin_c14_skip, lib.dep8_fin_c14_f32w):
         fn.restype = c_i
         fn.argtypes = [c_vp, c_ll, c_i, c_vp, c_vp, c_vp, c_vp, c_i, c_f, c_vp]
     if lib.dep8_fin_c14_abi() != ABI:

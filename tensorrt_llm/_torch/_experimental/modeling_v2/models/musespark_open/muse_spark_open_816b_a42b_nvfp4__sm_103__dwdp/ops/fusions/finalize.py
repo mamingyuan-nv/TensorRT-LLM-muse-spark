@@ -168,6 +168,43 @@ def _post_expert_norm_combine_sparse_kernel(
     tl.store(out_ptr + token * HIDDEN + hoff, acc.to(out_ptr.dtype.element_ty), mask=in_row)
 
 
+#: Tokens from which MUSESPARK_OPEN_DWDP_FINALIZE_C14 runs the C14 kernel (MO3: +16..+21% at 160 tokens, -21..-40% from
+#: 2,048; the dep8 lever's band starts above 512 dispatched rows).
+C14_MIN_TOKENS = 512
+
+
+def _c14_requested() -> bool:
+    import os
+
+    return os.environ.get("MUSESPARK_OPEN_DWDP_FINALIZE_C14", "0") == "1"
+
+
+def _c14_takes(gemm2_output, index, weights, norm_weight, out, top_k) -> bool:
+    """MUSESPARK_OPEN_DWDP_FINALIZE_C14 (default off) and a call the C14 kernel takes: BF16 out of 4,096 columns, BF16
+    16-B aligned gemm2 rows, int32 16-B aligned slot index, BF16 or FP32 weights, BF16 gain, top-8."""
+    return (
+        _c14_requested()
+        and top_k == 8
+        and out.dtype == torch.bfloat16
+        and out.dim() == 2
+        and out.shape[1] == 4096
+        and out.stride(0) == 4096
+        and out.data_ptr() % 16 == 0
+        and gemm2_output.dtype == torch.bfloat16
+        and gemm2_output.stride(-1) == 1
+        and gemm2_output.shape[-1] >= 4096
+        and (gemm2_output.stride(0) * 2) % 16 == 0
+        and gemm2_output.data_ptr() % 16 == 0
+        and index.dtype == torch.int32
+        and index.is_contiguous()
+        and index.data_ptr() % 16 == 0
+        and weights.dtype in (torch.bfloat16, torch.float32)
+        and weights.is_contiguous()
+        and norm_weight.dtype == torch.bfloat16
+        and norm_weight.is_contiguous()
+    )
+
+
 class DwdpFinalize(OpWrapper):
     """``[num_tokens, hidden]`` in ``out_dtype``: sum over the top-k slots of ``weight * rmsnorm_wf(gemm2 row)``."""
 
@@ -193,6 +230,20 @@ class DwdpFinalize(OpWrapper):
                 num_tokens=num_tokens, top_k=top_k, hidden_size=hidden_size, out_dtype=out_dtype,
             )
         out = torch.empty((num_tokens, hidden_size), dtype=out_dtype, device=gemm2_output.device)
+        if num_tokens >= C14_MIN_TOKENS and _c14_takes(gemm2_output, expanded_idx_to_permuted_idx, routing_weights,
+                                                          norm_weight, out, top_k):
+            # MUSESPARK_OPEN_DWDP_FINALIZE_C14: the ctx lever finalize_c14's CUDA kernel (bitwise this sparse kernel).
+            from ..moe._finalize_c14.library import library as _c14_library
+
+            lib = _c14_library()
+            fn = lib.lib.dep8_fin_c14_f32w if routing_weights.dtype == torch.float32 else lib.lib.dep8_fin_c14
+            index = expanded_idx_to_permuted_idx.reshape(-1)
+            rc = fn(gemm2_output.data_ptr(), gemm2_output.stride(0), gemm2_output.shape[0], index.data_ptr(),
+                    routing_weights.data_ptr(), norm_weight.data_ptr(), out.data_ptr(), num_tokens, float(eps),
+                    torch.cuda.current_stream().cuda_stream)
+            if rc:
+                raise RuntimeError(f"dwdp_finalize C14: launch failed ({rc}): {lib.error()}")
+            return out
         if num_tokens >= SPARSE_MIN_TOKENS:
             _post_expert_norm_combine_sparse_kernel[(num_tokens,)](
                 out,
