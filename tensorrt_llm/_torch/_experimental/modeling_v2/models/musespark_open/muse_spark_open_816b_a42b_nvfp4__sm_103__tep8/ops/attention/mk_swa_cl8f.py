@@ -1436,12 +1436,14 @@ def _cl8x_companions(device, pos64: bool, hkv: int) -> None:
             _cl8x_function(device, pos64, hkv, fast_rs=2)
         if _CL8_TEP8_FAST_TWO_CTA and _sb._CL8_2CTA:
             _cl8x_function(device, pos64, hkv, two_cta=True, fast2=True)
+    if _TEP8_SWA_T5:
+        _cl8t5_function(device, pos64, hkv)
 
 
 _CL8X_LOGGED = set()
 
 
-def tep8_function(device: torch.device, pos64: bool, hkv: int, reqs: int):
+def tep8_function(device: torch.device, pos64: bool, hkv: int, reqs: int, t5_ok: bool = False):
     """t48 port: the exact TEP8 CL8 build for a ``reqs``-request step and its row split, as ``(fn, rs, kind)``.
     The one-CTA / two-CTA choice is the served one (``_cl8_tep8_function``: two-CTA only under
     MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA when the one-CTA clusters do not fit one wave); FAST replaces the one-CTA build with
@@ -1453,6 +1455,17 @@ def tep8_function(device: torch.device, pos64: bool, hkv: int, reqs: int):
         return None, 1, None
     fast_ok = _CL8_TEP8_FAST and (not _CL8_TEP8_FAST_MAX_REQUESTS or reqs <= _CL8_TEP8_FAST_MAX_REQUESTS)
     kind, rs = "swa_cl8", 1
+    if _TEP8_SWA_T5 and t5_ok and reqs >= _TEP8_SWA_T5_MIN_REQUESTS:
+        # t48dec16: the KF swa_t5 build (one wave of 4-CTA clusters at <= 16 requests)
+        ft = _cl8t5_function(device, pos64, hkv)
+        if ft is not None and ft[3] >= reqs * hkv:
+            if (reqs, "swa_t5", 1) not in _CL8X_LOGGED:
+                _CL8X_LOGGED.add((reqs, "swa_t5", 1))
+                _sb._cl8_log(
+                    f"[musespark_open] swa_block CL8 (TEP8, t48dec16): decode steps of {reqs} requests run swa_t5 "
+                    f"(grid {ft[4][0]} x {hkv} x {reqs}, variant {_TEP8_SWA_T5_VARIANT})"
+                )
+            return ft, 1, "swa_t5"
     if kind == "swa_cl8" and _sb._CL8_2CTA and reqs * hkv > fn[3]:
         fn2 = _cl8x_function(device, pos64, hkv, two_cta=True)
         if fn2 is not None and fn2[3] >= reqs * hkv:
@@ -1477,3 +1490,126 @@ def tep8_function(device: torch.device, pos64: bool, hkv: int, reqs: int):
             f"(RS {rs}: grid {fn[4][0] if len(fn) > 4 else 8} x {hkv * rs} x {reqs})"
         )
     return fn, rs, kind
+
+
+# ======== t48dec16 (GB300): swa_t5, Kernel Factory SWA decode candidates 6ded / bddf (swa_t5_kernel.py; PATPORT2 port).
+#: MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5 (default "0" = off; needs MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT=1): TEP8 CL8 decode steps of
+#: MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5_MIN_REQUESTS (default 9) .. CL8_MAX_REQUESTS requests with 8 rows each, int32 positions,
+#: RoPE and the unpermuted projection run swa_t5 (4-CTA clusters, tcgen05 QK / P.V) instead of the swa_cl8 / f2 builds.
+#: Same precision class, order-only vs swa_cl8f (appended K/V bytes bitwise); gated by GSM8K + AL.
+#: Value = a variant id of swa_t5_kernel.VARIANTS (6ded / bddf).
+_TEP8_SWA_T5_VARIANT = _sm107_env("MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5", "0")
+if _TEP8_SWA_T5_VARIANT not in ("0", "6ded", "bddf"):
+    raise ValueError("swa_block: MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5 is 0, 6ded or bddf")
+_TEP8_SWA_T5 = _TEP8_SWA_T5_VARIANT != "0"
+_TEP8_SWA_T5_MIN_REQUESTS = int(_sm107_env("MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5_MIN_REQUESTS", "9"))
+#: The kernel source honours the caller's eps (PATPORT2 patch_swa_t5_kernel_eps.py: Patrice's source fixed 1e-6; the
+#: model's q_norm / o_head_norm eps is 1e-5).
+_T5_ANY_EPS = True
+if _TEP8_SWA_T5 and not _TEP8_CL8_EXACT:
+    raise ValueError("swa_block: MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5 needs MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT=1")
+
+
+def t5_layout_ok(qkv, gate, num_q_heads: int, num_kv_heads: int, rows: int, qkv_permuted: bool, rope, prep_eps: float,
+                 gate_eps: float) -> bool:
+    """The geometry swa_t5's source fixes (16 query / 2 KV heads, 8 rows per request, the raw [q | gate] projection of
+    row stride 2304 with the gate as its (2304, 128)-strided view, RoPE; eps 1e-6 unless the kernel source takes the
+    caller's eps, ``_T5_ANY_EPS``). Rank-uniform facts only."""
+    return (
+        not qkv_permuted
+        and bool(rope)
+        and rows == 8
+        and num_q_heads == 16
+        and num_kv_heads == 2
+        and qkv.stride(0) == 2304
+        and gate is not None
+        and gate.dim() == 3
+        and gate.stride(0) == 2304
+        and gate.stride(1) == 128
+        and (_T5_ANY_EPS or (abs(float(prep_eps) - 1e-6) <= 1e-12 and abs(float(gate_eps) - 1e-6) <= 1e-12))
+    )
+
+
+def _cl8_max_clusters_n(f, smem: int, hkv: int, cx: int, nt: int) -> int:
+    """Co-resident ``cx``-CTA clusters of ``nt``-thread build ``f`` (cuOccupancyMaxActiveClusters); 0 on failure."""
+    try:
+        from cuda.bindings import driver as cu
+
+        cfg = cu.CUlaunchConfig()
+        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = cx, hkv, 31
+        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = nt, 1, 1
+        cfg.sharedMemBytes = smem
+        a = cu.CUlaunchAttribute()
+        a.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        a.value.clusterDim.x, a.value.clusterDim.y, a.value.clusterDim.z = cx, 1, 1
+        cfg.attrs = [a]
+        cfg.numAttrs = 1
+        return int(_sb._cl8_check(cu.cuOccupancyMaxActiveClusters(f, cfg)))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _cl8t5_function(device: torch.device, pos64: bool, hkv: int):
+    """t48dec16: the compiled swa_t5 build (KF variant of ``MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5``). Returns
+    ``(function, module, dynamic SMEM, co-resident 4-CTA clusters, (4, threads))``; ``None`` if it cannot serve (int64
+    positions, not 2 KV heads) or is not compiled yet and a capture is running."""
+    if pos64 or int(hkv) != 2:
+        return None
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    key = (index, False, 2, "t5", _TEP8_SWA_T5_VARIANT)
+    fn = _sb._CL8_FN.get(key)
+    if fn is not None:
+        return fn
+    if torch.cuda.is_current_stream_capturing():
+        if key not in _sb._CL8_WARNED:
+            _sb._CL8_WARNED.add(key)
+            _sb._cl8_log(
+                "[musespark_open] swa_block CL8 (TEP8, t48dec16): swa_t5 first called inside a CUDA-graph capture; "
+                "this capture keeps the path it replaces (compile happens on an eager call)",
+                warning=True,
+            )
+        return None
+    import ctypes
+
+    from cuda.bindings import driver as cu
+    from cuda.bindings import nvrtc
+
+    from .swa_t5_kernel import VARIANTS as _T5_VARIANTS
+
+    _T5_SRC, _T5_KERNEL = _T5_VARIANTS[_TEP8_SWA_T5_VARIANT]
+
+    major, minor = torch.cuda.get_device_capability(index)
+    prog = _sb._cl8_check(nvrtc.nvrtcCreateProgram(_T5_SRC.encode(), b"swa_t5.cu", 0, [], []))
+    opts = [f"--gpu-architecture=sm_{major}{minor}a".encode(), b"-std=c++17", b"-default-device"]
+    r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
+    n = _sb._cl8_check(nvrtc.nvrtcGetProgramLogSize(prog))
+    log = b" " * n
+    nvrtc.nvrtcGetProgramLog(prog, log)
+    if int(r[0]) != 0:
+        raise RuntimeError("swa_block CL8 (t48dec16 swa_t5) NVRTC compile failed:\n" + log.decode(errors="replace"))
+    n = _sb._cl8_check(nvrtc.nvrtcGetCUBINSize(prog))
+    cubin = b" " * n
+    _sb._cl8_check(nvrtc.nvrtcGetCUBIN(prog, cubin))
+    with torch.cuda.device(index):
+        mod = _sb._cl8_check(cu.cuModuleLoadData(cubin))
+        f = _sb._cl8_check(cu.cuModuleGetFunction(mod, _T5_KERNEL.encode()))
+        consts = []
+        for name in (b"swa_kf_smem_bytes", b"swa_kf_threads", b"swa_kf_cluster"):
+            ptr, size = _sb._cl8_check(cu.cuModuleGetGlobal(mod, name))
+            v = ctypes.c_int(0)
+            _sb._cl8_check(cu.cuMemcpyDtoH(ctypes.addressof(v), ptr, 4))
+            consts.append(int(v.value))
+        smem, nt, cx = consts
+        _sb._cl8_check(
+            cu.cuFuncSetAttribute(f, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem)
+        )
+    regs = int(_sb._cl8_check(cu.cuFuncGetAttribute(cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS, f)))
+    lmem = int(_sb._cl8_check(cu.cuFuncGetAttribute(cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f)))
+    clusters = _cl8_max_clusters_n(f, smem, hkv, cx, nt)
+    _sb._CL8_FN[key] = (f, mod, smem, clusters, (cx, nt))
+    _sb._cl8_log(
+        f"[musespark_open] swa_block CL8 (TEP8, t48dec16): {_T5_KERNEL} (KF variant {_TEP8_SWA_T5_VARIANT}) compiled for "
+        f"sm_{major}{minor}a on device {index} (regs {regs}, local {lmem} B, smem {smem // 1024} KB, {nt} threads, "
+        f"{clusters} co-resident {cx}-CTA clusters)"
+    )
+    return _sb._CL8_FN[key]

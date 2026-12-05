@@ -1550,8 +1550,9 @@ def _cl8_launch(
     cluster: int = 8,
     late: bool = False,
     rs: int = 1,
+    threads: int = 320,
 ):
-    """``rs``: the row split of mk_swa_cl8f's swa_cl8f (clusters per (request, KV head)). ``late`` (``MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS``): no programmatic-serialization attribute (the grid
+    """``threads``: the block size (320; swa_t5's own for its 4-CTA builds). ``rs``: the row split of mk_swa_cl8f's swa_cl8f (clusters per (request, KV head)). ``late`` (``MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS``): no programmatic-serialization attribute (the grid
     starts once its predecessor has completed) while the kernel's ``pdl`` argument stays ``enable_pdl`` (its wait,
     then a no-op, and its early trigger of the dependent)."""
     import ctypes
@@ -1570,7 +1571,7 @@ def _cl8_launch(
     cfg = cu.CUlaunchConfig()
     # one cluster of ``cluster`` CTAs (8: CL8, 4: CL4) per (request, KV head)
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = cluster, hkv * int(rs), reqs
-    cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 320, 1, 1
+    cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = int(threads), 1, 1
     cfg.sharedMemBytes = fn[2]
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream)
     a1 = cu.CUlaunchAttribute()
@@ -3834,17 +3835,22 @@ class SwaBlockMultiAttention(OpWrapper):
             )
         ):
             # The one-cluster SWA block at TEP8 (MUSESPARK_OPEN_TEP8_SWA_CL8=1).
-            cl8_rs = 1
+            cl8_rs, cl8_cx, cl8_nt = 1, 8, 320
             if _MK_CL8X:
                 from . import mk_swa_cl8f
 
-                fn, cl8_rs, _ = mk_swa_cl8f.tep8_function(
-                    qkv.device, rope and positions.dtype == torch.int64, num_kv_heads, reqs
+                fn, cl8_rs, cl8_kind = mk_swa_cl8f.tep8_function(
+                    qkv.device, rope and positions.dtype == torch.int64, num_kv_heads, reqs,
+                    t5_ok=mk_swa_cl8f.t5_layout_ok(
+                        qkv, gate, num_q_heads, num_kv_heads, rows, qkv_permuted, rope, prep_eps, gate_eps
+                    ),
                 )
+                if cl8_kind == "swa_t5":
+                    cl8_cx, cl8_nt = fn[4]
             else:
                 fn = None
             if fn is None:
-                cl8_rs = 1
+                cl8_rs, cl8_cx, cl8_nt = 1, 8, 320
                 fn = _cl8_tep8_function(
                     qkv.device, rope and positions.dtype == torch.int64, num_kv_heads, reqs
                 )
@@ -3871,6 +3877,8 @@ class SwaBlockMultiAttention(OpWrapper):
                     rope,
                     late=bool(_CL8_TEP8_LATE_MIN_REQUESTS) and reqs >= _CL8_TEP8_LATE_MIN_REQUESTS,
                     rs=cl8_rs,
+                    cluster=cl8_cx,
+                    threads=cl8_nt,
                 )
         if (
             _CL4_TEP8_MAX_REQUESTS
