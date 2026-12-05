@@ -1015,8 +1015,10 @@ class DenseGemmDispatcher:
         x = input_tensor.view(-1, k)
         rows = int(x.shape[0])
         kernel = plan.kernel_for(self.site.role, rows)
-        out = dense_gemm(x, weight, kernel, plan.enable_pdl)
-        _pool_splitk8_shadow(self.site, x, weight, out, kernel, plan.enable_pdl)
+        out = self._direct_narrow(x, weight, rows, kernel)
+        if out is None:
+            out = dense_gemm(x, weight, kernel, plan.enable_pdl)
+            _pool_splitk8_shadow(self.site, x, weight, out, kernel, plan.enable_pdl)
         if deferred:
             plan.join()
         if _keeps_prefetch(self.site, rows):
@@ -1092,6 +1094,55 @@ class DenseGemmDispatcher:
             input_tensor.view(-1, k), weight, TEP8_WIDE64_KERNELS[site.role], plan.enable_pdl
         )
         return out.view(*input_tensor.shape[:-1], int(weight.shape[0]))
+
+    def _direct_narrow(
+        self, x: torch.Tensor, weight: torch.Tensor, rows: int, kernel: str
+    ) -> Optional[torch.Tensor]:
+        """Direct hop at 9..32 rows (``MUSESPARK_OPEN_TEP8_HOP_DIRECT_ROWS`` from 9..32, default off): on a step
+        the direct publication armed, this o_proj call (``x`` ``[rows, K]``, ``kernel`` the plan's 9..32-row
+        kernel) stores its partial straight into the owners' scatter slots (the scatter epilogue of a split_k-1
+        split-K kernel, as at 33..64 rows) and returns the producer view; ``None`` (the plan's kernel, as before)
+        on any other call. The tactic is ``kernel``'s when the fb scatter epilogue takes its tile
+        (``post_attn_hop_wide.scatter_fb_tactic``), else the wide64 o_proj tactic
+        (``MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_NARROW_PRODUCER=wide64`` forces it). split_k 1 either way: one
+        full-K FP32 accumulation in K order and one BF16 rounding per element, the plan kernel's bits."""
+        site = self.site
+        if site.role != "o_proj" or not WIDE_MIN_ROWS <= rows <= WIDE_MAX_ROWS:
+            return None
+        from ...ops.allreduce import post_attn_hop_wide as _wide
+
+        publication = getattr(_wide, "_DIRECT_PUBLICATION", None)
+        target = publication.target(self, rows) if publication is not None else None
+        if target is None:
+            return None
+        view, peer_stride, fb_layout = target
+        fields = None
+        if _wide.DIRECT_NARROW_PRODUCER == "table":
+            fields = _wide.scatter_fb_tactic(kernel, rows) if fb_layout else None
+        if fields is None:
+            family, fields = parse_kernel(TEP8_WIDE64_KERNELS[site.role])
+            if family != SPLITK or fields[2] != 1:
+                raise RuntimeError(
+                    f"[musespark_open] direct hop: o_proj runs {TEP8_WIDE64_KERNELS[site.role]}, "
+                    "not a split_k 1 split-K kernel"
+                )
+        tactic = _wide.SplitKTactic(*fields)
+        _wide.run_splitk_scatter(
+            x,
+            weight.t(),
+            view,
+            site.plan.enable_pdl,
+            tactic,
+            peer_stride,
+            fb_layout,
+            publication.target_slots(),
+        )
+        logger.info_once(
+            f"[musespark_open] direct hop: o_proj of a {rows}-row step (plan kernel {kernel}) scatters its partial "
+            f"with splitk:{tactic.mma_m},{tactic.mma_n},{tactic.split_k},{tactic.ab_stages}",
+            key=f"musespark_open.hop_direct_narrow.{rows}",
+        )
+        return view
 
     def _direct128(
         self, input_tensor: torch.Tensor, weight: torch.Tensor, rows: int, k: int

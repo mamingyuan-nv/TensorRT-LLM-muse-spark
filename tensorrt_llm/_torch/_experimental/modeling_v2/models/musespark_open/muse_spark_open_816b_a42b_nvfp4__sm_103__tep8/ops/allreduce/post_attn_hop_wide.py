@@ -2530,10 +2530,38 @@ class WideDirectWorkspace:
 #: Direct hop: MUSESPARK_OPEN_TEP8_HOP_DIRECT=1 makes o_proj of a TEP8 decode step of
 #: MUSESPARK_OPEN_TEP8_HOP_DIRECT_ROWS ("lo-hi", default 33-64) rows store its partial straight into the owners'
 #: scatter slots (the wide64 split-K kernel's scatter epilogue: the dense dispatcher) and the joins run the
-#: direct consumer (``WideDirectWorkspace``). Built and armed by layers.py.
+#: direct consumer (``WideDirectWorkspace``). Built and armed by layers.py. A lower bound of 9..32 also takes those
+#: steps (they otherwise run the one-shot hop): their o_proj is the dense dispatcher's 9..32-row call, which needs
+#: a split_k-1 split-K kernel there (``MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS`` naming o_proj; layers.py checks it).
 SERVED_DIRECT = _sm107_env("MUSESPARK_OPEN_TEP8_HOP_DIRECT", "0") == "1"
 _DIRECT_ROWS = _sm107_env("MUSESPARK_OPEN_TEP8_HOP_DIRECT_ROWS", "33-64").split("-")
 SERVED_DIRECT_ROWS = (int(_DIRECT_ROWS[0]), int(_DIRECT_ROWS[1]))
+#: The producer of a 9..32-row direct step: ``table`` (default) runs the 9..32-row plan kernel's tactic with the
+#: scatter epilogue when the fb layout takes its tile (``scatter_fb_tactic``), else the wide64 tactic; ``wide64``
+#: always runs the wide64 o_proj tactic. Both are split_k 1: the same bits.
+DIRECT_NARROW_PRODUCER = _sm107_env("MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_NARROW_PRODUCER", "table")
+if DIRECT_NARROW_PRODUCER not in ("table", "wide64"):
+    raise ValueError(
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_NARROW_PRODUCER: table or wide64, "
+        f"got {DIRECT_NARROW_PRODUCER!r}"
+    )
+#: The token-tile widths (``mma_n``) the fb-layout scatter epilogue stores, at 64-feature tiles (``mma_m`` 64).
+SCATTER_FB_MMA_N = (16, 32, 64)
+
+
+def scatter_fb_tactic(kernel: Optional[str], rows: int) -> Optional[Tuple[int, int, int, int]]:
+    """The ``(mma_m, mma_n, split_k, stages)`` of ``kernel`` when the fb-layout scatter producer can run it for a
+    ``rows``-row call (a split-K kernel at split_k 1, 64-feature tiles, one token tile of ``SCATTER_FB_MMA_N``
+    holding every row), else ``None``."""
+    if not kernel or not kernel.startswith("splitk:"):
+        return None
+    fields = tuple(int(v) for v in kernel.split(":", 1)[1].split(","))
+    if len(fields) != 4:
+        return None
+    mma_m, mma_n, split_k, _ = fields
+    if split_k != 1 or mma_m != 64 or mma_n not in SCATTER_FB_MMA_N or rows > mma_n:
+        return None
+    return fields
 #: hop128 (sm107_defaults.sm103_tep8_hop_direct128, default off): the direct hop also takes 65..128 rows. Its
 #: workspace holds 128 rows (16 slots per source; same values in the same order, only the slot addresses move) and
 #: o_proj publishes 65..128 rows as two 64-row split_k-1 scatter chunks. The consumer at 65..128 rows keeps no SMEM pad
@@ -2958,9 +2986,12 @@ if HAS_SCATTER_GEMM:
                 self.scatter_smem = (
                     (_smem_bytes(tactic, tactic.ab_stages) + 1023) // 1024
                 ) * 1024 + 1024
-            elif tactic.split_k != 1 or (fb_layout and (tactic.mma_m != 64 or tactic.mma_n != 64)):
+            elif tactic.split_k != 1 or (
+                fb_layout and (tactic.mma_m != 64 or tactic.mma_n not in SCATTER_FB_MMA_N)
+            ):
                 raise ValueError(
-                    f"the scatter epilogue serves split_k 1 (fb layout: 64 x 64 tiles) only, got {tactic}"
+                    "the scatter epilogue serves split_k 1 (fb layout: 64-feature tiles of "
+                    f"{SCATTER_FB_MMA_N} tokens) only, got {tactic}"
                 )
             else:
                 self.scatter_smem = utils.get_smem_capacity_in_bytes("sm_100")
