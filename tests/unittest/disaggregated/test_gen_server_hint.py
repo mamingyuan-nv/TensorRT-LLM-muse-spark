@@ -94,3 +94,43 @@ def test_server_id_comes_from_server_info_and_reaches_the_engine():
     assert (llm.gen_server_hint, llm.gen_server_id, llm.gen_rank_hint) == ("g1", "uuid-g1", 3)
     assert "gen_server_id" not in DisaggregatedParams(request_type="context_only").model_dump(mode="json",
                                                                                               exclude_unset=True)
+
+
+def test_fleet_workers_learn_instance_names_from_the_coordinator():
+    """A fleet worker's routers mirror the coordinator's server list and never fetch /server_info; the coordinator's
+    cluster info carries the servers' instance names, so a worker still names a hinted server by its id."""
+    from unittest.mock import AsyncMock
+
+    from tensorrt_llm.llmapi.disagg_utils import CtxGenServerConfig, DisaggServerConfig, RouterConfig, ServerRole
+    from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient, DisaggCoordinatorService
+    from tensorrt_llm.serve.router import CoordinatorDelegatingRouter
+
+    owner_gen = LoadBalancingRouter(server_role=None, servers=["gen:8001", "gen:8002"], use_tokens=False)
+    owner_gen._server_info = {"gen:8001": {"instance_name": "uuid-1"}, "gen:8002": {"tokens_per_block": 32}}
+    owner_ctx = LoadBalancingRouter(server_role=None, servers=["ctx:8000"], use_tokens=False)
+    svc = object.__new__(DisaggCoordinatorService)
+    svc._ctx_router, svc._gen_router, svc._disagg_cluster_manager = owner_ctx, owner_gen, None
+    svc.is_ready = AsyncMock(return_value=True)
+    info = asyncio.run(svc.cluster_info())
+    assert info["server_instance_names"] == {"context": {}, "generation": {"gen:8001": "uuid-1"}}
+
+    config = DisaggServerConfig(
+        server_configs=[CtxGenServerConfig(type="ctx", hostname="ctx", port=8000),
+                        CtxGenServerConfig(type="gen", hostname="gen", port=8001),
+                        CtxGenServerConfig(type="gen", hostname="gen", port=8002)],
+        ctx_router_config=RouterConfig(type="load_balancing", server_role=ServerRole.CONTEXT, args={}),
+        gen_router_config=RouterConfig(type="load_balancing", server_role=ServerRole.GENERATION, args={}),
+    )
+    client = CoordinatorClient("http://coordinator", config)
+    assert isinstance(client.gen_router, CoordinatorDelegatingRouter)
+    assert client.gen_router.server_instance_name("gen:8001") is None  # the worker's own routers fetched nothing
+
+    async def apply():
+        await client._apply_cluster_info(info)
+        await client.stop()
+
+    asyncio.run(apply())
+    assert client.gen_router.server_instance_name("gen:8001") == "uuid-1"
+    assert client.gen_router.server_instance_name("gen:8002") is None
+    owner_gen._server_info = {}  # no server reports a name: the key is left out
+    assert "server_instance_names" not in asyncio.run(svc.cluster_info())

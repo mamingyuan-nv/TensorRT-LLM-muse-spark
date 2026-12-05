@@ -385,11 +385,6 @@ class LoadBalancingMixin:
             if counts.get(server, 0) > 0:
                 counts[server] -= 1
 
-    def server_instance_name(self, server: str) -> Optional[str]:
-        """The id the server's ranks name it by: ``instance_name`` of its /server_info (reported with prefix streaming
-        on), else None."""
-        return (getattr(self, "_server_info", {}).get(server) or {}).get("instance_name") or None
-
     async def hint_rank(self, server: str, num_ranks: int) -> int:
         """E1': the attention-DP rank of ``server`` with the fewest outstanding rank hints (ties: the lowest after a
         rotating start), counted as outstanding until ``drop_rank_hint``. The router sees no per-rank load; the
@@ -456,6 +451,9 @@ class Router(ABC):
         self._health_check_timeout = metadata_server_cfg.health_check_timeout if metadata_server_cfg else None
         self._server_preparation_func = server_preparation_func
         self._prepared_ready_servers: set[str] = set()
+        # server -> the id its ranks name it by, as a coordinator's cluster info carries it (a fleet worker's routers
+        # mirror the server list without fetching /server_info)
+        self._instance_names: dict[str, str] = {}
 
     async def close(self):
         """Close the shared HTTP session."""
@@ -483,6 +481,23 @@ class Router(ABC):
     @property
     def servers(self) -> List[str]:
         return self._servers
+
+    def server_instance_name(self, server: str) -> Optional[str]:
+        """The id the server's ranks name it by (prefix streaming's hints): ``instance_name`` of its /server_info when
+        this router prepared it, else the one its coordinator's cluster info carries; None when it reports none."""
+        name = (self._server_info.get(server) or {}).get("instance_name")
+        return name or getattr(self, "_instance_names", {}).get(server) or None
+
+    def instance_names(self) -> dict[str, str]:
+        """{server: instance_name} of the servers that report one (a coordinator's cluster info carries it)."""
+        out = dict(getattr(self, "_instance_names", {}))
+        out.update({server: info["instance_name"] for server, info in self._server_info.items()
+                    if (info or {}).get("instance_name")})
+        return out
+
+    def set_instance_names(self, names: dict[str, str]) -> None:
+        """The servers' instance names, as the coordinator's cluster info carries them."""
+        self._instance_names = {str(s): str(n) for s, n in (names or {}).items() if n}
 
     @property
     def num_prepared_servers(self) -> int:
@@ -2242,6 +2257,9 @@ class CoordinatorDelegatingRouter(Router):
 
     def _on_servers_updated(self, old_servers, new_servers):
         pass
+
+    def set_instance_names(self, names: dict[str, str]) -> None:
+        self._local.set_instance_names(names)
 
     async def sync_servers(self, servers: list[str]) -> None:
         """Mirror the coordinator server list without preparing worker state."""

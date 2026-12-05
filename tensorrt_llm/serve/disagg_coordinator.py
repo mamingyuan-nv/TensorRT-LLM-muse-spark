@@ -423,6 +423,12 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     routing_key_configs[role] = config
         if routing_key_configs:
             info["routing_key_configs"] = routing_key_configs
+        # the servers' instance names (prefix streaming: the id a generation server's ranks name it by, which the
+        # fleet workers' routers put on a context request as gen_server_id); only those that report one
+        names = {role: router.instance_names()
+                 for role, router in (("context", self._ctx_router), ("generation", self._gen_router))}
+        if any(names.values()):
+            info["server_instance_names"] = names
         if self._disagg_cluster_manager:
             info.update(await self._disagg_cluster_manager.cluster_info())
         return info
@@ -691,6 +697,16 @@ class CoordinatorClient(DisaggCoordinator):
         self._is_ready = info.get("is_ready", False)
         self._sync_delegating_router_configs(info)
         await self._sync_router_server_lists(info)
+        self._sync_instance_names(info)
+
+    def _sync_instance_names(self, info: Dict[str, Any]) -> None:
+        """The coordinator's servers' instance names onto this worker's routers (which never fetch /server_info)."""
+        names = info.get("server_instance_names")
+        if not names:
+            return
+        for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
+            if role in names:
+                router.set_instance_names(names[role])
 
     def _sync_delegating_router_configs(self, info: Dict[str, Any]) -> None:
         configs = info.get("routing_key_configs", {})
