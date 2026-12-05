@@ -23,7 +23,7 @@ from this run's own routing counts only:
   host, rank 0 folds them into a decaying window and plans (each owner's ``R`` most selected experts
   get replicas, a current replica stays while its expert is in its owner's top ``R + hyst``, the slots
   of a holder split over the other ranks in fixed quotas), the plan is broadcast, the changed slots
-  are filled and the new table is written. Two transports:
+  are filled and the new table is written. Three transports:
 
   - ``transport=1`` (opt-in; needs NVLink fabric memory on every rank): the stacks live in one fabric
     allocation per rank, mapped on every rank, so a holder fills a slot by a copy-engine pull of the
@@ -35,7 +35,16 @@ from this run's own routing counts only:
     update (the largest window-count gains); empty slots always fill.
   - ``transport=0`` (default): every rank packs the expert it sends, one TP-group all-gather per round, on
     the forward stream between two forwards, then the new table (one phase). (Transport 1 measured 5-8 %
-    slower at b1 / b2 in gen-only runs for a reason not yet found: gen_tep8 README §10.16.)
+    slower at b1 / b2 in gen-only runs for a reason not yet found: gen_tep8 README §10.16.) An all-gather
+    round delivers every rank's expert to every rank, so each rank receives 7 experts per round for at
+    most one it keeps.
+  - ``transport=2`` (opt-in; needs NVLink fabric memory on every rank): transport 0's place and phases
+    (forward stream, between two forwards, one-phase switch; the stacks stay ordinary device memory), with
+    point-to-point bytes: a staging buffer of ``stage`` experts per rank in one fabric allocation mapped on
+    every rank. In chunks of at most ``stage`` experts per owner, every owner packs the experts it sends
+    into its own staging buffer, a fence (a one-word TP all-gather on the forward stream: every rank's
+    earlier work is done), every holder copies the experts meant for it from the owners' buffers into its
+    slots through the fabric mapping (SM copies), a fence. A rank receives only its own slots' bytes.
 
   No step ever reads a slot that is being written or a half-written table. Before the first update
   the table is empty (every expert on its owner).
@@ -99,10 +108,12 @@ class Config:
     persistent: int = 1  # with persistent_experts planned: calls the persistent kernel serves (<= 8 / 16 rows) run it
     persistent_rows: int = 0  # 17..32: also the calls up to this many rows on the persistent kernel's batch builds
     cost_rows: int = 0  # > 0: prerouted calls of at least this many rows also price experts by tiles (ring's costs)
-    transport: int = 0  # 0: all-gather rounds; 1: fabric stacks, copy-engine pulls on a side stream, two-phase switch
+    transport: int = 0  # 0: all-gather rounds; 1: fabric stacks, copy-engine pulls on a side stream, two-phase switch;
+    # 2: fabric staging, point-to-point copies on the forward stream
     max_moves: int = 128  # occupied replica slots one update may change (largest gains first); 0: no cap
     switch_delay: int = 16  # transport 1: forwards from an update's unmapping to its new table (< period)
     select: int = 0  # 0: each owner's top R in the fixed quota layout; 1: the layer's 8R hottest experts, spread
+    stage: int = 16  # transport 2: experts per rank in the staging buffer (one chunk)
 
 
 def enabled(environ=os.environ) -> bool:
@@ -132,7 +143,11 @@ def config(environ=os.environ) -> Config:
         raise ValueError(f"{TAG}: replicas={conf.replicas}: 1..{_assign.MAX_REPLICAS}")
     if not 1 <= conf.min_rows <= conf.max_rows <= 256:
         raise ValueError(f"{TAG}: rows {conf.min_rows}..{conf.max_rows}: within 1..256")
-    if conf.transport and not 0 < conf.switch_delay < conf.period:
+    if conf.transport not in (0, 1, 2):
+        raise ValueError(f"{TAG}: transport={conf.transport}: 0 (all-gather), 1 (fabric stacks) or 2 (fabric staging)")
+    if conf.transport == 2 and not 1 <= conf.stage <= 64:
+        raise ValueError(f"{TAG}: stage={conf.stage}: 1..64 experts")
+    if conf.transport == 1 and not 0 < conf.switch_delay < conf.period:
         raise ValueError(f"{TAG}: switch_delay={conf.switch_delay}: within 1..period-1 ({conf.period - 1})")
     if conf.max_moves < 0:
         raise ValueError(f"{TAG}: max_moves={conf.max_moves}: 0 (no cap) or more")
@@ -388,9 +403,50 @@ class FabricStacks:
         return self.segments[self.rank][off + (BLOCK + slot) * row : off + (BLOCK + slot + 1) * row]
 
 
+class FabricStaging:
+    """Transport 2's staging: ``nbytes`` per rank in one NVLink-fabric allocation, mapped on every rank of the TP group
+    (collective). ``local`` is this rank's buffer, ``peer(r)`` rank r's through the fabric mapping."""
+
+    def __init__(self, mapping: Mapping, nbytes: int):
+        from tensorrt_llm._mnnvl_utils import MnnvlMemory
+
+        class _StagingFabricMemory(MnnvlMemory):
+            force_fabric_handle = True
+
+            @classmethod
+            def comm_split_color_key(cls, m: Mapping) -> Tuple[int, int]:
+                return m.pp_rank * m.cp_size + m.cp_rank, m.tp_rank
+
+        self.rank = mapping.tp_rank
+        self.nbytes = -(-int(nbytes) // _FABRIC_ALIGN) * _FABRIC_ALIGN
+        MnnvlMemory.initialize()
+        self._memory = _StagingFabricMemory(mapping, self.nbytes)
+        record = type(self._memory).allocated_map[self._memory.ptr]
+        if record.comm_size != RANKS or record.comm_rank != self.rank:
+            raise RuntimeError(f"{TAG}: the staging allocation does not match the TP group")
+        self.segments = self._memory.as_torch_strided_tensor(torch.uint8)
+        self.local = self.segments[self.rank]
+
+    def peer(self, rank: int) -> torch.Tensor:
+        return self.segments[rank]
+
+
+def _sm_copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """dst <- src (bytes) by an elementwise kernel (SM loads through the fabric mapping, not a copy engine); the bits
+    are copied unchanged (an integer OR with 0)."""
+    n = dst.numel()
+    if n % 8 == 0 and dst.data_ptr() % 8 == 0 and src.data_ptr() % 8 == 0:
+        torch.bitwise_or(src.view(torch.int64), 0, out=dst.view(torch.int64))
+    elif n % 4 == 0 and dst.data_ptr() % 4 == 0 and src.data_ptr() % 4 == 0:
+        torch.bitwise_or(src.view(torch.int32), 0, out=dst.view(torch.int32))
+    else:
+        dst.copy_(src)
+
+
 class ReplicaStore:
     """The layers' ``[own 32 | R]`` stacks and the moves that fill their replica slots: all-gather rounds
-    (``move``, collective) or, on fabric stacks, copy-engine pulls (``pull``, local)."""
+    (``move``, collective), on fabric stacks copy-engine pulls (``pull``, local), or through a fabric staging buffer
+    (``move_staged``, collective)."""
 
     def __init__(
         self,
@@ -419,6 +475,10 @@ class ReplicaStore:
         self.stage = torch.zeros(total if fabric is None else 0, dtype=torch.uint8, device=device)
         self.rounds = 0
         self.pulled = 0
+        # Transport 2: the fabric staging (set by install) and the fences' word.
+        self.staging: Optional[FabricStaging] = None
+        self.staging_experts = 0
+        self.fence_word = torch.zeros(1, dtype=torch.int32, device=device)
 
     def _rows(self, li: int, index: int):
         for name, off, nb in zip(self.names, self.offsets, self.row_bytes):
@@ -454,6 +514,42 @@ class ReplicaStore:
             del got
         self.rounds += rounds
         return rounds
+
+    def _fence(self) -> None:
+        """Every rank's earlier forward-stream work is done when this returns on the device (a one-word TP all-gather:
+        no rank's collective completes before every rank's has started)."""
+        from tensorrt_llm._torch.distributed import allgather
+
+        got = allgather(self.fence_word, self.mapping, dim=0)
+        del got
+
+    def move_staged(self, moves: Sequence[Tuple[int, int, int, int]]) -> int:
+        """Transport 2: fill every ``(layer, holder, slot, expert)`` through the fabric staging, in chunks of at most
+        ``staging_experts`` experts per owner (plan order): owners pack, fence, holders copy their own slots from the
+        owners' buffers, fence. Same list on every rank. Returns the chunks."""
+        if self.staging is None:
+            raise RuntimeError(f"{TAG}: move_staged needs the fabric staging")
+        per = self.staging_experts
+        outgoing: List[List[Tuple[int, int, int, int]]] = [[] for _ in range(RANKS)]
+        for mv in moves:
+            outgoing[mv[3] // BLOCK].append(mv)
+        chunks = -(-max((len(o) for o in outgoing), default=0) // per)
+        eb = self.expert_bytes
+        for c in range(chunks):
+            for j, (li, _, _, e) in enumerate(outgoing[self.rank][c * per : (c + 1) * per]):
+                for row, off, nb in self._rows(li, e - BLOCK * self.rank):
+                    self.staging.local[j * eb + off : j * eb + off + nb].copy_(row)
+            self._fence()
+            for src in range(RANKS):
+                buf = self.staging.peer(src)
+                for j, (li, h, slot, _) in enumerate(outgoing[src][c * per : (c + 1) * per]):
+                    if h != self.rank:
+                        continue
+                    for row, off, nb in self._rows(li, BLOCK + slot):
+                        _sm_copy(row, buf[j * eb + off : j * eb + off + nb])
+            self._fence()
+        self.rounds += chunks
+        return chunks
 
     def pull(self, moves: Sequence[Tuple[int, int, int, int]]) -> int:
         """Fabric stacks: fill this rank's slots among ``(layer, holder, slot, expert)`` by copies from the owners'
@@ -651,13 +747,14 @@ class Controller:
             self.pending = (self.forwards + self.conf.switch_delay, plan, done, here)
             how = f"{here} pulled here on the side stream, table switch at serving forward {self.pending[0]}"
         else:
-            rounds = self.store.move(moves)
+            staged = self.store.staging is not None
+            rounds = self.store.move_staged(moves) if staged else self.store.move(moves)
             table = Planner.table_of(plan)
             self._write_table(table)
             if self.check:
                 torch.cuda.synchronize()
                 self._self_check(table)
-            how = f"{rounds} all-gather rounds"
+            how = f"{rounds} staged chunks" if staged else f"{rounds} all-gather rounds"
         if self.rank == 0:
             per_rank = np.bincount([m[1] for m in moves], minlength=RANKS) if moves else np.zeros(RANKS, int)
             logger.info(
@@ -1058,6 +1155,12 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
 
     _tp_agreement.agreed_install(mapping, build, (ValueError, RuntimeError, OSError))
     store = ReplicaStore(stacks_all, mapping, conf.replicas, fabric=fabric)
+    if conf.transport == 2:
+        if fabric_supported(mapping):
+            store.staging = FabricStaging(mapping, conf.stage * store.expert_bytes)
+            store.staging_experts = conf.stage
+        else:
+            logger.warning(f"{TAG}: transport 2 needs NVLink fabric memory on every rank; all-gather rounds instead")
     check = (os.environ.get(CHECK_ENV) or "").strip() == "1"
     ctrl = Controller(layers, store, mapping, conf, check)
     if fabric is None:
@@ -1089,7 +1192,9 @@ def install(text_model, mapping: Mapping, plan=None) -> Optional[Controller]:
         f"{conf.first} serving forwards, then every {conf.period}; window decay 2^-{conf.decay_shift}, "
         f"hysteresis {conf.hyst}; "
         + (f"fabric stacks, copy-engine pulls on a side stream, table switch {conf.switch_delay} forwards later"
-           if fabric is not None else "all-gather rounds on the forward stream")
+           if fabric is not None
+           else f"fabric staging of {store.staging_experts} experts per rank, point-to-point copies on the forward stream"
+           if store.staging is not None else "all-gather rounds on the forward stream")
         + f", at most {conf.max_moves or 'any'} occupied slots changed per update"
         + (f"; route tail (online placement) on {tailed} layers" if tailed else "")
         + "; self-check "
