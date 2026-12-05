@@ -385,6 +385,26 @@ class LoadBalancingMixin:
             if counts.get(server, 0) > 0:
                 counts[server] -= 1
 
+    async def hint_rank(self, server: str, num_ranks: int) -> int:
+        """E1': the attention-DP rank of ``server`` with the fewest outstanding rank hints (ties: the lowest after a
+        rotating start), counted as outstanding until ``drop_rank_hint``. The router sees no per-rank load; the
+        generation server's placement takes the hint only within its slack of its own least loaded rank."""
+        async with self._lock:
+            counts = self.__dict__.setdefault("_gen_rank_hint_counts", {}).setdefault(server, [0] * num_ranks)
+            start = self.__dict__.get("_gen_rank_hint_next", 0)
+            self._gen_rank_hint_next = start + 1
+            rank = min(range(num_ranks), key=lambda r: (counts[r], (r - start) % num_ranks))
+            counts[rank] += 1
+            return rank
+
+    async def drop_rank_hint(self, server: Optional[str], rank: Optional[int]) -> None:
+        counts = getattr(self, "_gen_rank_hint_counts", {}).get(server)
+        if counts is None or rank is None:
+            return
+        async with self._lock:
+            if counts[rank] > 0:
+                counts[rank] -= 1
+
     async def get_hinted_server(self, request: OpenAIRequest, hint: Optional[str], slack: int,
                                 exclude_server: Optional[str] = None,
                                 req_id: Optional[int] = None) -> tuple[str, dict]:

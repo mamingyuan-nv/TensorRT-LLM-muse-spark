@@ -24,12 +24,15 @@ from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_re
 
 
 class LightDisaggregatedParams:
-    """The disaggregated parameter that admission reads on every rank (light broadcast)."""
+    """The disaggregated parameters that admission and placement read on every rank (light broadcast): the schedule
+    style, and the generation rank hint when the request has one (set only then)."""
 
-    __slots__ = ("schedule_style",)
+    __slots__ = ("schedule_style", "gen_rank_hint")
 
-    def __init__(self, schedule_style):
+    def __init__(self, schedule_style, gen_rank_hint=None):
         self.schedule_style = schedule_style
+        if gen_rank_hint is not None:  # (unset otherwise, so the pickled view is unchanged; read it with getattr)
+            self.gen_rank_hint = gen_rank_hint
 
 
 class LightExecutorRequest:
@@ -73,7 +76,9 @@ class LightExecutorRequest:
         self.py_disaggregated_params = (
             None
             if disaggregated_params is None
-            else LightDisaggregatedParams(disaggregated_params.schedule_style)
+            else LightDisaggregatedParams(
+                disaggregated_params.schedule_style, getattr(disaggregated_params, "gen_rank_hint", None)
+            )
         )
 
 

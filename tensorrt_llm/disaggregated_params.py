@@ -68,6 +68,9 @@ class DisaggregatedParams:
          first prefix_stream_blocks blocks at prefill end (TRTLLM_PREFIX_STREAM_PREFILL_END_RELEASE=1, on an external
          judge's yes): the generation server must land them itself, and when it cannot, the request goes back to the
          router for a retry (PREFIX_STREAM_RETRY_MARKER) instead of a full hand-off.
+        gen_rank_hint (int): With gen_server_hint, the attention-DP rank of that generation server the router expects
+         the request to be bound to (TRTLLM_DISAGG_GEN_RANK_HINT; no reservation): the generation server's placement
+         takes it within a slack (TLLM_ADP_GEN_RANK_HINT=1), and an external KV pool stages toward that rank's node.
     """
 
     request_type: Optional[str] = None
@@ -88,6 +91,7 @@ class DisaggregatedParams:
     gen_server_hint: Optional[str] = None
     retry_of: Optional[int] = None
     prefix_stream_released: Optional[bool] = None
+    gen_rank_hint: Optional[int] = None
 
     # E-P Disaggregated Params
     multimodal_embedding_handles: Optional[List[Dict[str, Any]]] = (

@@ -83,6 +83,12 @@ class OpenAIDisaggregatedService(OpenAIService):
         # TRTLLM_DISAGG_GEN_HINT_SLACK of the least loaded server.
         self._gen_hint_on = os.environ.get("TRTLLM_DISAGG_GEN_HINT", "0") == "1"
         self._gen_hint_slack = int(os.environ.get("TRTLLM_DISAGG_GEN_HINT_SLACK", "1"))
+        # TRTLLM_DISAGG_GEN_RANK_HINT=<N> (off by default; with TRTLLM_DISAGG_GEN_HINT=1, for generation servers of N
+        # attention-DP ranks): with the server hint, name the rank of that server with the fewest outstanding rank
+        # hints (gen_rank_hint on the context and generation requests). The generation server takes it within its own
+        # slack (TLLM_ADP_GEN_RANK_HINT=1) and counts it honored or broken; a hint for a server the request did not go
+        # to is dropped from the generation request.
+        self._gen_rank_hint_ranks = int(os.environ.get("TRTLLM_DISAGG_GEN_RANK_HINT", "0") or "0")
         # TRTLLM_DISAGG_PREFIX_RETRY=1 (off by default; prefix streaming's release at prefill end needs it): when the
         # generation server could not land a request's prefix after the context released it
         # (PREFIX_STREAM_RETRY_MARKER, before any token), run the request once more through a context server with
@@ -185,8 +191,11 @@ class OpenAIDisaggregatedService(OpenAIService):
         gen_hint = None
         # (a copy the generation request's in-place edits do not reach, for a prefix-streaming retry)
         retry_base = self._retry_base(request) if self._prefix_retry_on else None
+        gen_rank_hint = None
         if need_ctx and not gen_server and self._gen_hint_on and hasattr(self._gen_router, "hint_server"):
             gen_hint = await self._gen_router.hint_server()
+            if gen_hint is not None and self._gen_rank_hint_ranks > 0 and hasattr(self._gen_router, "hint_rank"):
+                gen_rank_hint = await self._gen_router.hint_rank(gen_hint, self._gen_rank_hint_ranks)
         if need_ctx:
             try:
                 # Mark ctx-dispatch start: arrival->here is the pre-ctx wait in the
@@ -196,6 +205,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 ctx_req = self._get_ctx_request(request, disagg_request_id)
                 if gen_hint is not None and ctx_req.disaggregated_params is not None:
                     ctx_req.disaggregated_params.gen_server_hint = gen_hint
+                    if gen_rank_hint is not None:
+                        ctx_req.disaggregated_params.gen_rank_hint = gen_rank_hint
                 routed_id = disagg_request_id
                 # ctx generator is empty
                 ctx_server, ctx_info = await self._ctx_router.get_next_server(
@@ -220,6 +231,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                     )
                 if gen_hint is not None:
                     await self._gen_router.drop_hint(gen_hint)
+                if gen_rank_hint is not None:
+                    await self._gen_router.drop_rank_hint(gen_hint, gen_rank_hint)
                 raise
         else:
             # When need_ctx=False the gen server handles full generation and
@@ -235,6 +248,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                         gen_req, gen_hint, self._gen_hint_slack,
                         exclude_server=ctx_server, req_id=disagg_request_id
                     )
+                    if gen_rank_hint is not None:
+                        await self._gen_router.drop_rank_hint(gen_hint, gen_rank_hint)
+                        if gen_server != gen_hint and gen_req.disaggregated_params is not None:
+                            gen_req.disaggregated_params.gen_rank_hint = None  # a rank of another server
                 else:
                     gen_server, _ = await self._gen_router.get_next_server(
                         gen_req, exclude_server=ctx_server, req_id=disagg_request_id
@@ -253,6 +270,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 await self._gen_router.finish_request(request, req_id=gen_reservation_id)
             if gen_hint is not None:
                 await self._gen_router.drop_hint(gen_hint)
+            if gen_rank_hint is not None:
+                await self._gen_router.drop_rank_hint(gen_hint, gen_rank_hint)
             if hooks:
                 hooks.on_resp_done("", request, ctx_response)
             if request.stream:

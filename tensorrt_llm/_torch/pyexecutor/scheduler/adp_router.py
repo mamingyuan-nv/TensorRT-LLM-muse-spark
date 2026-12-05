@@ -377,6 +377,63 @@ def _item_id(req_item) -> int:
     return int(getattr(req_item, "id", 0))
 
 
+# Generation rank hints (TLLM_ADP_GEN_RANK_HINT=1, default off; read identically on every rank, set it on the generation
+# server only, with TLLM_ADP_ROUTE_BY_HELD_KV=1). The disaggregated router may name the attention-DP rank it expects a
+# generation request to go to (DisaggregatedParams.gen_rank_hint, chosen at context dispatch so that an external KV pool
+# can stage the request's prefix toward that rank's node). The held-KV placement takes the hinted rank when it is open
+# (below the request cap, with late-binding room, and, under fit-aware binding, the request fits there) and its load is
+# within TLLM_ADP_GEN_RANK_HINT_SLACK requests (default 1) of the load of the rank the key picks; otherwise it places
+# the request as usual and the hint counts as broken. The rule reads only the request and the gathered rank states, so
+# every rank takes the same decision. Placement only: which rank decodes a request; no token or numeric changes.
+GEN_RANK_HINT_ENV = "TLLM_ADP_GEN_RANK_HINT"
+GEN_RANK_HINT_SLACK_ENV = "TLLM_ADP_GEN_RANK_HINT_SLACK"
+
+
+def gen_rank_hint_slack() -> Optional[float]:
+    """The slack, in requests, of honored generation rank hints (TLLM_ADP_GEN_RANK_HINT=1); None: hints ignored."""
+    if (os.environ.get(GEN_RANK_HINT_ENV, "0") or "0").strip() != "1":
+        return None
+    return float(os.environ.get(GEN_RANK_HINT_SLACK_ENV, "1") or "1")
+
+
+def _gen_rank_hint(req_item) -> Optional[int]:
+    """The attention-DP rank the disaggregated router hinted for this request, or None."""
+    params = getattr(getattr(req_item, "request", None), "py_disaggregated_params", None)
+    hint = getattr(params, "gen_rank_hint", None) if params is not None else None
+    return None if hint is None else int(hint)
+
+
+class RankHintStats:
+    """Counts of the generation rank hints the held-KV placement saw (the same on every rank)."""
+
+    def __init__(self) -> None:
+        self.honored = 0
+        self.broken_load = 0  # the hinted rank was open but more than the slack above the rank the key picked
+        self.broken_closed = 0  # the hinted rank was full, had no late-binding room, or the request did not fit there
+        self._last_log = 0.0
+        self._exit_hook = False
+
+    def summary(self) -> str:
+        return (f"ADP gen rank hints: honored {self.honored}, broken by load {self.broken_load}, broken (rank closed) "
+                f"{self.broken_closed}")
+
+    def note(self, dist) -> None:
+        """Log every 30 s on rank 0, and once at exit on every rank (to compare the ranks' counts)."""
+        if not self._exit_hook:
+            import atexit
+
+            self._exit_hook = True
+            rank = getattr(dist, "rank", 0)
+            atexit.register(lambda: logger.info(f"{self.summary()} (final, rank {rank})"))
+        now = time.monotonic()
+        if getattr(dist, "rank", 0) == 0 and now - self._last_log >= 30.0:
+            self._last_log = now
+            logger.info(self.summary())
+
+
+RANK_HINT_STATS = RankHintStats()
+
+
 #: TLLM_ADP_PLACEMENT_LOG=<N>: rank 0 logs its first N held-KV placement rounds (diagnostic; 0 = off).
 _PLACEMENT_LOG = [int(os.environ.get("TLLM_ADP_PLACEMENT_LOG", "0") or "0")]
 
@@ -938,6 +995,7 @@ class DefaultADPRouter(ADPRouter):
                     max_rounds=self.gen_fit_max_rounds,
                 )
             pool_held = [s.pool_held_tokens for s in all_rank_states] if route_held_pool() else None
+            hint_slack = gen_rank_hint_slack()
             placed = self._place_by_held_kv(
                 remaining_unscheduled,
                 all_ranks_new_requests,
@@ -948,7 +1006,10 @@ class DefaultADPRouter(ADPRouter):
                 room_left,
                 fit=fit,
                 pool_held=pool_held,
+                rank_hint_slack=hint_slack,
             )
+            if hint_slack is not None:
+                RANK_HINT_STATS.note(self.dist)
             if fit is not None:
                 fit.note_round(remaining_unscheduled, placed[0])
             self._log_placement_round(new_requests, remaining_unscheduled, all_rank_states, all_ranks_num_active_requests,
@@ -993,6 +1054,8 @@ class DefaultADPRouter(ADPRouter):
         fit: Optional["GenFitRound"] = None,
         pool_held: Optional[List[int]] = None,
         tie_rotate: Optional[bool] = None,
+        rank_hint_slack: Optional[float] = None,
+        hint_stats: Optional[RankHintStats] = None,
     ) -> Tuple[Dict[int, List], int]:
         """Held-KV placement (TLLM_ADP_ROUTE_BY_HELD_KV) of the requests without an explicit rank: balance the binding one
         of a rank's two resources, its KV and its request slots.
@@ -1020,6 +1083,11 @@ class DefaultADPRouter(ADPRouter):
 
         ``tie_rotate`` (TLLM_ADP_ROUTE_TIE_ROTATE; None: the env): an exact tie of (load, held, count) goes to the rank
         first from the request's queue id mod the ranks, not to the lowest rank.
+
+        ``rank_hint_slack`` (TLLM_ADP_GEN_RANK_HINT; None: hints ignored): a request whose disaggregated params name a
+        rank (``gen_rank_hint``) goes there when that rank is a candidate and its load is at most ``rank_hint_slack /
+        cap`` (that many requests' share) above the picked rank's; otherwise as usual, the hint counted broken
+        (``hint_stats``, default ``RANK_HINT_STATS``).
         """
         rotate = route_tie_rotate() if tie_rotate is None else bool(tie_rotate)
         counts = list(all_ranks_num_active_requests)
@@ -1035,9 +1103,12 @@ class DefaultADPRouter(ADPRouter):
         mean_kv = (sum(held) + sum(entry[0] for entry in ordered)) / max(sum(counts) + len(ordered), 1)
         full_kv = cap * max(mean_kv, 1.0)
         reserved, starving = fit.reserve(ordered, counts, cap, room_left) if fit is not None else (set(), set())
+        stats = hint_stats if hint_stats is not None else RANK_HINT_STATS
         for num_tokens, _, req_item in ordered:
             best = None
             open_ranks = False
+            hint = _gen_rank_hint(req_item) if rank_hint_slack is not None else None
+            hint_key = None
             may_use_reserved = _item_id(req_item) in starving
             first = _item_id(req_item) % len(counts) if rotate and counts else 0
             for rank, count in enumerate(counts):
@@ -1049,6 +1120,8 @@ class DefaultADPRouter(ADPRouter):
                 kv = held[rank] + pool[rank]
                 key = (max((kv + num_tokens) / full_kv, (count + 1) / cap), kv, count, (rank - first) % len(counts),
                        rank)
+                if rank == hint:
+                    hint_key = key
                 if best is None or key < best:
                     best = key
             if best is None and fit is not None and open_ranks:
@@ -1060,6 +1133,14 @@ class DefaultADPRouter(ADPRouter):
                     f"held-KV placement: no rank below max_num_active_requests ({max_num_active_requests}) for "
                     f"{len(new_requests)} new requests (counts {counts})"
                 )
+            if hint is not None:
+                if hint_key is not None and hint_key[0] <= best[0] + rank_hint_slack / cap:
+                    best = hint_key
+                    stats.honored += 1
+                elif hint_key is None:
+                    stats.broken_closed += 1
+                else:
+                    stats.broken_load += 1
             rank = best[-1]
             all_ranks_new_requests[rank].append(req_item)
             counts[rank] += 1
