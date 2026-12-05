@@ -723,6 +723,21 @@ def _route_tail_tile(moe, stacks, window: int, rows: int) -> Optional[int]:
     tuning. The same rule for every placement mode (``route_tail.Placement.tile``)."""
     backend = _backend(moe)
     w1 = stacks["w3_w1_weight"]
+    from ...ops.moe import decode_expert_tactics as _decode_tactics
+
+    # tep8_expert_pin (MUSESPARK_OPEN_TEP8_EXPERT_PIN, default off): the tables are written at the pin's tile, so the
+    # prerouted call runs the pinned config
+    pin = _decode_tactics.tep8_pin_tactic(
+        w1.device,
+        _act_type(backend),
+        TOP_K,
+        2 * w1.shape[-1],
+        backend.w3_w1_weight.shape[-2] // 2,
+        window,
+        rows,
+    )
+    if pin is not None:
+        return int(pin[0])
     x = types.SimpleNamespace(
         fp4_tensor=torch.empty((rows, w1.shape[-1]), dtype=torch.uint8, device=w1.device)
     )
@@ -1010,6 +1025,24 @@ def _nvfp4_call(
                 window,
                 x.fp4_tensor.shape[0],
             )
+            if tactic is None:
+                # tep8_expert_pin (MUSESPARK_OPEN_TEP8_EXPERT_PIN, default off): a prerouted call takes a pin only on
+                # its tables' tile (the route tail's 129..256-row tables are written at the pin's tile,
+                # ``_route_tail_tile``); the routed call any tile.
+                rows = x.fp4_tensor.shape[0]
+                wide = _route_tail is not None and _route_tail.wide_takes(rows)
+                prerouted = meta is not None and _TEP8_PREROUTED and (rows in _TEP8_PREROUTED_ROWS or wide)
+                tactic = _decode_tactics.tep8_pin_tactic(
+                    x.fp4_tensor.device,
+                    act_type,
+                    TOP_K,
+                    2 * x.fp4_tensor.shape[1],
+                    intermediate,
+                    window,
+                    rows,
+                    meta.get("tile") if prerouted else None,
+                )
+                tactic = list(tactic) if tactic is not None else None
         if meta is not None and _TEP8_PREROUTED and not AutoTuner.get().is_tuning_mode:
             outputs = _tep8_prerouted_call(
                 stacks,
