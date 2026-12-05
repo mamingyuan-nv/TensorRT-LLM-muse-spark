@@ -274,16 +274,28 @@ def native():
     m = kv.KVCacheManager(cfg)
     stream = kv.CudaStream(torch.cuda.Stream().cuda_stream)
     yield m, cfg, stream
+    while _OPEN:  # a failed assertion must not leave caches open at shutdown
+        c = _OPEN.pop()
+        if c.status.name != "CLOSED":
+            c.close()
     m.shutdown()
 
 
 def _manager_stub(m, cfg, caches):
     """What KVCacheManagerV2.release_prefix_blocks / full_attention_layer_group_ids read of the manager."""
-    return SimpleNamespace(impl=m, kv_cache_manager_py_config=cfg, kv_cache_map=caches)
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    stub = SimpleNamespace(impl=m, kv_cache_manager_py_config=cfg, kv_cache_map=caches)
+    stub.full_attention_layer_group_ids = lambda: KVCacheManagerV2.full_attention_layer_group_ids(stub)
+    return stub
+
+
+_OPEN = []
 
 
 def _open(m, stream, tokens):
     c = m.create_kv_cache(None, tokens)
+    _OPEN.append(c)
     assert c.resume(stream)
     assert c.resize(len(tokens), len(tokens))
     return c

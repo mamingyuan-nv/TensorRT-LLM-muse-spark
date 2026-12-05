@@ -15,7 +15,7 @@
 """Early generation-server hints (TRTLLM_DISAGG_GEN_HINT): chosen at context dispatch without a reservation, honored
 at generation routing while within the slack, broken otherwise; and the protocol fields stay off the wire unset."""
 
-import pytest
+import asyncio
 
 from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
 from tensorrt_llm.serve.router import LoadBalancingRouter
@@ -25,16 +25,22 @@ def _req(i):
     return CompletionRequest(model="m", prompt=f"p{i}")
 
 
-@pytest.mark.asyncio
-async def test_hints_spread_and_reserve_nothing():
+def test_hints_spread_and_reserve_nothing():
+    asyncio.run(_hints_spread_and_reserve_nothing())
+
+
+async def _hints_spread_and_reserve_nothing():
     router = LoadBalancingRouter(server_role=None, servers=["g1", "g2", "g3"], use_tokens=False)
     hints = [await router.hint_server() for _ in range(3)]
     assert sorted(hints) == ["g1", "g2", "g3"]  # outstanding hints count as load for the next hint
     assert all(router._get_server_load(s) == 0 for s in ["g1", "g2", "g3"])  # no reservation
 
 
-@pytest.mark.asyncio
-async def test_hint_honored_within_slack_broken_beyond():
+def test_hint_honored_within_slack_broken_beyond():
+    asyncio.run(_hint_honored_within_slack_broken_beyond())
+
+
+async def _hint_honored_within_slack_broken_beyond():
     router = LoadBalancingRouter(server_role=None, servers=["g1", "g2"], use_tokens=False)
     hint = await router.hint_server()
     other = "g2" if hint == "g1" else "g1"
