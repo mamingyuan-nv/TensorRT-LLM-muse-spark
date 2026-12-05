@@ -144,3 +144,84 @@ def run_fixed(
         tune_max_num_tokens=tune_max_num_tokens,
     )
     return runner(inputs, tactic=tactic)
+
+
+#: The ``tep8_expert_pin`` knob, GB300 port of the sm107 TEP8 pin (VR 42cea993c0; t48 swarm 12-02, default off):
+#: ``MUSESPARK_OPEN_TEP8_EXPERT_PIN=1`` pins the ``(tile_n, config)`` of the TEP8 F11 two-window (64-expert) NVFP4 expert
+#: call at the listed decode row counts to the config the sm103 re-sweep under real MSO routing measured fastest
+#: (lanes/t48opt/port_gemm, t48_expert_probe.py). Every sm103 NVFP4 expert kernel has an MMA K of 64, so every valid
+#: config of any tile computes every expert row bitwise (the probe re-checks it per row count). A prerouted call
+#: (``ring_buddy._tep8_prerouted_call``: 9..128 rows) takes a pin only on its tables' tile (``_prerouted_tile``); the
+#: 129..256-row wide-balance stacked call (routed by the runner) takes any tile. Other rows keep the stock config.
+#: ``MUSESPARK_OPEN_TEP8_EXPERT_PIN_TABLE="<rows>[-<rows>]:<tile>,<config>;..."`` (only with the knob on) replaces the table, for
+#: the in-server A/B of probe candidates. Config indices are per kernel library: an entry that is not a valid config of
+#: the call's shape is dropped (``_valid``), never run.
+TEP8_PIN_WINDOW = 64
+#: Lyris 4004984 (image 289c160a7f, libtensorrt_llm of the MR !179 points; t48_expert_probe.py, real routing,
+#: lockstep max over 8 ranks, isolated, no PDL): 128 rows [16, 54] (the served default) 102.4 -> [16, 20] 97.8 us;
+#: 248 rows [32, 54] 165.6 -> [32, 6] 128.1 us (the best tile-32 config, the w256 prerouted tables' tile); 64 rows:
+#: no config beats the default [8, 75] by more than 0.2 us (not pinned). Every config bitwise (88 / 64 / 142 of 142).
+#: Bands of decode rows (multiples of 8 in a band share its pin).
+SM103_TEP8_PINS: Dict[int, Tuple[int, int]] = {
+    **{rows: (16, 20) for rows in range(65, 129)},
+    **{rows: (32, 6) for rows in range(129, 257)},
+}
+
+
+@lru_cache(maxsize=None)
+def _tep8_pins() -> Optional[Dict[int, Tuple[int, int]]]:
+    """The pin table when ``MUSESPARK_OPEN_TEP8_EXPERT_PIN=1`` (the env table if set, else ``SM103_TEP8_PINS``), else None."""
+    import os
+
+    if os.environ.get("MUSESPARK_OPEN_TEP8_EXPERT_PIN", "0").strip() != "1":
+        return None
+    spec = os.environ.get("MUSESPARK_OPEN_TEP8_EXPERT_PIN_TABLE", "").strip()
+    if not spec:
+        return dict(SM103_TEP8_PINS)
+    table: Dict[int, Tuple[int, int]] = {}
+    for item in spec.split(";"):
+        if not item.strip():
+            continue
+        rows, pin = item.split(":")
+        tile, config = pin.split(",")
+        lo, _, hi = rows.partition("-")
+        for r in range(int(lo), int(hi or lo) + 1):
+            table[r] = (int(tile), int(config))
+    return table
+
+
+_TEP8_PIN_LOGGED: set = set()
+
+
+def tep8_pin_tactic(
+    device: torch.device,
+    act_type: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+    window: int,
+    rows: int,
+    tile: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    """The pinned ``(tile_n, config)`` of a TEP8 two-window call, or None (the stock config): knob on, sm103, the
+    SwiGLU expert, the 64-expert window, a listed row count, its tile == ``tile`` when one is required (a prerouted
+    call's tables tile), and a valid config of the call's shape. Logs once per (rows, pin) on first use."""
+    pins = _tep8_pins()
+    if pins is None or act_type != 0 or window != TEP8_PIN_WINDOW:
+        return None
+    pin = pins.get(int(rows))
+    if pin is None or (tile is not None and pin[0] != int(tile)):
+        return None
+    if tuple(torch.cuda.get_device_capability(device)) != (10, 3):
+        return None
+    if tuple(pin) not in _valid(act_type, top_k, hidden, intermediate, window, rows):
+        return None
+    if (int(rows), tuple(pin)) not in _TEP8_PIN_LOGGED:
+        _TEP8_PIN_LOGGED.add((int(rows), tuple(pin)))
+        from tensorrt_llm.logger import logger
+
+        logger.info(
+            f"[musespark_open] tep8_expert_pin: {rows}-row two-window expert calls run pinned [tile, config] {list(pin)}"
+            + (" (prerouted tables tile)" if tile is not None else " (routed call)")
+        )
+    return tuple(pin)
