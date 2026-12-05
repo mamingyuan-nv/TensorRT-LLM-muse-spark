@@ -360,6 +360,9 @@ def rejection_plan(
     if spec_metadata.is_ragged_verify or num_contexts != 0:
         return None
     if not 1 <= batch_size <= _op.MAX_REQUESTS:
+        _log_once(
+            "requests", f"the built-in rejection path on steps above {_op.MAX_REQUESTS} requests"
+        )
         return None
     if not (isinstance(logits, torch.Tensor) and logits.is_cuda and logits.dim() == 2):
         return None
@@ -377,6 +380,11 @@ def rejection_plan(
         and tuple(draft_probs.shape) == (batch_size, runtime_draft_len, logits.shape[-1])
     ):
         # A slot-chain view, a d2t expansion or another layout: the built-in.
+        _log_once(
+            "probs",
+            "the built-in rejection path: the draft probabilities are not a [requests, K, vocab] tensor of "
+            f"the target's vocabulary ({type(draft_probs).__name__} {tuple(draft_probs.shape)})",
+        )
         return None
     mode, base_total, max_total, frac, copy_drafts = _force_plan(
         worker, runtime_draft_len, spec_metadata
