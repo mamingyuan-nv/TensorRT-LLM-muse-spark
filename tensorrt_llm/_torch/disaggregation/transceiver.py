@@ -185,11 +185,17 @@ class _KvDigest:
             return None
         return int(self._digest_rows(tensor.reshape(1, -1)).item())
 
-    def write(self, side: str, sid: int, groups: list, dflash: Optional[int], rank: int = -1) -> None:
+    def write(self, side: str, sid: int, groups: list, dflash: Optional[int], rank: int = -1,
+              prefix_k: int = 0) -> None:
+        """``prefix_k`` (prefix streaming, the generation side): the leading blocks [0, k) this side landed itself
+        instead of receiving them; written only when > 0."""
         import json
 
+        rec = {"side": side, "sid": int(sid), "rank": int(rank), "groups": groups, "dflash": dflash}
+        if prefix_k:
+            rec["prefix_k"] = int(prefix_k)
         with open(self._path, "a") as f:
-            f.write(json.dumps({"side": side, "sid": int(sid), "rank": int(rank), "groups": groups, "dflash": dflash}) + "\n")
+            f.write(json.dumps(rec) + "\n")
 
 
 def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
@@ -1086,7 +1092,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             )
             st = _dflash_state()
             staged = st.staged_view(session_id, side) if st is not None else None
-            digest.write(side, session_id, groups, digest.slot(staged), rank=int(self._dist.rank))
+            digest.write(side, session_id, groups, digest.slot(staged), rank=int(self._dist.rank),
+                         prefix_k=int(getattr(req, "py_prefix_stream_k", 0) or 0) if side == "gen" else 0)
         except Exception as e:  # debug only
             logger.warning(f"KV digest hook failed for session {session_id} ({side}): {e}")
 

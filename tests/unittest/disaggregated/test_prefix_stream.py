@@ -863,3 +863,17 @@ def test_prefill_end_release_then_retry_hits_the_evictable_prefix(native):
     first.close()
     retry.close()
     assert _stats(m)["unavailable"] == base["unavailable"]
+
+
+def test_debug_digest_records_the_landed_prefix(tmp_path):
+    """The generation side's digest line names the blocks it landed itself (prefix_k), so a comparison can tell the
+    landed [0, k) from the received blocks; without a landing the line is as before."""
+    import json
+
+    from tensorrt_llm._torch.disaggregation.transceiver import _KvDigest
+
+    d = _KvDigest(str(tmp_path), "inst", 0)
+    d.write("gen", 7, [], None, rank=0, prefix_k=31)
+    d.write("gen", 8, [], None, rank=0)
+    rows = [json.loads(x) for x in open(tmp_path / "kv_digest_inst_0.jsonl")]
+    assert rows[0]["prefix_k"] == 31 and "prefix_k" not in rows[1]
