@@ -324,6 +324,12 @@ class DisaggregatedParams(OpenAIBaseModel):
     # {"ep": side-channel endpoint, "t": estimated tokens, "w": worker, "r":
     # attention-DP rank}. Only a context_only request carries it.
     kv_l1_hint: Optional[Dict[str, Any]] = None
+    # Prefix streaming (TRTLLM_PREFIX_STREAM): whole leading prompt blocks the generation server lands itself
+    # (tensorrt_llm.disaggregated_params.DisaggregatedParams.prefix_stream_blocks). Set only when used.
+    prefix_stream_blocks: Optional[int] = None
+    # Orchestrator -> context worker (TRTLLM_DISAGG_GEN_HINT): the generation server the router expects to serve this
+    # request, chosen when the context request is dispatched (no reservation). Set only when used.
+    gen_server_hint: Optional[str] = None
 
 
 class ConversationParams(OpenAIBaseModel):
@@ -1973,6 +1979,8 @@ def to_disaggregated_params(
         ctx_info_endpoint=tllm_disagg_params.ctx_info_endpoint,
         schedule_style=tllm_disagg_params.schedule_style,
         ctx_usage=ctx_usage,
+        **({"prefix_stream_blocks": tllm_disagg_params.prefix_stream_blocks}
+           if getattr(tllm_disagg_params, "prefix_stream_blocks", None) is not None else {}),
     )
 
 
@@ -1997,6 +2005,7 @@ def to_llm_disaggregated_params(
         ctx_info_endpoint=disaggregated_params.ctx_info_endpoint,
         schedule_style=disaggregated_params.schedule_style,
         ctx_usage=None if ctx_usage is None else ctx_usage.model_dump(),
+        prefix_stream_blocks=disaggregated_params.prefix_stream_blocks,
     )
 
 

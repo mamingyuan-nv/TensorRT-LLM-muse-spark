@@ -360,6 +360,53 @@ class LoadBalancingMixin:
         return server
 
 
+    # -- early generation-server hint (TRTLLM_DISAGG_GEN_HINT; openai_disagg_service.GenServerHints) --
+    def _hint_load(self, server: str) -> int:
+        """A server's load as the hint sees it: its reservations plus the hints already pointing at it."""
+        hints = getattr(self, "_gen_hint_counts", {})
+        return self._get_server_load(server) + hints.get(server, 0)
+
+    async def hint_server(self, exclude_server: Optional[str] = None) -> Optional[str]:
+        """The least loaded server counting outstanding hints, without reserving it."""
+        async with self._lock:
+            candidates = [s for s in self._servers if s != exclude_server]
+            if not candidates:
+                return None
+            server = min(candidates, key=self._hint_load)
+            counts = self.__dict__.setdefault("_gen_hint_counts", {})
+            counts[server] = counts.get(server, 0) + 1
+            return server
+
+    async def drop_hint(self, server: Optional[str]) -> None:
+        counts = getattr(self, "_gen_hint_counts", None)
+        if server is None or counts is None:
+            return
+        async with self._lock:
+            if counts.get(server, 0) > 0:
+                counts[server] -= 1
+
+    async def get_hinted_server(self, request: OpenAIRequest, hint: Optional[str], slack: int,
+                                exclude_server: Optional[str] = None,
+                                req_id: Optional[int] = None) -> tuple[str, dict]:
+        """Reserve ``hint`` when it is still within ``slack`` of the least loaded server, else route as usual."""
+        await self.drop_hint(hint)
+        # Honoring reserves through this mixin's own bookkeeping: only routers whose selection is that bookkeeping
+        # alone (supports_gen_hint) honor a hint; the others route as usual.
+        if (hint is not None and getattr(self, "supports_gen_hint", False)
+                and getattr(self, "_max_inflight_per_server", None) is None):
+            async with self._lock:
+                candidates = [s for s in self._servers if s != exclude_server]
+                if hint in candidates:
+                    floor = min(self._get_server_load(s) for s in candidates)
+                    if self._get_server_load(hint) - floor <= slack:
+                        await self._register_request(hint, request)
+                        self._gen_hint_honored = getattr(self, "_gen_hint_honored", 0) + 1
+                        return hint, {"server_info": self._server_info.get(hint, {}), "hint": "honored"}
+            self._gen_hint_broken = getattr(self, "_gen_hint_broken", 0) + 1
+        server, info = await self.get_next_server(request, exclude_server=exclude_server, req_id=req_id)
+        return server, dict(info, hint="broken" if hint is not None else "none")
+
+
 class Router(ABC):
 
     # Whether note_ctx_placement feeds a cross-worker KV L1 index.
@@ -810,6 +857,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
     the event loop.
     """
 
+    supports_gen_hint = True
+
     def __init__(self,
                  server_role: ServerRole,
                  servers: List[str] = None,
@@ -1153,6 +1202,8 @@ class KvL1HintLoadBalancingRouter(LoadBalancingRouter):
     default 2048), kv_l1_tokens_per_block (32), kv_l1_block_bytes (128),
     kv_l1_bytes_per_token (4.0), kv_l1_pending (65536), kv_l1_report_s (30).
     """
+
+    supports_gen_hint = False  # its selection consults the KV L1 index: hints are not honored past it
 
     # Read by CoordinatorDelegatingRouter: this router's index wants the
     # context ranks the fleet's responses report (/kv_l1_note).

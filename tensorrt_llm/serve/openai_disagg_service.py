@@ -75,6 +75,12 @@ class OpenAIDisaggregatedService(OpenAIService):
         # context workers round-robin rather than going through the router,
         # which would charge the pick against KV-cache-aware load accounting.
         self._count_tokens_rr_counter = 0
+        # TRTLLM_DISAGG_GEN_HINT=1 (off by default): at context dispatch, pick the generation server the request is
+        # expected to go to (least loaded counting outstanding hints, no reservation), tell the context worker in its
+        # request, and prefer it when the generation request is routed if it is still within
+        # TRTLLM_DISAGG_GEN_HINT_SLACK of the least loaded server.
+        self._gen_hint_on = os.environ.get("TRTLLM_DISAGG_GEN_HINT", "0") == "1"
+        self._gen_hint_slack = int(os.environ.get("TRTLLM_DISAGG_GEN_HINT_SLACK", "1"))
 
         match self._config.schedule_style:
             case "generation_first":
@@ -164,6 +170,9 @@ class OpenAIDisaggregatedService(OpenAIService):
         need_ctx = need_ctx and not benchmark_gen_only
         ctx_response = None
         gen_req = request
+        gen_hint = None
+        if need_ctx and not gen_server and self._gen_hint_on and hasattr(self._gen_router, "hint_server"):
+            gen_hint = await self._gen_router.hint_server()
         if need_ctx:
             try:
                 # Mark ctx-dispatch start: arrival->here is the pre-ctx wait in the
@@ -171,6 +180,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 if hooks:
                     hooks.on_ctx_dispatch(request)
                 ctx_req = self._get_ctx_request(request, disagg_request_id)
+                if gen_hint is not None and ctx_req.disaggregated_params is not None:
+                    ctx_req.disaggregated_params.gen_server_hint = gen_hint
                 routed_id = disagg_request_id
                 # ctx generator is empty
                 ctx_server, ctx_info = await self._ctx_router.get_next_server(
@@ -193,6 +204,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                     await self._gen_router.finish_request(
                         request, success=False, req_id=gen_reservation_id
                     )
+                if gen_hint is not None:
+                    await self._gen_router.drop_hint(gen_hint)
                 raise
         else:
             # When need_ctx=False the gen server handles full generation and
@@ -203,9 +216,15 @@ class OpenAIDisaggregatedService(OpenAIService):
         self._strip_gen_subagent_affinity(gen_req)
         if ctx_response is None or self._need_gen(ctx_response):
             if not gen_server:
-                gen_server, _ = await self._gen_router.get_next_server(
-                    gen_req, exclude_server=ctx_server, req_id=disagg_request_id
-                )
+                if gen_hint is not None:
+                    gen_server, _ = await self._gen_router.get_hinted_server(
+                        gen_req, gen_hint, self._gen_hint_slack,
+                        exclude_server=ctx_server, req_id=disagg_request_id
+                    )
+                else:
+                    gen_server, _ = await self._gen_router.get_next_server(
+                        gen_req, exclude_server=ctx_server, req_id=disagg_request_id
+                    )
                 gen_reservation_id = disagg_request_id
             gen_response = await self._gen_client.send_request(
                 gen_req, server=gen_server, hooks=hooks, req_id=gen_reservation_id
@@ -214,6 +233,8 @@ class OpenAIDisaggregatedService(OpenAIService):
         else:
             if gen_server:
                 await self._gen_router.finish_request(request, req_id=gen_reservation_id)
+            if gen_hint is not None:
+                await self._gen_router.drop_hint(gen_hint)
             if hooks:
                 hooks.on_resp_done("", request, ctx_response)
             if request.stream:
