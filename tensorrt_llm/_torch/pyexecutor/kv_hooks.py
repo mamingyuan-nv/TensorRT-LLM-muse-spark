@@ -57,6 +57,12 @@ Optional (a pool that keeps KV in GPU memory between requests implements them; a
                        pool (its lookup or its prefix landing); with TLLM_ADP_CTX_LATE_BIND_PARK=<P> it is counted as
                        parked (``adp_router.is_parked_context``): it takes no late-bind room and a rank holds at most
                        P of them (a bounded lookahead that never takes room from ready work)
+``ctx_stage``          context, attention-DP late binding with ``TRTLLM_KV_HOOKS_EARLY_STAGE=1``: executor requests just
+                       queued that late binding is predicted to bind to this rank (``adp_router.predict_bind_ranks``,
+                       the same prediction on every rank); the pool may start their prefix landing now, while they
+                       wait in the queue. Called on the predicted rank only, with the full executor request
+``ctx_unstage``        the same switch: executor requests this rank was given by ``ctx_stage`` that were bound to
+                       another rank; the pool releases what it staged for them
 =====================  ==============================================================================================
 """
 
@@ -73,12 +79,19 @@ METHODS = ("on_enqueue", "on_rank_states", "on_new_requests", "filter_schedulabl
            "on_kv_received", "take_over", "shutdown")
 
 #: optional methods the executor calls when present (a pool can tell which ones this TensorRT-LLM has)
-OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked")
+OPTIONAL_METHODS = ("reclaimable_pages", "on_kv_deficit", "held_prompt_tokens", "on_ctx_pass", "ctx_parked", "ctx_stage",
+                    "ctx_unstage")
 
 #: uses of the optional methods a pool may need to know this TensorRT-LLM makes (beyond the table above):
 #: ``ctx_page_budget_reclaimable`` = the page-budgeted context admission counts ``reclaimable_pages`` as available
-#: and a context pass short of pages calls ``on_kv_deficit`` before it allocates
-CAPABILITIES = ("ctx_page_budget_reclaimable",)
+#: and a context pass short of pages calls ``on_kv_deficit`` before it allocates; ``ctx_early_stage`` = with
+#: ``EARLY_STAGE_ENV`` set, an attention-DP context server calls ``ctx_stage`` / ``ctx_unstage`` on the rank late binding
+#: is predicted to bind a queued request to
+CAPABILITIES = ("ctx_page_budget_reclaimable", "ctx_early_stage")
+
+#: ``1``: attention-DP context servers with late binding hand queued requests to the hooks' ``ctx_stage`` on their
+#: predicted rank (``PyExecutor._issue_early_stages``). Default off.
+EARLY_STAGE_ENV = "TRTLLM_KV_HOOKS_EARLY_STAGE"
 
 _active = None
 

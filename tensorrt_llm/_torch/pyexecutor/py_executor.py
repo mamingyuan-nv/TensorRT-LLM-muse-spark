@@ -1648,6 +1648,15 @@ class PyExecutor:
         # External KV pool hooks (TRTLLM_KV_HOOKS, kv_hooks.py; e.g. atrium); None when off.
         from . import kv_hooks
         self._kv_hooks = kv_hooks.load(self)
+        # TRTLLM_KV_HOOKS_EARLY_STAGE (kv_hooks.EARLY_STAGE_ENV): a queued request's prefix landing starts on the rank
+        # late binding is predicted to bind it to (`_issue_early_stages`); `_stage_owner`: queue item id -> that rank and,
+        # on that rank, the full executor request it was staged with.
+        self._early_stage = (self._kv_hooks is not None and self.enable_attention_dp
+                             and os.environ.get(kv_hooks.EARLY_STAGE_ENV, "0") == "1"
+                             and callable(getattr(self._kv_hooks, "ctx_stage", None))
+                             and callable(getattr(self._kv_hooks, "ctx_unstage", None)))
+        self._stage_owner: "OrderedDict[int, Tuple[int, object]]" = OrderedDict()
+        self._early_stage_counts = Counter()
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
         # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
         # (_dispatch_parked_prefix_loads). Off by default.
@@ -7969,6 +7978,89 @@ class PyExecutor:
         if skipped:
             pool.note_early_skipped(skipped)
 
+    #: EARLY_STAGE_ENV: queue item ids whose predicted rank is kept (oldest dropped first; a dropped one's staged landing
+    #: is released by the pool's own time-to-live).
+    _STAGE_OWNER_CAP = 65536
+
+    def _issue_early_stages(self, items, all_rank_states, room) -> None:
+        """kv_hooks.EARLY_STAGE_ENV (every rank, the same queue items and states): predict the rank late binding will
+        bind each new queued request to (adp_router.predict_bind_ranks, as `_issue_early_lookups`) and hand the request
+        to that rank's hooks (``ctx_stage``), so its prefix landing overlaps its wait in the queue. Under the light
+        broadcast the predicted rank holds only a light view: rank 0 scatters the full executor requests to their
+        predicted ranks first (one collective, every rank alike); the queue items keep their light views."""
+        reqs = [item for item in items if item.request is not None and not getattr(item, "is_canceled_request", False)]
+        if not reqs:
+            return
+        owners = predict_bind_ranks(all_rank_states, room, [(item.id, _queue_item_prompt_len(item)) for item in reqs])
+        me = self.dist.tp_rank
+        full = {}
+        if getattr(self, "_adp_light_broadcast", False):
+            full = self._scatter_predicted_requests(reqs, owners)
+        mine = []
+        for item in reqs:
+            owner = owners.get(int(item.id))
+            if owner is None:
+                continue
+            request = full.get(int(item.id), item.request) if owner == me else None
+            self._stage_owner[int(item.id)] = (owner, request)
+            if owner == me:
+                mine.append(request)
+        while len(self._stage_owner) > self._STAGE_OWNER_CAP:
+            self._stage_owner.popitem(last=False)
+        self._early_stage_counts["predicted"] += len(reqs)
+        if mine:
+            self._early_stage_counts["staged_here"] += len(mine)
+            self._kv_hooks.ctx_stage(mine)
+
+    def _scatter_predicted_requests(self, items, owners) -> dict:
+        """(light broadcast) Rank 0 sends each rank the full executor requests of the queue items predicted to it; every
+        rank calls this with the same items and predictions. Returns {queue item id: full executor request} of the
+        items predicted to this rank (rank 0: its own items' requests are already full)."""
+        me = self.dist.tp_rank
+        if me == 0:
+            payloads = [None] * self.dist.tp_size
+            for rank in range(1, self.dist.tp_size):
+                sel = [item for item in items if owners.get(int(item.id)) == rank]
+                if sel:
+                    payloads[rank] = ([int(item.id) for item in sel], [item.request for item in sel])
+            if any(p is not None for p in payloads):
+                self.dist.tp_scatter(payloads, root=0)
+            return {}
+        if not any(owners.get(int(item.id), 0) != 0 for item in items):
+            return {}
+        with self.request_broadcaster.hang_detector.pause():
+            payload = self.dist.tp_scatter(None, root=0)
+        ids, requests = payload if payload is not None else ([], [])
+        expected = [int(item.id) for item in items if owners.get(int(item.id)) == me]
+        if list(ids) != expected:
+            raise RuntimeError(f"Rank {me}: predicted requests {expected} do not match the delivered requests {ids}")
+        return dict(zip(ids, requests))
+
+    def _settle_early_stages(self, all_ranks_new_requests) -> None:
+        """kv_hooks.EARLY_STAGE_ENV, after the (identical) placement: a request bound to another rank than predicted
+        has what the predicted rank staged for it released there (``ctx_unstage``); one bound as predicted finds its
+        landing begun when it is admitted."""
+        me = self.dist.tp_rank
+        release = []
+        for rank, placed in all_ranks_new_requests.items():
+            for item in placed:
+                entry = self._stage_owner.pop(int(item.id), None)
+                if entry is None:
+                    continue
+                owner, request = entry
+                if owner == rank:
+                    self._early_stage_counts["bound_as_predicted"] += 1
+                    continue
+                self._early_stage_counts["misbound"] += 1
+                if owner == me and request is not None:
+                    release.append(request)
+        if release:
+            self._kv_hooks.ctx_unstage(release)
+        if self._early_stage_counts["predicted"] >= getattr(self, "_early_stage_next_log", 2000):
+            self._early_stage_next_log = self._early_stage_counts["predicted"] + 2000
+            from . import kv_hooks
+            logger.info(f"{kv_hooks.EARLY_STAGE_ENV}: {dict(self._early_stage_counts)} (rank {me})")
+
     def _settle_early_owners(self, all_ranks_new_requests) -> None:
         """EARLY_LOOKUP_ENV, after the (identical) placement: a request bound to another rank than predicted is counted
         there (gate_hold_outstanding_misbound: its gate asks as without the switch) and its early state goes from the
@@ -8479,6 +8571,13 @@ class PyExecutor:
         # (getattr: executors built without __init__, as in unit-test harnesses, have late binding off)
         late_slots = getattr(self, "_ctx_late_bind", 0)
         if (enqueued and late_slots and all_rank_states is not None
+                and getattr(self, "_early_stage", False)):
+            # Before the pop, like the early lookups: a request bound this very round finds its landing begun.
+            self._issue_early_stages(
+                enqueued, all_rank_states,
+                late_bind_room(all_rank_states, late_slots,
+                               getattr(self, "_ctx_late_bind_park", 0)))
+        if (enqueued and late_slots and all_rank_states is not None
                 and getattr(self, "_early_lookup", False)):
             # Before the pop: a request bound this very round still asks ahead of its gate.
             self._issue_early_lookups(
@@ -8558,6 +8657,8 @@ class PyExecutor:
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
             if getattr(self, "_early_owner", None):
                 self._settle_early_owners(all_ranks_new_requests)
+            if getattr(self, "_stage_owner", None):
+                self._settle_early_stages(all_ranks_new_requests)
 
             all_new_flat = [
                 req for reqs in all_ranks_new_requests.values() for req in reqs
