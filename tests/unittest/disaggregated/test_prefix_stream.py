@@ -299,6 +299,162 @@ def test_release_verdict_is_timed_on_the_caller():
     assert "release verdict queries us n=1" in c._prefix_hold.summary()
 
 
+# ------------------------------------------------------------------------------- E4': release at prefill end
+class _Yes(ps.ReleaseVerdict):
+    def release_ok(self, req, k):
+        return True
+
+
+def _released_req(rid, prompt_len=1000, k=31, released=True, gen_only=True):
+    params = SimpleNamespace(prefix_stream_blocks=k, prefix_stream_released=released or None, retry_of=None)
+    return SimpleNamespace(py_request_id=rid, prompt_len=prompt_len, py_disaggregated_params=params,
+                           is_generation_only_request=gen_only, state="gen_init")
+
+
+@pytest.fixture
+def e4p(monkeypatch):
+    """Prefix streaming on, release at prefill end on, a verdict that says yes."""
+    ps._reset_for_tests(True)
+    monkeypatch.setenv(ps.PREFILL_END_ENV, "1")
+    old = ps.get_release_verdict()
+    ps.set_release_verdict(_Yes())
+    yield
+    ps.set_release_verdict(old)
+    ps._reset_for_tests(None)
+
+
+def _ctx_coordinator():
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+
+    released, noted = [], []
+    c = object.__new__(DisaggTransferCoordinator)
+    c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB,
+                                          release_prefix_blocks=lambda req, k: released.append((req.py_request_id, k))
+                                          or k)
+    c._transceiver = SimpleNamespace(note_prefill_end_release=lambda req, k: noted.append((req.py_request_id, k)))
+    c._prefix_hold = ps.HoldStats()
+    c._prefix_released = set()
+    return c, released, noted
+
+
+def test_prefill_end_release_on_yes_marks_the_response(e4p):
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import attach_ctx_usage
+
+    c, released, noted = _ctx_coordinator()
+    req = _req(1000, 31, rid=5)
+    req.py_prefix_prefill_end = 0.0
+    c._ask_prefix_release_verdict(req)
+    assert released == [(5, 31)] and noted == [(5, 31)] and req.py_prefix_stream_released == 31
+    assert 5 in c._prefix_released and c._prefix_hold.prefill_end_releases == 1
+    resp = SimpleNamespace(result=SimpleNamespace())
+    req.py_disaggregated_params.ctx_usage = None
+    attach_ctx_usage(req, resp)
+    assert resp.result.prefix_stream_released == 31
+    # a request whose response already left is never released at prefill end (its generation side would not know)
+    late = _req(1000, 31, rid=6)
+    late.py_prefix_ctx_responded = True
+    c._ask_prefix_release_verdict(late)
+    assert released == [(5, 31)] and not getattr(late, "py_prefix_stream_released", 0)
+
+
+def test_prefill_end_release_off_by_default(monkeypatch):
+    ps._reset_for_tests(True)
+    monkeypatch.delenv(ps.PREFILL_END_ENV, raising=False)
+    old = ps.get_release_verdict()
+    ps.set_release_verdict(_Yes())
+    try:
+        from tensorrt_llm._torch.disaggregation.orchestration.coordinator import attach_ctx_usage
+
+        c, released, noted = _ctx_coordinator()
+        req = _req(1000, 31, rid=5)
+        c._ask_prefix_release_verdict(req)
+        assert released == [] and noted == []
+        resp = SimpleNamespace(result=SimpleNamespace())
+        req.py_disaggregated_params.ctx_usage = None
+        attach_ctx_usage(req, resp)
+        assert not hasattr(resp.result, "prefix_stream_released")
+    finally:
+        ps.set_release_verdict(old)
+        ps._reset_for_tests(None)
+
+
+def test_released_and_not_landed_leaves_the_prefix_out_and_fails_for_retry():
+    """Rungs 1 and 2 publish with k as before; a released request whose landing failed (or ran past the deadline)
+    still leaves [0, k) out of its receive (the context's request ends normally) and is flagged unlanded, which the
+    transfer outcome turns into a failure for the router's retry (rung 3)."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+    from tensorrt_llm.bindings import LlmRequestState
+
+    published = []
+
+    class Tx:
+        kv_transfer_timeout_ms = None
+
+        def request_and_receive_async(self, req):
+            published.append((req.py_request_id, req.py_prefix_stream_k,
+                              getattr(req, "py_prefix_stream_unlanded", False)))
+
+    c = object.__new__(DisaggTransferCoordinator)
+    c._transceiver = Tx()
+    c._defer_unready_gen_receives = False
+    c._unpublished_gen_receives = {}
+    c._gen_only_fence_poll = False
+    c._prefix_hold = None
+    c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB)
+    outcomes = {1: ps.LandingState.DONE_STAGED, 2: ps.LandingState.DONE_REMOTE, 3: ps.LandingState.FAILED,
+                4: ps.LandingState.FAILED}
+    c._prefix_gate = ps.GenLandingGate(FakeLander(outcomes), 0.2, Clock())
+    for rid in (1, 2, 3, 4):
+        r = _released_req(rid, released=rid != 4)
+        r.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        c._prefix_gate.admit(r, 31, {0: []}, None)
+    c._advance_prefix_landings()
+    assert sorted(published) == [(1, 31, False), (2, 31, False), (3, 31, True), (4, 0, False)]
+    st = c._prefix_gate.stats
+    assert st.landed == {"done_staged": 1, "done_remote": 1} and st.unlanded_after_release == 1
+
+
+def test_no_lander_cannot_land_a_released_prefix():
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+
+    c = object.__new__(DisaggTransferCoordinator)
+    c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB)
+    c._prefix_hold = ps.HoldStats()
+    released, plain = _released_req(1), _released_req(2, released=False)
+    c._mark_unlandable_releases([released, plain])
+    assert released.py_prefix_stream_k == 31 and released.py_prefix_stream_unlanded
+    assert not hasattr(plain, "py_prefix_stream_unlanded") and c._prefix_hold.unlanded_no_lander == 1
+
+
+def test_transfer_errors_of_released_generation_requests_carry_the_retry_marker():
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+    from tensorrt_llm.disaggregated_params import PREFIX_STREAM_RETRY_MARKER
+
+    failed = []
+    c = object.__new__(DisaggTransferCoordinator)
+    c._kv_cache_manager = SimpleNamespace(tokens_per_block=TPB)
+    c._prefix_hold = ps.HoldStats()
+    c._effects = SimpleNamespace(fail_requests=lambda msg, reqs, charge_budget: failed.append(
+        (msg.startswith(PREFIX_STREAM_RETRY_MARKER), sorted(r.py_request_id for r in reqs))))
+    reqs = [_released_req(1), _released_req(2, released=False), _released_req(3, gen_only=False)]
+    c._fail_transfer_errors("Error in kv cache transfer", reqs)
+    assert failed == [(True, [1]), (False, [2, 3])]
+    failed.clear()
+    c._prefix_hold = None  # prefix streaming off: one generic failure, as before
+    c._fail_transfer_errors("Error in kv cache transfer", reqs)
+    assert failed == [(False, [1, 2, 3])]
+
+
+def test_verdict_from_the_environment(monkeypatch):
+    ps._reset_for_tests(True)
+    monkeypatch.setenv(ps.VERDICT_ENV, f"{__name__}:_Yes")
+    try:
+        assert isinstance(ps.get_release_verdict(), _Yes)
+    finally:
+        ps.set_release_verdict(ps.ReleaseVerdict())
+        ps._reset_for_tests(None)
+
+
 # --------------------------------------------------------------------- E4 release on the native KV cache manager v2
 kv = pytest.importorskip("tensorrt_llm.runtime.kv_cache_manager_v2")
 torch = pytest.importorskip("torch")
@@ -409,3 +565,30 @@ def test_release_prefix_blocks_shared_and_committed(native):
     s = _stats(m)
     assert s["evictable"] >= 31
     a.close()
+
+
+def test_prefill_end_release_then_retry_hits_the_evictable_prefix(native):
+    """E4' on the context: the committed prefix released at prefill end goes to evictable while the first attempt
+    stays open (sending its tail). A retry of the same prompt under its own id arrives in that window: it matches
+    the released prefix in the tree (no recompute of [0, k)), the two never share an id, and nothing leaks."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    m, cfg, stream = native
+    base = _stats(m)
+    k = 31
+    prompt = list(range(10_000_000, 10_000_000 + k * TPB + 100))
+    first = _open(m, stream, prompt)
+    full_blocks = (len(prompt) // TPB) * TPB
+    first.commit(prompt[:full_blocks])
+    stub = _manager_stub(m, cfg, {1: first})
+    live = _stats(m)
+    assert KVCacheManagerV2.release_prefix_blocks(stub, SimpleNamespace(py_request_id=1), k) == k
+    after = _stats(m)
+    assert after["unavailable"] == live["unavailable"] - k and after["evictable"] - live["evictable"] >= k
+    retry = m.create_kv_cache(None, prompt)  # the retry, while the first attempt is still open
+    _OPEN.append(retry)
+    assert retry.resume(stream)
+    assert int(retry.num_committed_tokens) >= k * TPB
+    first.close()
+    retry.close()
+    assert _stats(m)["unavailable"] == base["unavailable"]

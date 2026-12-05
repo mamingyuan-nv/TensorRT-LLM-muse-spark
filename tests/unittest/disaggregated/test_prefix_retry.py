@@ -14,8 +14,9 @@
 # limitations under the License.
 """The disaggregated router's prefix-streaming retry (TRTLLM_DISAGG_PREFIX_RETRY): a generation server that answers with
 PREFIX_STREAM_RETRY_MARKER (an HTTP error, or the first event of a stream) makes the router run the request once more
-through a context server, under the same disaggregated request id, with retry_of on the context and generation
-requests, no landed prefix asked for, and the client still gets exactly one response. Counted; a failed retry raises."""
+through a context server, and the client still gets exactly one response. The retry runs under a fresh id for the
+workers (the first attempt may still be live on one of them for a moment), with retry_of = the first attempt's id on
+the context and generation requests, no landed prefix asked for and none released. Counted; a failed retry raises."""
 
 import asyncio
 
@@ -32,7 +33,8 @@ from tensorrt_llm.serve.openai_protocol import (
     UsageInfo,
 )
 
-X = 4242  # the disaggregated request id
+X = 4242  # the first attempt's disaggregated request id
+Y = 5000  # the retry's: the coordinator's next id
 ERROR_EVENT = (b'data: {"error": {"message": "' + PREFIX_STREAM_RETRY_MARKER.encode() +
                b' landing failed after release", "type": "server_error", "code": null, "param": null}}\n\n')
 
@@ -67,10 +69,21 @@ class Client:
         return answer
 
 
-def _ctx_response(k=None):
-    params = DisaggregatedParams(request_type="context_only", ctx_request_id=7, disagg_request_id=X)
+class Coordinator:
+    def __init__(self):
+        self.next = Y
+
+    async def get_disagg_request_id(self):
+        self.next += 1
+        return self.next - 1
+
+
+def _ctx_response(k=None, rid=X, released=False):
+    params = DisaggregatedParams(request_type="context_only", ctx_request_id=7, disagg_request_id=rid)
     if k is not None:
         params.prefix_stream_blocks = k
+    if released:
+        params.prefix_stream_released = True
     return CompletionResponse(
         model="m",
         choices=[CompletionResponseChoice(index=0, text="", finish_reason="length", disaggregated_params=params)],
@@ -91,6 +104,7 @@ def _service(ctx_answers, gen_answers):
     svc._prefix_retry_stats = {"requests": 0, "k_requests": 0, "retries": 0, "retry_failures": 0}
     svc._prefix_retry_every_s = 1e9
     svc._prefix_retry_last_log = 0.0
+    svc._coordinator = Coordinator()
     return svc
 
 
@@ -99,7 +113,7 @@ def _first_attempt(svc, stream):
     generation request built from the first context response (k = 31)."""
     request = CompletionRequest(model="m", prompt="hello", stream=stream)
     base = svc._retry_base(request)
-    gen_req = svc._get_gen_request(request, _ctx_response(k=31), X)
+    gen_req = svc._get_gen_request(request, _ctx_response(k=31, released=True), X)
     return base, gen_req
 
 
@@ -107,7 +121,7 @@ def _run(svc, stream):
     base, gen_req = _first_attempt(svc, stream)
 
     async def go():
-        out = await svc._send_gen_or_retry(gen_req, "gen0", None, X, base, X, _ctx_response(k=31))
+        out = await svc._send_gen_or_retry(gen_req, "gen0", None, X, base, X, _ctx_response(k=31, released=True))
         if stream:
             return [chunk async for chunk in out]
         return out
@@ -118,12 +132,14 @@ def _run(svc, stream):
 def _check_retry(svc):
     (ctx_req, _, ctx_rid), = svc._ctx_client.sent
     p = ctx_req.disaggregated_params
-    assert (p.request_type, p.disagg_request_id, p.retry_of, p.prefix_stream_blocks) == ("context_only", X, X, None)
-    assert ctx_req.prompt == "hello" and ctx_rid == X  # the client's own prompt, the same id
+    assert (p.request_type, p.disagg_request_id, p.retry_of, p.prefix_stream_blocks) == ("context_only", Y, X, None)
+    assert p.prefix_stream_released is None
+    assert ctx_req.prompt == "hello" and ctx_rid == Y  # the client's own prompt, the attempt's own id
     retry_gen, _, gen_rid = svc._gen_client.sent[1]
     g = retry_gen.disaggregated_params
-    assert (g.request_type, g.disagg_request_id, g.retry_of, gen_rid) == ("generation_only", X, X, X)
-    assert svc._ctx_router.calls == [X] and svc._gen_router.calls == [X]
+    assert (g.request_type, g.disagg_request_id, g.retry_of, gen_rid) == ("generation_only", Y, X, Y)
+    assert not g.prefix_stream_released
+    assert svc._ctx_router.calls == [Y] and svc._gen_router.calls == [Y]
     st = svc._prefix_retry_stats
     assert (st["requests"], st["k_requests"], st["retries"], st["retry_failures"]) == (1, 1, 1, 0)
     assert "retries through a context (rung 3) 1" in svc._prefix_retry_summary()
@@ -131,13 +147,14 @@ def _check_retry(svc):
 
 def test_http_error_marker_retries_once_through_a_context():
     final = object()
-    svc = _service([_ctx_response()], [PrefixStreamRetry(PREFIX_STREAM_RETRY_MARKER + " landing failed"), final])
+    svc = _service([_ctx_response(rid=Y)],
+                   [PrefixStreamRetry(PREFIX_STREAM_RETRY_MARKER + " landing failed"), final])
     assert _run(svc, stream=False) is final
     _check_retry(svc)
 
 
 def test_stream_marker_event_retries_and_the_client_sees_only_the_retry():
-    svc = _service([_ctx_response()], [[ERROR_EVENT], [b"data: a\n\n", b"data: b\n\n"]])
+    svc = _service([_ctx_response(rid=Y)], [[ERROR_EVENT], [b"data: a\n\n", b"data: b\n\n"]])
     assert _run(svc, stream=True) == [b"data: a\n\n", b"data: b\n\n"]
     _check_retry(svc)
 

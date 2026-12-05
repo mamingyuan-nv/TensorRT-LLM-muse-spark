@@ -43,6 +43,10 @@ import numpy as np
 ENV = "TRTLLM_PREFIX_STREAM"
 LANDER_ENV = "TRTLLM_PREFIX_STREAM_LANDER"
 DEADLINE_ENV = "TRTLLM_PREFIX_STREAM_DEADLINE_MS"
+#: E4' (release at prefill end) on the context: release [0, k) right away when the ReleaseVerdict says yes
+PREFILL_END_ENV = "TRTLLM_PREFIX_STREAM_PREFILL_END_RELEASE"
+#: the ReleaseVerdict to install (``module:attr``: a verdict object, or a callable returning one)
+VERDICT_ENV = "TRTLLM_PREFIX_STREAM_VERDICT"
 DEFAULT_DEADLINE_MS = 200.0
 #: Seconds a release trigger waits for its context request (it may arrive before the prefill ended).
 TRIGGER_TTL_S = 120.0
@@ -63,10 +67,16 @@ def enabled() -> bool:
     return _ENABLED
 
 
+def prefill_end_release_enabled() -> bool:
+    """E4' on (prefix streaming on and TRTLLM_PREFIX_STREAM_PREFILL_END_RELEASE=1)."""
+    return enabled() and os.environ.get(PREFILL_END_ENV, "0").strip() == "1"
+
+
 def _reset_for_tests(value: Optional[bool] = None) -> None:
-    global _ENABLED, _LANDER
+    global _ENABLED, _LANDER, _VERDICT_LOADED
     _ENABLED = value
     _LANDER = None
+    _VERDICT_LOADED = False
 
 
 def deadline_s() -> float:
@@ -146,14 +156,26 @@ class ReleaseVerdict:
 
 
 _VERDICT: ReleaseVerdict = ReleaseVerdict()
+_VERDICT_LOADED = False
 
 
 def set_release_verdict(verdict: ReleaseVerdict) -> None:
-    global _VERDICT
+    global _VERDICT, _VERDICT_LOADED
     _VERDICT = verdict
+    _VERDICT_LOADED = True
 
 
 def get_release_verdict() -> ReleaseVerdict:
+    """The installed verdict: set_release_verdict's, else one built once from TRTLLM_PREFIX_STREAM_VERDICT, else the
+    default (no)."""
+    global _VERDICT, _VERDICT_LOADED
+    if not _VERDICT_LOADED:
+        _VERDICT_LOADED = True
+        spec = os.environ.get(VERDICT_ENV, "").strip()
+        if spec:
+            mod, _, attr = spec.partition(":")
+            obj = getattr(importlib.import_module(mod), attr or "make_verdict")
+            _VERDICT = obj if hasattr(obj, "release_ok") and not isinstance(obj, type) else obj()
     return _VERDICT
 
 
@@ -166,6 +188,19 @@ def requested_blocks(req: Any, tokens_per_block: int) -> int:
     k = getattr(params, "prefix_stream_blocks", None) if params is not None else None
     if not k or getattr(params, "retry_of", None) is not None:  # a retry takes the whole prompt in the hand-off
         return 0
+    prompt_len = int(getattr(req, "prompt_len", 0) or 0)
+    if prompt_len <= 0 or tokens_per_block <= 0:
+        return 0
+    return max(0, min(int(k), (prompt_len - 1) // int(tokens_per_block)))
+
+
+def released_blocks(req: Any, tokens_per_block: int) -> int:
+    """k the context released at prefill end (E4'), from the request's params (``prefix_stream_released``); 0 when it
+    did not. Such a request must never ask the context for blocks [0, k)."""
+    params = getattr(req, "py_disaggregated_params", None)
+    if params is None or not getattr(params, "prefix_stream_released", None):
+        return 0
+    k = getattr(params, "prefix_stream_blocks", None) or 0
     prompt_len = int(getattr(req, "prompt_len", 0) or 0)
     if prompt_len <= 0 or tokens_per_block <= 0:
         return 0
@@ -248,6 +283,7 @@ class GateStats:
     wait_ms: List[float] = field(default_factory=list)
     published_bytes: int = 0  # hand-off bytes the landed requests' receives asked for
     full_bytes: int = 0  # what their whole prompt would have been
+    unlanded_after_release: int = 0  # E4' requests not landed here: failed for the router's retry (rung 3)
 
 
 class GenLandingGate:
@@ -333,6 +369,9 @@ class HoldStats:
         self.available_gain = 0  # free + evictable pages the releases added to the GPU pools
         self.triggers = 0  # E4 triggers the transfer worker reported
         self.verdict_us: List[float] = []  # each prefill-end ReleaseVerdict query, on the executor thread
+        self.prefill_end_releases = 0  # E4': releases at prefill end (ctx)
+        self.release_conflicts = 0  # E4': receivers that asked for released blocks; their transfer was cancelled
+        self.unlanded_no_lander = 0  # E4': released requests a generation rank without a lander could not land
         self._last_log = time.monotonic()
 
     @staticmethod
@@ -349,7 +388,8 @@ class HoldStats:
                 f"end (their hold without E4) {self._pct(self.released_to_end_ms)}; E4 release -> transfer end (hold "
                 f"saved) {self._pct(self.saved_ms)}; released pages {self.released_blocks}, "
                 f"available pages gained {self.available_gain}; triggers {self.triggers}; release verdict queries us "
-                f"{self._pct(self.verdict_us)}")
+                f"{self._pct(self.verdict_us)}; released at prefill end {self.prefill_end_releases}, conflicts "
+                f"{self.release_conflicts}, unlanded without a lander {self.unlanded_no_lander}")
 
     def maybe_log(self, log: Callable[[str], None], force: bool = False) -> None:
         now = time.monotonic()

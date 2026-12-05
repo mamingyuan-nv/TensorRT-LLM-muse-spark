@@ -330,20 +330,28 @@ class OpenAIDisaggregatedService(OpenAIService):
     async def _prefix_retry(self, base, disagg_request_id, hooks, why: str) -> UCompletionResponseOrGenerator:
         """Run ``base`` again through a context server with the whole prompt in the hand-off, at most once.
 
-        The same disaggregated request id, ``retry_of`` set on the context and generation requests, no generation
-        hint.
+        The second attempt gets a fresh disaggregated request id for the workers (the first attempt's may still be
+        live on a context or generation worker for a moment: the attempt's own id keeps the two apart) and carries
+        ``retry_of`` = the first attempt's id on the context and generation requests, by which an external KV pool
+        knows it as the same request. No generation hint.
         """
         stats = self._prefix_retry_stats
         stats["retries"] += 1
-        logger.warning(f"prefix streaming: request {disagg_request_id} retried through a context server ({why})")
         try:
+            attempt_id = await self._coordinator.get_disagg_request_id()
+            logger.warning(
+                f"prefix streaming: request {disagg_request_id} retried through a context server as {attempt_id} "
+                f"({why})"
+            )
+            if hooks:
+                hooks.on_disagg_request_id(attempt_id)
             request = self._retry_base(base)
-            ctx_req = self._get_ctx_request(request, disagg_request_id)
+            ctx_req = self._get_ctx_request(request, attempt_id)
             ctx_req.disaggregated_params.retry_of = disagg_request_id
-            ctx_server, ctx_info = await self._ctx_router.get_next_server(ctx_req, req_id=disagg_request_id)
+            ctx_server, ctx_info = await self._ctx_router.get_next_server(ctx_req, req_id=attempt_id)
             self._attach_kv_l1_hint(ctx_req, ctx_info)
             ctx_response = await self._ctx_client.send_request(
-                ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
+                ctx_req, server=ctx_server, hooks=hooks, req_id=attempt_id
             )
             await self._verify_ctx_response(ctx_response)
             if not self._need_gen(ctx_response):
@@ -352,7 +360,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 return done_generator() if request.stream else ctx_response
             # (the context client's own HTTP retry may have re-issued the id for the KV-transfer handshake)
             rid = ctx_response.choices[0].disaggregated_params.disagg_request_id
-            rid = disagg_request_id if rid is None else rid
+            rid = attempt_id if rid is None else rid
             gen_req = self._get_gen_request(request, ctx_response, rid)
             gen_req.disaggregated_params.retry_of = disagg_request_id
             self._strip_gen_subagent_affinity(gen_req)

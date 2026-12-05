@@ -1150,6 +1150,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         triggers = getattr(self._transfer_worker, "prefix_release_triggers", None)
         return triggers.drain() if triggers is not None else []
 
+    def note_prefill_end_release(self, req: LlmRequest, num_blocks: int) -> None:
+        """E4': tell the sender that ``req``'s blocks [0, num_blocks) are gone, so receivers that ask for them are
+        refused (prefix streaming)."""
+        note = getattr(self._transfer_worker, "note_prefill_end_release", None)
+        if note is not None:
+            note(get_unique_rid(req), int(num_blocks))
+
+    def take_prefix_release_conflicts(self) -> List[int]:
+        """Unique rids whose receivers asked for blocks released at prefill end, since the last call."""
+        take = getattr(self._transfer_worker, "take_prefix_release_conflicts", None)
+        return take() if take is not None else []
+
     def has_inflight_transfer(self, req: LlmRequest) -> bool:
         """Whether a transfer session still owns this request's resources."""
         rid = get_unique_rid(req)
@@ -1535,6 +1547,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         locally_verified = [
             rid for rid in completed if self._recv_sessions[rid].kv_write_verified()
         ]
+        if prefix_stream.enabled():
+            # E4': a request whose released prefix was not landed on this rank has no valid [0, k) here; its
+            # completed receive counts as failed, and the consensus fails it on every rank (for the router's retry).
+            unlanded = [
+                rid
+                for rid in completed
+                if getattr(self._recv_reqs[rid], "py_prefix_stream_unlanded", False)
+            ]
+            if unlanded:
+                completed = [rid for rid in completed if rid not in unlanded]
+                locally_verified = [rid for rid in locally_verified if rid not in unlanded]
+                failed = failed + unlanded
 
         # All ranks must agree on per-rid outcome to avoid req.state divergence.
         cancelled, failed, completed, verified = self._gen_consensus_outcome(

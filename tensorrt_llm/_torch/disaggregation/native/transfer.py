@@ -2601,6 +2601,8 @@ class Sender(SenderBase):
         peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
         expected_transfers = len(self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank).ranks)
         if self._is_req_ready(req_info.unique_rid, expected_transfers):
+            if prefix_stream.enabled() and not self._receivers_leave_out_released(req_info.unique_rid):
+                return  # never marked ready: the executor cancels the transfer (no released page is read)
             session = self._get_session(req_info.unique_rid)
             if session is not None and not session.receiver_ready:
                 session.receiver_ready = True
@@ -2613,6 +2615,53 @@ class Sender(SenderBase):
         if triggers is None:
             triggers = self._prefix_release_triggers = prefix_stream.ReleaseTriggers()
         return triggers
+
+    def note_prefill_end_release(self, unique_rid: int, num_blocks: int) -> None:
+        """E4' (executor thread, before the request's response exists): blocks [0, num_blocks) of ``unique_rid`` were
+        released; its receivers must leave them out."""
+        released = getattr(self, "_prefix_released_k", None)
+        if released is None:
+            released = self._prefix_released_k = {}
+        released[unique_rid] = int(num_blocks)
+
+    def take_prefix_release_conflicts(self) -> List[int]:
+        conflicts = getattr(self, "_prefix_release_conflicts", None)
+        if not conflicts:
+            return []
+        out = []
+        while conflicts:
+            out.append(conflicts.popleft())
+        return out
+
+    def _receivers_leave_out_released(self, unique_rid: int) -> bool:
+        """False when ``unique_rid``'s prefix was released at prefill end and its receivers do not all leave those
+        blocks out of their full-attention tables (a generation server that does not land them): recorded as a
+        conflict for the executor thread to cancel."""
+        released = getattr(self, "_prefix_released_k", None)
+        k_released = released.pop(unique_rid, 0) if released else 0
+        if not k_released:
+            return True
+        infos = list((self._get_req_info(unique_rid) or {}).values())
+
+        def mapping_of(info):
+            return self._registrar.get_pool_mapping(
+                self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
+            )
+
+        k_left_out = prefix_stream.receivers_released_prefix(
+            infos, self._registrar.self_extractor.page_table.layer_groups, mapping_of
+        )
+        if k_left_out >= k_released:
+            return True
+        conflicts = getattr(self, "_prefix_release_conflicts", None)
+        if conflicts is None:
+            conflicts = self._prefix_release_conflicts = deque()
+        conflicts.append(unique_rid)
+        logger.error(
+            f"prefix streaming: the receivers of rid={unique_rid} ask for blocks below {k_released}, which were "
+            f"released at prefill end (they leave out {k_left_out}); the transfer is refused"
+        )
+        return False
 
     def _note_prefix_release(self, unique_rid: int) -> None:
         """Prefix streaming E4: once every receiver of ``unique_rid`` published its table, the leading blocks all of
@@ -5094,6 +5143,15 @@ class TransferWorker:
         """The sender's prefix-streaming E4 triggers, or None on a worker without a sender."""
         sender = getattr(self, "_sender", None)
         return sender.prefix_release_triggers if sender is not None else None
+
+    def note_prefill_end_release(self, unique_rid: int, num_blocks: int) -> None:
+        sender = getattr(self, "_sender", None)
+        if sender is not None:
+            sender.note_prefill_end_release(unique_rid, num_blocks)
+
+    def take_prefix_release_conflicts(self) -> List[int]:
+        sender = getattr(self, "_sender", None)
+        return sender.take_prefix_release_conflicts() if sender is not None else []
 
     def _on_quiescence_fatal(self, event: QuiescenceFatalEvent) -> None:
         """Forward fatal evidence while rooting all worker-owned resources.

@@ -680,6 +680,16 @@ class GenerationResultBase:
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
                     multimodal_embedding_handles=None,
                 )
+                # Prefix streaming: the context released the first k prefix blocks at prefill end (set on the result
+                # only then); the generation side must land them itself.
+                released_blocks = getattr(response_result,
+                                          "prefix_stream_released", None)
+                if released_blocks:
+                    self._disaggregated_params = dataclasses.replace(
+                        self._disaggregated_params,
+                        prefix_stream_blocks=int(released_blocks),
+                        prefix_stream_released=True,
+                    )
 
             finish_reasons = response_result.finish_reasons
             # output_token_ids = (beams, tokens)

@@ -333,6 +333,9 @@ class DisaggregatedParams(OpenAIBaseModel):
     # Router -> context and generation workers (TRTLLM_DISAGG_PREFIX_RETRY): the disaggregated request id this
     # request retries with the whole prompt in the hand-off. Set only on a retry.
     retry_of: Optional[int] = None
+    # Context worker -> router -> generation worker: the context released the first prefix_stream_blocks blocks at
+    # prefill end; the generation worker must land them (or fail the request for a retry). Set only then.
+    prefix_stream_released: Optional[bool] = None
 
 
 class ConversationParams(OpenAIBaseModel):
@@ -1984,7 +1987,7 @@ def to_disaggregated_params(
         ctx_usage=ctx_usage,
         **{
             name: getattr(tllm_disagg_params, name)
-            for name in ("prefix_stream_blocks", "retry_of")
+            for name in ("prefix_stream_blocks", "retry_of", "prefix_stream_released")
             if getattr(tllm_disagg_params, name, None) is not None
         },
     )
@@ -2014,6 +2017,7 @@ def to_llm_disaggregated_params(
         prefix_stream_blocks=disaggregated_params.prefix_stream_blocks,
         gen_server_hint=disaggregated_params.gen_server_hint,
         retry_of=disaggregated_params.retry_of,
+        prefix_stream_released=disaggregated_params.prefix_stream_released,
     )
 
 

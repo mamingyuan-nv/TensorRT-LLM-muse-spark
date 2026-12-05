@@ -64,6 +64,10 @@ class DisaggregatedParams:
          context server with the whole prompt in the hand-off when its generation server could not land the prefix
          (TRTLLM_DISAGG_PREFIX_RETRY=1). The request keeps that id; this field marks the second attempt, and the
          engine then asks for no landed prefix (prefix_stream_blocks is ignored).
+        prefix_stream_released (bool): Set by the context server on its response when it released the request's
+         first prefix_stream_blocks blocks at prefill end (TRTLLM_PREFIX_STREAM_PREFILL_END_RELEASE=1, on an external
+         judge's yes): the generation server must land them itself, and when it cannot, the request goes back to the
+         router for a retry (PREFIX_STREAM_RETRY_MARKER) instead of a full hand-off.
     """
 
     request_type: Optional[str] = None
@@ -83,6 +87,7 @@ class DisaggregatedParams:
     prefix_stream_blocks: Optional[int] = None
     gen_server_hint: Optional[str] = None
     retry_of: Optional[int] = None
+    prefix_stream_released: Optional[bool] = None
 
     # E-P Disaggregated Params
     multimodal_embedding_handles: Optional[List[Dict[str, Any]]] = (

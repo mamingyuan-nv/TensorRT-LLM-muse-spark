@@ -21,7 +21,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.disaggregated_params import PREFIX_STREAM_RETRY_MARKER, DisaggScheduleStyle
 from tensorrt_llm.logger import logger
 
 from .admission import DisaggTransferAdmissionController
@@ -91,10 +91,16 @@ def kv_pool_on() -> bool:
 
 
 def attach_ctx_usage(request: LlmRequest, response) -> None:
-    """Copy gen-first context usage from the transfer aux data onto the response."""
+    """Copy gen-first context usage from the transfer aux data onto the response; with prefix streaming, mark the
+    request's response as created and carry an E4' release (k) on it."""
     disagg_params = request.py_disaggregated_params
     if disagg_params is not None and disagg_params.ctx_usage is not None:
         response.result.ctx_usage = disagg_params.ctx_usage
+    if prefix_stream.enabled():
+        request.py_prefix_ctx_responded = True
+        released = getattr(request, "py_prefix_stream_released", 0)
+        if released:
+            response.result.prefix_stream_released = int(released)
 
 
 class DisaggTransferCoordinator:
@@ -252,7 +258,15 @@ class DisaggTransferCoordinator:
             return
         defer = self._defer_unready_gen_receives
         published = []
+        tpb = int(self._kv_cache_manager.tokens_per_block)
         for req, k, fence in ready:
+            released = prefix_stream.released_blocks(req, tpb)
+            if released and not k:
+                # E4': the context no longer holds [0, k). The receive still leaves them out (the context's request
+                # then ends through its normal path); the transfer outcome is reported failed, for the router's retry.
+                k = released
+                req.py_prefix_stream_unlanded = True
+                self._prefix_gate.stats.unlanded_after_release += 1
             req.py_prefix_stream_k = int(k)
             if defer:
                 self._unpublished_gen_receives[req.py_request_id] = (req, fence)
@@ -271,6 +285,10 @@ class DisaggTransferCoordinator:
         for unique_rid, k in self._transceiver.take_prefix_release_triggers():
             self._prefix_triggers[unique_rid] = (k, now)
             self._prefix_hold.triggers += 1
+        take_conflicts = getattr(self._transceiver, "take_prefix_release_conflicts", None)
+        conflicts = take_conflicts() if take_conflicts is not None else []
+        if conflicts or getattr(self, "_prefix_conflicts", None):
+            self._cancel_release_conflicts(conflicts)
         if self._prefix_triggers:
             by_rid = {get_unique_rid(r): r for r in self._transfers.requests_in_transfer().values()}
             for unique_rid, (k, seen) in list(self._prefix_triggers.items()):
@@ -296,6 +314,31 @@ class DisaggTransferCoordinator:
                 self._prefix_hold.released_blocks += int(n)
         self._prefix_log()
 
+    def _cancel_release_conflicts(self, conflicts: List[int]) -> None:
+        """E4': a receiver asked for blocks this context released at prefill end (a generation server that does not
+        land them). Its transfer never started (the sender did not mark the receivers ready); cancel it and fail the
+        request, so neither side waits and no released page is read."""
+        pending = getattr(self, "_prefix_conflicts", None)
+        if pending is None:
+            pending = self._prefix_conflicts = set()
+        pending.update(conflicts)
+        if not pending:
+            return
+        by_rid = {get_unique_rid(r): r for r in self._transfers.requests_in_transfer().values()}
+        for unique_rid in list(pending):
+            req = by_rid.get(unique_rid)
+            if req is None:
+                pending.discard(unique_rid)
+                continue
+            if not self._transceiver.cancel_request(req):
+                continue  # a task is mid-write: next round
+            pending.discard(unique_rid)
+            self._prefix_hold.release_conflicts += 1
+            logger.error(f"prefix streaming: request {req.py_request_id}'s receivers asked for the prefix blocks "
+                         "released at prefill end; its transfer is cancelled")
+            req.state = LlmRequestState.DISAGG_TRANS_ERROR
+            self.release_transfer(req)
+
     def _prefix_log(self) -> None:
         """The prefix-streaming summary line, at most every prefix_stream.STATS_EVERY_S."""
         now = time.monotonic()
@@ -312,9 +355,10 @@ class DisaggTransferCoordinator:
         return sum(int(s.available) for s in stats())
 
     def _ask_prefix_release_verdict(self, req: LlmRequest) -> None:
-        """E4' seam: at prefill end, ask the external judge whether blocks [0, k) may go at once (two leased copies
-        exist elsewhere). Release at prefill end is not implemented here: a yes is only counted and the request keeps
-        its prefix until its receivers leave it out (release at receive)."""
+        """At prefill end, ask the external judge whether blocks [0, k) may go at once (two leased copies exist
+        elsewhere). A yes releases them now with TRTLLM_PREFIX_STREAM_PREFILL_END_RELEASE=1 (E4', before the response
+        exists); otherwise it is only counted, and the request keeps its prefix until its receivers leave it out
+        (release at receive). Timed: it runs on the executor thread."""
         k = prefix_stream.requested_blocks(req, int(self._kv_cache_manager.tokens_per_block))
         if k <= 0:
             return
@@ -326,11 +370,53 @@ class DisaggTransferCoordinator:
             self._prefix_verdict_slow_logged = True
             logger.warning(f"prefix streaming: a release verdict took {us:.0f} us on the executor thread (budget "
                            f"{prefix_stream.VERDICT_BUDGET_US:.0f} us); it must answer from rank-local state")
-        if ok:
-            self._prefix_verdict_ok = getattr(self, "_prefix_verdict_ok", 0) + 1
-            if self._prefix_verdict_ok == 1:
-                logger.warning("prefix streaming: the release verdict allowed a release at prefill end (E4'), "
-                               "which this build does not implement; the prefix is released at receive")
+        if not ok:
+            return
+        if prefix_stream.prefill_end_release_enabled() and not getattr(req, "py_prefix_ctx_responded", False):
+            self._release_prefix_at_prefill_end(req, k)
+            return
+        self._prefix_verdict_ok = getattr(self, "_prefix_verdict_ok", 0) + 1
+        if self._prefix_verdict_ok == 1:
+            logger.warning("prefix streaming: the release verdict allowed a release at prefill end (E4') but "
+                           f"{prefix_stream.PREFILL_END_ENV} is off (or the response already left); the prefix is "
+                           "released at receive")
+
+    def _release_prefix_at_prefill_end(self, req: LlmRequest, k: int) -> None:
+        """E4': release blocks [0, k) of the full-attention groups now, before the context response is created, and
+        mark the response (``prefix_stream_released``) so the generation side lands them itself. The transfer worker
+        is told, so a receiver that still asks for them gets its transfer cancelled instead of bytes."""
+        now = time.monotonic()
+        release = getattr(self._kv_cache_manager, "release_prefix_blocks", None)
+        if release is None:
+            return
+        before = self._prefix_available_pages()
+        n = release(req, k)
+        after = self._prefix_available_pages()
+        if before is not None and after is not None:
+            self._prefix_hold.available_gain += after - before
+        self._prefix_released.add(req.py_request_id)
+        req.py_prefix_released_at = now
+        req.py_prefix_stream_released = int(k)
+        note = getattr(self._transceiver, "note_prefill_end_release", None)
+        if note is not None:
+            note(req, int(k))
+        hold = self._prefix_hold
+        hold.prefill_end_releases += 1
+        hold.released_blocks += int(n)
+        start = getattr(req, "py_prefix_prefill_end", None)
+        if start is not None:
+            hold.released_ms.append((now - start) * 1e3)
+
+    def _mark_unlandable_releases(self, admitted: List[LlmRequest]) -> None:
+        """E4' on a generation rank that cannot land (no lander): a request whose context released [0, k) still
+        leaves them out of its receive, and its outcome is reported failed, for the router's retry."""
+        tpb = int(self._kv_cache_manager.tokens_per_block)
+        for req in admitted:
+            released = prefix_stream.released_blocks(req, tpb)
+            if released:
+                req.py_prefix_stream_k = released
+                req.py_prefix_stream_unlanded = True
+                self._prefix_hold.unlanded_no_lander += 1
 
     def _note_prefix_transfer_end(self, request: LlmRequest) -> None:
         """At the transfer's release: a request that kept its prefix records its whole hold (today's); one released at
@@ -357,7 +443,8 @@ class DisaggTransferCoordinator:
             waits = prefix_stream.HoldStats._pct(st.wait_ms)
             out += (f"; gen gate admitted {st.admitted} landed {dict(st.landed)} failed->k0 {st.fell_back_failed} "
                     f"timeout->k0 {st.fell_back_timeout} dropped {st.dropped} wait ms {waits}; landed requests' "
-                    f"hand-off bytes {st.published_bytes} of {st.full_bytes} for their whole prompt")
+                    f"hand-off bytes {st.published_bytes} of {st.full_bytes} for their whole prompt; released at "
+                    f"prefill end but not landed (rung 3) {st.unlanded_after_release}")
         return out
 
     # -- the unified KV pool (TRTLLM_KV_POOL; kv_pool/ctx_side.py) -----------
@@ -510,9 +597,7 @@ class DisaggTransferCoordinator:
             f"voted_err_count={len(voted_error_ids)}, "
             f"blocked_err_count={len(voted_error_ids & blocked_error_ids)}"
         )
-        self._effects.fail_requests(
-            "Disagg KV cache transfer error", local_voted_error_requests, charge_budget=False
-        )
+        self._fail_transfer_errors("Disagg KV cache transfer error", local_voted_error_requests)
 
     @nvtx_range("prepare_context_schedulable")
     def prepare_context_schedulable(self, new_requests: List[LlmRequest]) -> None:
@@ -670,6 +755,8 @@ class DisaggTransferCoordinator:
             if not admitted:
                 self.reap_gen_receives(0)
                 return
+        elif self._prefix_hold is not None:
+            self._mark_unlandable_releases(admitted)
 
         # gen_only_no_context has no CTX worker, so mark each request as
         # transmission-complete immediately (with the fence poll: once its
@@ -1282,11 +1369,7 @@ class DisaggTransferCoordinator:
             any_needs_flush = int(local_needs_flush)
         if not any_needs_flush:
             return
-        self._effects.fail_requests(
-            "Error in kv cache transfer for generation requests",
-            error_requests,
-            charge_budget=False,
-        )
+        self._fail_transfer_errors("Error in kv cache transfer for generation requests", error_requests)
 
     # -- transfer errors -----------------------------------------------------
 
@@ -1300,9 +1383,29 @@ class DisaggTransferCoordinator:
             return
         error_requests = self._requests_in_error_state()
         if error_requests:
+            self._fail_transfer_errors(f"Error in kv cache transfer for {kind}", error_requests)
+
+    def _fail_transfer_errors(self, error_msg: str, requests: List[LlmRequest]) -> None:
+        """Fail requests whose transfer errored. A generation request whose context released its prefix at prefill
+        end (E4') fails with PREFIX_STREAM_RETRY_MARKER instead: the router runs it again through a context with the
+        whole prompt (rung 3). The split reads only the request's params, so every rank of a TP instance agrees."""
+        retry, other = [], []
+        if self._prefix_hold is not None:
+            tpb = int(self._kv_cache_manager.tokens_per_block)
+            for req in requests:
+                gen_only = getattr(req, "is_generation_only_request", False) is True
+                (retry if gen_only and prefix_stream.released_blocks(req, tpb) else other).append(req)
+        else:
+            other = requests
+        if retry:
             self._effects.fail_requests(
-                f"Error in kv cache transfer for {kind}", error_requests, charge_budget=False
+                f"{PREFIX_STREAM_RETRY_MARKER} the prefix released at the context's prefill end was not landed on "
+                "this generation server; retry the request through a context server",
+                retry,
+                charge_budget=False,
             )
+        if other:
+            self._effects.fail_requests(error_msg, other, charge_budget=False)
 
     def _requests_in_error_state(self) -> List[LlmRequest]:
         return [
