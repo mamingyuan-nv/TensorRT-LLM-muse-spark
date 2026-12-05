@@ -387,6 +387,14 @@ def _item_id(req_item) -> int:
 # every rank takes the same decision. Placement only: which rank decodes a request; no token or numeric changes.
 GEN_RANK_HINT_ENV = "TLLM_ADP_GEN_RANK_HINT"
 GEN_RANK_HINT_SLACK_ENV = "TLLM_ADP_GEN_RANK_HINT_SLACK"
+#: the hint's granularity in ranks (default 1): G > 1 takes the best rank of the hinted rank's group of G consecutive
+#: ranks (2: the two GPUs of one Grace, 4: one tray on a 4-GPU-per-node mapping), within the same slack
+GEN_RANK_HINT_GROUP_ENV = "TLLM_ADP_GEN_RANK_HINT_GROUP"
+
+
+def gen_rank_hint_group() -> int:
+    """Ranks per hint group (TLLM_ADP_GEN_RANK_HINT_GROUP, default 1: the hinted rank itself)."""
+    return max(int(os.environ.get(GEN_RANK_HINT_GROUP_ENV, "1") or "1"), 1)
 
 
 def gen_rank_hint_slack() -> Optional[float]:
@@ -1007,6 +1015,7 @@ class DefaultADPRouter(ADPRouter):
                 fit=fit,
                 pool_held=pool_held,
                 rank_hint_slack=hint_slack,
+                rank_hint_group=gen_rank_hint_group(),
             )
             if hint_slack is not None:
                 RANK_HINT_STATS.note(self.dist)
@@ -1056,6 +1065,7 @@ class DefaultADPRouter(ADPRouter):
         tie_rotate: Optional[bool] = None,
         rank_hint_slack: Optional[float] = None,
         hint_stats: Optional[RankHintStats] = None,
+        rank_hint_group: int = 1,
     ) -> Tuple[Dict[int, List], int]:
         """Held-KV placement (TLLM_ADP_ROUTE_BY_HELD_KV) of the requests without an explicit rank: balance the binding one
         of a rank's two resources, its KV and its request slots.
@@ -1087,7 +1097,8 @@ class DefaultADPRouter(ADPRouter):
         ``rank_hint_slack`` (TLLM_ADP_GEN_RANK_HINT; None: hints ignored): a request whose disaggregated params name a
         rank (``gen_rank_hint``) goes there when that rank is a candidate and its load is at most ``rank_hint_slack /
         cap`` (that many requests' share) above the picked rank's; otherwise as usual, the hint counted broken
-        (``hint_stats``, default ``RANK_HINT_STATS``).
+        (``hint_stats``, default ``RANK_HINT_STATS``). With ``rank_hint_group`` G > 1 the hint stands for its group of
+        G consecutive ranks, and the group's best candidate is what must be within the slack.
         """
         rotate = route_tie_rotate() if tie_rotate is None else bool(tie_rotate)
         counts = list(all_ranks_num_active_requests)
@@ -1109,6 +1120,8 @@ class DefaultADPRouter(ADPRouter):
             open_ranks = False
             hint = _gen_rank_hint(req_item) if rank_hint_slack is not None else None
             hint_key = None
+            hint_lo = hint - hint % rank_hint_group if hint is not None else -1
+            hint_hi = hint_lo + rank_hint_group
             may_use_reserved = _item_id(req_item) in starving
             first = _item_id(req_item) % len(counts) if rotate and counts else 0
             for rank, count in enumerate(counts):
@@ -1120,7 +1133,7 @@ class DefaultADPRouter(ADPRouter):
                 kv = held[rank] + pool[rank]
                 key = (max((kv + num_tokens) / full_kv, (count + 1) / cap), kv, count, (rank - first) % len(counts),
                        rank)
-                if rank == hint:
+                if hint_lo <= rank < hint_hi and (hint_key is None or key < hint_key):
                     hint_key = key
                 if best is None or key < best:
                     best = key

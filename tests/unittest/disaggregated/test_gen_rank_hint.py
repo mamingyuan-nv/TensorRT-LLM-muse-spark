@@ -40,11 +40,11 @@ def _item(rid, tokens, hint=None):
     return RequestQueueItem(rid, req)
 
 
-def _place(items, counts, held, cap=4, slack=1.0, stats=None):
+def _place(items, counts, held, cap=4, slack=1.0, stats=None, group=1):
     placement = {r: [] for r in range(len(counts))}
     stats = stats if stats is not None else RankHintStats()
     placed, _ = DefaultADPRouter._place_by_held_kv(items, placement, list(counts), list(held), cap, cap,
-                                                   rank_hint_slack=slack, hint_stats=stats)
+                                                   rank_hint_slack=slack, hint_stats=stats, rank_hint_group=group)
     return {r: [i.id for i in v] for r, v in placed.items()}, stats
 
 
@@ -64,6 +64,14 @@ def test_hint_broken_beyond_slack_or_on_a_closed_rank():
     assert placed == {0: [], 1: [1]} and (st.honored, st.broken_load, st.broken_closed) == (0, 0, 1)
     placed, st = _place([_item(1, 100, hint=0)], counts=[3, 0], held=[300, 0], slack=4.0)  # a wider slack takes it
     assert placed == {0: [1], 1: []} and st.honored == 1
+
+
+def test_group_hint_takes_the_best_rank_of_the_group():
+    """A hint for rank 0 with groups of 2: rank 0 is past the slack but rank 1 (same group, same Grace) is not."""
+    placed, st = _place([_item(1, 100, hint=0)], counts=[3, 1, 0, 0], held=[300, 100, 0, 0])
+    assert placed[0] == [] and placed[1] == [] and st.broken_load == 1  # rank-level: broken, goes to 2 or 3
+    placed, st = _place([_item(1, 100, hint=0)], counts=[3, 1, 0, 0], held=[300, 100, 0, 0], group=2)
+    assert placed[1] == [1] and st.honored == 1
 
 
 def test_hints_ignored_when_off():
