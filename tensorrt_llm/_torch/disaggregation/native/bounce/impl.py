@@ -18,6 +18,7 @@ and runs the side effects that drive each region's state machine. Never imports 
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -86,6 +87,23 @@ _JIT_STATS_PERIOD_S = 60.0  # at most one just-in-time grant counter summary per
 _JIT_WAITER_TTL_S = 0.25
 # Sender-side fallback reasons (the flow takes the per-fragment path), as counted in the line.
 _JIT_FALLBACKS = ("budget", "no", "timeout", "error", "shutdown")
+
+
+# Opt-in (default off): create the gather/scatter streams with cudaStreamNonBlocking.
+# cudaStreamCreate makes a *blocking* stream, so every gather/scatter implicitly waits for
+# all work already queued on the legacy default stream. The executor makes that stream wait
+# for the whole in-flight forward (``current_stream().wait_stream(execution_stream)``), so a
+# send handed off while the next step is queued waits for that step to finish on the GPU
+# (~one prefill step, ~150 ms median on TEP4 8k chunks) once nothing blocks the host during
+# the forward. Ordering does not need that wait: the sender hands off a request only after
+# the host synchronized on the sampler event of the step that wrote its KV, and the scatter
+# syncs its own stream before it reports completion.
+_NONBLOCKING_STREAMS_ENV = "TRTLLM_KV_BOUNCE_NONBLOCKING_STREAMS"
+
+
+def nonblocking_streams_enabled() -> bool:
+    """True when TRTLLM_KV_BOUNCE_NONBLOCKING_STREAMS=1 (default off)."""
+    return os.environ.get(_NONBLOCKING_STREAMS_ENV, "0").strip() == "1"
 
 
 class VmmBounceTransport(BounceTransport):
@@ -203,6 +221,8 @@ class VmmBounceTransport(BounceTransport):
             )
             if self._send_stream_mode != SEND_STREAM_BLOCKING:
                 logger.info(f"[kv-bounce] send stream mode={self._send_stream_mode}")
+        if nonblocking_streams_enabled():
+            logger.info("[kv-bounce] non-blocking gather/scatter streams")
 
         self._init_recv_state()
         self._scatter_thread: Optional[threading.Thread] = None
@@ -277,16 +297,19 @@ class VmmBounceTransport(BounceTransport):
         self._scatter_thread.start()
 
     def _new_stream(self, mode: int = SEND_STREAM_BLOCKING):
-        """Create a stream. Mode 0 is the blocking stream every caller used before; modes 1 and 2
-        (send stream only) skip the implicit wait on the legacy default stream, mode 2 also at the
-        device's greatest priority.
+        """Create a stream. Mode 0 is the blocking stream every caller used before, or a
+        non-blocking one with TRTLLM_KV_BOUNCE_NONBLOCKING_STREAMS=1; modes 1 and 2 (send stream
+        only) skip the implicit wait on the legacy default stream, mode 2 also at the device's
+        greatest priority.
 
         Dropping that wait is safe for the gather: a send starts only after the request's last
         context chunk is sampled, which on a PP stage causally follows this stage's KV writes on
         the forward stream, and the blocks stay pinned until the write completes. The per-fragment
         path (a copy-engine write with no stream ordering) relies on the same invariant. The
-        scatter stream stays blocking (mode 0)."""
+        scatter stream takes mode 0."""
         if mode == SEND_STREAM_BLOCKING:
+            if nonblocking_streams_enabled():
+                return CUASSERT(cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))[0]
             return CUASSERT(cudart.cudaStreamCreate())[0]
         if mode == SEND_STREAM_NONBLOCKING:
             return CUASSERT(cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))[0]
