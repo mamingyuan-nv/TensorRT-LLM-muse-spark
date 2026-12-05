@@ -990,11 +990,12 @@ class _PrepareStager:
 #: later. Both are installed per object the first time a step's window is asked for (``StepInputStaging``).
 _BOUNDARY_A = os.environ.get("MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A", "0") == "1"
 _BOUNDARY_A_POLL_STEPS = max(1, int(os.environ.get("MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A_POLL_STEPS", "64")))
-_BOUNDARY_A_LOG_EVERY = 20000
 #: ``MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A_CHECK=1`` (A/B only): every skipped slot-id upload also uploads the slot ids into
 #: a scratch row and counts, on the device, the steps whose table differs from them; the counts are logged every
 #: ``_BOUNDARY_A_LOG_EVERY`` uploads (read from a pinned copy queued at the previous log, no host sync).
 _BOUNDARY_A_CHECK = os.environ.get("MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A_CHECK", "0") == "1"
+#: Uploads between two count lines: 20000, or 200 with the check (a short A/B run logs its check counts).
+_BOUNDARY_A_LOG_EVERY = 200 if _BOUNDARY_A_CHECK else 20000
 
 
 class _StepBoundaryA:
