@@ -63,6 +63,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
+import threading
 import time
 import types
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -117,6 +118,7 @@ class Config:
     switch_delay: int = 16  # transport 1: forwards from an update's unmapping to its new table (< period)
     select: int = 0  # 0: each owner's top R in the fixed quota layout; 1: the layer's 8R hottest experts, spread
     stage: int = 16  # transport 2: experts per rank in the staging buffer (one chunk)
+    plan_async: int = 0  # 1: rank 0 plans in a background thread right after the counts copy (PlanPipeline)
 
 
 def enabled(environ=os.environ) -> bool:
@@ -154,6 +156,8 @@ def config(environ=os.environ) -> Config:
         raise ValueError(f"{TAG}: switch_delay={conf.switch_delay}: within 1..period-1 ({conf.period - 1})")
     if conf.max_moves < 0:
         raise ValueError(f"{TAG}: max_moves={conf.max_moves}: 0 (no cap) or more")
+    if conf.plan_async not in (0, 1):
+        raise ValueError(f"{TAG}: plan_async={conf.plan_async}: 0 (at the update) or 1 (background thread)")
     if conf.select not in (0, 1):
         raise ValueError(f"{TAG}: select={conf.select}: 0 (per owner) or 1 (global heat)")
     return conf
@@ -616,6 +620,61 @@ class _Layer:
         return min(64, max(8, 1 << max(avg - 1, 0).bit_length()))
 
 
+class PlanPipeline:
+    """The plans of the updates, each from the counts the update before copied (one period behind, as always).
+
+    ``submit(read)`` at an update, after that update's counts copy was issued (``read()`` waits for the copy and returns
+    the counts); ``take()`` at the next update returns ``(counts, plan)`` -- ``plan`` None on the ranks that do not plan
+    -- or None before the first submission. Synchronous (default): ``take()`` reads, folds and plans then, as the
+    update always did. ``background`` (``Config.plan_async``, rank 0): ``submit`` starts a thread that reads, folds and
+    plans right away and ``take()`` joins it, so the update finds its plan ready. The thread works on the same planner
+    state (the previous plan is already in ``slot_expert``, nothing else touches the planner until ``take()``) and the
+    same counts, so both give the same plans, ties included (tools/oreps_plan_async_test.py)."""
+
+    def __init__(self, planner: "Planner", plans: bool, background: bool, device: Optional[torch.device] = None):
+        self.planner = planner
+        self.plans = plans
+        self.background = background and plans
+        self.device = device
+        self._read = None
+        self._thread: Optional[threading.Thread] = None
+        self._out = None
+
+    def _plan(self, counts: np.ndarray):
+        self.planner.fold(counts)
+        return counts, self.planner.plan()
+
+    def submit(self, read) -> None:
+        if not self.background:
+            self._read = read
+            return
+
+        def run():
+            try:
+                if self.device is not None and self.device.type == "cuda":
+                    torch.cuda.set_device(self.device)
+                self._out = self._plan(read())
+            except BaseException as error:  # noqa: BLE001 - re-raised by take() on the update's thread
+                self._out = error
+
+        self._thread = threading.Thread(target=run, name="online_replicas_plan", daemon=True)
+        self._thread.start()
+
+    def take(self):
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+            out, self._out = self._out, None
+            if isinstance(out, BaseException):
+                raise out
+            return out
+        if self._read is None:
+            return None
+        counts = self._read()
+        self._read = None
+        return self._plan(counts) if self.plans else (counts, None)
+
+
 class Controller:
     """The switch the hooks read, the tables and counts, and the updates."""
 
@@ -642,6 +701,7 @@ class Controller:
         # pinned buffers, each reused only after its own copy (two updates ago) finished.
         self.host_counts = torch.zeros(self.counts.shape, dtype=torch.int32, pin_memory=True)
         self.counts_event: Optional[torch.cuda.Event] = None
+        self.pipeline = PlanPipeline(self.planner, self.rank == 0, bool(conf.plan_async), device)
         self.host_tables = [torch.zeros(self.tables.shape, dtype=torch.int32, pin_memory=True) for _ in range(4)]
         self.table_events: List[Optional[torch.cuda.Event]] = [None] * 4
         self.table_writes = 0
@@ -713,21 +773,22 @@ class Controller:
         from tensorrt_llm._torch.distributed.communicator import Distributed
 
         start = time.perf_counter()
-        counts = None
-        if self.counts_event is not None:
-            self.counts_event.synchronize()  # recorded one period ago
-            counts = self.host_counts.numpy().copy()
+        taken = self.pipeline.take()  # the counts copied an update ago, and rank 0's plan from them
         self.host_counts.copy_(self.counts, non_blocking=True)
         self.counts.zero_()
-        self.counts_event = torch.cuda.Event()
-        self.counts_event.record()
-        if counts is None:
+        event = torch.cuda.Event()
+        event.record()
+        self.counts_event = event
+
+        def read(event=event):
+            event.synchronize()
+            return self.host_counts.numpy().copy()
+
+        if taken is None:
+            self.pipeline.submit(read)
             return  # the first update starts the counts' pipeline (every rank alike)
+        counts, plan = taken
         dist = Distributed.get(self.mapping)
-        plan = None
-        if self.rank == 0:
-            self.planner.fold(counts)
-            plan = self.planner.plan()
         plan = dist.tp_broadcast(plan, root=0)
         if self.rank != 0:
             self.planner.fold(counts)  # every rank keeps the same window (rank 0 plans)
@@ -736,6 +797,7 @@ class Controller:
         moves = [(int(li), int(h), int(k), int(plan[li, h, k])) for li, h, k in changed]
         planned = time.perf_counter()
         self.planner.slot_expert = plan
+        self.pipeline.submit(read)  # the next plan (rank 0 with plan_async: now, in the background)
         self.updates += 1
         self.moved += len(moves)
         if self.side is not None:
