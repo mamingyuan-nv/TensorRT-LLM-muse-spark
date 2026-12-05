@@ -15,7 +15,10 @@ The sampler (``SpecSampler``) then, per step:
 - ``write_step`` (``update_requests``, after the step's event): for each request in batch order, the rows of its accepted
   tokens (row i of the request's verify window predicts the token at position base + i of the committed sequence) go to
   a background writer as one JSON line each: rank, request id, prompt hash and length, position, committed token, top-K
-  ids, top-K logits, shard log-sum-exp.
+  ids, top-K logits, shard log-sum-exp, and the step's place: the rank's dumped-step counter, the step's batch size (the
+  requests the forward ran), the row in the request's verify window and the tokens the request committed in the step.
+``TLLM_VERIFY_DUMP_MAX_POS=N`` keeps only positions up to N past the prompt (long outputs, where the gate compares only
+the first positions).
 Each rank writes ``<dir>/rank<global rank>.jsonl``; the TF-KL gate's tools merge the shards of a position offline (global
 log-softmax from the shards' log-sum-exps, global top-K from the shards' top-K) and compare arms on the positions they
 share before their first divergence (opt/tools/tfkl_gate.md, gen-dump mode)."""
@@ -34,12 +37,14 @@ from typing import List, Optional
 import torch
 
 ENV = "TLLM_VERIFY_DUMP"
+MAX_POS_ENV = "TLLM_VERIFY_DUMP_MAX_POS"
 TOPK = 20
 RING = 4
 FLUSH_S = 2.0
 
 DIR: Optional[str] = os.environ.get(ENV) or None
 ARMED: bool = DIR is not None
+MAX_POS: Optional[int] = int(os.environ[MAX_POS_ENV]) if os.environ.get(MAX_POS_ENV) else None
 
 
 @dataclass
@@ -56,6 +61,7 @@ _HOST: List[tuple] = []
 _NEXT = 0
 _WRITER: Optional["_Writer"] = None
 _PROMPTS = {}
+_STEP = 0
 
 
 class _Writer(threading.Thread):
@@ -168,16 +174,22 @@ def write_step(slot: tuple, steps: list, width: int, windows: Optional[list] = N
         starts, sizes = [k * width for k in range(len(steps))], [width] * len(steps)
     else:
         return
+    global _STEP
+    _STEP += 1
     vals, ids, lse = slot[0], slot[1], slot[2]
     lines = []
     for k, (req, base, toks) in enumerate(steps):
         if starts[k] + sizes[k] > rows:
             break
         ph, plen = _prompt_hash(req)
+        n = min(len(toks), sizes[k])
         for i, tok in enumerate(toks[:sizes[k]]):
+            if MAX_POS is not None and base + i - plen > MAX_POS:
+                break
             r = starts[k] + i
             lines.append(json.dumps({"rank": _RANK, "rid": int(req.py_request_id), "ph": ph, "plen": plen, "pos": base + i,
                                      "tok": int(tok), "ids": ids[r].tolist(),
-                                     "lv": vals[r].tolist(), "lse": float(lse[r])}) + "\n")
+                                     "lv": vals[r].tolist(), "lse": float(lse[r]),
+                                     "st": _STEP, "bs": len(steps), "row": i, "n": n}) + "\n")
     if lines:
         _WRITER.q.put(lines)
