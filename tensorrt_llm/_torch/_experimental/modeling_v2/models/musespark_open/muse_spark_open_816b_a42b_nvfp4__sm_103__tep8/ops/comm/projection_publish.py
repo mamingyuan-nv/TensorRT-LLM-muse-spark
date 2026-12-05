@@ -60,6 +60,7 @@ inboxes and every other collective use their own memory.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import functools
 import os
 import threading
@@ -1067,6 +1068,9 @@ def _publish_chunked(hidden, weight, slot, table) -> bool:
         wt = wide_splitk_tactic(hidden.shape[1], weight.shape[0], rows)
         if wt is None:
             return False
+        pc = _pool_carveout_tactic(hidden.shape[1], weight.shape[0], rows)
+        if pc is not None:
+            wt = pc  # t48 POOL_CARVEOUT: the right-sized pool tile (split_k 4: the same bits)
         _run_splitk_one(hidden, weight, slot, splitk_tactic(*wt))
         logger.info_once(
             f"[musespark_open] projection_publish: {WIDE_ONE_ENV}=1: 65..{WIDE_ONE_K4_MAX_ROWS}-row split_k-4 "
@@ -1208,6 +1212,37 @@ def _run_splitk_one(hidden: torch.Tensor, weight: torch.Tensor, slot: torch.Tens
             **options,
         )
     compiled(*cute_tensors[:3], sk._cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream))
+    # t48 POOL_CARVEOUT: a right-sized tactic's kernel gets its carveout after its first launch (no-op otherwise).
+    sk.carveout_after_launch(tactic, compiled, cute_tensors[:3])
+
+
+#: t48 port of VR dfeb457732 (POOL_CARVEOUT, see ``splitk_gemm``): the fewest rows of a one-launch split_k-4 pool slice
+#: publication that takes the right-sized carveout tile (``MUSESPARK_OPEN_SM103_TEP8_POOL_CARVEOUT_MIN_ROWS``, default
+#: 65..; VR measured a loss at 128 rows and wins above it, so 129 is the adopted floor).
+POOL_CARVEOUT_MIN_ROWS_ENV = "MUSESPARK_OPEN_SM103_TEP8_POOL_CARVEOUT_MIN_ROWS"
+POOL_CARVEOUT_MIN_ROWS = int(os.environ.get(POOL_CARVEOUT_MIN_ROWS_ENV, "").strip() or str(SPLITK_MAX_ROWS + 1))
+if not SPLITK_MAX_ROWS < POOL_CARVEOUT_MIN_ROWS <= WIDE_ONE_K4_MAX_ROWS:
+    raise ValueError(
+        f"{POOL_CARVEOUT_MIN_ROWS_ENV}={POOL_CARVEOUT_MIN_ROWS}: expected {SPLITK_MAX_ROWS + 1}..{WIDE_ONE_K4_MAX_ROWS}"
+    )
+
+
+def _pool_carveout_tactic(k: int, n: int, rows: int):
+    """The POOL_CARVEOUT tile (mma_m, mma_n, 4, stages) for a ``rows``-row pool slice, or None (off, not the pool
+    site, or below ``POOL_CARVEOUT_MIN_ROWS``). Rank-uniform: settings and the row count."""
+    if (k, n) != (UNPOOL_HIDDEN, POOL_HIDDEN // 8) or rows < POOL_CARVEOUT_MIN_ROWS:
+        return None
+    from ..gemm import splitk_gemm as sk
+
+    tactic = sk.pool_carveout_tactic()
+    if tactic is None:
+        return None
+    logger.info_once(
+        f"[musespark_open] projection_publish: t48 POOL_CARVEOUT: pool slices of {POOL_CARVEOUT_MIN_ROWS}..{WIDE_ONE_K4_MAX_ROWS} "
+        f"rows publish on the right-sized tile {dataclasses.astuple(tactic)} (carveout {sk._RIGHT_SIZED_CARVEOUT})",
+        key="musespark_open.t48.pool_carveout",
+    )
+    return dataclasses.astuple(tactic)
 
 
 #: ``MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM=1`` (default off; read at import, rank-uniform): the one-launch pool
