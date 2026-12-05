@@ -272,6 +272,18 @@ def test_deadline_from_the_landers_eta():
     clock.t = 0.61
     ready, _ = gate.advance(_live)
     assert _ids(ready) == [(3, 0)]
+    assert gate.stats.landed_over_eta == []  # none landed
+
+
+def test_landed_wait_against_the_eta():
+    clock = Clock()
+    lander = PostingLander({1: ps.LandingState.PENDING}, eta=0.1)
+    gate = ps.GenLandingGate(lander, deadline=0.2, clock=clock)
+    gate.admit(_req(1000, 31, rid=1), 31, {0: []}, fence=None)
+    clock.t = 0.15
+    lander.outcome[1] = ps.LandingState.DONE_REMOTE
+    ready, _ = gate.advance(_live)
+    assert _ids(ready) == [(1, 31)] and gate.stats.landed_over_eta == pytest.approx([1.5])
 
 
 def _gen_coordinator(lander, clock):
@@ -558,6 +570,24 @@ def test_hook_hears_the_prefill_end_release(e4p, hooks):
     req = _req(1000, 31, rid=5)
     c._ask_prefix_release_verdict(req)
     assert released == [(5, 31)] and hooks.released == [(5, 31)]
+
+
+def test_debug_digest_before_the_prefill_end_release(e4p, monkeypatch, tmp_path):
+    """TRTLLM_DISAGG_KV_DIGEST_DIR: the pages [0, k) are digested before they go (the last slice's digest no longer
+    holds them), under the request's session id."""
+    c, released, _ = _ctx_coordinator()
+    order = []
+    c._transceiver._write_kv_digest = lambda side, req, sid: order.append((side, sid, list(released)))
+    req = _req(1000, 31, rid=5)
+    req.py_disaggregated_params.disagg_request_id = 77
+    c._ask_prefix_release_verdict(req)
+    assert order == []  # off without the directory
+    monkeypatch.setenv("TRTLLM_DISAGG_KV_DIGEST_DIR", str(tmp_path))
+    req2 = _req(1000, 31, rid=6)
+    req2.py_disaggregated_params.disagg_request_id = 78
+    c._ask_prefix_release_verdict(req2)
+    assert order == [("ctx_prefill_end", 78, [(5, 31)])]  # before req2's own release
+    assert released == [(5, 31), (6, 31)]
 
 
 def test_hook_hears_the_release_at_receive(hooks):

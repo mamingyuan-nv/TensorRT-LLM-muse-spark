@@ -417,6 +417,11 @@ class DisaggTransferCoordinator:
         release = getattr(self._kv_cache_manager, "release_prefix_blocks", None)
         if release is None:
             return
+        if os.environ.get("TRTLLM_DISAGG_KV_DIGEST_DIR"):
+            # the debug KV digest of the pages about to go (the last slice's digest no longer holds [0, k))
+            write = getattr(self._transceiver, "_write_kv_digest", None)
+            if write is not None:
+                write("ctx_prefill_end", req, get_unique_rid(req))
         before = self._prefix_available_pages()
         n = release(req, k)
         after = self._prefix_available_pages()
@@ -481,7 +486,8 @@ class DisaggTransferCoordinator:
                     f"prefill end but not landed (rung 3) {st.unlanded_after_release}; deadline ms "
                     f"{prefix_stream.HoldStats._pct(st.deadline_ms)}; cancel -> quiesced ms "
                     f"{prefix_stream.HoldStats._pct(st.quiesce_ms)} pending {self._prefix_gate.cancels_pending()}; "
-                    f"freed while held {st.freed_while_held}; wait ms by outcome "
+                    f"freed while held {st.freed_while_held}; landed wait / ETA "
+                    f"{prefix_stream.HoldStats._pct(st.landed_over_eta)}; wait ms by outcome "
                     + "; ".join(f"{k} {prefix_stream.HoldStats._pct(v)}" for k, v in sorted(st.wait_ms_by.items())))
         return out
 

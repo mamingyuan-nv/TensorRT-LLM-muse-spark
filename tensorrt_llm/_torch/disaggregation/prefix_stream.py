@@ -284,6 +284,7 @@ class _Entry:
     cancelling: str = ""  # "", "timeout", "failed", "dropped"
     cancel_at: float = 0.0
     quiesced: bool = False
+    eta: Optional[float] = None  # the lander's expected seconds (None: it gave none)
 
 
 @dataclass
@@ -301,6 +302,7 @@ class GateStats:
     quiesce_ms: List[float] = field(default_factory=list)  # cancel -> CANCELLED (quiescing landers)
     deadline_ms: List[float] = field(default_factory=list)  # each admitted request's deadline (from the lander's ETA)
     freed_while_held: int = 0  # requests freed while their landing could still write their pages (must stay 0)
+    landed_over_eta: List[float] = field(default_factory=list)  # landed requests: wait / the lander's ETA
 
 
 class GenLandingGate:
@@ -342,7 +344,7 @@ class GenLandingGate:
         budget = self.deadline
         if eta is not None:
             budget = max(self.deadline, self.ETA_FACTOR * float(eta))
-        self.entries[rid] = _Entry(req, k, now + budget, fence, now)
+        self.entries[rid] = _Entry(req, k, now + budget, fence, now, eta=None if eta is None else float(eta))
         self.stats.admitted += 1
         self.stats.deadline_ms.append(budget * 1e3)
 
@@ -415,6 +417,8 @@ class GenLandingGate:
             self.stats.landed[outcome] += 1
         del self.entries[rid]
         waited = (now - e.started) * 1e3
+        if k and e.eta:
+            self.stats.landed_over_eta.append(waited / (e.eta * 1e3))
         self.stats.wait_ms.append(waited)
         self.stats.wait_ms_by.setdefault(outcome, []).append(waited)
         ready.append((e.req, k, e.fence))
