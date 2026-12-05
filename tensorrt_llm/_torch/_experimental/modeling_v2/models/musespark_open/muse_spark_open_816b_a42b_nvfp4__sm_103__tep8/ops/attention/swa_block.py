@@ -3031,12 +3031,37 @@ def _cl8r_requests(v: str) -> frozenset:
 _CL8R_REQUESTS = _cl8r_requests(_sm107_env("MUSESPARK_OPEN_SM103_TEP8_SWA_CL8_ROWSPLIT", ""))
 _CL8R_KERNEL = r"""
 // ======== swa_cl8r: swa_cl8's statements, two 8-CTA clusters per (request, KV head), four tokens each
-// (grid 8 x 2 HKV x requests; blockIdx.y = 2 h + r, cluster r has the tokens 4r .. 4r + 3)
+// (grid 8 x 2 HKV x requests; blockIdx.y = 2 h + r, cluster r has the tokens 4r .. 4r + 3). Two of swa_cl8f's
+// structures, each the same operations on the same operands: the window mask is the QK accumulators' initial value
+// (-inf / 0, set before the dependency wait; x + 0 = x, -inf + finite = -inf, K and Q are finite E4M3), and the q prep
+// runs on warps 0-7 with eight lanes a row (prep16's sums split over one more lane bit; fp32 addition commutes)
 #define TPR 4                          // tokens per cluster
 #define MHR (GQ / 2)                   // query heads of the one token a CTA merges
 #define NAWR 4                         // attention warps: row block (2) x key half (2)
 #define RECV_BYTES_R (S * MHR * 66 * 4)  // 8 senders x 4 rows x (64 O + m + l)
 static_assert(S == 8 && NPART == 8 && KEYS == 288 && RM == 8, "swa_cl8r runs swa_cl8's partitions");
+// prep16 on 8 of a row's 16 dims (lane bit 0 = which 8): its sl[j], then the same additions in the same order
+__device__ __forceinline__ void prep8r(const float* x, float* y, float eps, float scale, const float* cs_row, int qt,
+                                       int j, int rope) {
+  float s = f_add(f_mul(x[0], x[0]), f_mul(x[1], x[1]));
+#pragma unroll
+  for (int e = 2; e < 8; ++e) s = f_add(s, f_mul(x[e], x[e]));
+  const float u = f_add(s, __shfl_xor_sync(0xffffffffu, s, 1));   // sl[0] + sl[1]
+  const float v = f_add(u, __shfl_xor_sync(0xffffffffu, u, 2));
+  const float total = f_add(v, __shfl_xor_sync(0xffffffffu, v, 4));
+  const float inv = f_rsqrt(f_add(f_mul(total, 0.015625f), eps));
+#pragma unroll
+  for (int i = 0; i < 8; ++i) y[i] = bf16r(f_mul(bf16r(f_mul(x[i], inv)), scale));
+  if (rope) {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float c = cs_row[qt * 8 + 4 * j + p], sn = cs_row[32 + qt * 8 + 4 * j + p];
+      const float e = y[2 * p], od = y[2 * p + 1];
+      y[2 * p] = bf16r(f_fma_ftz(e, c, f_mul_ftz(-od, sn)));
+      y[2 * p + 1] = bf16r(f_fma_ftz(od, c, f_mul_ftz(e, sn)));
+    }
+  }
+}
 extern "C" __global__ void __launch_bounds__(NT, 1)
 swa_cl8r(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, const int* __restrict__ bt,
          long long bt_req_stride, long long bt_kv_stride, const int* __restrict__ seq_lens,
@@ -3109,6 +3134,25 @@ swa_cl8r(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, c
       }
     }
   }
+  // the attention warps' QK accumulators: -inf for keys outside the row's range, else 0 (warp = row block x key half)
+  float sa[18][4];
+  if (warp < NAWR) {
+    const int rb = warp & 1, kh = warp >> 1, c4 = lane & 3;
+    const int t_lo = T0 + 2 * rb, t_hi = t_lo + 1;
+    const int qp_lo = past + t_lo, qp_hi = past + t_hi;
+    const int jlo_lo = max(lo, qp_lo - WINDOW + 1), jhi_lo = t_lo < M ? qp_lo : -1;
+    const int jlo_hi = max(lo, qp_hi - WINDOW + 1), jhi_hi = t_hi < M ? qp_hi : -1;
+    const int kbase = key0 + kh * 144;
+#pragma unroll
+    for (int n = 0; n < 18; ++n) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int j = kbase + 8 * n + 2 * c4 + e;
+        sa[n][e] = (unsigned)(j - jlo_lo) > (unsigned)(jhi_lo - jlo_lo) ? NEG_INF : 0.f;
+        sa[n][2 + e] = (unsigned)(j - jlo_hi) > (unsigned)(jhi_hi - jlo_hi) ? NEG_INF : 0.f;
+      }
+    }
+  }
   // ---------------- the dependency wait: the QKV projection (q, k, v and the gate) from here on
   if (pdl) {
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -3123,19 +3167,20 @@ swa_cl8r(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, c
                                                  (long long)(h * GQ + mh) * gate_head_stride + 2 * lane);
     gv0 = bf2f(g2); gv1 = bf2f(g2 >> 16);
   }
-  // query rows (warps 0-3): local row = (token - T0) * 8 + query head, four threads per row; warps 0-7 stage the
-  // window's K/V tiles (the q loads are issued first, the tiles written while they are in flight, then the prep runs)
+  // query rows (warps 0-7): local row = (token - T0) * 8 + query head, eight threads per row (quarter qt, half jq);
+  // warps 0-7 also stage the window's K/V tiles (the q loads are issued first, the tiles written while they are in
+  // flight, then the prep runs)
   if (warp < 8) {
-    const int row = tid >> 2, qt = tid & 3, t = T0 + (row >> 3), qh = h * GQ + (row & 7);
-    const bool qrow = warp < NAWR;
-    float x[16], y[16];
-    if (qrow) {
-      if (t < M) {
-        load16_bf16(qkv + (long long)(req * M + t) * qkv_stride + (long long)qh * q_stride + qt * 16, x);
-      } else {
+    const int row = tid >> 3, qt = (tid >> 1) & 3, jq = tid & 1, t = T0 + (row >> 3), qh = h * GQ + (row & 7);
+    float x[8], y[8];
+    if (t < M) {
+      const uint4 v = *reinterpret_cast<const uint4*>(qkv + (long long)(req * M + t) * qkv_stride +
+                                                      (long long)qh * q_stride + qt * 16 + 8 * jq);
+      x[0] = bf2f(v.x); x[1] = bf2f(v.x >> 16); x[2] = bf2f(v.y); x[3] = bf2f(v.y >> 16);
+      x[4] = bf2f(v.z); x[5] = bf2f(v.z >> 16); x[6] = bf2f(v.w); x[7] = bf2f(v.w >> 16);
+    } else {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) x[i] = 0.f;
-      }
+      for (int i = 0; i < 8; ++i) x[i] = 0.f;
     }
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
@@ -3154,18 +3199,16 @@ swa_cl8r(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, c
         *reinterpret_cast<uint4*>(smem + SV_OFF + swz(krow, 2 * part + 1)) = b;
       }
     }
-    if (qrow) {
-      prep16(x, y, prep_eps, q_scale, cs + (t < M ? t : 0) * 64, qt, rope);
-      u32 q8[4];
+    prep8r(x, y, prep_eps, q_scale, cs + (t < M ? t : 0) * 64, qt, jq, rope);
+    u32 q8[2];
 #pragma unroll
-      for (int p = 0; p < 8; ++p) {
-        float a = 0.f, b = 0.f;
-        if (t < M) { a = bf16r(f_mul(y[2 * p], sb)); b = bf16r(f_mul(y[2 * p + 1], sb)); }
-        const u32 e = e4m3x2(a, b);
-        if (p & 1) q8[p >> 1] |= e << 16; else q8[p >> 1] = e;
-      }
-      *reinterpret_cast<uint4*>(smem + SQ_OFF + swz8(row, qt)) = make_uint4(q8[0], q8[1], q8[2], q8[3]);
+    for (int p = 0; p < 4; ++p) {
+      float a = 0.f, b = 0.f;
+      if (t < M) { a = bf16r(f_mul(y[2 * p], sb)); b = bf16r(f_mul(y[2 * p + 1], sb)); }
+      const u32 e = e4m3x2(a, b);
+      if (p & 1) q8[p >> 1] |= e << 16; else q8[p >> 1] = e;
     }
+    *reinterpret_cast<uint2*>(smem + SQ_OFF + swz8(row, qt) + 8 * jq) = make_uint2(q8[0], q8[1]);
   }
   // the step's keys (warp 8) and values (warp 9) on this CTA's pages, four lanes per token, into this CTA's shared
   // memory; cluster 0 also appends them to the cache
@@ -3220,12 +3263,6 @@ swa_cl8r(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, c
   const int t_lo = T0 + 2 * rb, t_hi = t_lo + 1;
   const int qp_lo = past + t_lo, qp_hi = past + t_hi;
   // the keys row t attends: [max(lo, qp - WINDOW + 1), qp] (empty for t >= M)
-  const int jlo_lo = max(lo, qp_lo - WINDOW + 1), jhi_lo = t_lo < M ? qp_lo : -1;
-  const int jlo_hi = max(lo, qp_hi - WINDOW + 1), jhi_hi = t_hi < M ? qp_hi : -1;
-  const int kbase = key0 + kh * 144;
-  float sa[18][4];
-#pragma unroll
-  for (int n = 0; n < 18; ++n) sa[n][0] = sa[n][1] = sa[n][2] = sa[n][3] = 0.f;
   {
     const u32 sk = sm32(smem + SK_OFF);
 #pragma unroll
@@ -3241,21 +3278,11 @@ swa_cl8r(const u16* PRODUCED qkv, long long qkv_stride, u8* __restrict__ pool, c
       }
     }
   }
-  // mask (only tiles that straddle a row's range), softmax over the warp's 144 keys; the scale (> 0) is folded
-  // into the exponent: p = 2^(s * qk_scale - m * qk_scale)
+  // softmax over the warp's 144 keys (masked from the start); the scale (> 0) is folded into the exponent:
+  // p = 2^(s * qk_scale - m * qk_scale)
   float m_lo = NEG_INF, m_hi = NEG_INF;
 #pragma unroll
   for (int n = 0; n < 18; ++n) {
-    const int jt = kbase + 8 * n;
-    const bool in_lo = jt >= jlo_lo && jt + 7 <= jhi_lo, in_hi = jt >= jlo_hi && jt + 7 <= jhi_hi;
-    if (!(in_lo && in_hi)) {
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int j = jt + 2 * c4 + e;
-        if ((unsigned)(j - jlo_lo) > (unsigned)(jhi_lo - jlo_lo)) sa[n][e] = NEG_INF;
-        if ((unsigned)(j - jlo_hi) > (unsigned)(jhi_hi - jlo_hi)) sa[n][2 + e] = NEG_INF;
-      }
-    }
     m_lo = fmaxf(m_lo, fmaxf(sa[n][0], sa[n][1]));
     m_hi = fmaxf(m_hi, fmaxf(sa[n][2], sa[n][3]));
   }
