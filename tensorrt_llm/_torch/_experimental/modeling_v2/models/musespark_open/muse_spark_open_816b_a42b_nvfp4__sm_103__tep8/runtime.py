@@ -980,6 +980,123 @@ class _PrepareStager:
         return (input_ids.data_ptr(), position_ids.data_ptr(), n)
 
 
+#: ``MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A=1`` (default off): two copy-engine operations less between two decode graphs.
+#: (1) ``SpecMetadata._upload_batch_slot_ids`` (one pinned host-to-device copy of the batch's slot ids per step, issued
+#: before the step's input window opens) is not reissued when it would write the words the table already holds: the
+#: same slot ids into the same rows of the same table, which nothing else writes; the earlier copy of those words
+#: precedes every reader on the same stream. (2) ``DFlashWorker._poll_alloc_refusals`` (one device-to-host copy of the
+#: drafter's refused-rows counter per step) runs every ``_BOUNDARY_A_POLL_STEPS`` steps and on every change of the
+#: worker's request set instead of every step: the same counter, the same reads and warnings, at most that many steps
+#: later. Both are installed per object the first time a step's window is asked for (``StepInputStaging``).
+_BOUNDARY_A = os.environ.get("MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A", "0") == "1"
+_BOUNDARY_A_POLL_STEPS = max(1, int(os.environ.get("MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A_POLL_STEPS", "64")))
+_BOUNDARY_A_LOG_EVERY = 20000
+#: ``MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A_CHECK=1`` (A/B only): every skipped slot-id upload also uploads the slot ids into
+#: a scratch row and counts, on the device, the steps whose table differs from them; the counts are logged every
+#: ``_BOUNDARY_A_LOG_EVERY`` uploads (read from a pinned copy queued at the previous log, no host sync).
+_BOUNDARY_A_CHECK = os.environ.get("MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A_CHECK", "0") == "1"
+
+
+class _StepBoundaryA:
+    """``MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A``: wraps the slot-id upload of each speculative metadata object and the
+    refused-rows poll of the DFlash worker, once each (instance attributes; the classes are untouched)."""
+
+    def __init__(self) -> None:
+        self.counts: Counter = Counter()
+        self._metadata_ids: set = set()
+        self._worker_ids: set = set()
+        #: ``_BOUNDARY_A_CHECK``: [checked steps, steps whose table differed] on the device, and its pinned mirror.
+        self._check: Optional[torch.Tensor] = None
+        self._check_host: Optional[torch.Tensor] = None
+
+    def attach(self, spec_metadata: Any) -> None:
+        if spec_metadata is None:
+            return
+        if id(spec_metadata) not in self._metadata_ids and callable(
+            getattr(spec_metadata, "_upload_batch_slot_ids", None)
+        ):
+            self._metadata_ids.add(id(spec_metadata))
+            self._wrap_slot_ids(spec_metadata)
+        worker = getattr(spec_metadata, "_dflash_worker", None)
+        if (
+            worker is not None
+            and id(worker) not in self._worker_ids
+            and callable(getattr(worker, "_poll_alloc_refusals", None))
+        ):
+            self._worker_ids.add(id(worker))
+            self._wrap_refusal_poll(worker)
+
+    def _note(self, key: str) -> None:
+        self.counts[key] += 1
+        total = self.counts["slot-id uploads skipped"] + self.counts["slot-id uploads issued"]
+        if key.startswith("slot-id") and total % _BOUNDARY_A_LOG_EVERY == 0:
+            check = ""
+            if self._check_host is not None:
+                checked, differed = (int(v) for v in self._check_host.tolist())
+                check = f", check: {differed} of {checked} skipped uploads differ from the table"
+                self._check_host.copy_(self._check, non_blocking=True)
+            logger.info(f"[musespark_open] step_boundary_a counts {dict(self.counts)}{check}")
+
+    def _check_skip(self, table: torch.Tensor, slot_ids: list) -> None:
+        """``_BOUNDARY_A_CHECK``: compare the table's rows with the slot ids the skipped upload would have written."""
+        if self._check is None:
+            self._check = torch.zeros(2, dtype=torch.int64, device=table.device)
+            self._check_host = torch.zeros(2, dtype=torch.int64, pin_memory=prefer_pinned())
+        ref = torch.tensor(slot_ids, dtype=table.dtype, pin_memory=prefer_pinned()).to(
+            table.device, non_blocking=True
+        )
+        self._check[0] += 1
+        self._check[1] += (table[: len(slot_ids)] != ref).any().to(torch.int64)
+
+    def _wrap_slot_ids(self, metadata: Any) -> None:
+        native = metadata._upload_batch_slot_ids  # the bound method
+        last: list = [None]
+
+        def upload(slot_ids: list) -> None:
+            table = getattr(metadata, "batch_slot_ids", None)
+            if table is None or torch.cuda.is_current_stream_capturing():
+                last[0] = None
+                return native(slot_ids)
+            key = (table.data_ptr(), tuple(int(s) for s in slot_ids))
+            if key == last[0]:
+                if _BOUNDARY_A_CHECK:
+                    self._check_skip(table, slot_ids)
+                self._note("slot-id uploads skipped")
+                return None
+            last[0] = None  # set only once the native write is issued
+            native(slot_ids)
+            last[0] = key
+            self._note("slot-id uploads issued")
+            return None
+
+        metadata._upload_batch_slot_ids = upload
+        logger.info(
+            f"[musespark_open] step_boundary_a: {type(metadata).__name__}._upload_batch_slot_ids skips a rewrite of "
+            "the slot ids its table already holds"
+        )
+
+    def _wrap_refusal_poll(self, worker: Any) -> None:
+        native = worker._poll_alloc_refusals  # the bound method
+        state = {"steps": 0, "requests": None}
+
+        def poll() -> None:
+            requests = frozenset(getattr(worker, "_req_to_slot", None) or ())
+            state["steps"] += 1
+            if state["steps"] < _BOUNDARY_A_POLL_STEPS and requests == state["requests"]:
+                self.counts["refusal polls deferred"] += 1
+                return None
+            state["steps"] = 0
+            state["requests"] = requests
+            self.counts["refusal polls"] += 1
+            return native()
+
+        worker._poll_alloc_refusals = poll
+        logger.info(
+            f"[musespark_open] step_boundary_a: DFlash refused-rows counter polled every {_BOUNDARY_A_POLL_STEPS} "
+            "steps and on every change of the request set"
+        )
+
+
 class StepInputStaging:
     """The model's ``StepInputStagerSource``: one ``_PrepareStager`` window per eligible step."""
 
@@ -1002,6 +1119,8 @@ class StepInputStaging:
         self.blocks_memo: Optional[_BlockOffsetsMemo] = (
             _BlockOffsetsMemo() if incremental_blocks else None
         )
+        #: ``MUSESPARK_OPEN_TEP8_STEP_BOUNDARY_A``'s wrappers, or None.
+        self.boundary_a: Optional[_StepBoundaryA] = _StepBoundaryA() if _BOUNDARY_A else None
 
     def ineligible(
         self,
@@ -1085,6 +1204,8 @@ class StepInputStaging:
             both metadata objects; or None when ``ineligible`` names a reason
             (logged once per reason).
         """
+        if self.boundary_a is not None:
+            self.boundary_a.attach(spec_metadata)
         reason = self.ineligible(
             runner,
             requests,
