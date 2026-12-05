@@ -3503,11 +3503,68 @@ def _cl8_check(r):
     return r[1] if len(r) == 2 else r[1:]
 
 
+#: ``MUSESPARK_OPEN_SM103_TEP8_SWA_CL8_MASKINIT=1`` (default off): the TEP8 one-CTA swa_cl8 build (2 KV heads, the
+#: 180 KB build of up to 15 co-resident clusters) starts its QK accumulators from the window mask (-inf outside the
+#: row's key range, else 0), set by the attention warps before the dependency wait, and drops the mask pass after QK
+#: (x + 0 = x, -inf + finite = -inf; K and Q are finite E4M3): the same bits. The two-CTA build (102 registers a thread,
+#: already spilling) and the TEP4 build keep the plain source.
+_CL8_MASKINIT = _sm107_env("MUSESPARK_OPEN_SM103_TEP8_SWA_CL8_MASKINIT", "0") == "1"
+
+
+def _cl8m_src() -> str:
+    """``_CL8_SRC`` with the window mask as the CL8 (S = 8) QK accumulators' initial value (``_CL8_MASKINIT``)."""
+    s = _CL8_SRC
+    wait = "  TSTAMP(1);\n  // ---------------- the dependency wait"
+    init = """#if S == 8
+  // the attention warps' QK accumulators: -inf for keys outside the row's range, else 0 (warp = row block x key half)
+  float sa[18][4];
+  if (warp < 8) {
+    const int rb = warp & 3, kh = warp >> 2, c4 = lane & 3;
+    const int t_lo = 2 * rb, t_hi = t_lo + 1;
+    const int qp_lo = past + t_lo, qp_hi = past + t_hi;
+    const int jlo_lo = max(lo, qp_lo - WINDOW + 1), jhi_lo = t_lo < M ? qp_lo : -1;
+    const int jlo_hi = max(lo, qp_hi - WINDOW + 1), jhi_hi = t_hi < M ? qp_hi : -1;
+    const int kbase = key0 + kh * 144;
+#pragma unroll
+    for (int n = 0; n < 18; ++n) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int j = kbase + 8 * n + 2 * c4 + e;
+        sa[n][e] = (unsigned)(j - jlo_lo) > (unsigned)(jhi_lo - jlo_lo) ? NEG_INF : 0.f;
+        sa[n][2 + e] = (unsigned)(j - jlo_hi) > (unsigned)(jhi_hi - jlo_hi) ? NEG_INF : 0.f;
+      }
+    }
+  }
+#endif
+"""
+    zero = ("  float sa[18][4];\n#pragma unroll\n  for (int n = 0; n < 18; ++n) sa[n][0] = sa[n][1] = sa[n][2] = sa[n][3] = 0.f;\n"
+            "  if (CL8_ABL != 1) {")
+    mask = """    const int jt = kbase + 8 * n;
+    const bool in_lo = jt >= jlo_lo && jt + 7 <= jhi_lo, in_hi = jt >= jlo_hi && jt + 7 <= jhi_hi;
+    if (!(in_lo && in_hi)) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int j = jt + 2 * c4 + e;
+        if ((unsigned)(j - jlo_lo) > (unsigned)(jhi_lo - jlo_lo)) sa[n][e] = NEG_INF;
+        if ((unsigned)(j - jlo_hi) > (unsigned)(jhi_hi - jlo_hi)) sa[n][2 + e] = NEG_INF;
+      }
+    }
+    m_lo = fmaxf(m_lo, fmaxf(sa[n][0], sa[n][1]));"""
+    for old, new in ((wait, init + wait), (zero, "  if (CL8_ABL != 1) {"),
+                     (mask, "    m_lo = fmaxf(m_lo, fmaxf(sa[n][0], sa[n][1]));")):
+        assert s.count(old) == 1, old[:60]
+        s = s.replace(old, new)
+    return s
+
+
 def _cl8_function(device: torch.device, pos64: bool, hkv: int, ctas: int = 1):
     """The compiled CL8 kernel of ``device`` (int64 or int32 position ids: two compile-time builds; ``hkv`` KV heads
     per rank: 4 at tep4, 2 at tep8); ``None`` if it is not compiled yet and a capture is running."""
     index = device.index if device.index is not None else torch.cuda.current_device()
     key = (index, bool(pos64), int(hkv)) if ctas == 1 else (index, bool(pos64), int(hkv), int(ctas))
+    maskinit = _CL8_MASKINIT and ctas == 1 and hkv == 2
+    if maskinit:
+        key = key + ("maskinit",)
     fn = _CL8_FN.get(key)
     if fn is not None:
         return fn
@@ -3525,7 +3582,7 @@ def _cl8_function(device: torch.device, pos64: bool, hkv: int, ctas: int = 1):
 
     major, minor = torch.cuda.get_device_capability(index)
     src = (
-        _CL8_SRC
+        (_cl8m_src() if maskinit else _CL8_SRC)
         if ctas == 1
         else _CL8_SRC.replace("__launch_bounds__(NT, 1)", f"__launch_bounds__(NT, {int(ctas)})")
     )
@@ -3579,6 +3636,8 @@ def _cl8_function(device: torch.device, pos64: bool, hkv: int, ctas: int = 1):
         head, heads = f"[musespark_open] swa_block CL8: MUSESPARK_OPEN_SWA_CL8={_SWA_CL8}", ""
     else:
         head = f"[musespark_open] swa_block CL8 (TEP8): MUSESPARK_OPEN_TEP8_SWA_CL8={_TEP8_SWA_CL8}"
+        if maskinit:
+            head += " MUSESPARK_OPEN_SM103_TEP8_SWA_CL8_MASKINIT=1 (mask as the QK initial value)"
         heads = f"{int(hkv)} KV heads per rank, "
     _cl8_log(
         f"{head} compiled for sm_{major}{minor} on "
