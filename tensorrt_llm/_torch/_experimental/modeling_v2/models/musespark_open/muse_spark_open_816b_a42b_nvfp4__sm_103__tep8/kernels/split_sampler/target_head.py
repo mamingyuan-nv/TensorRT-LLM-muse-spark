@@ -111,6 +111,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenLogi
 from tensorrt_llm._torch.modules import low_m_gemm as _low_m
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.logit_soft_cap import soft_capped_logits
+from tensorrt_llm._torch.speculative import verify_dump as _verify_dump
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.logger import logger
 
@@ -482,6 +483,13 @@ class TargetHead:
         self.pending_sv = False
         self.shard = int(lm_head.weight.shape[0])
         self.vocab = self.shard * int(mapping.tp_size)
+        # TLLM_VERIFY_DUMP (speculative.verify_dump, a debug dump, off unless set): the device buffers each produced step
+        # writes this rank's vocabulary range into, sized for the widest head and allocated before any capture.
+        self.dump = None
+        if _verify_dump.ARMED:
+            self.dump = _verify_dump.register(
+                max(int(_hs.WIDE_MAX_ROWS), int(SHARDED_VERIFY_MAX_ROWS), int(self.max_rows)), self.device, int(mapping.rank)
+            )
         if SHARDED_VERIFY:
             from ...ops.spec import sharded_verify as _sv
 
@@ -621,6 +629,7 @@ class TargetHead:
             self.pending_sv = True
             self.pending_inbox = False
             self.pending = logits
+            self._dump_rows(local, full=False)
             return logits
         if self.vp is not None and _hs.VP_MIN_ROWS <= rows <= self.vp.max_rows:
             # The built-in Linear.forward's local GEMM (column-parallel: apply_linear, then the
@@ -632,6 +641,7 @@ class TargetHead:
             self.pending_local = local
             self.pending_inbox = False
             self.pending = logits
+            self._dump_rows(local, full=False)
             return logits
         if self.workspace is not None and rows == GATHER_ROWS:
             admitted, fork = context_kv_head_fork(lm_head)
@@ -648,14 +658,27 @@ class TargetHead:
                 fork.fire("head")
             logits = self.workspace.gathered[:rows]
             self.pending_inbox = True
+            self._dump_rows(self.workspace.slot(rows), full=False)
         elif self.multimem is not None and self.multimem.takes(hidden_states, lm_head):
             logits = self.multimem(lm_head, hidden_states)
             self.pending_inbox = False
+            self._dump_rows(logits, full=True)
         else:
             logits = lm_head(hidden_states)
             self.pending_inbox = False
+            self._dump_rows(logits, full=True)
         self.pending = logits
         return logits
+
+    def _dump_rows(self, out: torch.Tensor, full: bool) -> None:
+        """TLLM_VERIFY_DUMP: this rank's vocabulary range of the step's head output (``full``: the gathered row, else the
+        rank's own shard) into the dump buffers (device operations only, so a captured graph replays them)."""
+        if self.dump is None:
+            return
+        rank = int(self.mapping.tp_rank)
+        if full:
+            out = out[:, rank * self.shard:(rank + 1) * self.shard]
+        _verify_dump.fill(self.dump, out, rank * self.shard, self.multiplier, self.soft_cap)
 
     def owns(self, logits) -> bool:
         return self.pending is not None and logits is self.pending

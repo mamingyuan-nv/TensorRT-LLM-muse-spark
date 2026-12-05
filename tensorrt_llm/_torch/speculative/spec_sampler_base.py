@@ -45,6 +45,7 @@ from ..pyexecutor.sampler.penalties import has_occurrence_penalty
 from ..pyexecutor.sampler.sampler_common import _request_get_sampling_params, top_p_decay_active
 from ..pyexecutor.sampler.sampler_features import handle_stop_criteria
 from ..pyexecutor.scheduler import ScheduledRequests
+from . import verify_dump as _verify_dump
 
 # Rejection messages for the sampling features the one-model speculative path
 # cannot honor. They are module constants because two places raise them: the
@@ -149,6 +150,9 @@ class SampleStateSpec(SampleState):
     # instead would see the NEXT step's buffer, which update_requests itself
     # installs.
     draft_lens: Optional[list[int]] = None
+    # TLLM_VERIFY_DUMP (speculative.verify_dump): the pinned ring slot sample_async copied this step's head rows into,
+    # None when the dump is off or the step was not pure decode.
+    verify_dump: Optional[tuple] = None
 
 
 class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
@@ -370,10 +374,15 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                         "the executed window, original proposals, and token storage"
                     )
 
+        dump_steps = [] if state.verify_dump is not None else None
         for req_idx, req in enumerate(state.requests):
             if req.state == LlmRequestState.GENERATION_COMPLETE:
+                if dump_steps is not None:
+                    dump_steps.append((req, 0, []))
                 continue
             num_new_tokens = new_tokens_lens_list[req.py_seq_slot]
+            if dump_steps is not None:
+                dump_base, dump_toks = req.get_num_tokens(beam_idx), []
             # new_tokens is sized to this bound, and add_token indexes a plain
             # host-side list, so a violation would otherwise surface as an
             # opaque IndexError.
@@ -383,11 +392,15 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             )
             for i in range(num_new_tokens):
                 new_token = add_token(req, new_tokens, beam_idx=beam_idx, step=i)
+                if dump_steps is not None:
+                    dump_toks.append(new_token)
                 if handle_stop_criteria(
                     req, new_token, max_seq_len=self.max_seq_len, beam_idx=beam_idx
                 ):
                     break
             req.py_num_accepted_draft_tokens = num_new_tokens - 1
+            if dump_steps is not None:
+                dump_steps.append((req, dump_base, dump_toks))
             # Pair the acceptance count with the draft count of the SAME step,
             # snapshotted at sample_async time: _request_common_handling below
             # replaces py_draft_tokens with the next step's buffer, so its
@@ -573,6 +586,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                     self._copy_to_host(o_verify_lens) if o_verify_lens is not None else None
                 ),
             )
+        verify_dump_slot = None
+        if _verify_dump.ARMED and not scheduled_requests.context_requests:
+            verify_dump_slot = _verify_dump.copy_step()
         sampler_event = self._record_sampler_event()
 
         # Add dummy draft tokens to context requests for KV cache preparation
@@ -586,4 +602,5 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             sampler_event=sampler_event,
             runtime_draft_len=runtime_draft_len,
             draft_lens=draft_lens,
+            verify_dump=verify_dump_slot,
         )
