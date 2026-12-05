@@ -71,6 +71,7 @@ mapping; the TEP16 switches keep arming TP16 only.
 from __future__ import annotations
 
 import ctypes
+import os
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -114,6 +115,29 @@ TOP_K = 8
 ROUTE_MIN_ROWS = int(_sm107_env("MUSESPARK_OPEN_TEP16_ROUTER_PUSH_ROUTE_MIN_ROWS", "1"))
 #: Step A v2: calls of at most this many rows route per row in every CTA of the cluster; v1 above.
 ROUTE_ROW_MAX = int(_sm107_env("MUSESPARK_OPEN_TEP16_ROUTER_PUSH_ROUTE_ROW_MAX", "64"))
+#: t48 port of VR 5008b2a09a / 2080e3d20a (L18, ``tep8_router_push``'s EARLY_TRIGGER / EARLY_TRIGGER_MIN_ROWS):
+#: ``MUSESPARK_OPEN_SM103_TEP8_ROUTER_PUSH_EARLY_TRIGGER=1`` (default off, in no defaults table) compiles the TP8 routed
+#: build with ``-DEARLY_TRIGGER=1``: every CTA executes ``griddepcontrol.launch_dependents`` right after its dependency
+#: wait instead of at its end, so the push's PDL dependent (the ring-buddy placement, whose first statement is
+#: ``griddepcontrol.wait`` under ``MUSESPARK_OPEN_TEP8_RB_PDL``) is launched while the push runs. Launch timing only: the
+#: same bits. ``MUSESPARK_OPEN_SM103_TEP8_ROUTER_PUSH_EARLY_TRIGGER_MIN_ROWS`` (1..384, default 1: every routed call):
+#: routed calls of fewer rows run a second routed build compiled without it (the served trigger). VR (Hecate 1266840 /
+#: 1269195): -0.075..-0.094 ms/step at 64..72 rows, +0.025 at 48 rows, neutral at 96..128.
+TEP8_EARLY_TRIGGER_ENV = "MUSESPARK_OPEN_SM103_TEP8_ROUTER_PUSH_EARLY_TRIGGER"
+TEP8_EARLY_TRIGGER_MIN_ROWS_ENV = "MUSESPARK_OPEN_SM103_TEP8_ROUTER_PUSH_EARLY_TRIGGER_MIN_ROWS"
+_EARLY_VALUE = os.environ.get(TEP8_EARLY_TRIGGER_ENV, "").strip()
+if _EARLY_VALUE not in ("", "0", "1"):
+    raise ValueError(f"{TEP8_EARLY_TRIGGER_ENV}={_EARLY_VALUE!r}: expected 0 or 1")
+TEP8_EARLY_TRIGGER = _EARLY_VALUE == "1"
+TEP8_EARLY_TRIGGER_MIN_ROWS = int(os.environ.get(TEP8_EARLY_TRIGGER_MIN_ROWS_ENV, "").strip() or "1")
+if not 1 <= TEP8_EARLY_TRIGGER_MIN_ROWS <= MAX_ROWS:
+    raise ValueError(f"{TEP8_EARLY_TRIGGER_MIN_ROWS_ENV}={TEP8_EARLY_TRIGGER_MIN_ROWS}: expected 1..{MAX_ROWS}")
+
+
+def route_extra(world: int, early: bool = True) -> Tuple[str, ...]:
+    """The routed build's extra NVRTC options: ``-DEARLY_TRIGGER=1`` for the early dependents trigger (TP8 only;
+    ``early`` False: never, the build of the calls below ``TEP8_EARLY_TRIGGER_MIN_ROWS``)."""
+    return ("-DEARLY_TRIGGER=1",) if early and TEP8_EARLY_TRIGGER and world == 8 else ()
 #: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL`` naming ``push128`` (default off; ``ops/moe/route_tail``): a TEP8 call the routed
 #: build cannot keep resident (the v1 routing tile, [16][256] floats, leaves one CTA per SM: 15 resident clusters, 113..128
 #: rows need 16) routes in the per-row-only build (``ROUTE_SMALL``: the v2 epilogue at every row count, its [3][256]
@@ -199,6 +223,9 @@ static_assert(ilog2(NCH) < 6, "K tree depth");
 #endif
 #ifndef ROUTE_SMALL
 #define ROUTE_SMALL 0  // per-row routing only (v2 at every row count): the routing scratch is [3][E], not [BM][E]
+#endif
+#ifndef EARLY_TRIGGER
+#define EARLY_TRIGGER 0
 #endif
 #if ROUTE
 // The weight sum's shuffle partners (element xor distances), the routing kernel's tree for a [256] FP32 sum with 2
@@ -436,6 +463,11 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   asm volatile("cp.async.commit_group;" ::: "memory");
   asm volatile("griddepcontrol.wait;" ::: "memory");
   STAMP(1);
+#if EARLY_TRIGGER
+  // the dependent (the ring-buddy placement) launches now and waits in its own griddepcontrol.wait for this
+  // grid's completion; it fires once every CTA of the push has executed it (all resident by then)
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   if (crank == 0 && t == 0) {
     const u32 old = atomicAdd(rbcnt + cid, 1u);
     s_buf = old & 1u;
@@ -892,6 +924,8 @@ class RouterPush:
         tpls: Tuple[int, ...] = TPLS,
     ):
         self.world, self.rank, self.device = world, rank, device
+        #: EARLY_TRIGGER_MIN_ROWS > 1: the routed build without the early trigger, for the calls below the floor
+        self.route_late_kernel: Optional[Kernel] = None
         self.gather, self.gather_mc = int(uc_ptr), int(mc_ptr)
         self.kernels = [Kernel(device.index, world, cluster, tpl) for tpl in tpls]
         self.kernel = self.kernels[0]
@@ -907,9 +941,31 @@ class RouterPush:
     def route_build(self) -> Kernel:
         if self.route_kernel is None:
             self.route_kernel = Kernel(
-                self.device.index, self.world, self.cluster, self.kernel.tpl, route=True
+                self.device.index,
+                self.world,
+                self.cluster,
+                self.kernel.tpl,
+                route=True,
+                extra=route_extra(self.world),
             )
+            if TEP8_EARLY_TRIGGER and TEP8_EARLY_TRIGGER_MIN_ROWS > 1 and self.world == 8:
+                self.route_late_kernel = Kernel(
+                    self.device.index,
+                    self.world,
+                    self.cluster,
+                    self.kernel.tpl,
+                    route=True,
+                    extra=route_extra(self.world, early=False),
+                )
         return self.route_kernel
+
+    def route_build_for(self, rows: int) -> Kernel:
+        """The routed build of a ``rows``-row call: the served-trigger build below ``TEP8_EARLY_TRIGGER_MIN_ROWS``
+        (when one was built), else ``route_build`` (same bits either way; rank-uniform: settings and the row count)."""
+        k = self.route_build()
+        if rows < TEP8_EARLY_TRIGGER_MIN_ROWS and self.route_late_kernel is not None:
+            return self.route_late_kernel
+        return k
 
     def route_small_build(self) -> Kernel:
         if self.route_small_kernel is None:
@@ -983,7 +1039,7 @@ class RouterPush:
         rargs = None
         if route is not None:
             bias, eps, sel, wts = route
-            k = self.route_small_build() if route_small else self.route_build()
+            k = self.route_small_build() if route_small else self.route_build_for(rows)
             if not k.fits(rows):
                 raise RuntimeError(
                     f"tp_router_push: the routed build does not keep {rows} rows resident"
@@ -1091,7 +1147,13 @@ def _push_for(mapping, x: torch.Tensor, weight: torch.Tensor) -> Optional[Router
                 f"[musespark_open] router push + routing: rank {mapping.tp_rank} also writes the routing "
                 f"method's top-8 selection and weights (bit for bit _full_routing_kernel, TORCH_ORDER off, up to 128 "
                 f"rows; per row in every cluster CTA up to {ROUTE_ROW_MAX} rows) into the routing memo; routed build {r.regs} regs, {r.local_bytes} B local, "
-                f"{r.max_clusters} resident clusters"
+                f"{r.max_clusters} resident clusters; dependents trigger "
+                + (
+                    f"early (after the wait; t48 EARLY_TRIGGER) from {TEP8_EARLY_TRIGGER_MIN_ROWS} rows"
+                    + (" (a served-trigger build below)" if push.route_late_kernel is not None else "")
+                    if TEP8_EARLY_TRIGGER and world == 8
+                    else "served"
+                )
             )
     return push
 
