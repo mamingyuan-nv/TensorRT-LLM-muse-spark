@@ -145,7 +145,8 @@ _PAD_SPREAD = "pad" in [v.strip().lower() for v in (_sm107_env("MUSESPARK_OPEN_T
 #: Opt-in: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT=1``
 #: places the TEP8 prerouted calls (``meta_tile``, balanced, two windows) of at least
 #: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_MIN_ROWS`` rows (default 33: bs5-8) by expert cost instead of expert count.
-#: An expert's cost is ``A + B * (tiles - 1)`` (tiles of ``meta_tile`` tokens;
+#: An expert's cost is ``A + B * (tiles - 1)`` (tiles of ``meta_tile`` tokens, or of ``cost_tile`` tokens when the call
+#: gives one: ``ring_buddy``'s prerouted tile pin writes the tables at the pin's tile and prices at the stock tile;
 #: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_COST`` = ``A,B`` in 0.1 us, default 20,11: FP4 FC1 + FC2 stream an expert in
 #: ~2.0 us and add ~1.1 us per extra tile). The ring flow is the count rule's on those costs; block ``b`` then moves its
 #: present experts in descending local index while the moved cost stays short of its outflow, the last one only if it
@@ -252,6 +253,7 @@ def _ring_buddy_assign_kernel(
     COST_B: tl.constexpr = 11,
     PDL: tl.constexpr = False,
     PAD_SPREAD: tl.constexpr = False,
+    COST_TILE: tl.constexpr = 8,
 ):
     if PDL:
         # RB_PDL: wait for the routing kernel (a PDL predecessor) before reading anything it wrote
@@ -320,7 +322,7 @@ def _ring_buddy_assign_kernel(
         cnt2 = tl.reshape(hist, (2, EXPERTS))
         first = tl.arange(0, 2)[:, None] == 0
         cnt = tl.sum(tl.where(first, cnt2, 0), axis=0)  # [EXPERTS] tokens per expert
-        tiles_e = (cnt + TILE - 1) // TILE
+        tiles_e = (cnt + COST_TILE - 1) // COST_TILE
         cost_e = tl.where(cnt > 0, COST_A + COST_B * (tiles_e - 1), 0)  # [EXPERTS]
         cost_rb = tl.reshape(cost_e, (RANKS, BLOCK))  # [block, local index]
         wload = tl.sum(cost_rb, axis=1)  # [RANKS]
@@ -614,6 +616,7 @@ def _ring_buddy_assign_wide_meta_kernel(
     COST_A: tl.constexpr,
     COST_B: tl.constexpr,
     PDL: tl.constexpr,
+    COST_TILE: tl.constexpr = 8,
 ):
     """[t48dec16] the narrow program's balanced two-window tep8 placement + routing tables (META) with the wide
     program's per-expert census and moves."""
@@ -649,7 +652,7 @@ def _ring_buddy_assign_wide_meta_kernel(
     x = tl.max(tl.maximum(arc - span[None, :] * t, 0), axis=1)  # [RANKS]
     if TILEW:
         # The narrow program's tile rule, statement for statement (it is per expert there too).
-        tiles_e = (counts + TILE - 1) // TILE
+        tiles_e = (counts + COST_TILE - 1) // COST_TILE
         cost_e = tl.where(counts > 0, COST_A + COST_B * (tiles_e - 1), 0)
         cost_rb = tl.reshape(cost_e, (RANKS, BLOCK))
         wload = tl.sum(cost_rb, axis=1)
@@ -773,6 +776,7 @@ class RingBuddyAssign(OpWrapper):
         half: bool = False,
         meta_tile: Optional[int] = None,
         wide: bool = False,
+        cost_tile: Optional[int] = None,
     ):
         block = block_of(ranks)
         static_from = block if static_from is None else static_from
@@ -862,6 +866,7 @@ class RingBuddyAssign(OpWrapper):
                 COST_A=_TILE_COST[0],
                 COST_B=_TILE_COST[1],
                 PDL=pdl,
+                COST_TILE=cost_tile or meta_tile,
                 num_warps=_META_WARPS,
                 launch_pdl=pdl,
             )
@@ -896,6 +901,7 @@ class RingBuddyAssign(OpWrapper):
             COST_B=_TILE_COST[1],
             PDL=pdl,
             **({"PAD_SPREAD": True} if _PAD_SPREAD and meta is not None else {}),
+            COST_TILE=(cost_tile or meta_tile) if meta is not None else 8,
             num_warps=_META_WARPS if meta is not None else NUM_WARPS,
             launch_pdl=pdl,
         )
