@@ -128,7 +128,7 @@ ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 #: Every ctx lever, in install order.
 LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "ctx_cute_experts", "finalize_c14", "finalize_skip",
                            "fuse_regbal", "prep_vec", "prep_gate_inplace", "router_tiles", "router_tail_ctx", "ctx_head_split",
-                           "context_mi_fmha", "mi_head_split")
+                           "context_mi_fmha", "mi_head_split", "dwdp_kf_moe")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -879,6 +879,18 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         described = install_mi_head_split(text_model)
         done.append("mi_head_split")
         logger.info(f"{_dispatch.TAG} dep8 ctx lever mi_head_split: {described}")
+    if "dwdp_kf_moe" in names:
+        # DWDP-DEEP 12-05: ops/moe/kf_moe_dwdp (Patrice Castonguay's Kernel Factory kf_prefill_moe35, 35bbd992b32d, at
+        # 256 local experts with the served CUTEDSL FC1 arithmetic; bitwise per (token, slot) row; weights relaid at load)
+        from .ops.moe import kf_moe_dwdp as _kfm
+
+        count = _kfm.install(text_model)
+        done.append("dwdp_kf_moe")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever dwdp_kf_moe: {count} CUTEDSL expert modules; eligible NVFP4 SwiGLU layers are "
+            "relaid into kf35p row order at load and run kf35p (moe_sort tile 256 + Kernel Factory kf_prefill_moe35 "
+            "35bbd992b32d with the served FC1 arithmetic) on every call; the BF16 expert layers keep their path"
+        )
     logger.info(f"{_dispatch.TAG} dep8 ctx levers ({ENV}): named {list(names)}; installed / checked {done} (CTX LEVER, not a fast path)")
     return tuple(done)
 
