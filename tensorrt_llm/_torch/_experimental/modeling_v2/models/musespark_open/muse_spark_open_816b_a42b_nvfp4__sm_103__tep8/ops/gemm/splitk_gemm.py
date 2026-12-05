@@ -30,6 +30,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import os as _os
 import sys
 
 import cuda.bindings.driver as _cuda
@@ -1154,6 +1155,167 @@ def _get_compiled_splitk_kernel(
 # ---- device code end
 
 
+# ---- t48 port of VR dfeb457732 / 6dfeeadaaa (L19, ``tep8_publish_splitk``'s POOL_CARVEOUT): right-sized split-K tile with
+# a preferred shared-memory carveout. Host code only (outside the device-code markers: ``producer_key``'s md5 is
+# unchanged; the request enters ``producer_key`` through ``launch_smem``).
+#
+# CuTe DSL never sets a preferred shared-memory carveout on its kernels, and a CTA of such a kernel does not start on an
+# SM another kernel's CTA holds, whatever shared memory is left there (Hecate K19x 1267863). So the TP8 pool slice's
+# split-K GEMM (opt-in 227 KiB per CTA) waits for free SMs while the router push's CTAs are resident.
+# ``MUSESPARK_OPEN_SM103_TEP8_POOL_CARVEOUT=1..100`` (default off, in no defaults table) with
+# ``MUSESPARK_OPEN_SM103_TEP8_POOL_CARVEOUT_TILE`` (``64x32s3`` default, ``64x64s2``, ``64x32s2``): that tile's
+# launches request their own shared memory (``_right_sized_bytes``: the allocator's bytes + 1 KiB) and its kernel gets
+# the carveout after its first launch (``carveout_after_launch``). ``projection_publish`` serves it on the one-launch
+# split_k-4 pool publication (``PUBLISH_WIDE=splitk`` + ``PUBLISH_WIDE_ONE=1``) of
+# ``MUSESPARK_OPEN_SM103_TEP8_POOL_CARVEOUT_MIN_ROWS`` (default 65) rows or more. split_k 4: every element's bits are
+# the 8-row cell's (the stage count and the tile only place the element). Launch placement only.
+POOL_CARVEOUT_ENV = "MUSESPARK_OPEN_SM103_TEP8_POOL_CARVEOUT"
+POOL_CARVEOUT_TILE_ENV = "MUSESPARK_OPEN_SM103_TEP8_POOL_CARVEOUT_TILE"
+POOL_CARVEOUT_TILES = {
+    "64x32s3": (64, 32, 4, 3),
+    "64x64s2": (64, 64, 4, 2),
+    "64x32s2": (64, 32, 4, 2),
+}
+
+
+def _parse_pool_carveout():
+    value = (_os.environ.get(POOL_CARVEOUT_ENV, "") or "0").strip()
+    tile = (_os.environ.get(POOL_CARVEOUT_TILE_ENV, "") or "64x32s3").strip()
+    if not value.isdigit() or not 0 <= int(value) <= 100:
+        raise ValueError(f"{POOL_CARVEOUT_ENV}={value!r}: expected 0..100 (percent; 0 = off)")
+    if tile not in POOL_CARVEOUT_TILES:
+        raise ValueError(f"{POOL_CARVEOUT_TILE_ENV}={tile!r}: expected one of {sorted(POOL_CARVEOUT_TILES)}")
+    return int(value), tile
+
+
+_RIGHT_SIZED_CARVEOUT, POOL_CARVEOUT_TILE = _parse_pool_carveout()
+#: The tactics whose launches request their own shared memory and whose kernels get the carveout (empty: off).
+_RIGHT_SIZED: frozenset = (
+    frozenset({SplitKTactic(*POOL_CARVEOUT_TILES[POOL_CARVEOUT_TILE])}) if _RIGHT_SIZED_CARVEOUT else frozenset()
+)
+#: ``carveout_after_launch``'s compiled kernels, ``{id: (compiled, carveouts read back)}`` (the object kept, so its id
+#: stays its own), its failed attempts by id (retried on later launches, 3 at most), and the tactics already logged.
+_CARVEOUT_SET: dict = {}
+_CARVEOUT_FAILED: dict = {}
+_CARVEOUT_ANNOUNCED: set = set()
+
+
+def pool_carveout_tactic():
+    """The POOL_CARVEOUT tile's ``SplitKTactic`` when the knob is on, else None."""
+    return SplitKTactic(*POOL_CARVEOUT_TILES[POOL_CARVEOUT_TILE]) if _RIGHT_SIZED_CARVEOUT else None
+
+
+def _right_sized_bytes(tactic: SplitKTactic) -> int:
+    """A right-sized tactic's launch request: the allocator's bytes (``_smem_bytes``) and 1 KiB of slack for the
+    1 KiB alignment of the dynamic shared memory base, in whole KiB."""
+    return _align_up(_smem_bytes(tactic, tactic.ab_stages) + 1024, 1024)
+
+
+for _t in _RIGHT_SIZED:
+    if _right_sized_bytes(_t) > _OPTIN_SMEM_BYTES:
+        raise ValueError(
+            f"{POOL_CARVEOUT_TILE_ENV}: {dataclasses.astuple(_t)} would request {_right_sized_bytes(_t)} B, above "
+            f"the opt-in {_OPTIN_SMEM_BYTES} B"
+        )
+
+
+def _kernel_launch_smem(self) -> int:
+    """``SplitKDenseGemmKernel.launch_smem``: ``_right_sized_bytes`` for a right-sized tactic, else the request the
+    kernel's constructor set (the opt-in, or the oversized capacity a deeper tactic needs)."""
+    tactic = SplitKTactic(self.cta_m, self.cta_n, self.split_k, self.num_ab_stage)
+    if tactic in _RIGHT_SIZED:
+        return _right_sized_bytes(tactic)
+    return self._served_launch_smem
+
+
+def _set_kernel_launch_smem(self, value) -> None:
+    self._served_launch_smem = int(value)
+
+
+# The kernel's launch request through a property, so the knob changes no line of the device code (``producer_key``
+# fingerprints it): the constructor's assignment sets the served request, the launch and ``producer_key`` read the
+# request of this process's settings.
+SplitKDenseGemmKernel.launch_smem = property(_kernel_launch_smem, _set_kernel_launch_smem)
+
+
+def _check(result):
+    """The values of a cuda-python driver call's result tuple; raises on an error code."""
+    result = result if isinstance(result, tuple) else (result,)
+    if int(result[0]) != 0:
+        raise RuntimeError(f"CUDA driver error {result[0]}")
+    return result[1] if len(result) == 2 else result[1:]
+
+
+def _set_carveout_from_capture(compiled, args, carveout: int) -> list:
+    """Capture ``compiled(*args, stream)`` once on a side stream (relaxed mode: nothing executes, and a capture in
+    progress elsewhere is not disturbed), set ``carveout`` on the kernel each captured kernel node launches (its
+    CUkernel, else its CUfunction: CuTe DSL's runtime gives Python no handle), and return the carveouts read back. The
+    graph is destroyed."""
+    attr = _cuda.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+    device = _check(_cuda.cuCtxGetDevice())
+    side = _torch.cuda.Stream()
+    handle = _cuda.CUstream(side.cuda_stream)
+    _check(_cuda.cuStreamBeginCapture(handle, _cuda.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED))
+    try:
+        compiled(*args, handle)
+    finally:
+        graph = _check(_cuda.cuStreamEndCapture(handle))
+    reads = []
+    try:
+        count = _check(_cuda.cuGraphGetNodes(graph, 0))[1]
+        nodes = _check(_cuda.cuGraphGetNodes(graph, count))[0]
+        for node in nodes[:count]:
+            if _check(_cuda.cuGraphNodeGetType(node)) != _cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+                continue
+            params = _check(_cuda.cuGraphKernelNodeGetParams(node))
+            kern = getattr(params, "kern", None)
+            kernel = _cuda.CUkernel(int(kern) if kern is not None and int(kern) else int(params.func))
+            try:  # the CUkernel (a runtime-launched kernel's node names it as its function)
+                _check(_cuda.cuKernelSetAttribute(attr, int(carveout), kernel, device))
+                reads.append(int(_check(_cuda.cuKernelGetAttribute(attr, kernel, device))))
+            except RuntimeError:  # a context function
+                _check(_cuda.cuFuncSetAttribute(params.func, attr, int(carveout)))
+                reads.append(int(_check(_cuda.cuFuncGetAttribute(attr, params.func))))
+    finally:
+        _cuda.cuGraphDestroy(graph)
+    return reads
+
+
+def carveout_after_launch(tactic: SplitKTactic, compiled, args) -> None:
+    """After a launch of ``compiled(*args, stream)`` at ``tactic``: for a right-sized tactic, once per compiled kernel,
+    the kernel CuTe DSL loaded gets ``_RIGHT_SIZED_CARVEOUT`` (``_set_carveout_from_capture``), before any capture of it
+    ends (so before its graph instantiates) and for every later launch; the first kernel of a tactic logs its request
+    and the carveout read back. A failure logs a WARNING and serves without the carveout (the same bits, the placement
+    as before). Nothing for any other tactic, or under a capture of the current stream (the next eager launch sets
+    it)."""
+    if tactic not in _RIGHT_SIZED or id(compiled) in _CARVEOUT_SET:
+        return
+    if _CARVEOUT_FAILED.get(id(compiled), (None, 0))[1] >= 3:
+        return
+    try:
+        reads, error = _set_carveout_from_capture(compiled, args, _RIGHT_SIZED_CARVEOUT), None
+    except Exception as exc:  # noqa: BLE001 - placement only: serve without it
+        reads, error = [], exc
+    if error is None and reads:
+        _CARVEOUT_SET[id(compiled)] = (compiled, reads)
+        if tactic in _CARVEOUT_ANNOUNCED:
+            return
+        _CARVEOUT_ANNOUNCED.add(tactic)
+    else:
+        _CARVEOUT_FAILED[id(compiled)] = (compiled, _CARVEOUT_FAILED.get(id(compiled), (None, 0))[1] + 1)
+    print(
+        f"[musespark_open] splitk_gemm: t48 POOL_CARVEOUT right_sized {dataclasses.astuple(tactic)}: launches request "
+        f"{_right_sized_bytes(tactic)} B (opt-in {_OPTIN_SMEM_BYTES} B); "
+        + (
+            f"carveout {_RIGHT_SIZED_CARVEOUT} set on its kernel (read back {reads})"
+            if error is None and reads
+            else f"WARNING: the carveout is NOT set yet ({error!r} / {len(reads)} kernel nodes; attempt "
+            f"{_CARVEOUT_FAILED[id(compiled)][1]} of 3)"
+        ),
+        flush=True,
+    )
+
+
 def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
     tensors = (a, b, out) + ((bias,) if bias is not None else ())
     if any(not isinstance(tensor, _torch.Tensor) for tensor in tensors):
@@ -1302,10 +1464,9 @@ def run_splitk_dense(
         **_launch_options(a.shape[0], tactic.split_k),
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
-    if has_bias:
-        compiled(*cute_tensors[:4], stream)
-    else:
-        compiled(*cute_tensors[:3], stream)
+    args = cute_tensors[:4] if has_bias else cute_tensors[:3]
+    compiled(*args, stream)
+    carveout_after_launch(tactic, compiled, args)
     return out
 
 
