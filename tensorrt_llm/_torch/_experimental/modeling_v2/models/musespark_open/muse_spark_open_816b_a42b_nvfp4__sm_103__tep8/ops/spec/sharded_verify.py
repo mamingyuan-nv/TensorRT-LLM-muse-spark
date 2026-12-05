@@ -38,6 +38,14 @@ built with flashinfer's own JIT flags) writes that request's tokens and counts o
 without a filter leave both kernels at once. The step's path does not depend on its sampling parameters, so a CUDA
 graph captured with any parameters serves any other.
 
+A call of at most ``SPLIT_MAX_ROWS`` (32) rows has another built-in target distribution: the fused sampler's multi-CTA
+family, which reduces each row in eight contiguous slices of ``vocab / 8`` elements (one 512-thread CTA each) and merges
+the eight slice states in slice order. With eight ranks and ``vocab = 8 * shard`` slice ``s`` is rank ``s``'s shard, so
+at such row counts (eight ranks only) ``fold`` computes this rank's slice state as the built-in does on the capped row
+and publishes it (no rank waits for another), ``full_verify`` merges the eight states in rank order and continues
+unchanged, and the fallback runs the shipped multi-CTA kernels (``_sharded_verify/fusedSamplingMultiCta.cuh``) on the
+gathered rows. Which family a call takes depends only on its row count, as the built-in launcher decides.
+
 A row of the top-k path is flagged when it cannot be served exactly (a shard with more than ``CAPACITY``
 elements at or above its cut, a kept set above ``KEPT_MAX``, a tie of the weight across a
 shard's cut, sampling parameters outside the supported set, a CUDA-graph padding request);
@@ -65,6 +73,8 @@ from .head_sampler import POLL_TIMEOUT_S, arch_target, cap_constants
 
 SOURCE_DIR = Path(__file__).resolve().parent / "_sharded_verify"
 SOURCES = ("sharded_verify.cu",)
+#: Headers of ``_sharded_verify/`` the library includes.
+HEADERS = ("fusedSamplingMultiCta.cuh",)
 #: The fused sampler's headers ``sharded_verify.cu`` includes (``filtered_probs``).
 SAMPLER_DIR = Path(__file__).resolve().parent / "_head_sampler"
 SAMPLER_HEADERS = ("fusedSamplingKernels.h", "fusedSamplingKernelsInternal.h", "fusedSamplingKernelsCommon.cuh")
@@ -82,9 +92,15 @@ MAX_TOP_K = 64
 KEPT_MAX = 256
 #: Most verify rows per request.
 MAX_ROWS_PER_REQUEST = 8
-#: Fewest verify rows of a call: the built-in target distribution runs several CTAs per row
-#: up to 32 rows (``kSmallBatchSplitMaxRows``), which this path does not reproduce.
+#: Fewest verify rows of a call the target head hands to the sharded verify by default: the calls of the built-in
+#: target distribution's single-CTA family (more than ``SPLIT_MAX_ROWS`` rows).
 MIN_ROWS = 33
+#: Most verify rows of a call the built-in target distribution runs several CTAs per row for
+#: (``kSmallBatchSplitMaxRows``, over a vocabulary of at least ``kSmallBatchSplitMinVocab``); the full path reproduces
+#: that family at such row counts with eight ranks (``SPLIT_RANKS``).
+SPLIT_MAX_ROWS = 32
+SPLIT_MIN_VOCAB = 65536
+SPLIT_RANKS = 8
 #: The target kernel's block size: 1024 threads up to 128 rows, 512 above.
 WIDE_BLOCK_MAX_ROWS = 128
 #: Status words: flagged requests, padding requests, poll timeouts, rows with a filter on the full path (their
@@ -101,9 +117,10 @@ _CHAIN = None
 
 @functools.lru_cache(maxsize=None)
 def source_digest() -> str:
-    """12 hex digits of SHA-256 over the library's sources, the sampler headers it includes and ``NVCC_FLAGS``."""
+    """12 hex digits of SHA-256 over the library's sources and headers, the sampler headers it includes and
+    ``NVCC_FLAGS``."""
     digest = hashlib.sha256()
-    for name in SOURCES:
+    for name in SOURCES + HEADERS:
         digest.update(name.encode() + b"\0")
         digest.update((SOURCE_DIR / name).read_bytes())
     for name in SAMPLER_HEADERS:
@@ -188,7 +205,8 @@ def total_words(ranks: int, max_rows: int, max_requests: int) -> int:
 class LocalExchange:
     """Plain exchange buffers on one device (tests): one copy per simulated rank; ``select`` calls of every
     rank write copy 0 (the top-k path reads copy 0), the full path publishes into every copy. With ``shard``,
-    every simulated rank's staging rows ``[max_rows, shard]`` BF16 (the full path's fallback)."""
+    every simulated rank's staging rows ``[max_rows, shard]`` BF16 (the full path's fallback; with eight ranks its
+    kernels of both families are loaded)."""
 
     def __init__(
         self,
@@ -214,7 +232,7 @@ class LocalExchange:
             self.staging = [
                 torch.zeros((max_rows, shard), dtype=torch.bfloat16, device=device) for _ in range(ranks)
             ]
-            warm_fallback(self.staging_ptrs(0), torch.device(device))
+            warm_fallback(self.staging_ptrs(0), torch.device(device), split=ranks == SPLIT_RANKS)
 
     @property
     def copy_ptr(self) -> int:
@@ -245,8 +263,9 @@ class ShardedVerifyWorkspace:
     filled with the sentinel; ``select`` stores through the multicast address, ``verify`` reads
     and resets this rank's copy. With ``shard`` (the full path's fallback), every rank's staging rows
     ``[max_rows, shard]`` BF16 in fabric memory: ``fold`` stores a filtered request's rows of this rank's shard
-    into its own, ``filtered_probs`` reads every rank's (unicast peer addresses). Construction is collective and
-    succeeds or raises on every rank.
+    into its own, ``filtered_probs`` reads every rank's (unicast peer addresses). ``min_rows``: the fewest rows of the
+    calls it will serve; at most ``SPLIT_MAX_ROWS`` needs ``SPLIT_RANKS`` ranks and loads the fallback's multi-CTA
+    kernels as well. Construction is collective and succeeds or raises on every rank.
     """
 
     def __init__(
@@ -255,6 +274,7 @@ class ShardedVerifyWorkspace:
         max_rows: int,
         max_requests: int = FULL_MAX_REQUESTS,
         shard: Optional[int] = None,
+        min_rows: int = MIN_ROWS,
     ):
         from tensorrt_llm._torch.distributed.ops import (
             _get_mnnvl_workspace_comm,
@@ -267,6 +287,8 @@ class ShardedVerifyWorkspace:
         self.rank = mapping.tp_rank
         self.max_rows = max_rows
         self.max_requests = max_requests
+        self.min_rows = min_rows
+        self.split = min_rows <= SPLIT_MAX_ROWS
         self.device = torch.device("cuda", _mnnvl_device_index(mapping))
         comm = _get_mnnvl_workspace_comm(mapping)
         error: Optional[BaseException] = None
@@ -274,6 +296,10 @@ class ShardedVerifyWorkspace:
         try:
             if torch.cuda.get_device_capability(self.device) != (10, 3):
                 raise RuntimeError("the sharded verify runs on SM103 only")
+            if self.split and self.ranks != SPLIT_RANKS:
+                raise RuntimeError(
+                    f"calls of at most {SPLIT_MAX_ROWS} rows need {SPLIT_RANKS} ranks (the built-in's slices)"
+                )
             load_library()
             if shard is not None:
                 load_chain()
@@ -312,7 +338,7 @@ class ShardedVerifyWorkspace:
                 self.status = torch.zeros(STATUS_WORDS, dtype=torch.int32, device=self.device)
                 self.ticket = torch.zeros(1, dtype=torch.int32, device=self.device)
                 if self.staging_of is not None:
-                    warm_fallback(self.staging_ptrs(self.rank), self.device)
+                    warm_fallback(self.staging_ptrs(self.rank), self.device, split=self.split)
                 torch.cuda.synchronize(self.device)
         except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
             error = exc
@@ -477,8 +503,10 @@ def fold(
 ) -> None:
     """The full path's first kernel: rank ``rank``'s leg of every (row, thread) online-softmax fold, handed on
     to the next rank; the last rank publishes every row's (max, total) and each holder its draft-token logits.
-    With the exchange's staging rows, the rows of a request with a filter (``top_ks`` / ``top_ps`` / ``min_ps``)
-    are stored into this rank's staging rows before its states are handed on (``full_verify``'s fallback)."""
+    At most ``SPLIT_MAX_ROWS`` rows (eight ranks): this rank's slice state of every row (the built-in multi-CTA
+    family's), published to every rank. With the exchange's staging rows, the rows of a request with a filter
+    (``top_ks`` / ``top_ps`` / ``min_ps``) are stored into this rank's staging rows before its states are handed on
+    or published (``full_verify``'s fallback)."""
     m, inv, cap = cap_constants(multiplier, soft_cap)
     torch.ops.musespark_open_sharded_verify.fold(
         local,
@@ -534,7 +562,8 @@ def full_verify(
     dummy_slot: int = 0,
     scratch: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The full path's second kernel: ``verify``'s outputs for rows without filters. With the fractional forced
+    """The full path's second kernel: ``verify``'s outputs for rows without filters (at most ``SPLIT_MAX_ROWS`` rows:
+    from the eight slice states ``fold`` published). With the fractional forced
     acceptance the counter is read at the start of every CTA and advanced by the last one (``exchange.ticket``).
     With ``fallback`` (it needs the exchange's staging rows, and ``fold`` given this call's ``top_ks`` / ``top_ps``
     / ``min_ps``), then ``filtered_fallback``: the requests with a filter get the built-in chain's outputs (CUDA-graph
@@ -619,17 +648,19 @@ def full_verify(
     return out, emitted, accepted
 
 
-def warm_fallback(staging_of: list, device: torch.device) -> None:
-    """Launch the fallback's kernels once -- ``filtered_probs`` at both of its blocks and the chain kernel -- on a
-    batch without filters and a vocabulary of one vector per rank (every CTA reads its parameters and leaves), and
-    wait for them. The first launch of a kernel can load its module, which can wait for the kernels running on the
-    device; within a step those are polling the peers. Loading here, outside any step and any CUDA-graph capture,
-    keeps that wait out of the step."""
+def warm_fallback(staging_of: list, device: torch.device, split: bool = False) -> None:
+    """Launch the fallback's kernels once -- ``filtered_probs`` at both of its blocks (with ``split`` also its
+    multi-CTA kernels) and the chain kernel -- on a batch without filters and a vocabulary of one vector per rank
+    (``SPLIT_MIN_VOCAB`` for the multi-CTA kernels; every CTA reads its parameters and leaves), and wait for them.
+    The first launch of a kernel can load its module, which can wait for the kernels running on the device; within a
+    step those are polling the peers. Loading here, outside any step and any CUDA-graph capture, keeps that wait out
+    of the step."""
     ranks = len(staging_of)
-    shard = 4
-    vocab = ranks * shard
-    for requests in (5, 17):  # 40 rows: the 1024-thread block; 136 rows: the 512-thread block
+    # 40 rows: the 1024-thread block; 136 rows: the 512-thread block; 8 rows: the multi-CTA family
+    for requests in (5, 17, 1) if split else (5, 17):
         rows = requests * MAX_ROWS_PER_REQUEST
+        shard = SPLIT_MIN_VOCAB // ranks if rows <= SPLIT_MAX_ROWS else 4
+        vocab = ranks * shard
         temperatures = torch.ones(rows, dtype=torch.float32, device=device)
         top_ks = torch.zeros(rows, dtype=torch.int32, device=device)
         top_ps = torch.ones(rows, dtype=torch.float32, device=device)
@@ -693,10 +724,12 @@ def filtered_fallback(
 
     ``filtered_probs`` -- per row of such a request, the row gathered from the ranks' staging rows
     (``staging_of``, rank order), soft-capped into ``capped`` (the built-in processor's FP32 row) and the shipped
-    fused sampler body's target distribution of it into ``probs`` (the built-in ``fused_compute_probs_from_logits``,
-    the block of the step's row count) -- then the chain kernel of ``filtered_chain.cu`` on ``probs`` and
-    ``draft_probs[slot_ids, :K]`` with ``seed`` / ``offset`` (``chain_speculative_sampling``, deterministic). With
-    ``forced`` only position 0 and the accepted count are written (the forced acceptance's drafts and counts stand).
+    fused sampler body's target distribution of it into ``probs`` (the built-in ``fused_compute_probs_from_logits``:
+    the single-CTA body at the block of the step's row count, or at most ``SPLIT_MAX_ROWS`` rows the multi-CTA family's
+    three kernels, slice ``s`` gathered from rank ``s``) -- then the chain kernel of ``filtered_chain.cu`` on ``probs``
+    and ``draft_probs[slot_ids, :K]`` with ``seed`` / ``offset`` (``chain_speculative_sampling``, deterministic).
+    With ``forced`` only position 0 and the accepted count are written (the forced acceptance's drafts and counts
+    stand).
     A CUDA-graph padding request (slot ``dummy_slot`` > 0: nobody reads its outputs, and the built-in zeroes its
     rows instead) is left as it is.
     The two ``[rows, vocab]`` FP32 buffers (``scratch``, or allocated per call: in a CUDA graph's pool under capture)

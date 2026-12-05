@@ -77,6 +77,8 @@
 
 // The shipped fused sampler's kernel body (ops/spec/_head_sampler: the library's sources), for the filtered rows.
 #include "fusedSamplingKernelsCommon.cuh"
+// Its multi-CTA family (calls of at most kSmallBatchSplitMaxRows rows), for the filtered rows of such calls.
+#include "fusedSamplingMultiCta.cuh"
 
 #include <cfloat>
 #include <cstdint>
@@ -1542,12 +1544,33 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svVerifyKernel(VerifyParams
 // once. Staging-row reuse follows the exchange protocol: a rank
 // stores into its staging rows again only in a later call, after a collective that every peer joins only once its
 // fallback kernels of this call have completed.
+//
+// Calls of at most kSmallBatchSplitMaxRows (32) rows. There the built-in target distribution runs the fused sampler's
+// multi-CTA family (fusedSamplingMultiCta.cuh): smallBatchSplitStatsKernel splits each row into kSmallBatchSplits (8)
+// contiguous slices [V s / 8, V (s + 1) / 8) and reduces each slice with one 512-thread CTA (thread t folds the
+// slice's elements t, t + 512, ... in that order into one online-softmax state, cub::BlockReduce<OnlineSoftmax, 512>
+// combines the 512 states); smallBatchSplitOutputKernel merges the eight slice states in slice order (one thread,
+// combineOnlineSoftmax(state 0, 1), then with 2, ..., 7) and, on a row without a filter, writes w * (1 / total) with
+// (max, total) the merged state. With eight ranks and V = 8 * shard, slice s is exactly rank s's shard, so:
+//
+//   * svSplitFold (one 512-thread CTA per row, every rank) computes its own slice's state as smallBatchSplitStatsKernel
+//     does on the capped row (the cap in registers) and publishes its (max, total) to every rank (the `final` region,
+//     word pair (row, rank)), with the draft token's logit from its holder and the staging of a filtered request's
+//     rows as svFold does; no rank waits for another;
+//   * svFullVerify<true> reads the eight states of each of its rows, merges them in rank order with the same
+//     combine, and continues with stage 2 on (max, 1 / total) unchanged;
+//   * the fallback's target distributions are the shipped multi-CTA family run on the gathered capped rows
+//     (svFilteredSplitStats / svFilteredSplitOutput / svFilteredSplitFinalize: the slice s CTAs gather slice s
+//     from rank s's staging rows), each kernel returning at once on the rows of requests without a filter.
+//
+// The family a call runs depends only on its row count, as the built-in launcher decides (shouldUseMultiCta).
 
 //! Exchange layout of the full-vocabulary verify (32-bit words after the top-k blocks).
 struct FullLayout
 {
     long long chain;  //!< [maxRows][1024][2]: (max, sum) of a thread's fold, from the previous rank
-    long long final;  //!< [maxRows][1024][2]: (max, sum) of every thread's whole fold, from the last rank
+    long long final;  //!< [maxRows][1024][2]: (max, sum) of every thread's whole fold, from the last rank; at most
+                      //!< kSmallBatchSplitMaxRows rows: word pair (row, r) holds rank r's slice state (svSplitFold)
     long long stats;  //!< [maxRows][2]: (unused since the block reduce moved into full_verify)
     long long draftx; //!< [maxRows]: the BF16 logit of the draft token of this row, from its holder
     long long agg;    //!< [maxRequests][kFullChunks][32]: group sums of the residual
@@ -1738,6 +1761,99 @@ __global__ void __launch_bounds__(B, 1) svFoldKernel(FoldParams p)
     }
 }
 
+//! Threads of a svSplitFold CTA: the built-in multi-CTA family's slice block.
+constexpr int kSplitThreads = tensorrt_llm::kernels::fusedSampling::kSmallBatchSplitBlock;
+//! Elements per svSplitFold thread held in registers: ceil(shard / 512), 50 for a 25,256-element shard.
+constexpr int kSplitElems = 64;
+
+//! One CTA per row of a call of at most kSmallBatchSplitMaxRows rows: this rank's slice of the row (its shard) reduced
+//! as smallBatchSplitStatsKernel reduces slice `rank` of the capped row -- thread t folds the shard's elements t,
+//! t + 512, ... (capped, scaled) into one online-softmax state that starts at (-FLT_MAX, 0, rank * shard), and
+//! cub::BlockReduce<OnlineSoftmax, 512> combines the states -- published as (max, total) to every rank. As svFold, the
+//! rank holding a row's draft token publishes its logit, and the rows of a request with a filter are stored into this
+//! rank's staging rows, fenced before the state is published.
+__global__ void __launch_bounds__(kSplitThreads) svSplitFoldKernel(FoldParams p)
+{
+    namespace fs = tensorrt_llm::kernels::fusedSampling;
+    int const row = blockIdx.x;
+    int const t = threadIdx.x;
+    int const K = p.rowsPerRequest - 1;
+    FullLayout const L = fullLayout(p.base, p.maxRows, p.maxRequests);
+    gridDependencyWait();
+    // full_verify reads nothing this kernel writes but through the exchange (polled): let it start now.
+    gridDependencyTrigger();
+    __nv_bfloat16 const* src = p.local + static_cast<long long>(row) * p.localStride;
+    // Every element of thread t first, all loads in flight together.
+    float xs[kSplitElems];
+#pragma unroll
+    for (int u = 0; u < kSplitElems; ++u)
+    {
+        int const j = t + u * kSplitThreads;
+        xs[u] = j < p.shard ? __bfloat162float(src[j]) : 0.0f;
+    }
+    float const temperature = p.temperatures[row];
+    float const tempInv = temperature > 0.0f ? 1.0f / temperature : 1.0f / kTempEpsilon;
+    bool const stage = p.staging != nullptr
+        && requestFiltered(p.topKs, p.topPs, p.minPs, row / p.rowsPerRequest, p.rowsPerRequest, p.ranks * p.shard);
+    if (stage)
+    {
+        int const sv = p.shard / 4;
+        uint2* const stagingRow = p.staging + static_cast<long long>(row) * sv;
+        for (int v = t; v < sv; v += kSplitThreads)
+        {
+            stagingRow[v] = reinterpret_cast<uint2 const*>(src)[v];
+        }
+        __threadfence_system();
+        __syncthreads();
+    }
+    // The draft token of this row, published by the rank that holds it.
+    if (t == 0)
+    {
+        int const j = row % p.rowsPerRequest;
+        if (j < K)
+        {
+            int const d = p.draftTokens[(row / p.rowsPerRequest) * K + j];
+            if (d >= p.rank * p.shard && d < (p.rank + 1) * p.shard)
+            {
+                uint16_t const bits = reinterpret_cast<uint16_t const*>(src)[d - p.rank * p.shard];
+                for (int i = 0; i < p.numPublish; ++i)
+                {
+                    p.publish[i][L.draftx + row] = bits;
+                }
+            }
+        }
+    }
+    int const begin = p.rank * p.shard;
+    fs::OnlineSoftmax local{-FLT_MAX, 0.0f, begin};
+#pragma unroll
+    for (int u = 0; u < kSplitElems; ++u)
+    {
+        int const j = t + u * kSplitThreads;
+        if (j < p.shard)
+        {
+            local = fs::combineOnlineSoftmax(
+                local, fs::OnlineSoftmax{__fmul_rn(capOf(xs[u], p.cap), tempInv), 1.0f, begin + j});
+        }
+    }
+    using BlockReduceOnline = cub::BlockReduce<fs::OnlineSoftmax, kSplitThreads>;
+    __shared__ typename BlockReduceOnline::TempStorage temp;
+    fs::OnlineSoftmax const partial = BlockReduceOnline(temp).Reduce(local, fs::OnlineSoftmaxOp());
+    if (t == 0)
+    {
+        if (stage)
+        {
+            // Every thread's staged vectors (fenced, then the barrier above) reach every peer before the state does.
+            __threadfence_system();
+        }
+        uint2 const out = make_uint2(__float_as_uint(partial.max), __float_as_uint(partial.sum));
+        long long const slot = (static_cast<long long>(row) * kVerifyThreads + p.rank) * 2;
+        for (int i = 0; i < p.numPublish; ++i)
+        {
+            *reinterpret_cast<uint2*>(p.publish[i] + L.final + slot) = out;
+        }
+    }
+}
+
 struct MaxIntOp
 {
     __device__ __forceinline__ int operator()(int a, int b) const
@@ -1843,6 +1959,8 @@ __device__ __forceinline__ void residualItems(FullParams const& p, int posRow, f
     }
 }
 
+//! SPLIT: a call of at most kSmallBatchSplitMaxRows rows, whose row states svSplitFold published (one per rank).
+template <bool SPLIT>
 __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullParams p)
 {
     extern __shared__ __align__(16) unsigned char smemRaw[];
@@ -1870,28 +1988,46 @@ __global__ void __launch_bounds__(kVerifyThreads, 1) svFullVerifyKernel(FullPara
 
     // --- Stage 1: every row's block reduce of the last rank's per-thread fold states, as the fused sampler's
     // cub::BlockReduce<OnlineSoftmax, B> computes it (cub::WarpReduce per 32 threads, the group aggregates folded
-    // in order); then the draft tokens' logits.
+    // in order); then the draft tokens' logits. SPLIT: every row's eight slice states (svSplitFold), merged in slice
+    // order as smallBatchSplitOutputKernel merges them.
     {
         int const fb = gridDim.x * RPR <= 128 ? 1024 : 512;
-        int const groups = fb / 32;
+        int const groups = SPLIT ? p.ranks : fb / 32;
         // Read before the polls below (the parameters were complete before svFold began).
         bool const filtered = requestFiltered(p.topKs, p.topPs, p.minPs, req, RPR, V);
-        __shared__ cub::WarpReduce<OnlineSoftmax>::TempStorage warpTmpO[kVerifyThreads / 32];
-        for (int item = warp; item < RPR * groups; item += kVerifyThreads / 32)
+        if constexpr (SPLIT)
         {
-            int const j = item / groups;
-            int const g = item % groups;
-            int const row = req * RPR + j;
-            uint32_t* const w = p.copy + L.final + (static_cast<long long>(row) * kVerifyThreads + g * 32 + lane) * 2;
-            uint2 const v = await2(w, p.status, p.timeoutNs);
-            *reinterpret_cast<uint2*>(w) = make_uint2(kSentinel, kSentinel);
-            OnlineSoftmax const st{__uint_as_float(v.x), __uint_as_float(v.y), g * 32 + lane};
-            OnlineSoftmax const agg = cub::WarpReduce<OnlineSoftmax>(warpTmpO[warp]).Reduce(st, OnlineSoftmaxOp());
-            if (lane == 0)
+            // Warp j reads row j's states, lane r rank r's.
+            if (warp < RPR && lane < p.ranks)
             {
-                s.groupAgg[j][g] = agg;
+                int const row = req * RPR + warp;
+                uint32_t* const w = p.copy + L.final + (static_cast<long long>(row) * kVerifyThreads + lane) * 2;
+                uint2 const v = await2(w, p.status, p.timeoutNs);
+                *reinterpret_cast<uint2*>(w) = make_uint2(kSentinel, kSentinel);
+                s.groupAgg[warp][lane] = OnlineSoftmax{__uint_as_float(v.x), __uint_as_float(v.y), lane};
             }
-            __syncwarp();
+        }
+        else
+        {
+            __shared__ cub::WarpReduce<OnlineSoftmax>::TempStorage warpTmpO[kVerifyThreads / 32];
+            for (int item = warp; item < RPR * groups; item += kVerifyThreads / 32)
+            {
+                int const j = item / groups;
+                int const g = item % groups;
+                int const row = req * RPR + j;
+                uint32_t* const w
+                    = p.copy + L.final + (static_cast<long long>(row) * kVerifyThreads + g * 32 + lane) * 2;
+                uint2 const v = await2(w, p.status, p.timeoutNs);
+                *reinterpret_cast<uint2*>(w) = make_uint2(kSentinel, kSentinel);
+                OnlineSoftmax const st{__uint_as_float(v.x), __uint_as_float(v.y), g * 32 + lane};
+                OnlineSoftmax const agg
+                    = cub::WarpReduce<OnlineSoftmax>(warpTmpO[warp]).Reduce(st, OnlineSoftmaxOp());
+                if (lane == 0)
+                {
+                    s.groupAgg[j][g] = agg;
+                }
+                __syncwarp();
+            }
         }
         if (filtered)
         {
@@ -2346,6 +2482,95 @@ __global__ void svFilteredProbsKernel(FilteredProbsParams p)
     tensorrt_llm::kernels::fusedSampling::fusedSamplingBody<float, BLOCK, false, true>(p.fs, shared);
 }
 
+//! Whether the fallback serves row `row`'s request: a filter on one of its rows, and not a CUDA-graph padding request.
+//! Called by every thread of the CTA (requestFiltered's warp vote); the parameters were complete before svFold began.
+__device__ __forceinline__ bool fallbackRow(FilteredProbsParams const& p, int row)
+{
+    int const req = row / p.rowsPerRequest;
+    return requestFiltered(p.fs.topKs, p.fs.topPs, p.fs.minPs, req, p.rowsPerRequest, p.fs.vocabSize)
+        && !(p.dummySlot > 0 && p.slotIds[req] == p.dummySlot);
+}
+
+// The fallback's target distributions of a call of at most kSmallBatchSplitMaxRows rows: the built-in launcher's three
+// multi-CTA kernels (launchFusedSamplingMultiCta, probabilities only), each body the shipped one
+// (fusedSamplingMultiCta.cuh) with the same grid and block, on the rows of the requests the fallback serves. Each CTA
+// lets the next kernel launch at once, reads the parameters, waits for the kernel before it (svFullVerify, whose reads
+// of the slice states order the staged rows, then each other), and returns on a row it does not serve.
+
+//! Grid rows * kSmallBatchSplits, block kSmallBatchSplitBlock: slice s of the row -- rank s's shard -- gathered from
+//! rank s's staging row and soft-capped into the FP32 row, then smallBatchSplitStatsKernel's body.
+__global__ void svFilteredSplitStatsKernel(FilteredProbsParams p)
+{
+    namespace fs = tensorrt_llm::kernels::fusedSampling;
+    gridDependencyTrigger();
+    int const row = blockIdx.x / fs::kSmallBatchSplits;
+    int const split = blockIdx.x % fs::kSmallBatchSplits;
+    bool const serve = fallbackRow(p, row);
+    gridDependencyWait();
+    if (!serve)
+    {
+        return;
+    }
+    int const sv = p.shardVecs;
+    float4* const dst = reinterpret_cast<float4*>(const_cast<void*>(p.fs.logits))
+        + static_cast<long long>(row) * (p.fs.vocabSize / 4) + static_cast<long long>(split) * sv;
+    uint2 const* const src = p.stagingOf[split] + static_cast<long long>(row) * sv;
+    for (int v0 = threadIdx.x; v0 < sv; v0 += kFilteredGatherBatch * fs::kSmallBatchSplitBlock)
+    {
+        uint2 buf[kFilteredGatherBatch];
+#pragma unroll
+        for (int u = 0; u < kFilteredGatherBatch; ++u)
+        {
+            int const v = v0 + u * fs::kSmallBatchSplitBlock;
+            if (v < sv)
+            {
+                buf[u] = loadRelaxedSys2(src + v);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kFilteredGatherBatch; ++u)
+        {
+            int const v = v0 + u * fs::kSmallBatchSplitBlock;
+            if (v < sv)
+            {
+                __nv_bfloat16 const* e = reinterpret_cast<__nv_bfloat16 const*>(&buf[u]);
+                dst[v] = make_float4(capOf(__bfloat162float(e[0]), p.cap), capOf(__bfloat162float(e[1]), p.cap),
+                    capOf(__bfloat162float(e[2]), p.cap), capOf(__bfloat162float(e[3]), p.cap));
+            }
+        }
+    }
+    __syncthreads();
+    fs::smallBatchSplitStatsBody<float>(p.fs);
+}
+
+//! Grid rows * kSmallBatchSplits, block kSmallBatchSplitBlock: smallBatchSplitOutputKernel<float, false>'s body.
+__global__ void svFilteredSplitOutputKernel(FilteredProbsParams p)
+{
+    namespace fs = tensorrt_llm::kernels::fusedSampling;
+    gridDependencyTrigger();
+    bool const serve = fallbackRow(p, static_cast<int>(blockIdx.x) / fs::kSmallBatchSplits);
+    gridDependencyWait();
+    if (!serve)
+    {
+        return;
+    }
+    fs::smallBatchSplitOutputBody<float, false>(p.fs);
+}
+
+//! Grid rows, block kWideBlock: smallBatchSplitFinalizeKernel<float, false>'s body.
+__global__ void svFilteredSplitFinalizeKernel(FilteredProbsParams p)
+{
+    namespace fs = tensorrt_llm::kernels::fusedSampling;
+    gridDependencyTrigger();
+    bool const serve = fallbackRow(p, static_cast<int>(blockIdx.x));
+    gridDependencyWait();
+    if (!serve)
+    {
+        return;
+    }
+    fs::smallBatchSplitFinalizeBody<float, false>(p.fs);
+}
+
 // ---------------------------------------------------------------------------------------
 // Host launchers (torch ops).
 
@@ -2487,6 +2712,14 @@ int64_t fullWords(int64_t maxRows, int64_t maxRequests)
     return fullLayout(0, static_cast<int>(maxRows), static_cast<int>(maxRequests)).words;
 }
 
+//! Whether the built-in target distribution of a call of `rows` rows over `vocab` runs the multi-CTA family
+//! (shouldUseMultiCta with the probabilities requested): fold and full_verify then take the slice path.
+bool splitCall(int64_t rows, int64_t vocab)
+{
+    namespace fs = tensorrt_llm::kernels::fusedSampling;
+    return rows <= fs::kSmallBatchSplitMaxRows && vocab >= fs::kSmallBatchSplitMinVocab;
+}
+
 void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
     at::Tensor const& minPs, at::Tensor const& draftTokens, int64_t rank, int64_t ranks, int64_t rowsPerRequest,
     int64_t maxRows, int64_t maxRequests, int64_t base, double multiplier, double invCap, double cap, int64_t copy,
@@ -2539,8 +2772,19 @@ void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor co
     p.status = status.data_ptr<int>();
     p.timeoutNs = static_cast<unsigned long long>(timeoutMs) * 1000000ull;
     p.forceCounter = forceCounter.has_value() ? reinterpret_cast<long long*>(forceCounter->data_ptr<int64_t>()) : nullptr;
-    int const block = rows <= 128 ? 1024 : 512;
-    TORCH_CHECK((shard / 4 + block - 1) / block <= (block == 1024 ? 8 : 16), "shard too wide for the fold");
+    bool const split = splitCall(rows, ranks * shard);
+    int const block = split ? kSplitThreads : rows <= 128 ? 1024 : 512;
+    if (split)
+    {
+        TORCH_CHECK(ranks == tensorrt_llm::kernels::fusedSampling::kSmallBatchSplits
+                && shard <= kSplitElems * kSplitThreads,
+            "a call of at most 32 rows needs 8 ranks (the built-in's 8 slices) and a shard of at most ",
+            kSplitElems * kSplitThreads);
+    }
+    else
+    {
+        TORCH_CHECK((shard / 4 + block - 1) / block <= (block == 1024 ? 8 : 16), "shard too wide for the fold");
+    }
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(rows);
     cfg.blockDim = dim3(block);
@@ -2551,7 +2795,11 @@ void fold(at::Tensor const& local, at::Tensor const& temperatures, at::Tensor co
     attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    if (block == 1024)
+    if (split)
+    {
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svSplitFoldKernel, p));
+    }
+    else if (block == 1024)
     {
         C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFoldKernel<1024>, p));
     }
@@ -2629,12 +2877,19 @@ void fullVerify(at::Tensor const& local, int64_t rank, int64_t ranks, int64_t ro
     TORCH_CHECK(forceMode != 2 || (p.forcePool != nullptr && p.forceCounter != nullptr && p.ticket != nullptr),
         "fractional forced acceptance needs the pool, the counter and the ticket");
     p.debugRequest = debugRequest.has_value() ? debugRequest->data_ptr<float>() : nullptr;
-    size_t const smemBytes = sizeof(FullShared);
-    static bool configured = false;
-    if (!configured)
+    bool const split = splitCall(static_cast<int64_t>(requests) * rowsPerRequest, vocab);
+    if (split)
     {
-        C10_CUDA_CHECK(cudaFuncSetAttribute(svFullVerifyKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smemBytes)));
-        configured = true;
+        TORCH_CHECK(ranks == tensorrt_llm::kernels::fusedSampling::kSmallBatchSplits && ranks * p.shard == vocab,
+            "a call of at most 32 rows needs 8 ranks (the built-in's 8 slices) and vocab = 8 * shard");
+    }
+    size_t const smemBytes = sizeof(FullShared);
+    static bool configured[2] = {false, false};
+    if (!configured[split])
+    {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(split ? svFullVerifyKernel<true> : svFullVerifyKernel<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smemBytes)));
+        configured[split] = true;
     }
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(requests);
@@ -2646,7 +2901,14 @@ void fullVerify(at::Tensor const& local, int64_t rank, int64_t ranks, int64_t ro
     attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFullVerifyKernel, p));
+    if (split)
+    {
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFullVerifyKernel<true>, p));
+    }
+    else
+    {
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFullVerifyKernel<false>, p));
+    }
 }
 
 void filteredProbs(at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
@@ -2670,9 +2932,10 @@ void filteredProbs(at::Tensor const& temperatures, at::Tensor const& topKs, at::
     TORCH_CHECK(rows % rowsPerRequest == 0, "whole requests only");
     TORCH_CHECK(slotIds.scalar_type() == at::kLong && slotIds.is_contiguous() && slotIds.numel() >= rows / rowsPerRequest,
         "slot ids: [>= requests] int64 contiguous");
-    // The built-in target distribution of more rows than kSmallBatchSplitMaxRows runs the single-CTA family.
-    TORCH_CHECK(rows > fs::kSmallBatchSplitMaxRows || vocab < fs::kSmallBatchSplitMinVocab,
-        "the built-in runs several CTAs per row at this row count");
+    // The built-in target distribution of at most kSmallBatchSplitMaxRows rows runs the multi-CTA family on 8 slices,
+    // slice s gathered from rank s's staging rows.
+    TORCH_CHECK(!splitCall(rows, vocab) || ranks == fs::kSmallBatchSplits,
+        "the built-in runs 8 slices per row at this row count: 8 staging addresses");
     TORCH_CHECK(temperatures.scalar_type() == at::kFloat && topKs.scalar_type() == at::kInt
             && topPs.scalar_type() == at::kFloat && minPs.scalar_type() == at::kFloat && temperatures.numel() >= rows
             && topKs.numel() >= rows && topPs.numel() >= rows && minPs.numel() >= rows && temperatures.is_contiguous()
@@ -2709,7 +2972,18 @@ void filteredProbs(at::Tensor const& temperatures, at::Tensor const& topKs, at::
     attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    if (block == fs::kWideBlock)
+    if (fs::shouldUseMultiCta(p.fs))
+    {
+        // launchFusedSamplingMultiCta's grids (probabilities only).
+        cfg.gridDim = dim3(rows * fs::kSmallBatchSplits);
+        cfg.blockDim = dim3(fs::kSmallBatchSplitBlock);
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFilteredSplitStatsKernel, p));
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFilteredSplitOutputKernel, p));
+        cfg.gridDim = dim3(rows);
+        cfg.blockDim = dim3(fs::kWideBlock);
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFilteredSplitFinalizeKernel, p));
+    }
+    else if (block == fs::kWideBlock)
     {
         C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, svFilteredProbsKernel<fs::kWideBlock>, p));
     }
