@@ -1138,6 +1138,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if lg < len(tables)
         }
 
+    def prefix_stream_bytes(self, req: LlmRequest) -> tuple:
+        """(bytes this rank's receive asks for, bytes of the whole prompt) of a prefix-streamed request."""
+        return (
+            self._chunk_num_bytes(self._describe_local(req)),
+            self._chunk_num_bytes(self._describe_local(req, apply_prefix_stream=False)),
+        )
+
     def take_prefix_release_triggers(self) -> List[tuple]:
         """E4 triggers (unique rid, blocks) the transfer worker recorded since the last call (prefix streaming)."""
         triggers = getattr(self._transfer_worker, "prefix_release_triggers", None)

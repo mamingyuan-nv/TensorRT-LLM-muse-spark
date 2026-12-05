@@ -263,6 +263,7 @@ class DisaggTransferCoordinator:
         now = time.monotonic()
         for unique_rid, k in self._transceiver.take_prefix_release_triggers():
             self._prefix_triggers[unique_rid] = (k, now)
+            self._prefix_hold.triggers += 1
         if self._prefix_triggers:
             by_rid = {get_unique_rid(r): r for r in self._transfers.requests_in_transfer().values()}
             for unique_rid, (k, seen) in list(self._prefix_triggers.items()):
@@ -328,7 +329,8 @@ class DisaggTransferCoordinator:
             st = self._prefix_gate.stats
             waits = prefix_stream.HoldStats._pct(st.wait_ms)
             out += (f"; gen gate admitted {st.admitted} landed {dict(st.landed)} failed->k0 {st.fell_back_failed} "
-                    f"timeout->k0 {st.fell_back_timeout} dropped {st.dropped} wait ms {waits}")
+                    f"timeout->k0 {st.fell_back_timeout} dropped {st.dropped} wait ms {waits}; landed requests' "
+                    f"hand-off bytes {st.published_bytes} of {st.full_bytes} for their whole prompt")
         return out
 
     # -- the unified KV pool (TRTLLM_KV_POOL; kv_pool/ctx_side.py) -----------
@@ -853,6 +855,12 @@ class DisaggTransferCoordinator:
     def _prefix_after_receive(self, request: LlmRequest) -> None:
         """Hand the lander a request whose prompt KV is complete (landed prefix + received blocks), when it asks for
         them (``after_receive``: a test lander snapshots a prefix there)."""
+        k = int(getattr(request, "py_prefix_stream_k", 0) or 0)
+        if k > 0:
+            published, full = self._transceiver.prefix_stream_bytes(request)
+            st = self._prefix_gate.stats
+            st.published_bytes += published
+            st.full_bytes += full
         hook = getattr(self._prefix_gate.lander, "after_receive", None)
         if hook is None:
             return
@@ -920,6 +928,9 @@ class DisaggTransferCoordinator:
     @nvtx_range("reap_context_sends")
     def reap_context_sends(self, at_least: int = 0) -> None:
         """Poll send-side transfers and release settled requests."""
+        if self._prefix_hold is not None:
+            # also on the idle path (poll_progress_when_idle), where no batch runs send_completed_context
+            self._release_landed_prefixes()
         ctx_status = self._transceiver.check_context_transfer_status(at_least)
         failed_req_ids = set(ctx_status.error_request_ids)
         completed_req_ids = set(ctx_status.completed_request_ids) | failed_req_ids

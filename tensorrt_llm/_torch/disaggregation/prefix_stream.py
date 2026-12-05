@@ -237,6 +237,8 @@ class GateStats:
     fell_back_timeout: int = 0
     dropped: int = 0
     wait_ms: List[float] = field(default_factory=list)
+    published_bytes: int = 0  # hand-off bytes the landed requests' receives asked for
+    full_bytes: int = 0  # what their whole prompt would have been
 
 
 class GenLandingGate:
@@ -318,6 +320,7 @@ class HoldStats:
         self.to_end_ms: List[float] = []
         self.released_blocks = 0
         self.available_gain = 0  # free + evictable pages the releases added to the GPU pools
+        self.triggers = 0  # E4 triggers the transfer worker reported
         self._last_log = time.monotonic()
 
     @staticmethod
@@ -331,7 +334,7 @@ class HoldStats:
     def summary(self) -> str:
         return (f"prefix_stream ctx hold (prefill end -> prefix pages released) ms: E4 {self._pct(self.released_ms)}; "
                 f"held to transfer end {self._pct(self.to_end_ms)}; released pages {self.released_blocks}, "
-                f"available pages gained {self.available_gain}")
+                f"available pages gained {self.available_gain}; triggers {self.triggers}")
 
     def maybe_log(self, log: Callable[[str], None], force: bool = False) -> None:
         now = time.monotonic()
