@@ -150,6 +150,16 @@ SHARDED_VERIFY = _SHARDED_VERIFY_MODE not in ("", "0", "off")
 SHARDED_VERIFY_TOPK = _SHARDED_VERIFY_MODE == "topk"
 #: The exchange's row capacity (``MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MAX_ROWS``, default 256: 32 requests at K = 7).
 SHARDED_VERIFY_MAX_ROWS = int(os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MAX_ROWS", "256") or 256)
+#: MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MIN_ROWS (with SHARDED_VERIFY ``full``; default unset:
+#: ``sharded_verify.MIN_ROWS``, 33; read at import, the same on every rank): the fewest rows of a decode step the
+#: sharded verify takes, an integer in 1..33. Below 33 the steps of at most ``sharded_verify.SPLIT_MAX_ROWS`` (32) rows
+#: are verified too (16: 2..4 requests at K = 7), from the ranks' shards as the built-in target distribution's
+#: multi-CTA family computes them (eight slices, slice s = rank s's shard; eight ranks only), bitwise the built-in
+#: tokens and counts. Such steps leave the other head paths of their row count (``vocab_parallel_head`` from 16 rows,
+#: the 8-row ``lm_head_inbox`` / ``head_multimem_gather`` gather): a consumer other than the rejection step gathers the
+#: shards first (``materialize``), as on steps of 33 rows or more. Unset: the image's behaviour.
+_SHARDED_VERIFY_MIN_ROWS_ENV = os.environ.get("MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MIN_ROWS", "").strip()
+SHARDED_VERIFY_MIN_ROWS: Optional[int] = int(_SHARDED_VERIFY_MIN_ROWS_ENV) if _SHARDED_VERIFY_MIN_ROWS_ENV else None
 #: MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_CHECK=1 (with SHARDED_VERIFY; a validation mode, slow): every sharded-verify
 #: step also runs the built-in chain on the gathered row (all-gather, soft cap, ``_sample_and_accept_draft_tokens_rejection``
 #: with the forced acceptance held off) and counts on the device the requests (CUDA-graph padding excluded) whose
@@ -196,6 +206,31 @@ def _sv_filter_refusal(spec_metadata, vocab: int, topk_mode: bool) -> Optional[s
         if not filtered_k or k > _sv.MAX_TOP_K:
             return f"a request's top-k is outside 1..{_sv.MAX_TOP_K}"
     return None
+
+
+def _sv_min_rows() -> int:
+    """The fewest rows of a step the sharded verify takes (``SHARDED_VERIFY_MIN_ROWS``, else ``MIN_ROWS``).
+
+    Raises:
+        ValueError: a value outside 1..``MIN_ROWS``, or below ``MIN_ROWS`` under the top-k path (its verify kernel
+            reproduces the single-CTA family only).
+    """
+    from ...ops.spec import sharded_verify as _sv
+
+    if SHARDED_VERIFY_MIN_ROWS is None:
+        return _sv.MIN_ROWS
+    if not 1 <= SHARDED_VERIFY_MIN_ROWS <= _sv.MIN_ROWS:
+        raise ValueError(
+            f"[musespark_open] MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MIN_ROWS={SHARDED_VERIFY_MIN_ROWS}: must be in "
+            f"1..{_sv.MIN_ROWS}"
+        )
+    if SHARDED_VERIFY_TOPK and SHARDED_VERIFY_MIN_ROWS < _sv.MIN_ROWS:
+        raise ValueError(
+            "[musespark_open] MUSESPARK_OPEN_TEP8_SHARDED_VERIFY_MIN_ROWS below "
+            f"{_sv.MIN_ROWS} needs MUSESPARK_OPEN_TEP8_SHARDED_VERIFY=full (the top-k path reproduces the "
+            "single-CTA target distribution only)"
+        )
+    return SHARDED_VERIFY_MIN_ROWS
 
 
 def _sv_log_refusal(reason: str) -> None:
@@ -476,7 +511,7 @@ class TargetHead:
             self.vp = _hs.VocabParallelWorkspace(
                 mapping, int(lm_head.weight.shape[0]), self.max_rows
             )
-        # sharded verify: the exchange of every decode step of MIN_ROWS..SHARDED_VERIFY_MAX_ROWS rows
+        # sharded verify: the exchange of every decode step of sv_min_rows..SHARDED_VERIFY_MAX_ROWS rows
         # (collective; every rank reads the same environment).
         self.sv = None
         self.pending_sv = False
@@ -486,9 +521,13 @@ class TargetHead:
             from ...ops.spec import sharded_verify as _sv
 
             _sv_gather_programs_refusal()
+            self.sv_min_rows = _sv_min_rows()
             # The full path's staging rows (its fallback for requests with a filter); the top-k path has none.
             self.sv = _sv.ShardedVerifyWorkspace(
-                mapping, SHARDED_VERIFY_MAX_ROWS, shard=None if SHARDED_VERIFY_TOPK else self.shard
+                mapping,
+                SHARDED_VERIFY_MAX_ROWS,
+                shard=None if SHARDED_VERIFY_TOPK else self.shard,
+                min_rows=self.sv_min_rows,
             )
             if SHARDED_VERIFY_CHECK:
                 # checked requests, mismatched requests, then the exchange's status words
@@ -562,9 +601,7 @@ class TargetHead:
         """Whether a decode step of ``rows`` rows leaves only the local LM-head output pending (sharded verify)."""
         if self.sv is None:
             return False
-        from ...ops.spec import sharded_verify as _sv
-
-        return _sv.MIN_ROWS <= rows <= self.sv.max_rows
+        return self.sv_min_rows <= rows <= self.sv.max_rows
 
     def _has_wide_states(self) -> bool:
         """Whether the scratch above ``MAX_ROWS`` rows exists, allocating it outside a capture.
@@ -1425,7 +1462,8 @@ def install(
             else ""
         )
         + (
-            f"; sharded_verify ({_SHARDED_VERIFY_MODE}): decode steps of 33..{head.sv.max_rows} rows keep the LM-head shard local and "
+            f"; sharded_verify ({_SHARDED_VERIFY_MODE}): decode steps of {head.sv_min_rows}..{head.sv.max_rows} rows "
+            "keep the LM-head shard local and "
             f"rejection-sample from the ranks' shards ({head.sv.nbytes() / 2**20:.1f} MiB exchange"
             + (
                 " and staging rows; requests with a filter by the device-side fallback)"
