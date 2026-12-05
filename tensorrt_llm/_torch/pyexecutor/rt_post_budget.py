@@ -34,6 +34,11 @@ from typing import List, Optional, Tuple
 from tensorrt_llm.logger import logger
 
 NS = {"get": 7.4, "build": 8.0, "build_fast": 1.0, "prep": 16.0, "close": 25.0, "free": 10.0}
+# KV-MIGRATE (TRTLLM_RT_POST_SAME_SLOT_PREP=1, default off): a generation request built in this slot takes its
+# gen-init KV allocation in the same slot when it fits the budget (one iteration earlier for every admitted
+# generation request). _AB_ITERS=<N>: on in even blocks of N iterations only (in-run A/B).
+_SAME_SLOT = os.environ.get("TRTLLM_RT_POST_SAME_SLOT_PREP", "") == "1"
+_SAME_SLOT_AB = int(os.environ.get("TRTLLM_RT_POST_SAME_SLOT_PREP_AB_ITERS", "0") or 0)
 
 
 class RtPostBudget:
@@ -204,7 +209,9 @@ class RtPostBudget:
                 continue
             rid = req.py_request_id
             n = int(getattr(req, "prompt_len", 0) or 0)
-            if blocked or self.act_it.get(rid) == ex.iter_counter or not self._fits("prep", n):
+            same_slot = _SAME_SLOT and (_SAME_SLOT_AB <= 0 or (ex.iter_counter // _SAME_SLOT_AB) % 2 == 0)
+            if (blocked or (self.act_it.get(rid) == ex.iter_counter and not same_slot)
+                    or not self._fits("prep", n)):
                 if rid not in self.deferred:
                     self.stats[6] += 1
                 self.deferred.add(rid)
