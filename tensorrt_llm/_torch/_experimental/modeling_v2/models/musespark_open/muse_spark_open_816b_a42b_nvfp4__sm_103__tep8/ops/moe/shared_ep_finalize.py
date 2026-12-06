@@ -818,6 +818,20 @@ shared_ep_finalize_1s_flat(const u16* __restrict__ gemm, long long row_stride, i
 }
 """
 
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING=1`` (default off): a poll that outlives its guard (2^26 rounds)
+#: sets the error word and keeps polling instead of leaving with its slot unread (the late store would land in a slot
+#: already reset, one call out of phase for a later call of that buffer). Same results whenever every source arrives.
+KEEP_POLLING = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING", "").strip() == "1"
+if KEEP_POLLING:
+    import re as _re
+
+    _GIVE_UP = _re.compile(r"if \(\+\+it > GUARD\) \{\s*atomicOr\(err, (\d)\);\s*break;\s*\}")
+    _KEEP = r"if (++it > GUARD) { atomicOr(err, \1); it = 0; }"
+    SRC, _n2 = _GIVE_UP.subn(_KEEP, SRC)
+    SRC_1S, _n1 = _GIVE_UP.subn(_KEEP, SRC_1S)
+    assert _n2 == 2 and _n1 == 3, (_n2, _n1)
+
+
 def _chk(r):
     if int(r[0]) != 0:
         raise RuntimeError(f"shared_ep_finalize: CUDA/NVRTC error {r!r}")
