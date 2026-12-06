@@ -123,12 +123,20 @@ def _dep(m: Any) -> bool:
 _SM103_TEP8_F11_ENV = "MUSESPARK_OPEN_SM103_TEP8_F11"
 
 
+#: TPGEN (12-05): sm103 TEP16 through the F11 target, opt-in on top of the F11 switch (off by default).
+_SM103_TEP16_ENV = "MUSESPARK_OPEN_SM103_TEP16"
+
+
 def _sm103_tep8_f11(m: Any) -> bool:
     """sm103 TEP8 under ``MUSESPARK_OPEN_SM103_TEP8_F11=1``: the GB300 F11 target, its
-    ``MUSESPARK_OPEN_SM103_TEP8_*`` / ``MUSESPARK_OPEN_TEP8_*`` switches read as the target reads them."""
+    ``MUSESPARK_OPEN_SM103_TEP8_*`` / ``MUSESPARK_OPEN_TEP8_*`` switches read as the target reads them.
+    TPGEN: also sm103 TEP16 under ``MUSESPARK_OPEN_SM103_TEP16=1`` (its composition is ``TARGET_PATHS[(103, 16)]``)."""
     import os
 
-    return int(m.tp_size) == 8 and os.environ.get(_SM103_TEP8_F11_ENV, "") == "1"
+    if os.environ.get(_SM103_TEP8_F11_ENV, "") != "1":
+        return False
+    tp = int(m.tp_size)
+    return tp == 8 or (tp == 16 and os.environ.get(_SM103_TEP16_ENV, "") == "1")
 
 
 def apply_deployment_defaults(
