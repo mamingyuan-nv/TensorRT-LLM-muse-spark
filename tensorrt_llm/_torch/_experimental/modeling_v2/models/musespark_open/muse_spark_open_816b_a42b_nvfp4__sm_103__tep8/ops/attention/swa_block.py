@@ -1213,6 +1213,13 @@ _CL8_FN = {}
 _CL8_WARNED = set()
 
 
+def _mk_cl8x_one_request() -> bool:
+    """MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ONE_REQUEST=1 (parsed by mk_swa_cl8f; it needs SWA_CL8_FAST=1 there)."""
+    from . import mk_swa_cl8f
+
+    return bool(mk_swa_cl8f._CL8_TEP8_FAST_ONE_REQUEST)
+
+
 def _cl8_log(msg: str, warning: bool = False) -> None:
     try:
         from tensorrt_llm.logger import logger
@@ -3390,6 +3397,36 @@ class SwaBlockAttention(OpWrapper):
                     qkv_permuted,
                     enable_pdl and _CL8_PDL,
                     rope,
+                )
+        if (
+            _MK_CL8X
+            and int(seq_lens.numel()) == 1
+            and num_kv_heads == 2
+            and _mk_cl8x_one_request()
+            and _cl8_eligible(
+                qkv, kv_pool, num_q_heads, num_kv_heads, window, rows, q_fp8, fused_prep, gate, cos_sin,
+                position_ids, 2,
+            )
+        ):
+            # MEGAKERNEL cap-1 v2 (t48 port, VR 3169f7f65e): TEP8 one-request step on swa_cl8f RS 2, order-only vs the
+            # split / combine below (MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ONE_REQUEST=1).
+            from . import mk_swa_cl8f
+
+            pos64 = rope and positions.dtype == torch.int64
+            mk_swa_cl8f._cl8x_companions(qkv.device, pos64, 2)
+            fn = mk_swa_cl8f._cl8x_function(qkv.device, pos64, 2, fast_rs=mk_swa_cl8f.CL8_TEP8_ONE_REQUEST_RS)
+            if fn is not None:
+                if (1, "one-request", mk_swa_cl8f.CL8_TEP8_ONE_REQUEST_RS) not in mk_swa_cl8f._CL8X_LOGGED:
+                    mk_swa_cl8f._CL8X_LOGGED.add((1, "one-request", mk_swa_cl8f.CL8_TEP8_ONE_REQUEST_RS))
+                    _cl8_log(
+                        "[musespark_open] swa_block CL8 (TEP8, t48 exact port): decode steps of 1 request run swa_cl8f "
+                        f"(RS {mk_swa_cl8f.CL8_TEP8_ONE_REQUEST_RS}: grid 8 x {2 * mk_swa_cl8f.CL8_TEP8_ONE_REQUEST_RS} x 1)"
+                    )
+                out = torch.empty((rows, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device)
+                return _cl8_launch(
+                    fn, qkv, kv_pool, block_tables.unsqueeze(0) if block_tables.dim() == 2 else block_tables,
+                    seq_lens, kv_scale_orig_quant, cos_sin, positions, prep_eps, q_scale, gate, gate_eps, out,
+                    qkv_permuted, enable_pdl and _CL8_PDL, rope, rs=mk_swa_cl8f.CL8_TEP8_ONE_REQUEST_RS,
                 )
         out = torch.empty((rows, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device)
         group_rows = rows * Q_PER_KV
