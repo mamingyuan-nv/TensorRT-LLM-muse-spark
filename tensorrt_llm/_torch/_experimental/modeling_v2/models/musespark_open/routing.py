@@ -131,6 +131,23 @@ def _sm103_tep8_f11(m: Any) -> bool:
     return int(m.tp_size) == 8 and os.environ.get(_SM103_TEP8_F11_ENV, "") == "1"
 
 
+def apply_deployment_defaults(
+    pretrained_config: Any, mapping: Any, compute_capability: Tuple[int, int], facts: Any
+) -> None:
+    """Before ``route``: the kernel switches this deployment runs unless its environment sets them
+    (``deployment_defaults``). For TEP on sm103 / sm107, and on sm103 the DWDP context server and the
+    attention-DP generation server."""
+    shape = tuple(getattr(pretrained_config, name, None) for name in _SHAPE_FIELDS)
+    if shape != _SHAPE:
+        return
+    cc = tuple(compute_capability)
+    if not ((cc == _SM103 and (_tep(mapping) or _dwdp(mapping) or _dep(mapping))) or (cc == _SM107 and _tep(mapping))):
+        return
+    from . import deployment_defaults
+
+    deployment_defaults.apply(compute_capability, mapping, facts)
+
+
 def _dwdp(m: Any) -> bool:
     """One TP1 context instance of a DWDP group: all heads and, after the DWDP pull, all experts on one GPU.
 
