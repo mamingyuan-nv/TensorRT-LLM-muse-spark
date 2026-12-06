@@ -201,7 +201,8 @@ def _install_ring_buddy(text_model, mapping, plan: "_dispatch.Plan") -> None:
 
         extra["persistent_rows"] = _persistent.WIDE_MAX_ROWS
     if plan.enabled("three_window_placement"):
-        extra["windows"] = 3
+        # Three ring windows at tp 8, four at tp 16 (``ring_buddy.MULTI_WINDOWS``).
+        extra["windows"] = _ring_buddy.multi_windows(mapping) or 3
     if plan.enabled("bf16_routed_experts"):
         extra["bf16_unpacked"] = True
     batch_rows = _tep8_persistent_batch_rows(mapping, plan.enabled("persistent_experts"))

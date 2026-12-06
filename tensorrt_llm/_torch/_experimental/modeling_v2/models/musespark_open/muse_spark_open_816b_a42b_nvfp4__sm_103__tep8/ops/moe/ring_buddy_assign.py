@@ -68,8 +68,9 @@ EXPERTS = 256
 RANKS = 8
 BLOCK = EXPERTS // RANKS
 TOP_K = 8
-#: The ring sizes the kernel serves: expert-parallel ranks -> experts per block.
-RING_SIZES = {8: EXPERTS // 8, 4: EXPERTS // 4}
+#: The ring sizes the kernel serves: expert-parallel ranks -> experts per block (tep16: 16 ranks
+#: of 16-expert blocks, a 16-bit presence word per block in the 32-bit lanes).
+RING_SIZES = {8: EXPERTS // 8, 4: EXPERTS // 4, 16: EXPERTS // 16}
 
 
 #: Opt-in: with
@@ -90,6 +91,8 @@ def block_of(ranks: int) -> int:
         return RING_SIZES[8]
     elif ranks == 4:
         return RING_SIZES[4]
+    elif ranks == 16:
+        return RING_SIZES[16]
     raise ValueError(f"ring_buddy_assign serves rings of {sorted(RING_SIZES)} ranks, got {ranks}")
 
 
@@ -266,7 +269,7 @@ def _ring_buddy_assign_kernel(
     if PDL:
         # RB_PDL: wait for the routing kernel (a PDL predecessor) before reading anything it wrote
         gdc_wait()
-    tl.static_assert(BLOCK == 32 or BLOCK == 64, "one 32- or 64-bit presence word per block")
+    tl.static_assert(BLOCK == 16 or BLOCK == 32 or BLOCK == 64, "one 32- or 64-bit presence word per block")
     tl.static_assert(not HALF or (BLOCK == 64 and BALANCE), "the half window: tep4, balanced")
     WIDE: tl.constexpr = BLOCK == 64
     UPPER: tl.constexpr = BLOCK // 2  # HALF_FROM

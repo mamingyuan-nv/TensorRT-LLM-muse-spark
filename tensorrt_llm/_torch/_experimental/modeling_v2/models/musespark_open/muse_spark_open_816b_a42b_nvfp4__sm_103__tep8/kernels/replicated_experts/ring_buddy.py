@@ -70,8 +70,18 @@ pre-routed call over the 96 local experts above it. Every call of the other laye
 keeps the owner-only window over the own block.
 
 Ring sizes (``ring_size``): tep8 (8 ranks, 32-expert blocks, the description
-above) and tep4 (4 ranks on one tray, 64-expert blocks, ``ring_buddy_assign``
-with ``ranks=4``). Any other mapping keeps the built-in path on every layer.
+above), tep4 (4 ranks on one tray, 64-expert blocks, ``ring_buddy_assign``
+with ``ranks=4``) and tep16 (16 ranks over four trays, 16-expert blocks,
+``ranks=16``). Any other mapping keeps the built-in path on every layer.
+
+tep16 (``windows=4``, the ``three_window_placement`` analogue there): every NVFP4 layer
+the persistent kernel serves stacks four ring windows ``[own | b-1 | b-2 | b-3]`` (64
+local experts, the persistent kernel's 64-expert build), placed by the prologue's
+routed pool kernel (``ring_windows.place`` with four windows, ``PLACE_BALANCE4``) on
+the decode steps of at most 8 rows; every other call places two windows over the
+stack's first 32 experts (``ring_buddy_assign`` with ``ranks=16``). The BF16 layers
+keep two windows. ``windows=3`` is the same at tep16 with a 48-expert stack, which no
+persistent build serves: refused there.
 
 ``windows=1`` is the owner-only window: no replication, the "stack" is the
 rank's own parameters themselves (nothing is allocated or gathered), and the
@@ -474,13 +484,28 @@ def expert_format(moe) -> Optional[str]:
 
 
 def ring_size(mapping) -> Optional[int]:
-    """The expert-parallel ring ``mapping`` gives this feature: 8 ranks (tep8), 4 (tep4), else None."""
+    """The expert-parallel ring ``mapping`` gives this feature: 8 ranks (tep8), 4 (tep4), 16 (tep16), else None."""
     tp = getattr(mapping, "tp_size", None)
     if tp == 8:
         return 8
     elif tp == 4:
         return 4
+    elif tp == 16:
+        return 16
     return None
+
+
+#: The ring windows ``three_window_placement`` stacks per ring size: three at tep8 (96 experts), four at
+#: tep16 (64 experts: the persistent kernel's 64-expert build). tep4 has none (it does not fit).
+MULTI_WINDOWS = {8: 3, 16: 4}
+
+
+_WINDOW_WORDS = {3: "three", 4: "four"}
+
+
+def multi_windows(mapping) -> Optional[int]:
+    """The windows ``three_window_placement`` installs on ``mapping``'s ring (``MULTI_WINDOWS``), or None."""
+    return MULTI_WINDOWS.get(ring_size(mapping))
 
 
 def eligible(moe, mapping: Mapping) -> Optional[str]:
@@ -493,7 +518,7 @@ def eligible(moe, mapping: Mapping) -> Optional[str]:
         return "the experts are neither the native NVFP4 nor the FlashInfer BF16 TRTLLM-gen leaf"
     ranks = ring_size(mapping)
     if ranks is None or mapping.moe_ep_size != ranks or mapping.moe_tp_size != 1:
-        return "the mapping is neither tp8/ep8 nor tp4/ep4"
+        return "the mapping is neither tp8/ep8, tp4/ep4 nor tp16/ep16"
     if mapping.moe_ep_rank != mapping.tp_rank:
         return "the expert-parallel rank differs from the tensor-parallel rank"
     block = block_of(ranks)
@@ -521,7 +546,7 @@ def _predecessor_block(local: torch.Tensor, mapping: Mapping) -> torch.Tensor:
 
 
 def _window_block(local: torch.Tensor, mapping: Mapping, back: int) -> torch.Tensor:
-    """The block of stack window ``back``: the predecessor's, or (three windows) the one before it."""
+    """The block of stack window ``back``: the predecessor's, or (three or four windows) one before it."""
     if back == 1:
         return _predecessor_block(local, mapping)
     return _ring_block(local, mapping, back)
@@ -562,10 +587,10 @@ class _State:
         # The ring (8 ranks of 32-expert blocks, or 4 of 64) and its block size.
         self.ranks = ranks
         self.block = block_of(ranks)
-        # Ring windows the stacks hold (1: the owner-only window, 2, or 3 with
-        # three_window_placement). The stacked call reads the stack prefix of the
-        # placement's window: one or two blocks (``default_window``), or the whole
-        # stack for the routed kernel's three-window placement.
+        # Ring windows the stacks hold (1: the owner-only window, 2, or 3 (tep8) / 4
+        # (tep16) with three_window_placement). The stacked call reads the stack prefix
+        # of the placement's window: one or two blocks (``default_window``), or the whole
+        # stack for the routed kernel's multi-window placement.
         self.windows = windows
         self.default_window = min(windows, 2) * self.block
         self.by_window = {
@@ -967,7 +992,7 @@ def _nvfp4_call(
     intermediate = backend.w3_w1_weight.shape[-2] // 2
     tune_max_num_tokens = backend.max_num_tokens
     act_type = _act_type(backend)
-    # Past two blocks only the three-window stack, which only the persistent kernel serves.
+    # Past two blocks only the multi-window stack, which only the persistent kernel serves.
     two_windows = 2 * backend.expert_size_per_partition
     persistent_op = None
     persistent_windows = frozenset()
@@ -1016,7 +1041,7 @@ def _nvfp4_call(
             if outputs is not None:
                 return outputs
         if window > two_windows and not served:
-            # The three-window placement runs only where the persistent kernel serves the
+            # The multi-window placement runs only where the persistent kernel serves the
             # call (the prologue's steps of at most 8 rows); every rank shares this shape.
             raise RuntimeError(
                 f"three_window_placement: a {window}-expert placement reached a call "
@@ -1518,7 +1543,7 @@ def install(
         kinds[kind] = kinds.get(kind, 0) + 1
         layer_windows = _layer_windows(moe, kind, windows, persistent)
         layer_half = _layer_half(moe, kind, half, persistent)
-        if layer_windows == 3:
+        if layer_windows >= 3:
             widened.append(index)
         if layer_half:
             halved.append(index)
@@ -1579,7 +1604,7 @@ def install(
         f"[musespark_open] replicated_experts: tep{ranks} {what} on {len(installed)} MoE layers "
         f"{'(persistent NVFP4 expert kernel) ' if persistent else ''}"
         f"{'(unpacked BF16 routing) ' if bf16_unpacked else ''}"
-        f"{f'(three ring windows on {len(widened)} layers) ' if windows == 3 else ''}"
+        f"{f'({_WINDOW_WORDS.get(windows)} ring windows on {len(widened)} layers) ' if windows >= 3 else ''}"
         f"({placement} placement, "
         f"{dict(sorted(kinds.items()))}), refreshed in place on {len(refreshed)}; "
         f"per rank: replicated experts +{added / 2**30:.2f} GiB, torch allocated "
@@ -1618,10 +1643,10 @@ def _install_refusal(
     half: bool = False,
 ) -> Optional[str]:
     """``install``'s refusals known before its first all-gather, or None."""
-    if windows not in (1, 2, 3):
+    if windows not in (1, 2, 3, 4):
         return (
-            "the ring-buddy stacks hold the owner-only window, two ring windows, or three with "
-            f"three_window_placement; got {windows}"
+            "the ring-buddy stacks hold the owner-only window, two ring windows, or three (tep8) / four "
+            f"(tep16) with three_window_placement; got {windows}"
         )
     if windows == 1 and (
         balance or (static_from is not None and ranks is not None and static_from < block_of(ranks))
@@ -1630,7 +1655,7 @@ def _install_refusal(
             "the owner-only window holds no copy of another rank's experts: it needs balance=False "
             "and no static move"
         )
-    if windows == 3 and not (persistent and balance):
+    if windows >= 3 and not (persistent and balance):
         return (
             "the third ring window is placed by the prologue's routed kernel for the persistent expert "
             "kernel: it needs persistent=True (persistent_experts) and the balanced placement"
@@ -1639,6 +1664,11 @@ def _install_refusal(
         return (
             "three_window_placement at tep4 would hold three 64-expert blocks per rank (about +226 GiB "
             "per rank over the own block), which does not fit next to the KV cache on a GB300"
+        )
+    if windows >= 3 and ranks is not None and MULTI_WINDOWS.get(ranks) != windows:
+        return (
+            f"three_window_placement stacks {MULTI_WINDOWS.get(ranks)} ring windows on a ring of {ranks} "
+            f"ranks (the windows the persistent expert kernel and the routed kernel serve there), not {windows}"
         )
     if half and not (windows == 1 and persistent and ranks == 4):
         return (

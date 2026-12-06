@@ -47,13 +47,13 @@ from ...sm107_defaults import env as _sm107_env
 #: The checkpoint's router: 256 experts over the 8192-wide residual.
 EXPERTS = 256
 HIDDEN = 8192
-#: Expert-parallel rank counts (tep8 over two trays, tep4 on one); rank ``r`` of ``ranks``
-#: runs ``local_experts(ranks)`` experts.
-RANK_COUNTS = (4, 8)
+#: Expert-parallel rank counts (tep8 over two trays, tep4 on one, tep16 over four); rank ``r``
+#: of ``ranks`` runs ``local_experts(ranks)`` experts.
+RANK_COUNTS = (4, 8, 16)
 
 
 def local_experts(ranks: int) -> int:
-    """Experts each of ``ranks`` expert-parallel ranks runs: 32 at EP8, 64 at EP4."""
+    """Experts each of ``ranks`` expert-parallel ranks runs: 32 at EP8, 64 at EP4, 16 at EP16."""
     return EXPERTS // ranks
 
 
