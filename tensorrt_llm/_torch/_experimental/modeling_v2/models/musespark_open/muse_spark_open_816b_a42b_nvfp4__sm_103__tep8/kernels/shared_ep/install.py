@@ -184,6 +184,16 @@ class SharedEpState:
         self.pad_stream = torch.cuda.Stream(device=dev)
         self.act_type = int(act_type)
         self.intermediate = int(intermediate)
+        # MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE=<rows>: steps of >= rows rows run the CuteDSL expert call
+        from ...ops.moe import shared_ep_cute_experts as _cute_experts
+
+        self.cute_rows = _cute_experts.min_rows()
+        self.cute = None
+        self.cute_tile = _cute_experts.TILE
+        if self.cute_rows:
+            if self.assign is not _assign.shared_ep_assign_cuda:
+                raise ValueError(f"{_cute_experts.READONCE_ENV} needs {_assign.ASSIGN_ENV}=cuda (the split's cost tile)")
+            self.cute = _cute_experts.SharedEpCuteExperts(self.window, self.intermediate, self.call_rows, dev)
         self._configs = {}
         self.stats = bool(os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_STATS", "").strip())
         self.valid_rows = None
@@ -356,9 +366,15 @@ class SharedEpMoE:
             st.replay(st.selected, st.group_rows, inplace=True)
         tile, config = st.tile_config(rows)
         kw = {} if st.eplb is None else {"eplb": st.eplb.args(self._shared_ep_eplb_layer)}
+        cute = st.cute is not None and rows >= st.cute_rows
+        if cute:
+            kw["cost_tile"] = tile
         local_ids, weights_bf16, placed, meta = st.assign(
-            st.selected, st.weights, st.rank, st.n, meta_tile=tile, pdl=True, loads=self._shared_ep_loads, **kw
+            st.selected, st.weights, st.rank, st.n, meta_tile=st.cute_tile if cute else tile, pdl=True,
+            loads=self._shared_ep_loads, **kw
         )
+        if cute:
+            st.cute.alphas(self._shared_ep_stack)
         if self._shared_ep_loads_last:
             from . import stats as _stats
 
@@ -374,34 +390,37 @@ class SharedEpMoE:
                 if t is not None:
                     t.record_stream(main)
         s = self._shared_ep_stack
-        out = torch.ops.trtllm.fp4_block_scale_moe_prerouted(
-            fp4,
-            scale.reshape(-1).view(torch.float8_e4m3fn),
-            s["w3_w1_weight"],
-            s["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
-            s["w2_weight"],
-            s["w2_weight_scale"].view(torch.float8_e4m3fn),
-            s["fc31_scale_c"],
-            s["fc31_alpha"],
-            s["fc2_alpha"],
-            local_ids,
-            weights_bf16,
-            meta["e2p"],
-            meta["p2t"],
-            meta["c2b"],
-            meta["c2m"],
-            meta["nnc"],
-            meta["tnp"],
-            st.expert_indexes,
-            EXPERTS,
-            TOP_K,
-            st.intermediate,
-            0,
-            st.window,
-            tile,
-            config,
-            st.act_type,
-        )
+        if cute:
+            out = (st.cute(fp4, scale, s, meta),)
+        else:
+            out = torch.ops.trtllm.fp4_block_scale_moe_prerouted(
+                fp4,
+                scale.reshape(-1).view(torch.float8_e4m3fn),
+                s["w3_w1_weight"],
+                s["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
+                s["w2_weight"],
+                s["w2_weight_scale"].view(torch.float8_e4m3fn),
+                s["fc31_scale_c"],
+                s["fc31_alpha"],
+                s["fc2_alpha"],
+                local_ids,
+                weights_bf16,
+                meta["e2p"],
+                meta["p2t"],
+                meta["c2b"],
+                meta["c2m"],
+                meta["nnc"],
+                meta["tnp"],
+                st.expert_indexes,
+                EXPERTS,
+                TOP_K,
+                st.intermediate,
+                0,
+                st.window,
+                tile,
+                config,
+                st.act_type,
+            )
         # MUSESPARK_OPEN_TEP8_MK_QKV_PREFETCH_ROWS: next_qkv_prefetch's hook, as TEP8's ExpertsForward calls it: the
         # next layer's QKV weight asked of the L2 after the expert launch, beside the finalize. Off: nothing called.
         from ..mk_prefetch import knobs as _mk
@@ -596,6 +615,12 @@ def install(text_model, mapping) -> SharedEpState:
             moe._shared_ep_next_qkv = lambda a=next_attn[id(moe)]: a.qkv_proj.weight
         cls = type(moe)
         moe.__class__ = type(f"SharedEp{cls.__name__}", (SharedEpMoE, cls), {})
+    if st.cute is not None:
+        from ..replicated_experts.ring_buddy import _is_plain_swiglu
+
+        if not _is_plain_swiglu(first):
+            raise ValueError("[musespark_open] shared_ep: the CuteDSL expert call computes plain SwiGLU only")
+        st.cute.prepare(layers[0]._shared_ep_stack, st.call_rows)
     if st.valid_rows is not None:
         from tensorrt_llm._torch.pyexecutor import pre_forward_hooks
 
