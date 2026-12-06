@@ -142,9 +142,9 @@ CAP_CONSTANTS: Optional[tuple] = None
 
 #: Rows the inbox gather runs on: the K = 7 verify block of one request.
 GATHER_ROWS = _hs.INBOX_ROWS
-#: TP widths the inbox is validated on: one tray of 4 and two trays of 4. The layout
-#: (``HeadGatherWorkspace``) and the gather kernel take the rank count from the group.
-GATHER_WORLDS = (4, 8)
+#: TP widths the inbox is validated on: one tray of 4, two trays of 4 and four trays of 4. The
+#: layout (``HeadGatherWorkspace``) and the gather kernel take the rank count from the group.
+GATHER_WORLDS = (4, 8, 16)
 
 
 def lm_head_gemm_into(lm_head: Linear, x: torch.Tensor, out: torch.Tensor) -> None:
