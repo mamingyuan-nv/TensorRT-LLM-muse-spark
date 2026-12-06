@@ -52,6 +52,9 @@ RING_SIZES = {8: 32, 16: 16, 32: 8}
 MAX_SLOTS = 8192
 #: The CUDA program's builds (``-DMAX_SLOTS``), the smallest covering the call: 4096 (4 groups x 128 rows), 8192.
 CUDA_SLOTS = (4096, 8192)
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_SLOTS16K=1`` (default off): up to 16384 slots (4 groups x 512 rows) per call.
+if os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_SLOTS16K", "").strip() == "1":
+    MAX_SLOTS, CUDA_SLOTS = 16384, (4096, 8192, 16384)
 NUM_WARPS = 8
 
 
