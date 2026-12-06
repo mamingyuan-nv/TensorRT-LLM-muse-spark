@@ -63,6 +63,11 @@ from .rs_fused import probs as rs_fused_probs
 #: dynamic draft-length toggle). The rows are written with index_fill_ over basic-slice views (an advanced-index
 #: assignment with device ids synchronizes too). Same rows written with the same values in the same stream order.
 _PAD_ONEHOT_ASYNC = os.environ.get("TRTLLM_SPEC_PAD_ONEHOT_ASYNC", "0") == "1"
+#: HIGHTP (12-05) TRTLLM_SPEC_PAD_ONEHOT_CHECK=N (default 0, needs TRTLLM_SPEC_PAD_ONEHOT_ASYNC=1): the first N calls per
+#: process that write rows also read the written rows back (a synchronizing read, N calls only) and compare them bit for
+#: bit with the rows the synchronous path writes (0.0, and 1.0 at draft-vocab id 0); one summary line after the N-th.
+_PAD_ONEHOT_CHECK = int(os.environ.get("TRTLLM_SPEC_PAD_ONEHOT_CHECK", "0") or "0")
+_PAD_ONEHOT_CHECK_STATS = [0, 0, 0]  # calls checked, rows checked, rows not equal
 
 
 @triton.jit
@@ -1212,12 +1217,38 @@ class SpecMetadata:
             self.draft_probs[:, :draft_len, :onehot_vocab].index_fill_(
                 0, slots, 0.0)
             self.draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
+            if (_PAD_ONEHOT_CHECK_STATS[0] < _PAD_ONEHOT_CHECK
+                    and not torch.cuda.is_current_stream_capturing()):
+                self._check_padding_onehot_rows(padding_slot_ids, draft_len, onehot_vocab)
             return
         slots = torch.tensor(padding_slot_ids,
                              dtype=torch.long,
                              device=self.draft_probs.device)
         self.draft_probs[slots, :draft_len, :onehot_vocab] = 0.0
         self.draft_probs[slots, :draft_len, 0] = 1.0
+
+    def _check_padding_onehot_rows(self, padding_slot_ids, draft_len, onehot_vocab):
+        """``TRTLLM_SPEC_PAD_ONEHOT_CHECK``: the rows the async path wrote, read back after the writes (stream-ordered)
+        through an index built from the host list (not the async-uploaded one), against the synchronous path's values.
+        Never raises: a failure of the check itself is logged and ends it."""
+        try:
+            idx = torch.tensor(padding_slot_ids, dtype=torch.long, device=self.draft_probs.device)
+            got = self.draft_probs.index_select(0, idx)[:, :draft_len, :onehot_vocab].contiguous()
+            want = torch.zeros_like(got)
+            want[:, :, 0] = 1.0
+            # bit patterns, row by row (0.0 vs -0.0 and NaN payloads count as different)
+            bad = int((got.view(torch.uint8) != want.view(torch.uint8)).flatten(1).any(dim=1).sum().item())
+            st = _PAD_ONEHOT_CHECK_STATS
+            st[0] += 1
+            st[1] += len(padding_slot_ids)
+            st[2] += bad
+            if bad or st[0] == _PAD_ONEHOT_CHECK:
+                logger.info(f"pad-onehot check (TRTLLM_SPEC_PAD_ONEHOT_ASYNC): {st[0]} calls, {st[1]} rows, "
+                            f"{st[2]} rows not bitwise equal to the synchronous path's (draft_len {draft_len}, "
+                            f"width {onehot_vocab}, dtype {self.draft_probs.dtype})")
+        except Exception as e:  # noqa: BLE001 - a check never fails the step
+            logger.warning(f"pad-onehot check failed, stopped: {e!r}")
+            _PAD_ONEHOT_CHECK_STATS[0] = _PAD_ONEHOT_CHECK
 
     def dp_num_tokens(self) -> int:
         """Return the attention-DP token count for the current batch.
