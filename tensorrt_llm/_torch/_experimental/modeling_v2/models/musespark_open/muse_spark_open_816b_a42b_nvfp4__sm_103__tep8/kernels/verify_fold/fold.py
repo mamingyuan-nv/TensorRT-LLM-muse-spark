@@ -853,6 +853,35 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
             seed=seed,
             offset=offset,
         )
+        return self._mk_rejection_tail(
+            step, logits, gen_accepted, gen_num_accepted, full_draft_tokens, num_contexts, batch_size, spec_metadata
+        )
+
+    def _mk_rejection_applies(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata):
+        """The step ``_sample_and_accept_draft_tokens_rejection_mk`` would fold (its admission test, the slot-indexed
+        draft probs taken as ``[num_gens, draft_len, vocab]``), else None. GEN-STRUCT: ``vp_rejection`` asks this
+        to hand a vocabulary-parallel verify's outputs to the same tail."""
+        bound = vars(self).get("_sample_and_accept_draft_tokens_rejection")
+        if bound is None or getattr(bound, "__func__", None) is not SpecLoopFoldDFlashWorker._sample_and_accept_draft_tokens_rejection_mk:
+            return None
+        if type(self)._sample_and_accept_draft_tokens_rejection is not SpecWorkerBase._sample_and_accept_draft_tokens_rejection:
+            return None
+        step = self._fold_current()
+        rows = logits.unsqueeze(0) if logits.dim() == 1 else logits
+        if not self._verify_fold_applies(step, rows, draft_tokens, num_contexts, batch_size, spec_metadata):
+            return None
+        return step
+
+    def _mk_rejection_tail(
+        self, step, logits, gen_accepted, gen_num_accepted, full_draft_tokens, num_contexts, batch_size, spec_metadata
+    ):
+        """The MK method after ``rejection_sampling_one_model``: ``rejection_verify_fold`` on its outputs (or the
+        built-in tail when they are not in the fold's layout), ``_apply_force_accepted_tokens`` and the bookkeeping."""
+        from ...ops.spec.rejection_verify_fold import rejection_verify_fold
+
+        device = logits.device
+        num_gens = batch_size - num_contexts
+        runtime_draft_len = full_draft_tokens.shape[1]
         if not (
             gen_accepted.dim() == 2
             and tuple(gen_accepted.shape) == (num_gens, runtime_draft_len + 1)

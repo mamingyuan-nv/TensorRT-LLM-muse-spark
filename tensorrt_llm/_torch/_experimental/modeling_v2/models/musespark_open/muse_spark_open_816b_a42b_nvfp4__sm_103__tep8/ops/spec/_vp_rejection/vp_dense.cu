@@ -1,0 +1,599 @@
+// GEN-STRUCT (12-05): vocabulary-parallel rejection verify of unfiltered rows (ops/spec/vp_rejection.py; knob
+// MUSESPARK_OPEN_TEP8_VP_DENSE, default off): fused_compute_probs_from_logits + flashinfer 0.6.18
+// ChainSpeculativeSampling (deterministic) on the gathered capped row, reproduced bit for bit from the TP shards.
+// Stage 6 of claude-tmp/genstruct1204/vprs/vpd*.cu (8-rank exactness and timing: bench/g_vpd8.py), with the draft
+// probabilities read from the slot-indexed buffer (strides) and the Philox seed / offset from element 0 of the
+// per-request arrays (as flashinfer). See vp_rejection.py for the rounds.
+#include <cfloat>
+#include <cuda/std/functional>
+#include <flashinfer/sampling.cuh>
+
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+
+namespace vpdense {
+
+// -DVP_STAMPS: globaltimer stamps g_st[kernel][cta][k] (k 0 = CTA start, 1.. = phases)
+__device__ unsigned long long g_st[8][256][8];
+__device__ __forceinline__ unsigned long long gtime() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+#ifdef VP_STAMPS
+#define ST(kern, k) if (threadIdx.x == 0 && blockIdx.y == 0) g_st[kern][blockIdx.x][k] = gtime()
+#else
+#define ST(kern, k)
+#endif
+
+using namespace flashinfer;
+using namespace flashinfer::sampling;
+
+constexpr int RANKS = 8;
+constexpr int SHARD = 25256;
+constexpr int VOCAB = RANKS * SHARD;
+constexpr int CT = 1024;
+constexpr int VEC = 4;
+constexpr int CHUNK = CT * VEC;
+constexpr int NCHUNK = (VOCAB + CHUNK - 1) / CHUNK;
+constexpr int NFULL = 6;
+constexpr int SIDE = 66;
+constexpr int REC = 148;  // 1 + 2 NFULL + 2 SIDE = 145, padded
+constexpr int OFF_FULL = 1, OFF_LO = 1 + 2 * NFULL, OFF_HI = OFF_LO + SIDE;
+constexpr int SPLIT_BLOCK = 512;
+constexpr int MAX_ROWS = 256;
+constexpr int MAX_B = 32;
+constexpr uint32_t SENT = 0xffffffffu;
+// word offsets of one parity region
+constexpr size_t P_SPLIT = 0;                                       // [RANKS][MAX_ROWS][4]
+constexpr size_t P_FINAL = P_SPLIT + size_t(RANKS) * MAX_ROWS * 4;  // [MAX_ROWS][2]
+constexpr size_t P_RING = P_FINAL + size_t(MAX_ROWS) * 2;           // [MAX_ROWS][1024][2]
+constexpr size_t P_REC = P_RING + size_t(MAX_ROWS) * 1024 * 2;      // [RANKS][MAX_ROWS][REC]
+constexpr size_t P_STOP = P_REC + size_t(RANKS) * MAX_ROWS * REC;   // [MAX_B][CHUNK]
+constexpr size_t P_QD = P_STOP + size_t(MAX_B) * CHUNK;            // [MAX_B][8]
+constexpr size_t P_WORDS = P_QD + size_t(MAX_B) * 8;
+
+struct OnlineSoftmax
+{
+    float max;
+    float sum;
+    int argmax;
+};
+__device__ inline OnlineSoftmax combineOnlineSoftmax(OnlineSoftmax a, OnlineSoftmax b)
+{
+    if (a.max >= b.max)
+    {
+        return OnlineSoftmax{a.max, a.sum + b.sum * __expf(b.max - a.max), a.argmax};
+    }
+    return OnlineSoftmax{b.max, b.sum + a.sum * __expf(a.max - b.max), b.argmax};
+}
+struct OnlineSoftmaxOp
+{
+    __device__ inline OnlineSoftmax operator()(OnlineSoftmax const& a, OnlineSoftmax const& b) const
+    {
+        return combineOnlineSoftmax(a, b);
+    }
+};
+
+__device__ __forceinline__ float capOf(float x, float m, float invCap, float cap)
+{
+    float y = __fmul_rn(x, m);
+    y = __fmul_rn(y, invCap);
+    y = tanhf(y);
+    return __fmul_rn(cap, y);
+}
+__device__ __forceinline__ float tinv(const float* temps, int row)
+{
+    const float t = temps[row];
+    return t > 0.0f ? 1.0f / t : 1.0f / 1e-6f;
+}
+__device__ __forceinline__ float scaled(const __nv_bfloat16* lrow, int j, float m, float invCap, float cap, float ti)
+{
+    return __fmul_rn(capOf(__bfloat162float(lrow[j]), m, invCap, cap), ti);
+}
+__device__ __forceinline__ void st_mc(uint32_t* p, uint32_t v)
+{
+    asm volatile("st.global.b32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ uint32_t poll(uint32_t* p)
+{
+    uint32_t v;
+    do
+    {
+        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    } while (v == SENT);
+    asm volatile("st.global.b32 [%0], %1;" ::"l"(p), "r"(SENT) : "memory");
+    return v;
+}
+
+struct ShardChunks
+{
+    int start, end, c0, c1;
+    bool lo_shared, hi_shared;
+    int full0, nfull;
+};
+__host__ __device__ inline ShardChunks shard_chunks(int r)
+{
+    ShardChunks s;
+    s.start = r * SHARD;
+    s.end = s.start + SHARD;
+    s.c0 = s.start / CHUNK;
+    s.c1 = (s.end - 1) / CHUNK;
+    s.lo_shared = (s.start % CHUNK) != 0;
+    s.hi_shared = r < RANKS - 1 && (s.end % CHUNK) != 0;
+    s.full0 = s.lo_shared ? s.c0 + 1 : s.c0;
+    s.nfull = (s.hi_shared ? s.c1 - 1 : s.c1) - s.full0 + 1;
+    return s;
+}
+__host__ __device__ inline int split_thread(int r) { return (r * SHARD % CHUNK) / VEC; }
+
+// ---- round 0 ------------------------------------------------------------------------------------------------------
+__global__ void __launch_bounds__(SPLIT_BLOCK) vpd_split_kernel(const __nv_bfloat16* __restrict__ local,
+    const float* __restrict__ temps, float m, float invCap, float cap, int rank, uint32_t* mc, float* sbuf)
+{
+    const int row = blockIdx.x, tid = threadIdx.x;
+    ST(0, 0);
+    const float ti = tinv(temps, row);
+    const __nv_bfloat16* lrow = local + static_cast<size_t>(row) * SHARD;
+    const int begin = rank * SHARD;
+    OnlineSoftmax s{-FLT_MAX, 0.0f, begin};
+    float* srow = sbuf + static_cast<size_t>(row) * SHARD;
+    for (int j = tid; j < SHARD; j += SPLIT_BLOCK)
+    {
+        const float x = scaled(lrow, j, m, invCap, cap, ti);
+        srow[j] = x;
+        s = combineOnlineSoftmax(s, OnlineSoftmax{x, 1.0f, begin + j});
+    }
+    using BR = cub::BlockReduce<OnlineSoftmax, SPLIT_BLOCK>;
+    __shared__ typename BR::TempStorage temp;
+    const OnlineSoftmax p = BR(temp).Reduce(s, OnlineSoftmaxOp());
+    if (tid == 0)
+    {
+        uint32_t* d = mc + P_SPLIT + (static_cast<size_t>(rank) * MAX_ROWS + row) * 4;
+        st_mc(d, __float_as_uint(p.max));
+        st_mc(d + 1, __float_as_uint(p.sum));
+        st_mc(d + 2, static_cast<uint32_t>(p.argmax));
+        st_mc(d + 3, 0u);
+    }
+    ST(0, 1);
+}
+
+template <int BLOCK>
+__global__ void __launch_bounds__(BLOCK) vpd_ring_kernel(const __nv_bfloat16* __restrict__ local,
+    const float* __restrict__ temps, float m, float invCap, float cap, int rank, uint32_t* own, uint32_t* next_uc,
+    uint32_t* mc, float* sbuf)
+{
+    const int row = blockIdx.x, tid = threadIdx.x;
+    ST(0, 0);
+    const float ti = tinv(temps, row);
+    const __nv_bfloat16* lrow = local + static_cast<size_t>(row) * SHARD;
+    float* srow = sbuf + static_cast<size_t>(row) * SHARD;
+    constexpr int VPS = SHARD / 4;
+    constexpr int NV = (VPS + BLOCK - 1) / BLOCK;  // vectors per thread (upper bound)
+    const int v0 = rank * VPS, v1 = v0 + VPS;
+    const int vfirst = v0 + ((tid - v0) % BLOCK + BLOCK) % BLOCK;
+    float xs[NV][4];
+#pragma unroll
+    for (int k = 0; k < NV; ++k)
+    {
+        const int v = vfirst + k * BLOCK;
+        if (v < v1)
+        {
+            const int j0 = (v - v0) * 4;
+            float4 o;
+            float* op = reinterpret_cast<float*>(&o);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { xs[k][j] = scaled(lrow, j0 + j, m, invCap, cap, ti); op[j] = xs[k][j]; }
+            reinterpret_cast<float4*>(srow)[v - v0] = o;
+        }
+    }
+    OnlineSoftmax s{-FLT_MAX, 0.0f, 0};
+    if (rank > 0)
+    {
+        uint32_t* in = own + P_RING + (static_cast<size_t>(row) * 1024 + tid) * 2;
+        s.max = __uint_as_float(poll(in));
+        s.sum = __uint_as_float(poll(in + 1));
+    }
+    ST(0, 2);
+#pragma unroll
+    for (int k = 0; k < NV; ++k)
+    {
+        const int v = vfirst + k * BLOCK;
+        if (v < v1)
+        {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s = combineOnlineSoftmax(s, OnlineSoftmax{xs[k][j], 1.0f, v * 4 + j});
+        }
+    }
+    if (rank < RANKS - 1)
+    {
+        uint32_t* out = next_uc + P_RING + (static_cast<size_t>(row) * 1024 + tid) * 2;
+        st_mc(out, __float_as_uint(s.max));
+        st_mc(out + 1, __float_as_uint(s.sum));
+        ST(0, 1);
+        return;
+    }
+    using BR = cub::BlockReduce<OnlineSoftmax, BLOCK>;
+    __shared__ typename BR::TempStorage temp;
+    const OnlineSoftmax f = BR(temp).Reduce(s, OnlineSoftmaxOp());
+    if (tid == 0)
+    {
+        st_mc(mc + P_FINAL + 2 * row, __float_as_uint(f.max));
+        st_mc(mc + P_FINAL + 2 * row + 1, __float_as_uint(f.sum));
+    }
+    ST(0, 1);
+}
+
+// every rank: its rows' (M, S)
+__global__ void vpd_merge_kernel(uint32_t* own, int rows, float* stats)
+{
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    ST(1, 0);
+    if (row >= rows) return;
+    if (rows <= 32)
+    {
+        OnlineSoftmax s{};
+        for (int r = 0; r < RANKS; ++r)
+        {
+            uint32_t* d = own + P_SPLIT + (static_cast<size_t>(r) * MAX_ROWS + row) * 4;
+            OnlineSoftmax p{__uint_as_float(poll(d)), __uint_as_float(poll(d + 1)), static_cast<int>(poll(d + 2))};
+            poll(d + 3);
+            s = r == 0 ? p : combineOnlineSoftmax(s, p);
+        }
+        stats[2 * row] = s.max;
+        stats[2 * row + 1] = s.sum;
+    }
+    else
+    {
+        stats[2 * row] = __uint_as_float(poll(own + P_FINAL + 2 * row));
+        stats[2 * row + 1] = __uint_as_float(poll(own + P_FINAL + 2 * row + 1));
+    }
+    ST(1, 1);
+}
+
+// ---- round 1 ------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ float relu_local(const float* srow, int j, float M, float scale, const float* prow, int gidx)
+{
+    // q is the probs kernel's stored product: __fmul_rn keeps `q - p` from contracting into an FMA
+    const float q = __fmul_rn(__expf(srow[j] - M), scale);
+    const float p = prow != nullptr ? prow[gidx] : 0.0f;
+    return max(q - p, 0.0f);
+}
+
+// owners publish q at the drafts: P_QD[b][i] (one writer per word)
+__global__ void vpd_qdraft_kernel(const float* __restrict__ sbuf, int rank, const float* __restrict__ stats,
+    const int* __restrict__ draft_ids, int S, uint32_t* mc)
+{
+    const int b = blockIdx.x, i = threadIdx.x;
+    ST(2, 0);
+    if (i < S)
+    {
+        const int id = draft_ids[b * S + i];
+        if (id / SHARD == rank)
+        {
+            const int row = b * (S + 1) + i;
+            const float q = __fmul_rn(__expf(sbuf[static_cast<size_t>(row) * SHARD + id - rank * SHARD] - stats[2 * row]),
+                                      1.0f / stats[2 * row + 1]);
+            st_mc(mc + P_QD + b * 8 + i, __float_as_uint(q));
+        }
+    }
+    ST(2, 1);
+}
+
+// every rank, one warp per request: the chain's draws and accept loop; dec[b] = (pos, final uniform)
+__global__ void vpd_accept_kernel(uint32_t* own, const float* __restrict__ draft_probs,
+    const int* __restrict__ slot_ids, int64_t dp_s0, int64_t dp_s1, const int* __restrict__ draft_ids, int S,
+    const uint64_t* __restrict__ seed_arr, const uint64_t* __restrict__ offset_arr, int* out_tokens, int* out_accepted,
+    int* out_emitted, float* dec)
+{
+    const int bx = blockIdx.x, lane = threadIdx.x;
+    const uint64_t seed = seed_arr[0], offset = offset_arr[0];
+    const float* dprow = draft_probs + static_cast<int64_t>(slot_ids[bx]) * dp_s0;
+    ST(3, 0);
+    __shared__ float s_draw[10], s_pd[8], s_qd[8];
+    __shared__ int s_id[8];
+    if (lane < S)
+    {
+        const int id = draft_ids[bx * S + lane];
+        s_id[lane] = id;
+        s_pd[lane] = dprow[lane * dp_s1 + id];
+        s_qd[lane] = __uint_as_float(poll(own + P_QD + bx * 8 + lane));
+    }
+    if (lane <= S + 1)
+    {
+        curandStatePhilox4_32_10_t st;
+        curand_init(seed, bx, offset + static_cast<uint64_t>(lane), &st);
+        s_draw[lane] = curand_uniform(&st);
+    }
+    __syncwarp();
+    if (lane == 0)
+    {
+        int pos = S;
+        for (int i = 0; i < S; ++i)
+        {
+            if (s_draw[i] * s_pd[i] < s_qd[i]) out_tokens[bx * (S + 1) + i] = s_id[i];
+            else { pos = i; break; }
+        }
+        int acc = pos;
+        for (int i = pos; i < S; ++i)
+            if (s_draw[i + 1] * s_pd[i] < s_qd[i]) ++acc;
+        out_accepted[bx] += acc;
+        out_emitted[bx] += pos;
+        dec[2 * bx] = __int_as_float(pos);
+        dec[2 * bx + 1] = s_draw[pos < S ? S + 1 : S];
+    }
+    ST(3, 1);
+}
+
+// records of each request's row pos: grid (B, 8 slots); vpd2's layout (word 0 unused)
+__global__ void __launch_bounds__(CT) vpd_rowspos_kernel(const float* __restrict__ sbuf, int rank,
+    const float* __restrict__ stats, const float* __restrict__ draft_probs, const int* __restrict__ slot_ids,
+    int64_t dp_s0, int64_t dp_s1, int S, const float* __restrict__ dec, uint32_t* mc)
+{
+    const int b = blockIdx.x, slot = blockIdx.y, tx = threadIdx.x, lane = tx & 31, warp = tx >> 5;
+    ST(4, 0);
+    const ShardChunks sc = shard_chunks(rank);
+    const int pos = __float_as_int(dec[2 * b]);
+    const int row = b * (S + 1) + pos;
+    const float M = stats[2 * row], scale = 1.0f / stats[2 * row + 1];
+    const float* srow = sbuf + static_cast<size_t>(row) * SHARD;
+    const float* prow = pos < S ? draft_probs + static_cast<int64_t>(slot_ids[b]) * dp_s0 + pos * dp_s1 : nullptr;
+    uint32_t* rec = mc + P_REC + (static_cast<size_t>(rank) * MAX_B + b) * REC;
+    using BRF = cub::BlockReduce<float, CT, BLOCK_REDUCE_WARP_REDUCTIONS>;
+    using BRI = cub::BlockReduce<int, CT, BLOCK_REDUCE_WARP_REDUCTIONS>;
+    using WRF = cub::WarpReduce<float>;
+    __shared__ typename BRF::TempStorage tf;
+    __shared__ typename BRI::TempStorage ti_;
+    __shared__ typename WRF::TempStorage tw[CT / 32];
+    if (slot == 0 && tx == 0)
+    {
+        st_mc(rec, 0u);
+        for (int w = 1 + 2 * NFULL + 2 * SIDE; w < REC; ++w) st_mc(rec + w, 0u);
+    }
+    int chunk, side = 0;
+    if (slot < NFULL)
+    {
+        if (slot >= sc.nfull)
+        {
+            if (tx == 0) { st_mc(rec + OFF_FULL + 2 * slot, 0u); st_mc(rec + OFF_FULL + 2 * slot + 1, 0u); }
+            return;
+        }
+        chunk = sc.full0 + slot;
+    }
+    else
+    {
+        side = slot == NFULL ? 1 : 2;
+        chunk = side == 1 ? sc.c0 : sc.c1;
+        if (!(side == 1 ? sc.lo_shared : sc.hi_shared))
+        {
+            for (int w = tx; w < SIDE; w += CT) st_mc(rec + (side == 1 ? OFF_LO : OFF_HI) + w, 0u);
+            return;
+        }
+    }
+    float v[VEC];
+    int vi[VEC];
+    const int base = chunk * CHUNK + tx * VEC;
+    const bool mine = base >= sc.start && base < sc.end;
+#pragma unroll
+    for (int j = 0; j < VEC; ++j)
+    {
+        const int g = base + j;
+        v[j] = mine ? relu_local(srow, g - sc.start, M, scale, prow, g) : 0.0f;
+        vi[j] = mine && v[j] > 0.0f ? g : -1;
+    }
+    const int mv = BRI(ti_).Reduce(vi, MaxReduceOp{});
+    if (side == 0)
+    {
+        const float sum = BRF(tf).Sum<VEC>(v);
+        if (tx == 0)
+        {
+            st_mc(rec + OFF_FULL + 2 * slot, __float_as_uint(sum));
+            st_mc(rec + OFF_FULL + 2 * slot + 1, static_cast<uint32_t>(mv + 1));
+        }
+        ST(4, 1);
+        return;
+    }
+    const int tb = side == 1 ? split_thread(rank) : split_thread(rank + 1);
+    const float part = cub::ThreadReduce(v, ::cuda::std::plus<>{});
+    uint32_t* blk = rec + (side == 1 ? OFF_LO : OFF_HI);
+    const int ws = tb / 32, ls = tb % 32;
+    const bool warp_mine = side == 1 ? warp > ws || (warp == ws && ls == 0) : warp < ws;
+    const float wagg = WRF(tw[warp]).Sum(part);
+    if (lane == 0) st_mc(blk + warp, __float_as_uint(warp_mine ? wagg : 0.0f));
+    if (warp == ws && ls != 0) st_mc(blk + 32 + lane, __float_as_uint(mine ? part : 0.0f));
+    else if (ls == 0 && warp == 0) st_mc(blk + 32 + lane, 0u);
+    if (tx == 0) { st_mc(blk + 64, static_cast<uint32_t>(mv + 1)); st_mc(blk + 65, 0u); }
+}
+
+// one CTA per request on every rank: chunk sums of row pos -> total, u, stop chunk -> its values -> the sample
+__global__ void __launch_bounds__(CT) vpd_final_kernel(uint32_t* own, uint32_t* mc, const float* __restrict__ sbuf,
+    int rank, const float* __restrict__ stats, const float* __restrict__ draft_probs, const int* __restrict__ slot_ids,
+    int64_t dp_s0, int64_t dp_s1, int S, const float* __restrict__ dec, int* out_tokens)
+{
+    const int bx = blockIdx.x, tx = threadIdx.x, lane = tx & 31, warp = tx >> 5;
+    ST(5, 0);
+    using WRF = cub::WarpReduce<float>;
+    using Temp = SamplingTempStorage<CT, BLOCK_SCAN_WARP_SCANS, BLOCK_REDUCE_WARP_REDUCTIONS>;
+    __shared__ Temp temp_storage;
+    __shared__ typename WRF::TempStorage tw[8];
+    __shared__ int s_stop;
+    __shared__ float s_u, s_agg;
+    __shared__ float s_cs[NCHUNK];
+    __shared__ int s_cmv[NCHUNK];
+    __shared__ uint32_t s_r[RANKS * REC];
+    const int pos = __float_as_int(dec[2 * bx]);
+    constexpr int REC4 = REC / 4;
+    for (int w = tx; w < RANKS * REC4; w += CT)
+    {
+        const int r = w / REC4, o4 = w % REC4;
+        uint32_t* p = own + P_REC + (static_cast<size_t>(r) * MAX_B + bx) * REC + 4 * o4;
+        uint32_t a, bb, c, d;
+        do
+        {
+            asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(a), "=r"(bb), "=r"(c), "=r"(d) : "l"(p) : "memory");
+        } while (a == SENT || bb == SENT || c == SENT || d == SENT);
+        asm volatile("st.global.v4.u32 [%0], {%1, %1, %1, %1};" ::"l"(p), "r"(SENT) : "memory");
+        uint32_t* q = s_r + r * REC + 4 * o4;
+        q[0] = a; q[1] = bb; q[2] = c; q[3] = d;
+    }
+    __syncthreads();
+    ST(5, 1);
+    for (int r = 0; r < RANKS; ++r)
+    {
+        const ShardChunks sc = shard_chunks(r);
+        const uint32_t* rec = s_r + r * REC;
+        for (int k = tx; k < sc.nfull; k += CT)
+        {
+            s_cs[sc.full0 + k] = __uint_as_float(rec[OFF_FULL + 2 * k]);
+            s_cmv[sc.full0 + k] = static_cast<int>(rec[OFF_FULL + 2 * k + 1]) - 1;
+        }
+    }
+    if (warp < RANKS - 1)
+    {
+        const int r = warp;
+        const ShardChunks sc = shard_chunks(r);
+        const uint32_t* lo = s_r + r * REC + OFF_HI;
+        const uint32_t* hi = s_r + (r + 1) * REC + OFF_LO;
+        const int tb = split_thread(r + 1), ws = tb / 32, ls = tb % 32;
+        const float lp = __uint_as_float(lane < ls ? lo[32 + lane] : hi[32 + lane]);
+        const float wst = WRF(tw[warp]).Sum(lp);
+        if (lane == 0)
+        {
+            float acc = 0.0f;
+            for (int w = 0; w < 32; ++w)
+            {
+                float a;
+                if (w < ws) a = __uint_as_float(lo[w]);
+                else if (w == ws && ls != 0) a = wst;
+                else a = __uint_as_float(hi[w]);
+                acc = w == 0 ? a : acc + a;
+            }
+            s_cs[sc.c1] = acc;
+            s_cmv[sc.c1] = max(static_cast<int>(lo[64]), static_cast<int>(hi[64])) - 1;
+        }
+    }
+    __syncthreads();
+    if (tx == 0)
+    {
+        float total = 0.0f;
+        for (int c = 0; c < NCHUNK; ++c) total += s_cs[c];
+        const float u = dec[2 * bx + 1] * total;
+        float aggregate = 0.0f;
+        int stop = -1, lv = -1;
+        for (int c = 0; c < NCHUNK; ++c)
+        {
+            if (aggregate + s_cs[c] > u) { stop = c; break; }
+            if (s_cmv[c] != -1) lv = s_cmv[c];
+            aggregate += s_cs[c];
+        }
+        s_stop = stop;
+        s_u = u;
+        s_agg = aggregate;
+        temp_storage.sampled_id = VOCAB;
+        temp_storage.last_valid_id = lv;
+    }
+    __syncthreads();
+    ST(5, 2);
+    const int stop = s_stop;
+    if (stop >= 0)
+    {
+        const int row = bx * (S + 1) + pos;
+        const float M = stats[2 * row], scale = 1.0f / stats[2 * row + 1];
+        const float* srow = sbuf + static_cast<size_t>(row) * SHARD;
+        const float* prow = pos < S ? draft_probs + static_cast<int64_t>(slot_ids[bx]) * dp_s0 + pos * dp_s1 : nullptr;
+        const ShardChunks sc = shard_chunks(rank);
+        uint32_t* dst = mc + P_STOP + static_cast<size_t>(bx) * CHUNK;
+#pragma unroll
+        for (int j = 0; j < VEC; ++j)
+        {
+            const int e = tx * VEC + j, g = stop * CHUNK + e;
+            const bool own_it = (g >= sc.start && g < sc.end) || (rank == RANKS - 1 && g >= VOCAB);
+            if (own_it)
+            {
+                const float x = g < VOCAB ? relu_local(srow, g - sc.start, M, scale, prow, g) : 0.0f;
+                st_mc(dst + e, __float_as_uint(x));
+            }
+        }
+        vec_t<float, VEC> pv;
+        {
+            uint32_t* p = own + P_STOP + static_cast<size_t>(bx) * CHUNK + tx * VEC;
+            uint32_t a, bb, c, d;
+            do
+            {
+                asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                             : "=r"(a), "=r"(bb), "=r"(c), "=r"(d) : "l"(p) : "memory");
+            } while (a == SENT || bb == SENT || c == SENT || d == SENT);
+            asm volatile("st.global.v4.u32 [%0], {%1, %1, %1, %1};" ::"l"(p), "r"(SENT) : "memory");
+            pv[0] = __uint_as_float(a); pv[1] = __uint_as_float(bb); pv[2] = __uint_as_float(c); pv[3] = __uint_as_float(d);
+        }
+        __syncthreads();
+        ST(5, 3);
+        float aggregate = s_agg;
+        DeviceSamplingFromProb<VEC, CT, BLOCK_SCAN_WARP_SCANS, BLOCK_REDUCE_WARP_REDUCTIONS, true>(
+            stop, VOCAB, [&](float x) { return x > 0; }, s_u, pv, aggregate, &temp_storage);
+    }
+    __syncthreads();
+    if (tx == 0)
+    {
+        int sampled = temp_storage.sampled_id;
+        if (sampled == VOCAB) sampled = temp_storage.last_valid_id;
+        int p = pos;
+        out_tokens[bx * (S + 1) + p] = sampled;
+        for (++p; p < S + 1; ++p) out_tokens[bx * (S + 1) + p] = -1;
+    }
+    ST(5, 4);
+}
+
+}  // namespace vpdense
+
+// ---- bindings -----------------------------------------------------------------------------------------------------
+int64_t vpd_parity_words() { return static_cast<int64_t>(vpdense::P_WORDS); }
+
+void vpd_verify(torch::Tensor local, torch::Tensor temps, double m, double invCap, double cap, int64_t rank,
+    int64_t own_ptr, int64_t mc_ptr, int64_t next_ptr, torch::Tensor stats, torch::Tensor sbuf, torch::Tensor draft_probs,
+    torch::Tensor slot_ids, int64_t /*max_draft*/, torch::Tensor draft_ids, torch::Tensor tokens,
+    torch::Tensor accepted, torch::Tensor emitted, torch::Tensor seed, torch::Tensor offset)
+{
+    using namespace vpdense;
+    const int rows = local.size(0), B = draft_ids.size(0), S = draft_ids.size(1);
+    TORCH_CHECK(rows == B * (S + 1) && rows <= MAX_ROWS && B <= MAX_B && S <= 7, "vp_dense: shape");
+    TORCH_CHECK(draft_probs.dim() == 3 && draft_probs.stride(2) == 1 && draft_probs.size(2) >= VOCAB, "vp_dense: draft probs");
+    TORCH_CHECK(slot_ids.numel() >= B && seed.numel() >= 1 && offset.numel() >= 1, "vp_dense: slots / rng");
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    auto* own = reinterpret_cast<uint32_t*>(own_ptr);
+    auto* mc = reinterpret_cast<uint32_t*>(mc_ptr);
+    auto* nxt = reinterpret_cast<uint32_t*>(next_ptr);
+    const auto* L = reinterpret_cast<const __nv_bfloat16*>(local.data_ptr());
+    float* sb = sbuf.data_ptr<float>();
+    const float fm = (float)m, fi = (float)invCap, fc = (float)cap;
+    const int64_t s0 = draft_probs.stride(0), s1 = draft_probs.stride(1);
+    const float* dp = draft_probs.data_ptr<float>();
+    const int* sid = slot_ids.data_ptr<int>();
+    if (rows <= 32)
+        vpd_split_kernel<<<rows, SPLIT_BLOCK, 0, stream>>>(L, temps.data_ptr<float>(), fm, fi, fc, (int)rank, mc, sb);
+    else if (rows <= 128)
+        vpd_ring_kernel<1024><<<rows, 1024, 0, stream>>>(L, temps.data_ptr<float>(), fm, fi, fc, (int)rank, own, nxt, mc, sb);
+    else
+        vpd_ring_kernel<512><<<rows, 512, 0, stream>>>(L, temps.data_ptr<float>(), fm, fi, fc, (int)rank, own, nxt, mc, sb);
+    vpd_merge_kernel<<<(rows + 63) / 64, 64, 0, stream>>>(own, rows, stats.data_ptr<float>());
+    auto dec = torch::empty({B, 2}, stats.options());
+    vpd_qdraft_kernel<<<B, 32, 0, stream>>>(sb, (int)rank, stats.data_ptr<float>(), draft_ids.data_ptr<int>(), S, mc);
+    vpd_accept_kernel<<<B, 32, 0, stream>>>(own, dp, sid, s0, s1, draft_ids.data_ptr<int>(), S,
+        reinterpret_cast<const uint64_t*>(seed.data_ptr()), reinterpret_cast<const uint64_t*>(offset.data_ptr()),
+        tokens.data_ptr<int>(), accepted.data_ptr<int>(), emitted.data_ptr<int>(), dec.data_ptr<float>());
+    vpd_rowspos_kernel<<<dim3(B, NFULL + 2), CT, 0, stream>>>(sb, (int)rank, stats.data_ptr<float>(), dp, sid, s0, s1,
+        S, dec.data_ptr<float>(), mc);
+    vpd_final_kernel<<<B, CT, 0, stream>>>(own, mc, sb, (int)rank, stats.data_ptr<float>(), dp, sid, s0, s1, S,
+        dec.data_ptr<float>(), tokens.data_ptr<int>());
+}
+
+torch::Tensor vpd_stamps()
+{
+    auto t = torch::empty({8, 256, 8}, torch::TensorOptions().dtype(torch::kInt64));
+    cudaMemcpyFromSymbol(t.data_ptr(), vpdense::g_st, sizeof(unsigned long long) * 8 * 256 * 8);
+    return t;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+{
+    m.def("vpd_stamps", &vpd_stamps);
+    m.def("vpd_parity_words", &vpd_parity_words);
+    m.def("vpd_verify", &vpd_verify);
+}
