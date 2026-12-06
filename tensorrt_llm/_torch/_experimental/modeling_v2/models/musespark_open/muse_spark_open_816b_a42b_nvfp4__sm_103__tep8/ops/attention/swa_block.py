@@ -212,6 +212,12 @@ _CL4_SMEM = {False: 110_736, True: 75_920}
 #: the same statements, the same bits (pre-wait loads then read what they would read after the wait: the QKV grid has
 #: completed and stream order makes its stores visible). Read once at import.
 _CL8_TEP8_LATE_MIN_REQUESTS = int(_sm107_env("MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS", "0") or 0)
+#: MUSESPARK_OPEN_TP16_SWA_CL8F_ONE_REQUEST=RS (1 or 2; default 0 = unchanged; needs the TEP8 CL8 FAST knobs): a TP16 rank's
+#: (one KV head, 8 query heads) one-request decode step that CL8 takes (fused prep with the norm-gate, q_fp8, window
+#: 2048, 32-key pages, at most 8 rows) runs mk_swa_cl8f's swa_cl8f built with -DHKV=1 at row split RS instead of the
+#: split / combine kernels: ORDER-ONLY vs them (the t48 one-request class), K/V bytes equal; per head the bits of the
+#: TEP8 -DHKV=2 build. Layers of any other KV head count are unchanged. Read once at import.
+_TP16_CL8F_ONE_REQUEST = int(_sm107_env("MUSESPARK_OPEN_TP16_SWA_CL8F_ONE_REQUEST", "0") or 0)
 #: CL8 debug knobs (engine failure): MUSESPARK_OPEN_SWA_CL8_PDL=0 launches CL8 without PDL;
 #: MUSESPARK_OPEN_SWA_CL8_TRIGGER=end lets dependents launch only after the output store (default: right after the wait).
 _CL8_PDL = _sm107_env("MUSESPARK_OPEN_SWA_CL8_PDL", "1") != "0"
@@ -3361,6 +3367,54 @@ class SwaBlockAttention(OpWrapper):
                 f"swa_block's gate must be BF16 [rows, H * {HEAD_DIM}] or [rows, H, {HEAD_DIM}] "
                 f"with unit last stride, got {gate.dtype} {tuple(gate.shape)}"
             )
+        if (
+            _TP16_CL8F_ONE_REQUEST
+            and num_kv_heads == 1
+            and page == BLOCK_N
+            and _cl8_eligible(
+                qkv,
+                kv_pool,
+                num_q_heads,
+                num_kv_heads,
+                window,
+                rows,
+                q_fp8,
+                fused_prep,
+                gate,
+                cos_sin,
+                position_ids,
+                1,
+            )
+        ):
+            # TP16 (MUSESPARK_OPEN_TP16_SWA_CL8F_ONE_REQUEST): swa_cl8f -DHKV=1 at its row split.
+            from . import mk_swa_cl8f
+
+            fn = mk_swa_cl8f.tp16_one_request_function(
+                qkv.device, rope and positions.dtype == torch.int64, _TP16_CL8F_ONE_REQUEST
+            )
+            if fn is not None:
+                out = torch.empty(
+                    (rows, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device
+                )
+                return _cl8_launch(
+                    fn,
+                    qkv,
+                    kv_pool,
+                    block_tables.unsqueeze(0),
+                    seq_lens,
+                    kv_scale_orig_quant,
+                    cos_sin,
+                    positions,
+                    prep_eps,
+                    q_scale,
+                    gate,
+                    gate_eps,
+                    out,
+                    qkv_permuted,
+                    enable_pdl and _CL8_PDL,
+                    rope,
+                    rs=_TP16_CL8F_ONE_REQUEST,
+                )
         if _SWA_CL8 == "all" and _cl8_eligible(
             qkv,
             kv_pool,

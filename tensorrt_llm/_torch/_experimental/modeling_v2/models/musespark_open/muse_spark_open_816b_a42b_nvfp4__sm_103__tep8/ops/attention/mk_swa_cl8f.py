@@ -1354,7 +1354,9 @@ def _cl8x_function(device: torch.device, pos64: bool, hkv: int, two_cta: bool = 
     fn = _sb._CL8_FN.get(key)
     if fn is not None:
         return fn
-    if (fast_rs and two_cta) or (fast2 and (not two_cta or fast_rs)) or int(hkv) != 2:
+    if (fast_rs and two_cta) or (fast2 and (not two_cta or fast_rs)) or int(hkv) not in (1, 2):
+        # hkv 1: a TP16 rank's one KV head (``tp16_one_request_function``); every source indexes the pool and the
+        # projection by -DHKV and computes one (request, KV head) per cluster.
         raise ValueError("swa_block CL8 (t48 port): swa_cl8f is the TEP8 one-CTA build's, f2 the two-CTA build's")
     if torch.cuda.is_current_stream_capturing():
         if key not in _sb._CL8_WARNED:
@@ -1441,6 +1443,26 @@ def _cl8x_companions(device, pos64: bool, hkv: int) -> None:
 
 
 _CL8X_LOGGED = set()
+
+#: MUSESPARK_OPEN_TP16_SWA_CL8F_ONE_REQUEST's row split: 2 (the t48 one-request RS) or 1.
+TP16_ONE_REQUEST_RS = (1, 2)
+
+
+def tp16_one_request_function(device: torch.device, pos64: bool, rs: int):
+    """TP16 (one KV head per rank) one-request steps under MUSESPARK_OPEN_TP16_SWA_CL8F_ONE_REQUEST: swa_cl8f built
+    with -DHKV=1 at row split ``rs`` (``rs`` clusters of 8 CTAs, ``8 / rs`` tokens each). Each cluster computes what the
+    -DHKV=2 build computes for one KV head of a TEP8 rank (the same statements on that head's query rows, keys, values
+    and gate). ``None`` when not compiled yet and a capture is running."""
+    if rs not in TP16_ONE_REQUEST_RS:
+        raise ValueError(f"swa_block: the TP16 one-request swa_cl8f row split is 1 or 2, got {rs}")
+    fn = _cl8x_function(device, pos64, 1, fast_rs=rs)
+    if fn is not None and ("tp16", rs) not in _CL8X_LOGGED:
+        _CL8X_LOGGED.add(("tp16", rs))
+        _sb._cl8_log(
+            f"[musespark_open] swa_block CL8 (TP16): one-request decode steps run swa_cl8f -DHKV=1 (RS {rs}: grid 8 x "
+            f"{rs} x 1)"
+        )
+    return fn
 
 
 def tep8_function(device: torch.device, pos64: bool, hkv: int, reqs: int, t5_ok: bool = False):
