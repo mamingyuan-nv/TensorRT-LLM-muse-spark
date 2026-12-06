@@ -166,11 +166,12 @@ def _all_reduce_reason(linear: nn.Module, where: str, tp_size: int) -> Optional[
             linear.mapping
         ):
             return f"{where} cannot all-reduce with the MNNVL one-shot on this TP group"
-    elif tp_size == _hop.MAX_RANKS:
+    elif tp_size in _hop.RANK_COUNTS:
+        # Two or four trays: the built-in AUTO strategy builds the MNNVL all-reduce.
         if getattr(all_reduce, "mnnvl_allreduce", None) is None:
             return f"{where} does not all-reduce with the MNNVL one-shot"
     else:
-        return f"{where} is on a TP group of {tp_size}, the hop serves 4 or 8"
+        return f"{where} is on a TP group of {tp_size}, the hop serves {_hop.RANK_COUNTS} ranks"
     # A LoRA layer (attention modules always build one for o_proj) applies only with
     # lora_params, which the block decode never passes, on either path.
     return None
