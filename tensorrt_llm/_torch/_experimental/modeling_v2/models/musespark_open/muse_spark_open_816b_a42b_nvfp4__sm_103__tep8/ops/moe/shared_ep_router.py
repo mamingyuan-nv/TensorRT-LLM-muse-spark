@@ -47,6 +47,17 @@ EXPERTS = 256
 #: before the dependency wait, so they do not hold SMs (about 100 KB of shared memory each) while the attention hop
 #: runs, and the pool GEMM, the hop's other programmatic dependent, can become resident early.
 IDLE_EXIT_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT"
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16=1`` (default off): the push's K phase with 16 K parts per CTA and 4 x 4 logit
+#: blocks (1.5 B of shared memory per FMA instead of 2); the same K tree per logit, so the same bits.
+PUSH_P16 = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16", "").strip() == "1"
+PUSH_OPTS = (b"-DP=16", b"-DEB=4") if PUSH_P16 else ()
+
+
+def push_smem(cluster: int) -> int:
+    """The push's dynamic shared memory: the [16][P][KP + 8] BF16 activation and [16][P][KP + 4] FP32 weight tiles."""
+    parts = 16 if PUSH_P16 else 8
+    kp = HIDDEN // cluster // parts
+    return 16 * parts * (kp + 8) * 2 + 16 * parts * (kp + 4) * 4
 TOP_K = 8
 from ..comm.shared_ep_domain import GROUP, GROUP_SIZES, group_size_of
 
@@ -79,9 +90,13 @@ typedef unsigned long long u64;
 #define BM 16          // rows per cluster tile
 #define NL (BM * EG)   // 256 logits per cluster tile
 #define NT 256         // threads per CTA
+#ifndef P
 #define P 8            // contiguous K parts of a CTA (adjacent lanes), combined by shuffles
+#endif
 #define RB 4           // rows of a thread's logit block
+#ifndef EB
 #define EB 2           // experts of a thread's logit block
+#endif
 #define KC (HID / CL)  // K per CTA
 #define KP (KC / P)    // K per part
 #define NCH (KP / 8)   // 8-element chunks per part
@@ -696,7 +711,7 @@ class SharedEpRouterPush:
         opts = [f"--gpu-architecture=sm_{major}{minor}".encode(), b"-std=c++17", b"-default-device",
                 f"-DWORLD={gs}".encode(), f"-DCL={cluster}".encode(), f"-DMAX_ROWS={self.max_rows}".encode(),
                 f"-DHDR_SLOTS={HDR_SLOTS}".encode(),
-                b"-DTIMING=0", b"-DROUTE=1", f"-DROUTE_ROW_MAX={route_row_max}".encode()]
+                b"-DTIMING=0", b"-DROUTE=1", f"-DROUTE_ROW_MAX={route_row_max}".encode(), *PUSH_OPTS]
         if idle_exit is None:
             raw = os.environ.get(IDLE_EXIT_ENV, "").strip()
             idle_exit = int(raw) if raw in ("1", "2") else 0
@@ -715,8 +730,7 @@ class SharedEpRouterPush:
         self.module = _chk(cu.cuModuleLoadData(cubin))
         self.fn_push = _chk(cu.cuModuleGetFunction(self.module, b"shared_ep_router_push"))
         self.fn_route = _chk(cu.cuModuleGetFunction(self.module, b"shared_ep_route_rows"))
-        kp = HIDDEN // cluster // 8
-        self.dyn_smem = 16 * 8 * (kp + 8) * 2 + 16 * 8 * (kp + 4) * 4
+        self.dyn_smem = push_smem(cluster)
         attr = cu.CUfunction_attribute
         if cluster > 8:
             _chk((cu.cuFuncSetAttribute(self.fn_push, attr.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1)[0], None))

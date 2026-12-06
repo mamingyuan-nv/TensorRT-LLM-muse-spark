@@ -142,7 +142,16 @@ class SharedEpState:
         self.eplb = None
         self.group_rows = int(group_rows)
         self.call_rows = self.d * self.group_rows
-        self.router = SharedEpRouterPush(domain, self.group_rows, group_size=self.group_size)
+        from ...ops.moe import shared_ep_router_wide as _mk_wide
+
+        if _mk_wide.MK_PUSH_WIDE:
+            self.router = _mk_wide.SharedEpRouterPushWide(domain, self.group_rows, group_size=self.group_size)
+            logger.info(f"[musespark_open] MK push_wide: clusters of {_mk_wide.WIDE_CLUSTER} from "
+                        f"{self.router.wide_min_rows} rows per group"
+                        f"{f' to {_mk_wide.WIDE_MAX_ROWS}' if _mk_wide.WIDE_MAX_ROWS else ''} (clusters of 8: at most "
+                        f"{self.router.max_clusters} at once)")
+        else:
+            self.router = SharedEpRouterPush(domain, self.group_rows, group_size=self.group_size)
         self.pool = SharedEpPoolTransport(domain, self.group_rows, group_size=self.group_size)
         self.finalize_mode = os.environ.get(FINALIZE_ENV, "twoshot").strip().lower() or "twoshot"
         if self.finalize_mode not in ("twoshot", "oneshot"):
