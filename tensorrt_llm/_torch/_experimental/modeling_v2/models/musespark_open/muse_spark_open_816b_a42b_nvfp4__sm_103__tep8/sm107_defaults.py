@@ -203,6 +203,20 @@ def sm103_tep8_f11() -> bool:
     return os.environ.get(SM103_TEP8_F11_ENV, "") == "1"
 
 
+#: TPGEN (12-05): tensor-parallel 16 on sm_103 through the F11 target (attention TP16, experts EP16 over the same 16 ranks,
+#: four trays). Off by default; needs ``MUSESPARK_OPEN_SM103_TEP8_F11=1`` too. Read by ``../routing.py``,
+#: ``modeling.TARGET_PATHS`` and ``levers.f11_tep8``; TP8 / TP4 are unchanged by it.
+SM103_TEP16_ENV = "MUSESPARK_OPEN_SM103_TEP16"
+#: The fast paths of the TP16 composition during bring-up (comma list, empty by default = the built-in forward through
+#: the target). ``TargetPaths`` refuses unknown names and a set not closed under ``depends_on``.
+SM103_TEP16_PATHS_ENV = "MUSESPARK_OPEN_SM103_TEP16_PATHS"
+
+
+def sm103_tep16() -> bool:
+    """Whether ``MUSESPARK_OPEN_SM103_TEP16=1`` (with the F11 switch) asks for the TP16 composition on sm_103."""
+    return sm103_tep8_f11() and os.environ.get(SM103_TEP16_ENV, "") == "1"
+
+
 def on_sm103_tep8_f11() -> bool:
     """Whether this process runs on sm_103 with ``MUSESPARK_OPEN_SM103_TEP8_F11=1``."""
     return sm103_tep8_f11() and _capability() == (10, 3)

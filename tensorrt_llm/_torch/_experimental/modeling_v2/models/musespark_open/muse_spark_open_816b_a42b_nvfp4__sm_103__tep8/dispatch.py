@@ -628,6 +628,8 @@ class Topology:
 ONE_TRAY_OF_4 = Topology("one node of 4 in one NVLink domain", 1)
 #: The TP group over two nodes of four GPUs in one NVLink domain.
 TWO_TRAYS_OF_4 = Topology("two nodes of 4 in one NVLink domain", 2)
+#: TPGEN: the TP group over four nodes of four GPUs in one NVLink domain (TP16).
+FOUR_TRAYS_OF_4 = Topology("four nodes of 4 in one NVLink domain", 4)
 
 
 #: What a composition is keyed by: the GPU architecture as an SM number

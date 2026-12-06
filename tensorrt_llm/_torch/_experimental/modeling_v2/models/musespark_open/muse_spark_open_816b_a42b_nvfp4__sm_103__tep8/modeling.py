@@ -443,6 +443,8 @@ from .layers import _NO_ALLREDUCE, PostAttnHopCall
 from .ops.attention.preattn_prep import PreattnPrep, preattn_prep
 from .sm107_defaults import env as _sm107_env
 from .sm107_defaults import sm103_tep8_f11 as _sm103_tep8_f11
+from .sm107_defaults import sm103_tep16 as _sm103_tep16
+from .sm107_defaults import SM103_TEP16_PATHS_ENV as _SM103_TEP16_PATHS_ENV
 from .sm107_defaults import sm103_tep8_wide_gemm_sites as _sm103_tep8_wide_gemm_sites
 
 
@@ -1315,6 +1317,14 @@ _SM103_TEP8_F11_TARGET = _dispatch.TargetPaths(
 )
 if _sm103_tep8_f11():
     TARGET_PATHS[(103, 8)] = _SM103_TEP8_F11_TARGET
+#: TPGEN (12-05): sm_103 TEP16 under ``MUSESPARK_OPEN_SM103_TEP16=1`` (with the F11 switch): four trays of four GPUs,
+#: the fast paths ``MUSESPARK_OPEN_SM103_TEP16_PATHS`` names during bring-up (each path's installer checks its TP16
+#: rank shapes), less ``_DROP_PATHS``. Empty = the built-in forward through this target.
+if _sm103_tep16():
+    TARGET_PATHS[(103, 16)] = _dispatch.TargetPaths(
+        served=_paths_from_env(_SM103_TEP16_PATHS_ENV) - _DROP_PATHS,
+        topology=_dispatch.FOUR_TRAYS_OF_4,
+    )
 
 
 def _arena_check(spec_worker, planned):
