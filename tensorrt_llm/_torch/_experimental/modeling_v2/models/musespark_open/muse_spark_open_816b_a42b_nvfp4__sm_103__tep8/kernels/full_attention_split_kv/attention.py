@@ -28,7 +28,8 @@ the same forward's output gate; a forward that ended with partials pending raise
 its attention output was never written.
 
 Numerics: not bit-identical to the built-in FMHA (``full_attention_split_kv``'s module docstring: Q as
-two E4M3 terms, P in E4M3 against a running maximum, FP16 partials, a fixed-order merge);
+two E4M3 terms, P in E4M3 scaled by 448 against the exact running maximum, fp32 partials, a
+fixed-order fp32 merge);
 deterministic; no cache byte changes. ``SplitKvCensus`` logs, once per captured decode graph, how
 many full-attention layers run the partials and merge, and warns about the ones that do not
 at a step the fold covers.
@@ -38,7 +39,7 @@ build on one CTA per SM; a tep4 rank (32 query / 4 KV heads) launches its two-pa
 ``SMs / 2`` splits per pair, again one CTA per SM. Any other rank shape is refused.
 
 The spill-free build (``install_spill_free``, after ``install``): those layers launch the
-kernel with ``rescale_cols = full_attention_split_kv.SPILL_FREE_RESCALE_COLS``: the rare O
+kernel with ``rescale_cols = full_attention_split_kv.SPILL_FREE_RESCALE_COLS``: the O
 rescale runs in 16-column chunks, so the softmax warps do not spill part of S on every tile.
 Bit-identical to the default build.
 """

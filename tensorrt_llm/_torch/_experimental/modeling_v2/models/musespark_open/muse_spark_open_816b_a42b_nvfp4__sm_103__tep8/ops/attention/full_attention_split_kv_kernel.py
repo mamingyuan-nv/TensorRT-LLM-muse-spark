@@ -20,10 +20,10 @@ query rows of a CTA are the 64 rows of each KV head of its pair
 (row = head * 64 + token * 8 + q-head-in-group); Q' is block-diagonal over the two 64-wide head
 slices of the 128-wide K dimension, so S = Q' K'^T computes every row against its own head's
 keys in one M=128 MMA per 128-key tile, and O = P V' gives each row its own head's 64 output
-columns. Two softmax warpgroups take alternating 128-key tiles with their own running max/sum and TMEM O
-accumulator, then merge in the CTA into one partial: normalized O in FP16 and a log2-sum-exp,
-stored per (token, query head) row and split. There is no combine here: the consumer (the
-attention norm-gate, ``combine_norm_gate``) merges the splits.
+columns. Two softmax warpgroups take alternating 128-key tiles with their own running max/sum and
+TMEM O accumulator, then merge in the CTA into one partial: normalized O (fp32 in the op's build)
+and a log2-sum-exp, stored per (token, query head) row and split. There is no combine here: the
+consumer (the attention norm-gate, ``combine_norm_gate``) merges the splits.
 
 The halves build (``kv_heads`` 1: a TP16 rank's 8 query heads and one KV head) keeps that CTA:
 its two head slots hold the rank's one head over two adjacent page ranges, the virtual splits
@@ -113,6 +113,15 @@ MAX_CTA_PAGES = 256
 RESCALE_COLS = (16, 32, D)
 #: softmax scale 1/sqrt(64) in log2 units.
 SM_SCALE_LOG2 = math.log2(math.e) / math.sqrt(D)
+#: The op's build rounds P = 448 * 2^((s - m) sc) to E4M3 against the exact running maximum ``m``
+#: (``rescale_log2`` 0: O and the sum are rescaled on every rise of a row's maximum), so a row's
+#: largest P is 448, E4M3's largest finite value, which is exact (an exponent a few fp32 ulps above
+#: log2(448) still rounds to 448 under RN satfinite). The legacy build (tests and benches only) used
+#: a 2^4 pre-scale against a maximum raised only by more than 2^4.
+P_PRE_LOG2 = math.log2(448.0)
+#: Partial O storage of a build (``partial_dtype``): fp32 in the op's build; BF16 and the legacy
+#: FP16 for the tests and benches only.
+PARTIAL_DTYPES = (Float32, BF16, F16)
 #: ``CacheHintSm90::EVICT_FIRST``: the TMA loads' L2 eviction priority (each K/V byte is read
 #: once per step, so it should not displace the weights the next kernels read).
 EVICT_FIRST_POLICY = 0x12F0000000000000
@@ -283,7 +292,12 @@ class FullAttnSplitKvKernel:
     warpgroup converts pages 2-3, and sums the row after the release. Neither changes a value:
     ``k_tile=False`` and ``p_split=False`` are slower, the op builds neither, and the op test
     checks that each gives the op's build's bits.
-    ``rescale_cols`` is how many O columns the (rare) rescale of a warpgroup's accumulator holds
+    ``rescale_log2`` (tau), ``p_pre_log2`` and ``partial_dtype`` are the numerics: the op's
+    build rescales on every rise of a row's maximum (tau 0), rounds P = 448 * 2^((s - m) sc) to
+    E4M3 (``P_PRE_LOG2``) and stores fp32 partial O; the legacy build (tau 4, pre 4, FP16) and BF16
+    partials exist for the tests and benches only. The log2-sum-exp is ``m sc - pre + log2(l)``
+    with the build's own pre-scale, so every build's partials merge alike.
+    ``rescale_cols`` is how many O columns the rescale of a warpgroup's accumulator holds
     in registers at once. At 64 (the whole head, the default build) those 64 registers are live
     next to the tile's 128 S values under the softmax warps' 208-register cap, and ptxas spills
     part of S to local memory on every tile; at 16 (the spill-free build) or 32 the rescale loads,
@@ -298,8 +312,8 @@ class FullAttnSplitKvKernel:
         evict_first: bool = True,
         k_tile: bool = True,
         stages: int = _FA_STAGES,
-        rescale_log2: float = 4.0,
-        p_pre_log2: float = 4.0,
+        rescale_log2: float = 0.0,
+        p_pre_log2: float = P_PRE_LOG2,
         regs_softmax: int = 208,
         regs_other: int = 64,
         min_pages: int = 4,
@@ -309,6 +323,7 @@ class FullAttnSplitKvKernel:
         kv_heads: int = HKV,
         max_cta_pages: int = MAX_CTA_PAGES,
         reqs: int = 1,
+        partial_dtype=Float32,
     ):
         self.enable_pdl = enable_pdl
         self.prefetch = prefetch and enable_pdl
@@ -319,6 +334,8 @@ class FullAttnSplitKvKernel:
         self.stages = stages
         self.tau = rescale_log2
         self.pre = p_pre_log2
+        assert partial_dtype in PARTIAL_DTYPES, partial_dtype
+        self.partial_dtype = partial_dtype
         self.nq = 2
         self.mma_warp = 8
         self.load_warp = 9
@@ -405,7 +422,7 @@ class FullAttnSplitKvKernel:
         table_ptr: cute.Pointer,  # Int32 [reqs, 2, table_width], row stride table_stride
         seq_lens_ptr: cute.Pointer,  # Int32 [reqs]
         kv_scale_ptr: cute.Pointer,  # Float32 [1] (kv_scale_orig_quant)
-        part_o_ptr: cute.Pointer,  # F16 [reqs * hq * MAX_ROWS rows, num_splits, 64]
+        part_o_ptr: cute.Pointer,  # partial_dtype [reqs * hq * MAX_ROWS rows, num_splits, 64]
         part_lse_ptr: cute.Pointer,  # Float32 [reqs * hq * MAX_ROWS rows, num_splits]
         rows: Int32,  # per sequence
         qkv_stride: Int32,
@@ -1926,9 +1943,12 @@ class FullAttnSplitKvKernel:
             col = split
         if row_valid:
             poff = cute.assume((R * nsplit + col) * D + wg * (D // 2), divby=8)
-            cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(
-                res.load().to(F16)
-            )
+            if cutlass.const_expr(self.partial_dtype == Float32):
+                cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(res.load())
+            else:
+                cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(
+                    res.load().to(self.partial_dtype)
+                )
             if wg == 0:
                 part_lse[R * nsplit + col] = cutlass.select_(
                     lsum > Float32(0.0),
@@ -1955,8 +1975,8 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
     A class of its own so that its kernel symbol (``...FullAttnV4FoldKernel_object_at...``) is
     not the op's build's: it is audited as a kernel that waits before it exits, which the op's
     build is not. ``app_wait=False`` (the loader does not wait for the append) is a negative
-    control for the tests only; ``rescale_log2`` other than 4 (the base class's rescale
-    threshold) exists for the tests only too.
+    control for the tests only; ``rescale_log2``, ``p_pre_log2`` and ``partial_dtype`` other
+    than the base class's defaults (the precise numerics) exist for the tests and benches only too.
     """
 
     def __init__(
@@ -1970,10 +1990,12 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
         loader_wait: bool = True,
         app_wait: bool = True,
         rescale_cols: int = D,
-        rescale_log2: float = 4.0,
+        rescale_log2: float = 0.0,
         kv_heads: int = HKV,
         max_cta_pages: int = MAX_CTA_PAGES,
         reqs: int = 1,
+        p_pre_log2: float = P_PRE_LOG2,
+        partial_dtype=Float32,
     ):
         # Opt-in: ``reqs`` above 1 is the fold of a 2..4-sequence step (the base
         # kernel's multi-sequence build: ``request_of`` and the per-sequence Q, table and
@@ -1989,6 +2011,8 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
             kv_heads=kv_heads,
             max_cta_pages=max_cta_pages,
             reqs=reqs,
+            p_pre_log2=p_pre_log2,
+            partial_dtype=partial_dtype,
         )
         self.fold = (float(eps), float(q_scale), bool(permuted))
         self.app_wait = app_wait
