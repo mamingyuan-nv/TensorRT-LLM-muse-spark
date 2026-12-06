@@ -78,6 +78,10 @@ POOL_SMALL_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH_SMALL"
 #: programmatic dependent (resident from the producer's trigger, waiting on it before any read), not behind the routing's
 #: CTAs for SMs (c5: started 2.1 us after the pool GEMM when shared_ep_route_rows ran beside it). Launch only: bitwise.
 POOL_CONSUMER_PDL = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_CONSUMER_PDL", "").strip() == "1"
+#: EP32-KERNEL (12-05): ``MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH=1`` (default off): the pool consumer waits (an
+#: event) for this layer's router push and routing before it launches, so no pool-stream spinner is resident while a
+#: rank's push still needs SMs (capture-pass stall of 12-05: cross-stream spinners holding each other's SMs). Bitwise.
+POOL_AFTER_PUSH = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH", "").strip() == "1"
 #: ``MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY=1`` (default off): the pool stream (pool GEMM, consumer) at the highest
 #: stream priority, so its CTAs are dispatched before the routing's when both wait for SMs (c16: the pool GEMM started
 #: 4.6 us after the hop, behind the push's CTAs). Scheduling only: bitwise.
@@ -344,10 +348,11 @@ class SharedEpMoE:
                 if projected is None:
                     projected = torch.nn.functional.linear(x, weight)
                 st.pool.publish(projected, buf, rows)
-            fp4, scale = pool_publish_rmsnorm_fp4quant(
-                st.pool, buf, st.call_rows, self._shared_ep_gain, self._shared_ep_scale,
-                self.pre_expert_norm.variance_epsilon, enable_pdl=POOL_CONSUMER_PDL,
-            )
+            if not POOL_AFTER_PUSH:
+                fp4, scale = pool_publish_rmsnorm_fp4quant(
+                    st.pool, buf, st.call_rows, self._shared_ep_gain, self._shared_ep_scale,
+                    self.pre_expert_norm.variance_epsilon, enable_pdl=POOL_CONSUMER_PDL,
+                )
         # Router logits and routing of every group's rows; the placement waits for them (PDL).
         routing = self.experts.routing_method
         st.router(
@@ -362,6 +367,18 @@ class SharedEpMoE:
             wts=st.weights,
             rows_dev=st.valid_rows,
         )
+        if POOL_AFTER_PUSH:
+            # EP32-KERNEL POOL_AFTER_PUSH: the consumer behind this layer's push + routing (main-stream event)
+            ev = getattr(self, "_shared_ep_push_done", None)
+            if ev is None:
+                ev = self._shared_ep_push_done = torch.cuda.Event()
+            ev.record(main)
+            side.wait_event(ev)
+            with torch.cuda.stream(side):
+                fp4, scale = pool_publish_rmsnorm_fp4quant(
+                    st.pool, buf, st.call_rows, self._shared_ep_gain, self._shared_ep_scale,
+                    self.pre_expert_norm.variance_epsilon, enable_pdl=False,
+                )
         if st.replay is not None:
             st.replay(st.selected, st.group_rows, inplace=True)
         tile, config = st.tile_config(rows)
