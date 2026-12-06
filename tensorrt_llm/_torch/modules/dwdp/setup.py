@@ -66,7 +66,7 @@ from .vmm import (
 from .split_moe import SplitBf16OpBackend, split_large_enabled
 from .weight_buffer import WeightBuffer
 from .weight_manager import (DWDPWeightManager, ct_memcpy_batch, interleave_peers, pull_ctypes_enabled,
-                             pull_peer_groups, pull_slice_bytes)
+                             pull_slice_bytes)
 
 # Sentinel attribute to mark idempotent setup completion.
 # Must match the attribute name read in DeepseekV3Model.forward().
@@ -474,7 +474,6 @@ class DenseDWDP:
         self._rank, self._size = rank, size
         self._batch = os.environ.get("TRTLLM_DWDP_DENSE_BATCH", "1") != "0"
         self._slice = pull_slice_bytes(size)
-        self._groups = pull_peer_groups()
         self._plans: Dict[int, Tuple[List[int], List[int], List[int]]] = {}
         self._ctl = os.environ.get("TRTLLM_DWDP_PULL_SLICE_CTL") or None
         self._ctl_mtime = None
@@ -524,8 +523,6 @@ class DenseDWDP:
                 self._batch = v[1] != "0"
             if len(v) > 2:
                 self._ct = v[2] != "inline"
-            if len(v) > 3:
-                self._groups = int(v[3])
         except (OSError, ValueError, IndexError):
             return
         self._plans.clear()
@@ -542,7 +539,7 @@ class DenseDWDP:
             per[p] = [(d0 + o, s0 + o, min(self._slice, n - o)) for o in range(0, n, self._slice)]
         if not per:
             return [], [], []
-        return interleave_peers(per, self._rank, self._size, self._groups)
+        return interleave_peers(per)
 
     def _fetch(self, i: int) -> None:
         slot, n = i % self._num_slots, self._row
