@@ -738,6 +738,265 @@ shared_ep_assign_cuda(const int* sel, const float* w, int* local_ids, u16* wbf, 
 """
 
 
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST=1`` (with ``ASSIGN=cuda`` and no token split; default off): the same
+#: integers from one cluster of ``ASSIGN_FAST_CTAS`` CTAs instead of one CTA. CTA c loads, counts and writes only its
+#: slice of the call rows (the per-SM load / store and shared-memory traffic is split 8 ways); the census is summed over
+#: the cluster's shared memory; every CTA runs the placement (block words, arc bound, flow, per-expert decision, window
+#: tile scan) on the summed census with all its threads; an expert's slots take positions after the earlier slices'.
+ASSIGN_FAST_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST"
+ASSIGN_FAST = os.environ.get(ASSIGN_FAST_ENV, "").strip() == "1"
+ASSIGN_FAST_CTAS, ASSIGN_FAST_NT = 8, 128
+
+_CUDA_SRC_FAST = r"""
+typedef unsigned int u32;
+typedef unsigned short u16;
+#define E 256
+#define BLOCK (E / RANKS)
+#define WIN (2 * BLOCK)
+#define FULL 0xffffffffu
+#define CL 8
+#define NT 128
+#define RPT ((MAX_SLOTS / 8 / CL + NT - 1) / NT)
+#ifndef EPLB
+#define EPLB 0
+#endif
+#ifndef WINT
+#define WINT WIN
+#endif
+#if EPLB
+#define LOC(blk, i, r, eid) ((r) == rank ? srow[(blk) == rank ? (i) : BLOCK + (i)] : WINT + (eid) % (E - WINT))
+#else
+#define LOC(blk, i, r, eid) ((r) == rank ? ((blk) == rank ? (i) : BLOCK + (i)) : WINT + (eid) % (E - WINT))
+#endif
+__device__ __forceinline__ void cl_store(int* p, u32 cta, int v) {  // into another CTA's shared word
+  u32 ra;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(ra) : "r"((u32)__cvta_generic_to_shared(p)), "r"(cta));
+  asm volatile("st.shared::cluster.u32 [%0], %1;" ::"r"(ra), "r"(v) : "memory");
+}
+// One cluster of CL CTAs x NT threads; CTA c owns call rows [c * rpc, (c + 1) * rpc), a row per thread. The CTAs
+// exchange only their census (stores into every CTA's shared copy before one cluster barrier). ``sel`` and
+// ``w`` are written by the PDL primary: no __restrict__.
+extern "C" __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NT)
+shared_ep_assign_fast(const int* sel, const float* w, int* local_ids, u16* wbf, int* stats,
+                      int rank, int nslots, int* e2p, int* p2t, int* c2b, int* c2m, int* nnc, int* tnp, int* srcmask,
+                      int tile, int meta, int pdl, int split, int cost_a, int cost_t, int cost_e, int max_moves,
+                      unsigned long long* loads, int split_min, int ctile, const int* tab, const long long* ctl,
+                      int busy) {
+  __shared__ int cnt[E];          // this CTA's rows' census
+  __shared__ int cnts[CL][E];     // every CTA's census (each CTA stores its own into every CTA's copy)
+  __shared__ int tot[E], pre[E];  // the call's census; an expert's slots in the earlier CTAs' rows
+  __shared__ int pl[E];           // per expert: local id | rank << 16
+  __shared__ u32 wds[32];
+  __shared__ int xs[32];
+  __shared__ int ecnt[WINT], epos[WINT], eoff[WINT];
+  __shared__ int tmax;
+#if EPLB
+  __shared__ __align__(16) int tabs[2 * E + WIN];  // expert -> slot, slot -> expert, held slot -> stack row
+#define slut tabs
+#define sinv (tabs + E)
+#define srow (tabs + 2 * E)
+#endif
+  const int t = threadIdx.x;
+  u32 cr;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(cr));
+  const int nrows = nslots / 8;
+  const int rpc = (nrows + CL - 1) / CL;
+  const int lt = (tile & (tile - 1)) == 0 ? 31 - __clz(tile) : -1;
+#define TILES(n_) (lt >= 0 ? ((n_) + tile - 1) >> lt : ((n_) + tile - 1) / tile)
+  for (int e = t; e < E; e += NT) cnt[e] = 0;
+  if (t < 32) xs[t] = 0;
+  if (t < WINT) { ecnt[t] = 0; epos[t] = 0; }
+  if (t == 0) tmax = 0;
+#if EPLB
+  {
+    const long long call = (long long)loads[E];
+    const long long word = ctl[0];  // 2 * flip + new
+    const int b = call >= (word >> 1) ? (int)(word & 1) : 1 - (int)(word & 1);
+    const int4* tb = reinterpret_cast<const int4*>(tab + b * (2 * E + WIN));
+    for (int q = t; q < (2 * E + WIN) / 4; q += NT) reinterpret_cast<int4*>(tabs)[q] = tb[q];
+  }
+#endif
+  if (pdl) asm volatile("griddepcontrol.wait;" ::: "memory");  // the routing wrote the ids and weights
+  int g[RPT][8];
+  u32 pk[RPT][4];
+#pragma unroll
+  for (int j = 0; j < RPT; ++j) {
+    const int row = (int)cr * rpc + t + j * NT;
+    if (t + j * NT < rpc && row < nrows) {
+      const int4 a = reinterpret_cast<const int4*>(sel)[row * 2];
+      const int4 b = reinterpret_cast<const int4*>(sel)[row * 2 + 1];
+      const float4 wa = reinterpret_cast<const float4*>(w)[row * 2];
+      const float4 wb = reinterpret_cast<const float4*>(w)[row * 2 + 1];
+      g[j][0] = a.x; g[j][1] = a.y; g[j][2] = a.z; g[j][3] = a.w;
+      g[j][4] = b.x; g[j][5] = b.y; g[j][6] = b.z; g[j][7] = b.w;
+      const float wv[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        u16 b16;
+        const float x = g[j][k] >= 0 ? wv[k] : 0.0f;
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(b16) : "f"(x));
+        if (k & 1) pk[j][k >> 1] |= ((u32)b16) << 16; else pk[j][k >> 1] = b16;
+      }
+      reinterpret_cast<uint4*>(wbf)[row] = make_uint4(pk[j][0], pk[j][1], pk[j][2], pk[j][3]);
+    } else {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) g[j][k] = -1;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < RPT; ++j)
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#if EPLB
+      if (g[j][k] >= 0) g[j][k] = slut[g[j][k]];  // expert -> slot: everything below runs on slots
+#endif
+      if (g[j][k] >= 0) atomicAdd(&cnt[g[j][k]], 1);
+    }
+  __syncthreads();
+#pragma unroll
+  for (int q = 0; q < E / NT; ++q) {
+    const int e = t + q * NT, c_ = cnt[e];
+#pragma unroll
+    for (int d = 0; d < CL; ++d) cl_store(&cnts[cr][e], (u32)d, c_);
+  }
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+  // the call's census and each expert's slots in the earlier CTAs' rows; block words by ballots
+#pragma unroll
+  for (int q = 0; q < E / NT; ++q) {
+    const int e = t + q * NT;
+    int s = 0, p = 0;
+#pragma unroll
+    for (int c = 0; c < CL; ++c) {
+      const int v = cnts[c][e];
+      s += v;
+      p += c < (int)cr ? v : 0;
+    }
+    tot[e] = s;
+    pre[e] = p;
+    const u32 bq = __ballot_sync(FULL, s > 0);  // experts e - lane .. e - lane + 31: 32 / BLOCK whole blocks
+    const int lane = t & 31;
+    if (lane < 32 / BLOCK) wds[(e - lane) / BLOCK + lane] = (bq >> (lane * BLOCK)) & (u32)((1ull << BLOCK) - 1ull);
+    if (loads != nullptr && cr == 0 && s > 0) {  // EXPERT_LOADS: the call's census
+#if EPLB
+      atomicAdd(loads + sinv[e], (unsigned long long)s);  // in expert space
+#else
+      atomicAdd(loads + e, (unsigned long long)s);
+#endif
+    }
+  }
+  if (loads != nullptr && cr == 0 && t == 0) atomicAdd(loads + E, 1ull);  // the call count
+  __syncthreads();
+  // every warp: the block loads' prefix sums (lane = block) in registers; lane n - 1 takes the arcs of n blocks ending
+  // at this warp's blocks; the smallest feasible maximum over every arc, then the pointwise smallest flow (balance_ring,
+  // integer for integer)
+  const int lane = t & 31, warp = t >> 5;
+  constexpr int NBW = 32 / (NT / 32);  // blocks per warp
+  int arc[NBW];
+  {
+    const int ld = lane < RANKS ? __popc(wds[lane]) : 0;
+    int P = ld;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(FULL, P, o);
+      if (lane >= o) P += u;
+    }
+    const int X = P - ld, S = __shfl_sync(FULL, P, RANKS - 1), n = lane + 1;
+    const u32 mg = 0xffffffffu / (u32)(n + 1) + 1u;  // umulhi(a, mg) = a / (n + 1) for a * (n + 1) < 2^32
+    int tm = 0;
+#pragma unroll
+    for (int k = 0; k < NBW; ++k) {
+      const int b = warp + k * (NT / 32), j = b - n + 1;
+      arc[k] = __shfl_sync(FULL, P, b) - __shfl_sync(FULL, X, (j % RANKS + RANKS) % RANKS) + (j < 0 ? S : 0);
+      const int need = (n == RANKS) ? (arc[k] + RANKS - 1) / RANKS : (int)__umulhi((u32)(arc[k] + n), mg);
+      if (b < RANKS && n <= RANKS) tm = tm > need ? tm : need;
+    }
+    tm = __reduce_max_sync(FULL, tm);
+    if (lane == 0) atomicMax(&tmax, tm);
+  }
+  __syncthreads();
+  {
+    const int T = tmax, n = lane + 1;
+    if (busy && cr == 0 && t == 0 && T > 0) atomicAdd(loads + E + 1, 1ull);
+#pragma unroll
+    for (int k = 0; k < NBW; ++k) {
+      const int b = warp + k * (NT / 32);
+      const int xm = __reduce_max_sync(FULL, (b < RANKS && n <= RANKS) ? arc[k] - n * T : 0);
+      if (lane == 0 && b < RANKS) xs[b] = xm > 0 ? xm : 0;
+    }
+  }
+  __syncthreads();
+  // per expert: the x[b] present experts of block b with the highest local index run on rank b + 1
+#pragma unroll
+  for (int q = 0; q < E / NT; ++q) {
+    const int e = t + q * NT, blk = e / BLOCK, i = e % BLOCK;
+    const int r = (blk + (__popc((wds[blk] >> i) >> 1) < xs[blk] ? 1 : 0)) % RANKS;
+    pl[e] = LOC(blk, i, r, e) | (r << 16);
+  }
+  if (cr == 0 && t < RANKS) {
+    const int ld = __popc(wds[t]);
+    stats[t] = ld;
+    stats[RANKS + t] = ld - xs[t] + xs[(t - 1 + RANKS) % RANKS];
+  }
+  if (meta && t < 32) {
+    // the window's slot counts (only blocks rank and rank - 1 can run here), then the exclusive scan of their tiles
+    for (int c = t; c < 2 * BLOCK; c += 32) {
+      const int blk = c < BLOCK ? rank : (rank - 1 + RANKS) % RANKS, i = c % BLOCK, e = blk * BLOCK + i;
+      const int r = (blk + (__popc((wds[blk] >> i) >> 1) < xs[blk] ? 1 : 0)) % RANKS;
+      const int l = LOC(blk, i, r, e);
+      if (l < WINT && tot[e] > 0) atomicAdd(&ecnt[l], tot[e]);
+    }
+    __syncwarp();
+    const int c = t < WINT ? TILES(ecnt[t]) : 0;
+    int v = c;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(FULL, v, o);
+      if (t >= o) v += u;
+    }
+    if (t < WINT) eoff[t] = v - c;
+    if (cr == 0 && t == 31) { *nnc = v; *tnp = v * tile; }
+  }
+  __syncthreads();
+  if (meta && cr == CL - 1 && t >= NT - 32 && t - (NT - 32) < WINT) {  // every CTA's expert and row limit
+    const int x = t - (NT - 32);
+    const int n = TILES(ecnt[x]), off = eoff[x], end = off * tile + ecnt[x];
+    for (int k = 0; k < n; ++k) {
+      const int cta = off + k;
+      c2b[cta] = x;
+      c2m[cta] = (cta + 1) * tile < end ? (cta + 1) * tile : end;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < RPT; ++j) {
+    const int row = (int)cr * rpc + t + j * NT;
+    if (t + j * NT >= rpc || row >= nrows) continue;
+    int l[8], p[8];
+    u32 m = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const bool real = g[j][k] >= 0;
+      const int v = real ? pl[g[j][k]] : WINT;
+      l[k] = v & 0xffff;
+      if (real) m |= 1u << (v >> 16);
+      p[k] = -1;
+      if (meta && real && l[k] < WINT) {
+        p[k] = eoff[l[k]] * tile + pre[g[j][k]] + atomicAdd(&epos[l[k]], 1);
+        p2t[p[k]] = row;
+      }
+    }
+    reinterpret_cast<int4*>(local_ids)[row * 2] = make_int4(l[0], l[1], l[2], l[3]);
+    reinterpret_cast<int4*>(local_ids)[row * 2 + 1] = make_int4(l[4], l[5], l[6], l[7]);
+    srcmask[row] = (int)m;
+    if (meta) {
+      reinterpret_cast<int4*>(e2p)[row * 2] = make_int4(p[0], p[1], p[2], p[3]);
+      reinterpret_cast<int4*>(e2p)[row * 2 + 1] = make_int4(p[4], p[5], p[6], p[7]);
+    }
+  }
+}
+"""
+
+
 #: ``MUSESPARK_OPEN_TEP8_SHARED_EP_SPLIT=1`` (with ``ASSIGN=cuda``; default off): after the count rule, split hot
 #: experts' tokens between their two ranks (owner, successor: both hold the weights) while that lowers the costliest
 #: rank's call (greedy, whole tiles, at most ``MAXSPLIT`` moves). Changes which rank runs a slot, hence the partials'
@@ -835,9 +1094,9 @@ class SharedEpAssignCuda:
         self._fn = {}
 
     def _function(self, ranks: int, device: torch.device, split: bool = True, window: int = 0,
-                  slots: int = CUDA_SLOTS[0]):
+                  slots: int = CUDA_SLOTS[0], fast: bool = False):
         """``window``: 0 without EPLB, else the call's window (stack rows) of the EPLB build."""
-        key = (ranks, device.index, bool(split), int(window), int(slots))
+        key = (ranks, device.index, bool(split), int(window), int(slots)) + (("fast",) if fast else ())
         if key not in self._fn:
             from cuda.bindings import driver as cu
             from cuda.bindings import nvrtc
@@ -848,7 +1107,8 @@ class SharedEpAssignCuda:
                 return r[1] if len(r) == 2 else None
 
             major, minor = torch.cuda.get_device_capability(device)
-            prog = chk(nvrtc.nvrtcCreateProgram(_CUDA_SRC.encode(), b"shared_ep_assign.cu", 0, [], []))
+            prog = chk(nvrtc.nvrtcCreateProgram((_CUDA_SRC_FAST if fast else _CUDA_SRC).encode(),
+                                                b"shared_ep_assign.cu", 0, [], []))
             opts = [f"--gpu-architecture=sm_{major}{minor}".encode(), b"-std=c++17", f"-DRANKS={ranks}".encode(),
                     f"-DMAX_SLOTS={int(slots)}".encode(), f"-DSPLIT_CODE={int(bool(split))}".encode()]
             if window:
@@ -864,7 +1124,7 @@ class SharedEpAssignCuda:
             chk(nvrtc.nvrtcGetCUBIN(prog, cubin))
             with torch.cuda.device(device):
                 module = chk(cu.cuModuleLoadData(cubin))
-                fn = chk(cu.cuModuleGetFunction(module, b"shared_ep_assign_cuda"))
+                fn = chk(cu.cuModuleGetFunction(module, b"shared_ep_assign_fast" if fast else b"shared_ep_assign_cuda"))
             self._fn[key] = (cu, module, fn)
         return self._fn[key]
 
@@ -896,13 +1156,16 @@ class SharedEpAssignCuda:
             rows = selected.shape[0]
             sizes = meta_sizes(rows, window, meta_tile)
             meta = {name: torch.empty(count, dtype=torch.int32, device=dev) for name, count in sizes.items()}
+        fast = ASSIGN_FAST and not split
         cu, _, fn = self._function(ranks, dev, bool(split), window if eplb is not None else 0,
-                                   next(c for c in CUDA_SLOTS if num_slots <= c))
+                                   next(c for c in CUDA_SLOTS if num_slots <= c), fast)
         ctile = int(cost_tile or meta_tile or 8)
         assert ctile in (8, 16, 32, 64), "the split's cost tile: 8..64"
         cfg = cu.CUlaunchConfig()
         cfg.gridDimX = cfg.gridDimY = cfg.gridDimZ = 1
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 512, 1, 1
+        if fast:
+            cfg.gridDimX, cfg.blockDimX = ASSIGN_FAST_CTAS, ASSIGN_FAST_NT
         cfg.sharedMemBytes = 0
         cfg.hStream = cu.CUstream(torch.cuda.current_stream(dev).cuda_stream)
         attrs = []
