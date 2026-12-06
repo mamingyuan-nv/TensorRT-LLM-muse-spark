@@ -540,9 +540,10 @@ def install(model: MuseSparkOpenModel, *, unpool: bool, pool: bool) -> dict:
                 )
     mapping = layers[0].mapping
     world = mapping.tp_size
-    # The fused pool consumer's thread map serves the group sizes its module names (TP4, TP8);
+    # The fused pool consumer's thread map serves the group sizes its module names
+    # (``KERNEL_WORLDS`` where it declares them, else the inbox module's TP4 / TP8 ``WORLDS``);
     # at another size the pool site keeps the built-in gather (the same on every rank).
-    pool = pool and world in _pool.WORLDS
+    pool = pool and world in getattr(_pool, "KERNEL_WORLDS", _pool.WORLDS)
     unpool, pool = fusable_sites(mapping, unpool=unpool, pool=pool)
     if not (unpool or pool):
         logger.warning(
