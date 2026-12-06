@@ -281,10 +281,12 @@ SM107_SPLITK_TACTICS_TP4: dict[tuple[int, int, int], tuple[int, int, int, int]] 
 #: TPGEN (12-05): the drafter shapes of a TP16 drafter (four trays) on sm103, chosen the same way (bench G2,
 #: tpgen1205/benchG/run_g2b: 1 GB300, 62-call chains of cold weights behind a predecessor that releases its dependents at
 #: entry): qkv_proj per rank (4 q heads + the replicated KV head), o_proj, down_proj and gate_up_proj per rank, and the
-#: replicated convolution coefficient projection (TP8's cell: the same shape). The DFlash fc shard at TP16
-#: ([8, 40960] x [512, 40960]^T) is not listed: cuBLAS measured fastest there (10.6 us).
+#: replicated convolution coefficient projection and the fused context K/V projection (TP8's cells: the same shapes),
+#: and the DFlash fc's TP16 column shard (``drafter_fc_shard``; split-K 4 as TP8's fc shard: 11.9 us, cuBLAS 10.6).
 SPLITK_TACTICS_TP16: dict[tuple[int, int, int], tuple[int, int, int, int]] = {
     (8, 8192, 2048): (64, 8, 4, 10),
+    (8, 8192, 1280): (64, 16, 4, 9),
+    (8, 40960, 512): (64, 8, 4, 12),
     (8, 8192, 768): (64, 8, 4, 12),
     (8, 512, 8192): (128, 8, 2, 6),
     (8, 1792, 8192): (128, 8, 2, 6),

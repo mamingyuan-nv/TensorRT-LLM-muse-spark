@@ -331,11 +331,12 @@ def wide_kernels(tp_size: int = 4) -> Dict[str, Tuple[str, ...]]:
 #: sharded pooler / unpooler slices ``[256, 8192]`` / ``[512, 4096]``. One kernel per site for rows 1..8 (a cap-1 decode
 #: step is 8 rows), chosen in 62-layer chains of cold weights behind a predecessor that releases its dependents at
 #: entry and runs 3 / 6 us (bench G, job 2668178, tpgen1205/benchG): split-K 4 for QKV (4.4 us) and for the pooler and
-#: unpooler slices (3.8 / 2.9 us; the transports' producers must be flashinfer's split-K), split-K 1 for o_proj (2.6 us;
-#: the direct hop's producer family; split-K 2 measured 2.4).
+#: unpooler slices (3.8 / 2.9 us; the transports' producers must be flashinfer's split-K), cuBLAS for o_proj as at TP8:
+#: the direct hop's served producer (nvjet 64x8, the same kernel at the TP16 shape); split-K producers measured
+#: 10.7-19.4 us vs 8.8 in front of the 16-rank direct consumer (COMM16, job 2671206).
 TP16_KERNELS: Mapping[str, Tuple[Tuple[int, str], ...]] = {
     "qkv": ((MAX_ROWS, "splitk:64,8,4,12"),),
-    "o_proj": ((MAX_ROWS, "splitk:64,8,1,12"),),
+    "o_proj": ((MAX_ROWS, CUBLAS),),
     "pool": ((MAX_ROWS, "splitk:64,8,4,12"),),
     "unpool": ((MAX_ROWS, "splitk:64,8,4,12"),),
 }

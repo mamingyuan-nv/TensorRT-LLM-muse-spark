@@ -992,6 +992,13 @@ def _mnnvl_bf16_all_reduce(text_model, model_config) -> bool:
 
 def _fabric_finalize(text_model, model_config) -> bool:
     workspace = getattr(text_model, "_finalize_ar_workspace", None)
+    mapping = getattr(model_config, "mapping", None)
+    if workspace is None and int(getattr(mapping, "tp_size", 0) or 0) == 16:
+        # TPGEN: at TP16 the built-in builds no fused finalize workspace; finalize_transport's install builds a
+        # standalone one (kernels/finalize_transport/transport.py), which holds when nothing refuses it.
+        from .kernels.finalize_transport import transport as _finalize_transport
+
+        return _finalize_transport.standalone_refusal(text_model) is None
     return workspace is not None and all(
         getattr(layer.feed_forward, "_finalize_ar_workspace", None) is workspace
         for layer in text_model.layers
