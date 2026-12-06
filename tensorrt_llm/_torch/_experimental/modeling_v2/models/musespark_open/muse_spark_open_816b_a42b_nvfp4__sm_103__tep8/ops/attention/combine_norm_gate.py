@@ -40,8 +40,9 @@ from .full_attention_split_kv import MIN_PAGES, PAGE
 HEAD_DIM = 64
 #: Query heads of one tep8 rank (the default ``heads``).
 HEADS = 16
-#: Query heads of one rank per tensor-parallel size: what ``heads`` may be.
-RANK_HEADS = {8: HEADS, 4: 2 * HEADS}
+#: Query heads of one rank per tensor-parallel size: what ``heads`` may be (TP16: 8, whose
+#: partials are the halves build's, two splits per CTA).
+RANK_HEADS = {8: HEADS, 4: 2 * HEADS, 16: HEADS // 2}
 #: Rows of a decode step: one request's last token and 7 drafts.
 MAX_ROWS = 8
 #: Sequences one call merges (``requests``): ``full_attention_split_kv_multi``'s partials.

@@ -14,7 +14,11 @@ one partial per row -- the normalized O in FP16 and its log2-sum-exp -- with no 
 combine. ``combine_norm_gate`` (the attention norm-gate that follows) merges the partials.
 That is the tep8 rank's shape (16 query / 2 KV heads). A tep4 rank's 4 KV heads are two such
 pairs: the grid is ``splits x 2`` CTAs with half as many splits, and every CTA computes what the
-tep8 build computes on its pair's slice of the operand, the pool and the partials.
+tep8 build computes on its pair's slice of the operand, the pool and the partials. A TP16 rank's
+one KV head (8 query heads) runs the halves build: ``num_splits / 2`` CTAs, each holding the head
+in both of its head slots over two adjacent page ranges (the splits ``2 s`` and ``2 s + 1`` of the
+tep8 rule at ``num_splits``), so its partials are bit for bit the tep8 build's at ``num_splits``
+for that head (``split_slots``, ``grid_splits``; one sequence only).
 
 It writes no cache byte: the step's K/V and its query are written before it by the
 ``full_attention_prep_append`` folded prep (``preattn_prep_append``), whose BF16 fused operand ``[q' | k' | v]`` is this
@@ -126,8 +130,9 @@ MAX_ROWS = 8
 #: Output rows of a tep8 step: (token, query head) pairs.
 OUT_ROWS = MAX_ROWS * Q_HEADS
 #: KV heads of one rank per tensor-parallel size the kernel is built for (16 KV heads in the
-#: model): one pair at tep8, two at tep4. Any other rank shape has no build.
-RANK_KV_HEADS = {8: KV_HEADS, 4: 2 * KV_HEADS}
+#: model): one pair at tep8, two at tep4, one head at TP16 (the halves build: ``split_slots``).
+#: Any other rank shape has no build.
+RANK_KV_HEADS = {8: KV_HEADS, 4: 2 * KV_HEADS, 16: 1}
 #: Largest grid the combine reads partials for.
 MAX_SPLITS = 512
 #: Page ids one CTA stages in shared memory per table row in the tep8 build (``cta_pages``).
@@ -165,17 +170,32 @@ def out_rows(kv_heads: int) -> int:
 def cta_pages(kv_heads: int) -> int:
     """Page ids one CTA of the ``kv_heads`` build stages per table row: 256 at tep8, 512 at tep4
     (whose pairs of KV heads split the SMs, so each CTA covers twice the pages of a tep8 CTA at
-    the same context)."""
-    if kv_heads == RANK_KV_HEADS[8]:
+    the same context), 256 at TP16 (a CTA's two virtual splits cover about a tep8 CTA's pages)."""
+    if kv_heads == RANK_KV_HEADS[8] or kv_heads == RANK_KV_HEADS[16]:
         return MAX_CTA_PAGES
     elif kv_heads == RANK_KV_HEADS[4]:
         return 2 * MAX_CTA_PAGES
     raise ValueError(f"full_attention_split_kv has no build for {kv_heads} KV heads per rank")
 
 
+def split_slots(kv_heads: int) -> int:
+    """Partial columns (splits) one CTA writes: 2 in the TP16 halves build (one KV head per rank:
+    the CTA's two head slots take that head over two adjacent page ranges, virtual splits
+    ``2 s`` and ``2 s + 1``), else 1."""
+    return 2 if kv_heads == RANK_KV_HEADS[16] else 1
+
+
+def grid_splits(num_splits: int, kv_heads: int) -> int:
+    """The CTAs per pair of KV heads that write ``num_splits`` partial columns (``split_slots``)."""
+    return num_splits // split_slots(kv_heads)
+
+
 def default_splits(kv_heads: int, sm_count: int) -> int:
     """The splits of one pair of KV heads the target launches: one CTA per SM over the grid's
-    ``splits x pairs``: every SM at tep8 (one pair), half of them at tep4 (two pairs)."""
+    ``splits x pairs``: every SM at tep8 (one pair), half of them at tep4 (two pairs); at TP16
+    one CTA per SM writing two splits each (``split_slots``)."""
+    if kv_heads == RANK_KV_HEADS[16]:
+        return 2 * sm_count
     if kv_heads == RANK_KV_HEADS[8]:
         return sm_count
     elif kv_heads == RANK_KV_HEADS[4]:
@@ -452,8 +472,10 @@ class FullAttnSplitKv(OpWrapper):
             or width < 1
             or block_tables.stride(-1) != 1
             or not 1 <= num_splits <= MAX_SPLITS
+            or num_splits % split_slots(kv_heads) != 0
+            or (split_slots(kv_heads) > 1 and prefetch)
             or rescale_cols not in RESCALE_COLS
-            or -(-width // num_splits) > cta_pages(kv_heads)
+            or -(-width // grid_splits(num_splits, kv_heads)) > cta_pages(kv_heads)
             or seq_lens.dtype != torch.int32
             or seq_lens.numel() < 1
             or kv_scale_orig_quant.dtype != torch.float32
@@ -474,8 +496,9 @@ class FullAttnSplitKv(OpWrapper):
                 f"{PAGE}, {HEAD_DIM}] with G KV heads in {sorted(RANK_KV_HEADS.values())}, BF16 "
                 f"qkv [1..{MAX_ROWS}, (8 G + 2 G) * {HEAD_DIM}] (unit last stride, rows a multiple "
                 "of 8 elements apart), an int32 [2, pages] block table (unit last stride, at most "
-                f"{cta_pages(kv_heads)} pages per split), int32 seq_lens, an fp32 "
-                f"scale, 1..{MAX_SPLITS} splits and contiguous partials FP16 [64 G, splits, "
+                f"{cta_pages(kv_heads)} pages per CTA), int32 seq_lens, an fp32 "
+                f"scale, 1..{MAX_SPLITS} splits (a multiple of {split_slots(kv_heads)}; no prefetch "
+                "at one KV head) and contiguous partials FP16 [64 G, splits, "
                 f"{HEAD_DIM}] / fp32 [64 G, splits]; got "
                 f"qkv {qkv.dtype} {tuple(qkv.shape)} strides {tuple(qkv.stride())}, pool "
                 f"{kv_pool.dtype} {tuple(kv_pool.shape)}, table {block_tables.dtype} "
@@ -509,7 +532,7 @@ class FullAttnSplitKv(OpWrapper):
             kv_pool.shape[0],
             width,
             block_tables.stride(0),
-            num_splits,
+            grid_splits(num_splits, kv_heads),
             cuda.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream),
         )
         return part_o, part_lse
@@ -671,7 +694,12 @@ class FullAttnSplitKvMulti(OpWrapper):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         reqs = block_tables.shape[0] if block_tables.dim() == 3 else 0
         kv_heads = kv_pool.shape[1] if kv_pool.dim() == 4 else 0
-        if kv_heads not in RANK_KV_HEADS.values() or not 2 <= reqs <= MULTI_MAX_REQUESTS:
+        if (
+            kv_heads not in RANK_KV_HEADS.values()
+            or split_slots(kv_heads) > 1
+            or not 2 <= reqs <= MULTI_MAX_REQUESTS
+        ):
+            # No multi-sequence build at one KV head per rank (TP16).
             raise ValueError(
                 "full_attention_split_kv_multi takes a pool [blocks, G, "
                 f"{PAGE}, {HEAD_DIM}] with G in {sorted(RANK_KV_HEADS.values())} and an int32 "

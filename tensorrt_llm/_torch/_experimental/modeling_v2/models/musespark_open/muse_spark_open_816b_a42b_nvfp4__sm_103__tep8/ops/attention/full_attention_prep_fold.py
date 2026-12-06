@@ -236,8 +236,9 @@ class FullAttnSplitKvFold(OpWrapper):
             or width < 1
             or block_tables.stride(-1) != 1
             or not 1 <= num_splits <= MAX_SPLITS
+            or num_splits % _v4.split_slots(kv_heads) != 0
             or rescale_cols not in _v4.RESCALE_COLS
-            or -(-width // num_splits) > _v4.cta_pages(kv_heads)
+            or -(-width // _v4.grid_splits(num_splits, kv_heads)) > _v4.cta_pages(kv_heads)
             or seq_lens.dtype != torch.int32
             or seq_lens.numel() < 1
             or kv_scale_orig_quant.dtype != torch.float32
@@ -309,7 +310,7 @@ class FullAttnSplitKvFold(OpWrapper):
             kv_pool.shape[0],
             width,
             block_tables.stride(0),
-            num_splits,
+            _v4.grid_splits(num_splits, kv_heads),
             cuda.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream),
         )
         return part_o, part_lse
@@ -446,7 +447,12 @@ class FullAttnSplitKvFoldMulti(OpWrapper):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         reqs = block_tables.shape[0] if block_tables.dim() == 3 else 0
         kv_heads = kv_pool.shape[1] if kv_pool.dim() == 4 else 0
-        if kv_heads not in _v4.RANK_KV_HEADS.values() or not 2 <= reqs <= _v4.MULTI_MAX_REQUESTS:
+        if (
+            kv_heads not in _v4.RANK_KV_HEADS.values()
+            or _v4.split_slots(kv_heads) > 1
+            or not 2 <= reqs <= _v4.MULTI_MAX_REQUESTS
+        ):
+            # No multi-sequence build at one KV head per rank (TP16).
             raise ValueError(
                 "full_attention_prep_fold_multi takes a pool [blocks, G, "
                 f"{PAGE}, {HEAD_DIM}] with G in {sorted(_v4.RANK_KV_HEADS.values())} and an int32 "
