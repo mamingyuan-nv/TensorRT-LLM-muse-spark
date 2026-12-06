@@ -3799,6 +3799,9 @@ class MuseSparkOpenModel(DecoderModel):
             tp_nodes = len({rank // mapping.gpus_per_node for rank in mapping.tp_group})
             if mapping.tp_size == 8:
                 sharded_topology = mapping.moe_ep_size == 8
+            elif mapping.tp_size == 16 and os.getenv("MUSESPARK_OPEN_SM103_TEP16", "") == "1":
+                # TPGEN (12-05): TP16 / EP16 over four trays, opt-in with the TP16 composition's switch.
+                sharded_topology = mapping.moe_ep_size == 16 and tp_nodes == 4
             elif mapping.tp_size == 4:
                 sharded_topology = mapping.moe_ep_size == 4 and tp_nodes == 1
             else:
