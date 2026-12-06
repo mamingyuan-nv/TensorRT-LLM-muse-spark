@@ -408,6 +408,20 @@ _JOIN_MIN_ROWS = 128
 _JOIN_ROWS = 4
 
 
+_MODELING_V2 = "tensorrt_llm._torch._experimental.modeling_v2."
+
+
+def _ctx_fusions_stand_down(layers) -> None:
+    """The context-step fusions stand down for good when a modeling_v2 target re-classed the MoE blocks: the target
+    owns its own fusions, and the built-in ones do not fit its modules (e.g. TEP8 GEN's prologue MoE)."""
+    global _CTX_FUSIONS
+    if _CTX_FUSIONS and any(
+        type(getattr(layer, "feed_forward", None)).__module__.startswith(_MODELING_V2) for layer in layers
+    ):
+        _CTX_FUSIONS = False
+        logger.info("[musespark_open] MUSESPARK_OPEN_CTX_FUSIONS stands down: a modeling_v2 target re-classed the MoE")
+
+
 def _capture_slice(
     spec_metadata: Any, layer_idx: int, hidden_states: torch.Tensor
 ) -> Optional[torch.Tensor]:
@@ -3942,6 +3956,8 @@ class MuseSparkOpenModel(DecoderModel):
         # FP32 residual stream, entered once.
         hidden_states = embeds.to(torch.float32)
 
+        if _CTX_FUSIONS:
+            _ctx_fusions_stand_down(self.layers)
         context_prep = self._context_prep
         if context_prep is None:
             context_prep = self._context_prep = self._install_context_prep()
