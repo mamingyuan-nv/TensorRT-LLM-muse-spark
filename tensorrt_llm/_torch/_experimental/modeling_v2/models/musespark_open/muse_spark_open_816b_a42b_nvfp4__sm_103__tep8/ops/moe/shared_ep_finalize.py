@@ -1152,6 +1152,12 @@ class SharedEpFinalizeOneShot:
                                    slot_ctas=self.stamp_slot_ctas, words=STAMP_WORDS, grid_shift=self.grid_shift),
                               self.stamp_gate, f"{STAMPS}.mkpf_off")
         self.pdl = bool(pdl)
+        # FINALIZE_P2S: the persistent column two-shot serves this instance's calls
+        self._p2s = None
+        if P2S and self.max_tokens >= P2S_MIN_TOKENS:
+            assert group_comm is not None, "FINALIZE_P2S needs the group communicator"
+            self._p2s = SharedEpFinalizeP2S(domain_comm, group_comm, self.max_tokens, pdl=pdl)
+            self.err = self._p2s.err
         torch.cuda.synchronize()
         domain_comm.Barrier()
 
@@ -1171,6 +1177,8 @@ class SharedEpFinalizeOneShot:
         """As ``SharedEpFinalizeWorkspace.finalize``. ``step_rows``: this group's rows of the step; when the other
         groups' tokens at that count fit one pass of the work list, it runs token-major (same arithmetic).
         ``prefetch``: a weight the kernel asks the L2 for during its peer poll (the prefetch build; same result)."""
+        if self._p2s is not None:
+            return self._p2s.finalize(gemm2_output, indices, routing_weights, norm_weight, eps, srcmask, out=out)
         if out is None:
             out = torch.empty((self.max_tokens, HIDDEN), dtype=torch.bfloat16, device=self.device)
         rows = gemm2_output.shape[0]
@@ -1206,3 +1214,328 @@ class SharedEpFinalizeOneShot:
         """Release the multicast objects (every rank, after every rank's last call)."""
         torch.cuda.synchronize()
         self._mc.close()
+
+
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S=1`` (default off; with ``FINALIZE=oneshot``): the column two-shot as one
+#: persistent wave (``SharedEpFinalizeP2S``): ``..._P2S_GRID`` CTAs of 512 threads (default: one per SM) that (1) compute
+#: and store every partial this rank holds (every group's tokens, a strided share of them per CTA) into the column
+#: owners' slabs, (2) sum the sources of this group's tokens on this rank's columns, in rank order (the one-shot's and
+#: the two-shot's sum, same bits), and multicast them to the group, (3) gather the other owners' columns. No CTA waits
+#: before all its stores are out, and a wave never needs a later CTA to become resident. ``..._P2S_MIN_TOKENS``: only
+#: for calls of at least that many rows per group (``max_tokens``, the same on every rank). Same results.
+P2S = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S", "").strip() == "1"
+P2S_GRID = int(os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S_GRID", "0") or 0)
+P2S_MIN_TOKENS = int(os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S_MIN_TOKENS", "0") or 0)
+#: ``..._P2S_OCC=2``: the build for two resident CTAs per SM (``__launch_bounds__(512, 2)``); default grid then two per SM.
+P2S_OCC = max(1, int(os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S_OCC", "1") or 1))
+P2S_ITEMS = 32
+
+SRC_P2S = SRC_1S + r"""
+#define VPO (512 / GROUP)              // column vectors of an owner
+#define TBO ((size_t)VPO * 16)          // bytes of an owner's slice of a token
+#define RSO(src_, tl_, cv_) ((((size_t)buf * NS + (src_)) * max_tokens + (tl_)) * TBO + (size_t)((cv_) % VPO) * 16)
+#define AGO(tl_, cv_) (((size_t)buf * max_tokens + (tl_)) * (size_t)H * 2 + (size_t)(cv_) * 16)
+#ifndef ITEMS
+#define ITEMS 32
+#endif
+#ifndef P2S_MINB
+#define P2S_MINB 1
+#endif
+// The token's slot rows and weights (two 16-byte plain loads each) and gain vector loaded by the caller; then
+// partial512L's statements on them (the same operations on the same operands: same bits).
+__device__ __forceinline__ void p2s_meta(const int* indices, const float* weights, int tok, int* idx, float* wt) {
+  u32 a[4], b[4], x[4], y[4];
+  ldrow4((const char*)(indices + tok * 8), a);
+  ldrow4((const char*)(indices + tok * 8 + 4), b);
+  ldrow4((const char*)(weights + tok * 8), x);
+  ldrow4((const char*)(weights + tok * 8 + 4), y);
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    idx[m] = (int)a[m]; idx[4 + m] = (int)b[m];
+    wt[m] = __uint_as_float(x[m]); wt[4 + m] = __uint_as_float(y[m]);
+  }
+}
+__device__ __forceinline__ void partial512P(const u16* gemm, long long row_stride, int rows, const int* idx,
+                                            const float* wt, const float* gv, float eps, int v,
+                                            float (*wsum)[8], float* tot, float* scs, u32* w) {
+  u32 xw[8][4];
+  bool vk[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    vk[k] = idx[k] >= 0 && idx[k] < rows;
+    xw[k][0] = xw[k][1] = xw[k][2] = xw[k][3] = 0u;
+    if (vk[k]) ldrow4((const char*)(gemm + (long long)idx[k] * row_stride + v * 8), xw[k]);
+  }
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    if (!vk[k]) continue;
+    float s = 0.f;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      const float a = __fmul_rn(bflo(xw[k][m]), gv[2 * m]);
+      const float b = __fmul_rn(bfhi(xw[k][m]), gv[2 * m + 1]);
+#if FMA_SS
+      s = __fmaf_rn(b, b, __fmaf_rn(a, a, s));
+#else
+      s = __fadd_rn(__fadd_rn(s, __fmul_rn(a, a)), __fmul_rn(b, b));
+#endif
+    }
+    s = warp_sum(s);
+    if ((v & 31) == 0) wsum[v >> 5][k] = s;
+  }
+  __syncthreads();
+  if (v < 8) {
+    float t = 0.f;
+    bool vv = false;
+    int iv = 0;
+    float wv = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      if (k == v) { vv = vk[k]; iv = idx[k]; wv = wt[k]; }
+    if (vv) {
+#pragma unroll
+      for (int q = 0; q < 16; ++q) t = __fadd_rn(t, wsum[q][v]);
+    }
+    tot[v] = t;
+    scs[v] = (iv >= 0 && iv < rows) ? __fmul_rn(wv, rsq(__fadd_rn(__fdiv_rn(t, 4096.f), eps))) : 0.f;
+  }
+  __syncthreads();
+  float p[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    if (!vk[k]) continue;
+    const float sc = scs[k];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+#if FMA_ACC
+      p[2 * m] = __fmaf_rn(sc, __fmul_rn(bflo(xw[k][m]), gv[2 * m]), p[2 * m]);
+      p[2 * m + 1] = __fmaf_rn(sc, __fmul_rn(bfhi(xw[k][m]), gv[2 * m + 1]), p[2 * m + 1]);
+#else
+      p[2 * m] = __fadd_rn(p[2 * m], __fmul_rn(sc, __fmul_rn(bflo(xw[k][m]), gv[2 * m])));
+      p[2 * m + 1] = __fadd_rn(p[2 * m + 1], __fmul_rn(sc, __fmul_rn(bfhi(xw[k][m]), gv[2 * m + 1])));
+#endif
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 4; ++m) w[m] = publishable(pack(p[2 * m], p[2 * m + 1]));
+}
+
+// Grid: P2S_GRID persistent CTAs x 512 threads (thread v = column vector v of a token). Before the dependency wait
+// only what the expert call does not write is read (plain loads): the gain vector, the source masks and the first
+// token's slot rows / weights (the placement and the routing wrote them before the expert call started).
+extern "C" __global__ void __launch_bounds__(512, P2S_MINB)
+shared_ep_finalize_p2s(const u16* __restrict__ gemm, long long row_stride, int rows,
+                       const int* indices, const float* weights,
+                       const u16* norm, float eps, u16* out, const u64* rs_peers, char* rs_local,
+                       char* ag_mc, char* ag_local, const u32* srcmask, u32* counter, int* err, int D, int g, int gr,
+                       int max_tokens, int grid_shift) {
+  const int v = threadIdx.x, c = blockIdx.x, G = gridDim.x;
+  const int me = g * GROUP + gr;
+  __shared__ int parity;
+  __shared__ float wsum[16][8];
+  __shared__ float tot[8];
+  __shared__ float scs[8];
+  __shared__ int items[ITEMS];
+  __shared__ int wcnt[16];
+  float gv[8];
+  {
+    u32 nw[4];
+    ldrow4((const char*)(norm + v * 8), nw);
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      gv[2 * m] = __fadd_rn(bflo(nw[m]), 1.f);
+      gv[2 * m + 1] = __fadd_rn(bfhi(nw[m]), 1.f);
+    }
+  }
+  // this CTA's share of the tokens with a slot here: every G-th of them in token order, from CTA c (thread v reads
+  // the masks of tokens 4 v .. 4 v + 3; T <= 2048, a multiple of 4)
+  const int T = D * max_tokens;
+  u32 bits = 0;
+  if (4 * v < T) {
+    u32 m4[4];
+    ldrow4((const char*)(srcmask + 4 * v), m4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) bits |= ((m4[i] >> me) & 1u) << i;
+  }
+  const int n4 = __popc(bits);
+  int incl = n4;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int u = __shfl_up_sync(0xffffffffu, incl, o);
+    if ((v & 31) >= o) incl += u;
+  }
+  if ((v & 31) == 31) wcnt[v >> 5] = incl;
+  __syncthreads();
+  int off = incl - n4, base = 0;
+#pragma unroll
+  for (int q = 0; q < 16; ++q) {
+    const int n = wcnt[q];
+    off += q < (v >> 5) ? n : 0;
+    base += n;
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    if ((bits >> i) & 1u) {
+      if (off % G == c) items[off / G] = 4 * v + i;
+      ++off;
+    }
+  __syncthreads();
+  const int nmine = base > c ? (base - c + G - 1) / G : 0;
+  int nidx[8];
+  float nwt[8];
+  if (nmine > 0) p2s_meta(indices, weights, items[0], nidx, nwt);
+#if PDL_ENTRY
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+  if (v == 0) {
+    const u32 cnt = *(volatile u32*)counter;
+    parity = (int)((cnt >> grid_shift) & 1u);
+    const u32 amount = (c == 0) ? ((1u << grid_shift) + 1u - (u32)G) : 1u;
+    asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" ::"l"(counter), "r"(amount) : "memory");
+  }
+  __syncthreads();
+  const int buf = parity;
+  // (1) partials into the column owners' slabs of the token's group (this rank's own slab included); the next
+  // token's slot rows / weights are loaded before this one's partial
+  for (int k = 0; k < nmine; ++k) {
+    const int tok = items[k], tg = tok / max_tokens, tl = tok % max_tokens;
+    int idx[8];
+    float wt[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) { idx[m] = nidx[m]; wt[m] = nwt[m]; }
+    if (k + 1 < nmine) p2s_meta(indices, weights, items[k + 1], nidx, nwt);
+    u32 w[4];
+    partial512P(gemm, row_stride, rows, idx, wt, gv, eps, v, wsum, tot, scs, w);
+    stsys4((char*)rs_peers[tg * GROUP + OWNER_OF(v)] + RSO(me, tl, v), w[0], w[1], w[2], w[3]);
+  }
+  // (2) this group's tokens on this rank's columns: token tl on CTA tl % G, team (tl / G) % GROUP of VPO threads
+  {
+    const int team = v / VPO, cv = gr * VPO + v % VPO;
+    for (int tl = c + G * team; tl < max_tokens; tl += G * GROUP) {
+      const u32 mask = srcmask[g * max_tokens + tl];
+      if (mask == 0u) continue;
+      const int nsrc = __popc(mask);  // <= TOP_K
+      int src[TOP_K];
+#pragma unroll
+      for (int k = 0; k < TOP_K; ++k) src[k] = k < nsrc ? (int)__fns(mask, 0u, k + 1) : 0;
+      u32 val[TOP_K][4];
+      u32 stale = 0;
+#pragma unroll
+      for (int k = 0; k < TOP_K; ++k)
+        if (k < nsrc) stale |= 1u << k;
+      int it = 0;
+      while (stale) {
+        const u32 polled = stale;
+#pragma unroll
+        for (int k = 0; k < TOP_K; ++k)
+          if ((polled >> k) & 1u) ldsys4(rs_local + RSO(src[k], tl, cv), val[k]);
+        u32 ns = 0;
+#pragma unroll
+        for (int k = 0; k < TOP_K; ++k)
+          if ((polled >> k) & 1u)
+            if (val[k][0] == SENT || val[k][1] == SENT || val[k][2] == SENT || val[k][3] == SENT) ns |= 1u << k;
+        stale = ns;
+        if (++it > GUARD) { atomicOr(err, 1); it = 0; }
+      }
+#pragma unroll
+      for (int k = 0; k < TOP_K; ++k)
+        if (k < nsrc) st4(rs_local + RSO(src[k], tl, cv), SENT, SENT, SENT, SENT);
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int k = 0; k < TOP_K; ++k) {
+        if (k >= nsrc) break;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          acc[2 * m] = __fadd_rn(acc[2 * m], bflo(val[k][m]));
+          acc[2 * m + 1] = __fadd_rn(acc[2 * m + 1], bfhi(val[k][m]));
+        }
+      }
+      const u32 o0 = publishable(pack(acc[0], acc[1])), o1 = publishable(pack(acc[2], acc[3]));
+      const u32 o2 = publishable(pack(acc[4], acc[5])), o3 = publishable(pack(acc[6], acc[7]));
+      st4(ag_mc + AGO(tl, cv), o0, o1, o2, o3);
+      *reinterpret_cast<uint4*>(out + (size_t)tl * H + cv * 8) = make_uint4(o0, o1, o2, o3);
+    }
+  }
+  // (3) the other owners' columns of this CTA's tokens; a padded row (no slot anywhere) is zero
+  for (int tl = c; tl < max_tokens; tl += G) {
+    const u32 mask = srcmask[g * max_tokens + tl];
+    uint4 o = make_uint4(0u, 0u, 0u, 0u);
+    if (mask != 0u) {
+      if (OWNER_OF(v) == gr) continue;  // (2) wrote this rank's columns
+      u32 val[4];
+      int it = 0;
+      while (true) {
+        ldsys4(ag_local + AGO(tl, v), val);
+        if (!(val[0] == SENT || val[1] == SENT || val[2] == SENT || val[3] == SENT)) break;
+        if (++it > GUARD) { atomicOr(err, 2); it = 0; }
+      }
+      st4(ag_local + AGO(tl, v), SENT, SENT, SENT, SENT);
+      o = make_uint4(val[0], val[1], val[2], val[3]);
+    }
+    *reinterpret_cast<uint4*>(out + (size_t)tl * H + v * 8) = o;
+  }
+}
+"""
+
+
+class SharedEpFinalizeP2S:
+    """``SRC_P2S`` on one rank (``FINALIZE_P2S``): its slabs (reduce-scatter ``[2][NS][max_tokens][4096 / G]`` BF16 per
+    rank over the domain, gather ``[2][max_tokens][4096]`` over the group), counter and kernel; ``finalize`` as the
+    one-shot's. Collective over the domain."""
+
+    def __init__(self, domain_comm, group_comm, max_tokens: int, pdl: bool = True, grid: int = 0,
+                 rsqrt_ftz: bool = False, wred_desc: bool = True, fma_ss: bool = True, fma_acc: bool = False):
+        from ..comm.shared_ep_domain import mcast_buffer
+
+        self.n = domain_comm.Get_size()
+        self.rank = domain_comm.Get_rank()
+        gs = group_comm.Get_size()
+        self.groups = self.n // gs
+        self.g, self.gr = divmod(self.rank, gs)
+        self.max_tokens = int(max_tokens)
+        self.ns = 16 if self.n <= 16 else 32
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+        self.grid = int(grid or P2S_GRID or sms * P2S_OCC)
+        assert self.grid * P2S_ITEMS >= self.groups * self.max_tokens, "P2S: too few CTAs for the call's tokens"
+        assert self.groups * self.max_tokens <= 2048 and self.max_tokens % 4 == 0, "P2S: at most 2048 call rows, x4"
+        self.grid_shift = (self.grid - 1).bit_length()
+
+        def alloc(comm, size, nbytes):
+            h = mcast_buffer(comm, nbytes)
+            words = nbytes // 4
+            uc = [h.get_uc_buffer(p, (words,), torch.int32, 0) for p in range(size)]
+            mc = h.get_mc_buffer((words,), torch.int32, 0)
+            uc[comm.Get_rank()].fill_(-(2**31))
+            return h, uc, mc
+
+        self._rs = alloc(domain_comm, self.n, 2 * self.ns * self.max_tokens * (HIDDEN // gs) * 2)
+        self._ag = alloc(group_comm, gs, 2 * self.max_tokens * HIDDEN * 2)
+        self.rs_peers = torch.tensor([t.data_ptr() for t in self._rs[1]], dtype=torch.int64, device=self.device)
+        self.counter = torch.zeros(4, dtype=torch.int32, device=self.device)
+        self.err = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self.kernel = Kernel(self.device.index, self.ns, rsqrt_ftz, wred_desc, fma_ss, fma_acc, gs, src=SRC_P2S,
+                             entry=b"shared_ep_finalize_p2s",
+                             defines=(f"PDL_ENTRY={int(bool(pdl))}", "LEAN1S=1", f"ITEMS={P2S_ITEMS}",
+                                      f"P2S_MINB={P2S_OCC}"))
+        self.pdl = bool(pdl)
+        torch.cuda.synchronize()
+        domain_comm.Barrier()
+
+    def finalize(self, gemm2_output: torch.Tensor, indices: torch.Tensor, routing_weights: torch.Tensor,
+                 norm_weight: torch.Tensor, eps: float, srcmask: torch.Tensor,
+                 out: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if out is None:
+            out = torch.empty((self.max_tokens, HIDDEN), dtype=torch.bfloat16, device=self.device)
+        rows = gemm2_output.shape[0]
+        vp, ii, ll, ff = ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong, ctypes.c_float
+        vals = (gemm2_output.data_ptr(), int(gemm2_output.stride(0)) if rows > 1 else HIDDEN, rows,
+                indices.data_ptr(), routing_weights.data_ptr(), norm_weight.data_ptr(), float(eps), out.data_ptr(),
+                self.rs_peers.data_ptr(), self._rs[1][self.rank].data_ptr(), self._ag[2].data_ptr(),
+                self._ag[1][self.gr].data_ptr(), srcmask.data_ptr(), self.counter.data_ptr(), self.err.data_ptr(),
+                self.groups, self.g, self.gr, self.max_tokens, self.grid_shift)
+        types = (vp, ll, ii, vp, vp, vp, ff, vp, vp, vp, vp, vp, vp, vp, vp, ii, ii, ii, ii, ii)
+        self.kernel.launch(self.grid, torch.cuda.current_stream().cuda_stream, vals, types, pdl=self.pdl, block=512,
+                           cluster=1)
+        return out
