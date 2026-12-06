@@ -91,6 +91,13 @@ def _workspace_class():
 Tp16ProjectionGatherWorkspace = None
 
 
+def tp16_gather_workspace(mapping: Mapping):
+    """A 16-rank built-in projection gather workspace (collective), e.g. the sharded drafter fc's."""
+    if _builtin is None:
+        raise ValueError("the image has no built-in projection gather")
+    return _workspace_class()(mapping)
+
+
 def installed(model) -> bool:
     """Whether every layer's MoE already holds a pool and an unpool gather workspace."""
     return all(
