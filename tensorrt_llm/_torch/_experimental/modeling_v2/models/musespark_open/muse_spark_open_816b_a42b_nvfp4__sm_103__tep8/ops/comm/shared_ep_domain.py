@@ -51,6 +51,7 @@ class SharedEpDomain:
                  group: Optional[int] = None, group_rank: Optional[int] = None, timeout_s: float = 1800.0,
                  group_size: int = GROUP):
         assert group_size in GROUP_SIZES, f"shared_ep: attention groups of {group_size} ranks"
+        _mcast_guard.probe()  # MUSESPARK_OPEN_MCAST_GUARD: fail fast on a rack whose multicast capacity is exhausted
         self.comm = comm
         self.pg = None
         self._store = None
@@ -148,8 +149,10 @@ def mcast_buffer(comm, nbytes: int):
         from tensorrt_llm._utils import torch_pybind11_abi
         from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 
-        return McastGPUBuffer(int(nbytes), size, rank, torch.cuda.current_device(), True,
-                              process_group=comm.pg, pybind11_abi=torch_pybind11_abi())
+        buf = McastGPUBuffer(int(nbytes), size, rank, torch.cuda.current_device(), True,
+                             process_group=comm.pg, pybind11_abi=torch_pybind11_abi())
+        _mcast_guard.note("shared_ep", 1)
+        return buf
     m = Mapping(world_size=size, rank=rank, gpus_per_node=4, tp_size=size)
     return _make_mnnvl_mcast_buffer(comm, int(nbytes), m, True)
 
@@ -278,6 +281,7 @@ class SparseMcast:
         self.locals = list(self._local.values())
         self.objects = len(keys)
         comm.allgather(None)
+        _mcast_guard.note_sparse(self)
 
     def close(self) -> None:
         """Unmap, unbind and release (every rank, after every rank's last use)."""
@@ -291,3 +295,10 @@ class SparseMcast:
             chk((cu.cuMemRelease(self._mem[key])[0], None))
             chk((cu.cuMemRelease(h)[0], None))
         self._mcva, self._local, self._h, self._mem = {}, {}, {}, {}
+
+
+# EP32-KERNEL (12-05): the fabric multicast guard (count, fail-fast probe, release on exit); off unless
+# MUSESPARK_OPEN_MCAST_GUARD=1
+from . import mcast_guard as _mcast_guard  # noqa: E402
+
+_mcast_guard.install()
