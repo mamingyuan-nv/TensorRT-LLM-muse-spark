@@ -59,50 +59,6 @@ def _cvt_f32x4_to_e4m3x4(a, b, c, d, *, loc=None, ip=None) -> Int32:
 
 
 
-@dsl_user_op
-def _ex2_f16_e4m3x4(a, b, c, d, acc_a, acc_b, *, loc=None, ip=None):
-    """Four exp2 arguments (fp32) -> f16x2 -> ex2.approx.f16x2 (one packed MUFU op per pair) -> E4M3 x4 packed (a
-    lowest); the f16x2 values are added into two f16x2 partial sums (acc_a gets (2^a, 2^b), acc_b (2^c, 2^d))."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32()]),
-        [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip), Float32(c).ir_value(loc=loc, ip=ip),
-         Float32(d).ir_value(loc=loc, ip=ip), Int32(acc_a).ir_value(loc=loc, ip=ip), Int32(acc_b).ir_value(loc=loc, ip=ip)],
-        "{\n\t.reg .b32 h01, h23, e01, e23;\n\t.reg .b16 lo, hi;\n\t"
-        "cvt.rn.f16x2.f32 h01, $4, $3;\n\tcvt.rn.f16x2.f32 h23, $6, $5;\n\t"
-        "ex2.approx.f16x2 e01, h01;\n\tex2.approx.f16x2 e23, h23;\n\t"
-        "cvt.rn.satfinite.e4m3x2.f16x2 lo, e01;\n\tcvt.rn.satfinite.e4m3x2.f16x2 hi, e23;\n\t"
-        "mov.b32 $0, {lo, hi};\n\t"
-        "add.rn.f16x2 $1, $7, e01;\n\tadd.rn.f16x2 $2, $8, e23;\n\t}\n",
-        "=r,=r,=r,f,f,f,f,r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-    return (
-        Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-        Int32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _f16x2_to_f32x2(x, *, loc=None, ip=None):
-    """(low, high) halves of an f16x2 word as two fp32."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Int32(x).ir_value(loc=loc, ip=ip)],
-        "{\n\t.reg .b16 lo, hi;\n\tmov.b32 {lo, hi}, $2;\n\tcvt.f32.f16 $0, lo;\n\tcvt.f32.f16 $1, hi;\n\t}\n",
-        "=f,=f,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
-    )
-
-
 #: Upper word of every shared-memory MMA descriptor here: SBO 512 B (8 rows of 64 B), version 1,
 #: 64B swizzle (K-major Q / K and MN-major V tiles of 64-byte rows).
 DESC_HI = 0x80004020
@@ -224,7 +180,6 @@ class MultiInstancePagedContextFmha:
         tile_n: int = 64,
         kv_stage: int = 12,
         rescale_cols: int = 16,
-        ex2_f16: bool = False,
         window_left: int = -1,
         early_q: bool = False,
     ):
@@ -235,8 +190,6 @@ class MultiInstancePagedContextFmha:
         #: early_q: softmax j loads the next unit's Q rows during this unit and writes Q_j right after its last P of this
         #: unit (every QK_j of the unit has completed: it loaded their S), before the drain and epilogue. Bitwise.
         self.early_q = early_q
-        #: ex2_f16 (MUSESPARK_OPEN_MI_FMHA_EX2F16): exp2 as packed MUFU.EX2.F16x2 with f16x2 per-step partial row sums.
-        self.ex2_f16 = ex2_f16
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
         # The pool indexing (instances j and j + 2 share buffer j % 2) needs four instances and
@@ -1018,17 +971,7 @@ class MultiInstancePagedContextFmha:
         sum2 = cute.arch.mul_packed_f32x2((row_sum, row_sum_b), (corr, corr))
         rP = cute.make_rmem_tensor(tTMEM_STOREcP.shape, Float32)
         rP_i32 = cute.recast_tensor(rP, Int32)
-        if cutlass.const_expr(self.ex2_f16):
-            acc_a = Int32(0)
-            acc_b = Int32(0)
-            for i in cutlass.range_constexpr(0, cute.size(rS), 4):
-                a0, a1 = cute.arch.fma_packed_f32x2((rS[i], rS[i + 1]), (scale, scale), (neg, neg))
-                a2, a3 = cute.arch.fma_packed_f32x2((rS[i + 2], rS[i + 3]), (scale, scale), (neg, neg))
-                rP_i32[i // 4], acc_a, acc_b = _ex2_f16_e4m3x4(a0, a1, a2, a3, acc_a, acc_b)
-            fa0, fa1 = _f16x2_to_f32x2(acc_a)
-            fb0, fb1 = _f16x2_to_f32x2(acc_b)
-            sum2 = cute.arch.add_packed_f32x2(sum2, (fa0 + fb0, fa1 + fb1))
-        for i in cutlass.range_constexpr(0, 0 if cutlass.const_expr(self.ex2_f16) else cute.size(rS), 4):
+        for i in cutlass.range_constexpr(0, cute.size(rS), 4):
             a0, a1 = cute.arch.fma_packed_f32x2((rS[i], rS[i + 1]), (scale, scale), (neg, neg))
             a2, a3 = cute.arch.fma_packed_f32x2((rS[i + 2], rS[i + 3]), (scale, scale), (neg, neg))
             e0 = self.ex2(a0)
@@ -1162,21 +1105,13 @@ NUM_HEADS = 32
 NUM_KV_HEADS = 4
 
 
-@functools.lru_cache(maxsize=1)
-def ex2f16_requested() -> bool:
-    import os
-
-    return os.environ.get("MUSESPARK_OPEN_MI_FMHA_EX2F16", "0") == "1"
-
-
 @functools.lru_cache(maxsize=8)
-def _compiled_kernel(device_index, num_heads, num_kv_heads, num_inst, tile_n, kv_stage, ex2_f16=False, window_left=-1,
-                     early_q=False):
+def _compiled_kernel(device_index, num_heads, num_kv_heads, num_inst, tile_n, kv_stage, window_left=-1, early_q=False):
     import cuda.bindings.driver as cuda
     from cutlass.cute.runtime import make_ptr
 
     kernel = MultiInstancePagedContextFmha(
-        num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n, kv_stage=kv_stage, ex2_f16=ex2_f16,
+        num_heads, num_kv_heads, num_inst=num_inst, tile_n=tile_n, kv_stage=kv_stage,
         window_left=window_left, early_q=early_q,
     )
     gmem = cute.AddressSpace.gmem
@@ -1279,7 +1214,7 @@ def served_launch(q, kv_pool, table, cu_q, kv_lens, scale_log2, scale_out, units
     num_ctas = cta_off.shape[0] - 1
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
-        q.shape[1], kv_pool.shape[1], NUM_INST, TILE_N, 12, ex2f16_requested(),
+        q.shape[1], kv_pool.shape[1], NUM_INST, TILE_N, 12,
     )
     part_o, part_ml = _workspace(dev, num_ctas)
     compiled(
@@ -1308,9 +1243,8 @@ def run(q, kv_pool, table, cu_q, kv_lens, q_lens_host, kv_lens_host, scale_log2,
 
 
 # ============================================================================================
-# Sliding-window context calls (MUSESPARK_OPEN_MI_FMHA_SWA=1, default off): the KF kernel with window_left and early_q
-# (f16x2 exp only under MUSESPARK_OPEN_MI_FMHA_EX2F16=1), on a host plan of whole units (one per (request, 128-row
-# block, head group) over the block's window tiles,
+# Sliding-window context calls (MUSESPARK_OPEN_MI_FMHA_SWA=1, default off): the KF kernel with window_left and early_q,
+# on a host plan of whole units (one per (request, 128-row block, head group) over the block's window tiles,
 # contiguous runs per CTA balanced by tile count; no partial units, no merge).
 # ============================================================================================
 @functools.lru_cache(maxsize=1)
@@ -1366,7 +1300,7 @@ def served_launch_window(q, kv_pool, table, cu_q, kv_lens, scale_log2, scale_out
     num_ctas = cta_off.shape[0] - 1
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
-        q.shape[1], kv_pool.shape[1], NUM_INST, TILE_N, 12, ex2f16_requested(), int(window_left), True,
+        q.shape[1], kv_pool.shape[1], NUM_INST, TILE_N, 12, int(window_left), True,
     )
     part_o, part_ml = _workspace(dev, num_ctas)
     compiled(
