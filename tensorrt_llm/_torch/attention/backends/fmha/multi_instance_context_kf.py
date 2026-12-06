@@ -1308,8 +1308,9 @@ def run(q, kv_pool, table, cu_q, kv_lens, q_lens_host, kv_lens_host, scale_log2,
 
 
 # ============================================================================================
-# Sliding-window context calls (MUSESPARK_OPEN_MI_FMHA_SWA=1, default off): the KF kernel with window_left, f16x2 exp and
-# early_q, on a host plan of whole units (one per (request, 128-row block, head group) over the block's window tiles,
+# Sliding-window context calls (MUSESPARK_OPEN_MI_FMHA_SWA=1, default off): the KF kernel with window_left and early_q
+# (f16x2 exp only under MUSESPARK_OPEN_MI_FMHA_EX2F16=1), on a host plan of whole units (one per (request, 128-row
+# block, head group) over the block's window tiles,
 # contiguous runs per CTA balanced by tile count; no partial units, no merge).
 # ============================================================================================
 @functools.lru_cache(maxsize=1)
@@ -1365,7 +1366,7 @@ def served_launch_window(q, kv_pool, table, cu_q, kv_lens, scale_log2, scale_out
     num_ctas = cta_off.shape[0] - 1
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
-        q.shape[1], kv_pool.shape[1], NUM_INST, TILE_N, 12, True, int(window_left), True,
+        q.shape[1], kv_pool.shape[1], NUM_INST, TILE_N, 12, ex2f16_requested(), int(window_left), True,
     )
     part_o, part_ml = _workspace(dev, num_ctas)
     compiled(
