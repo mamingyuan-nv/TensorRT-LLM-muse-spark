@@ -307,7 +307,7 @@ def sm103_tep8_hop128_producer() -> tuple:
     return mode, int(stages) if stages else _HOP128_PRODUCER_STAGES[mode]
 
 
-#: hop256: ``MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS`` (128 when unset, or 256; with ``..._HOP_DIRECT128=1``,
+#: hop256: ``MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS`` (128 when unset, 256, 384 or 512; with ``..._HOP_DIRECT128=1``,
 #: in no defaults table) is the last row count of the direct hop. 256 extends it to the decode steps of 17..32 requests
 #: at K = 7 (129..256 rows), which otherwise run cuBLAS o_proj + the two-shot hop: a 256-row workspace (32 slots per
 #: source), o_proj on the same split_k-1 scatter kernel (``grid`` / ``tile128``: one launch of 3..4 token tiles;
@@ -318,10 +318,11 @@ SM103_TEP8_HOP_DIRECT_MAX_ROWS_ENV = "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_R
 
 
 def sm103_tep8_hop_direct_max_rows() -> int:
-    """The direct hop's last row count with ``..._HOP_DIRECT128=1``: 128 (unset) or 256 (the environment only)."""
+    """The direct hop's last row count with ``..._HOP_DIRECT128=1``: 128 (unset), 256, 384 or 512 (hop384 / hop512:
+    decode steps of up to 48 / 64 requests at K = 7; the environment only)."""
     value = os.environ.get(SM103_TEP8_HOP_DIRECT_MAX_ROWS_ENV, "").strip() or "128"
-    if value not in ("128", "256"):
-        raise ValueError(f"{SM103_TEP8_HOP_DIRECT_MAX_ROWS_ENV}={value!r}: expected 128 or 256")
+    if value not in ("128", "256", "384", "512"):
+        raise ValueError(f"{SM103_TEP8_HOP_DIRECT_MAX_ROWS_ENV}={value!r}: expected 128, 256, 384 or 512")
     return int(value)
 
 

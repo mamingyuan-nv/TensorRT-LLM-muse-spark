@@ -821,6 +821,12 @@ def _keeps_prefetch(site: "_Site", rows: int) -> bool:
 #: site -> kernel) replaces a site's tactic; it must keep that site's ``split_k``.
 TEP8_WIDE64_ENV = "MUSESPARK_OPEN_TEP8_WIDE64_SPLITK"
 TEP8_WIDE64_MIN_ROWS, TEP8_WIDE64_MAX_ROWS = WIDE_MAX_ROWS + 1, 64
+#: hop384 (``MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS=384``): o_proj calls up to the direct hop's last row count go
+#: to ``_direct128`` (256 otherwise, as before).
+from ...sm107_defaults import sm103_tep8_hop_direct128 as _hop_direct128  # noqa: E402
+from ...sm107_defaults import sm103_tep8_hop_direct_max_rows as _hop_direct_max_rows  # noqa: E402
+
+TEP8_DIRECT_HOP_MAX_ROWS = max(4 * TEP8_WIDE64_MAX_ROWS, _hop_direct_max_rows() if _hop_direct128() else 0)
 #: Tactic per site for 33..64 rows (split_k of the 8-row cells); stages are what shared memory holds at 64-wide tiles.
 #: The fastest measured at 40 and 64 rows behind a predecessor that releases early (64-row tiles keep 144 CTAs and
 #: stream each weight slab once).
@@ -1050,7 +1056,7 @@ class DenseGemmDispatcher:
             return None
         k = int(weight.shape[1])
         rows = input_tensor.numel() // k
-        if TEP8_WIDE64_MAX_ROWS < rows <= 4 * TEP8_WIDE64_MAX_ROWS and site.role == "o_proj":
+        if TEP8_WIDE64_MAX_ROWS < rows <= TEP8_DIRECT_HOP_MAX_ROWS and site.role == "o_proj":
             # hop256: up to 256 rows when MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS=256 sized the workspace (the
             # publication arms only steps it takes, so a 129..256-row call is cuBLAS otherwise).
             # hop128: only a step the direct publication armed (MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128=1);
