@@ -3,15 +3,16 @@
 """Vocabulary-parallel rejection verify of UNFILTERED rows (GEN-STRUCT, 12-05; ``MUSESPARK_OPEN_TEP8_VP_DENSE=1``, default
 off).
 
-A rejection-sampled DFlash verify step on a ``vocab_parallel_head`` row whose requests sample the full vocabulary
+TP8 and TP16 (``vp_dense.cu`` built per width). A rejection-sampled DFlash verify step on a ``vocab_parallel_head`` row whose requests sample the full vocabulary
 (top-k off, top-p 1, min-p 0 -- how our GEN serves: ``generation_config`` is not applied), bit for bit the served one
 (``fused_compute_probs_from_logits`` on the gathered capped FP32 row, then flashinfer 0.6.18's
 ``chain_speculative_sampling``, deterministic), without the logits all-gather or any full-vocabulary FP32 pass on one
 rank. The kernels (``_vp_rejection/vp_dense.cu``; development: claude-tmp/genstruct1204/vprs/vpd*.cu):
 
-1. stats: the row's online-softmax (M, S) as the probs kernel reduces it -- at <= 32 rows each rank's split partial
-   (its shard is the split kernel's slice) merged in slice order; above, the per-thread fold continued rank to rank
-   (a ring of 2-float states), rank 7's BlockReduce multicast. q_i = __expf(__fmul_rn(l_i, 1/T) - M) * (1 / S).
+1. stats: the row's online-softmax (M, S) as the probs kernel reduces it -- at <= 32 rows the split kernel's 8 slice
+   partials merged in slice order (TP8: a slice is the rank's shard; TP16: two shards, the even rank's 512 thread states
+   continued on the odd rank, which reduces the slice); above (TP8 only), the per-thread fold continued rank to rank
+   (a ring of 2-float states), the last rank's BlockReduce multicast. q_i = __expf(__fmul_rn(l_i, 1/T) - M) * (1 / S).
 2. the owners publish q at the drafts; every rank runs the chain's Philox draws and accept loop;
 3. every rank publishes its shard's chunk records of each request's rejected (or bonus) row: whole-chunk sums and
    max-valid indices, and for the two chunks shared with a neighbour its full-warp aggregates and the straddling
@@ -47,14 +48,21 @@ OK_SIGNATURE = [None]
 GRAPH_NOTED = [False]
 #: Serving steps the CUDA-graph guard sent to the eager built-in path.
 GRAPH_DECLINED = [0]
-RANKS, SHARD = 8, 25256
-VOCAB = RANKS * SHARD
-MAX_ROWS, MAX_B = 256, 32
+VOCAB = 202048
+#: TP width -> shard (``vp_dense.cu`` is built per width, ``-DVP_RANKS``).
+SHARDS = {8: VOCAB // 8, 16: VOCAB // 16}
+RANKS, SHARD = 8, SHARDS[8]
+MAX_ROWS, MAX_B = 384, 48
 #: ``MUSESPARK_OPEN_TEP8_VP_DENSE_MAX_ROWS`` (default 128): larger verify steps keep the built-in path.
 ROW_CAP = max(8, min(MAX_ROWS, int(os.environ.get("MUSESPARK_OPEN_TEP8_VP_DENSE_MAX_ROWS", "128") or 128)))
+#: TP16 serves the <= 32-row split (cap 1-4); its 16-hop ring above 32 rows is not validated.
+TP16_MAX_ROWS = 32
+#: ``MUSESPARK_OPEN_TEP8_VP_DENSE_PROGRESS=1`` (debug, default off): vprej15's progress word -- stream memops between the
+#: kernels and a watcher thread naming a stuck kernel. They cost ~30-35 us per verify (g_vp16.py, TP8 and TP16, b1-b4).
+PROGRESS = os.environ.get("MUSESPARK_OPEN_TEP8_VP_DENSE_PROGRESS", "").strip() == "1"
 SOURCE = Path(__file__).with_name("_vp_rejection") / "vp_dense.cu"
 _LOCK = threading.Lock()
-_MOD = None
+_MODS: dict = {}
 #: How the served rows are described in the logs.
 ROWS = "unfiltered (top-k off, top-p 1, min-p 0)"
 
@@ -138,27 +146,58 @@ def _flashinfer_include() -> list:
                    for p in glob.glob(root + "/**/flashinfer/sampling.cuh", recursive=True)})
 
 
-def load():
-    """Build (once per source digest and arch) and load the kernels."""
-    global _MOD
+def load(ranks: int = 8):
+    """Build (once per TP width, source digest and arch) and load the kernels."""
     with _LOCK:
-        if _MOD is None:
+        if ranks not in _MODS:
             from torch.utils.cpp_extension import load as _load
 
             major, minor = torch.cuda.get_device_capability()
             digest = hashlib.sha256(SOURCE.read_bytes()).hexdigest()[:12]
-            _MOD = _load(
-                name=f"musespark_open_vp_dense_sm{major}{minor}a_{digest}",
+            _MODS[ranks] = _load(
+                name=f"musespark_open_vp_dense_r{ranks}_sm{major}{minor}a_{digest}",
                 sources=[str(SOURCE)],
                 extra_include_paths=_flashinfer_include(),
-                extra_cuda_cflags=["-O3", "-std=c++20", "--expt-relaxed-constexpr",
+                extra_cuda_cflags=["-O3", "-std=c++20", "--expt-relaxed-constexpr", f"-DVP_RANKS={ranks}",
                                    f"-gencode=arch=compute_{major}{minor}a,code=sm_{major}{minor}a",
                                    "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
                                    "-U__CUDA_NO_HALF2_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
                                    "-U__CUDA_NO_BFLOAT16_OPERATORS__"],
                 verbose=False,
             )
-        return _MOD
+        return _MODS[ranks]
+
+
+_STAGES = {1: "split / ring", 2: "merge", 3: "qdraft", 4: "accept", 5: "rowspos", 6: "final"}
+
+
+def _diagnostics(mod, max_rows: int) -> None:
+    """vprej15: log once the 512-thread ring's waves at the workspace's row cap (occupancy x SMs per wave), and start
+    a daemon thread that reads the verify's progress word (mapped pinned memory, written between the kernels; no
+    sync) every 5 s and logs once if a verify stays inside one kernel for >= 20 s, naming it."""
+    from tensorrt_llm.logger import logger
+
+    sms, o512, o1024 = (int(v) for v in mod.vpd_ring_occupancy())
+    per_wave = max(1, o512 * sms)
+    logger.info(f"[musespark_open] vp_dense: ring<512> occupancy {o512} CTAs/SM x {sms} SMs = {per_wave} rows per "
+                f"wave (ring<1024>: {o1024}/SM); {max_rows} rows run in {-(-max_rows // per_wave)} wave(s)")
+
+    def watch():
+        import time
+        last, since, told = None, time.monotonic(), False
+        while True:
+            time.sleep(5.0)
+            v = int(mod.vpd_progress())
+            now = time.monotonic()
+            if v != last:
+                last, since, told = v, now, False
+                continue
+            if v in _STAGES and not told and now - since >= 20.0:
+                told = True
+                logger.warning(f"[musespark_open] vp_dense progress: a verify has been in its {_STAGES[v]} kernel "
+                               f"for {now - since:.0f} s (stage word {v})")
+
+    threading.Thread(target=watch, name="vp_dense_progress", daemon=True).start()
 
 
 class VpRejectionWorkspace:
@@ -175,14 +214,15 @@ class VpRejectionWorkspace:
 
         self.ranks = mapping.tp_size
         self.rank = mapping.tp_rank
-        self.max_rows = min(int(max_rows), MAX_ROWS)
+        self.max_rows = min(int(max_rows), MAX_ROWS if self.ranks == 8 else TP16_MAX_ROWS)
+        self.shard = SHARDS.get(self.ranks)
         self.device = torch.device("cuda", _mnnvl_device_index(mapping))
         self._comm = _get_mnnvl_workspace_comm(mapping)
         error: Optional[BaseException] = None
         try:
-            if self.ranks != RANKS or int(shard) != SHARD:
-                raise RuntimeError(f"vp_dense serves TP{RANKS} shards of {SHARD} (got TP{self.ranks}, {shard})")
-            self.mod = load()
+            if self.shard is None or int(shard) != self.shard:
+                raise RuntimeError(f"vp_dense serves TP8 / TP16 shards of {SHARDS} (got TP{self.ranks}, {shard})")
+            self.mod = load(self.ranks)
         except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
             error = exc
         if not _mnnvl_workspace_all_succeeded(self._comm, error is None):
@@ -196,7 +236,7 @@ class VpRejectionWorkspace:
             self._mc = self._buf.get_mc_buffer((words,), torch.int32, 0)
             with torch.cuda.device(self.device):
                 self.copy.fill_(-1)
-                self.scratch = torch.empty((self.max_rows, SHARD), dtype=torch.float32, device=self.device)
+                self.scratch = torch.empty((self.max_rows, self.shard), dtype=torch.float32, device=self.device)
                 self.stats = torch.empty((self.max_rows, 2), dtype=torch.float32, device=self.device)
                 torch.cuda.synchronize(self.device)
         except Exception as exc:  # noqa: BLE001
@@ -204,6 +244,8 @@ class VpRejectionWorkspace:
         if not _mnnvl_workspace_all_succeeded(self._comm, error is None):
             raise RuntimeError(f"[musespark_open] vp_dense: workspace failed on at least one rank"
                                f"{f' (this rank: {error!r})' if error is not None else ''}") from error
+        if PROGRESS:
+            _diagnostics(self.mod, self.max_rows)
 
     def verify(self, local: torch.Tensor, temperatures: torch.Tensor, multiplier: float, soft_cap: float,
                draft_tokens: torch.Tensor, draft_probs: torch.Tensor, slot_ids: Optional[torch.Tensor],
@@ -225,5 +267,5 @@ class VpRejectionWorkspace:
                             self.copy.data_ptr(), self._mc.data_ptr(), self._next.data_ptr(), self.stats,
                             self.scratch, draft_probs, sid, int(draft_probs.shape[1]),
                             draft_tokens.to(torch.int32).contiguous(), tokens, accepted, emitted,
-                            seed.to(torch.int64), offset.to(torch.int64))
+                            seed.to(torch.int64), offset.to(torch.int64), int(PROGRESS))
         return tokens, emitted

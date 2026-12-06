@@ -4,17 +4,22 @@
 // Stage 6 of claude-tmp/genstruct1204/vprs/vpd*.cu (8-rank exactness and timing: bench/g_vpd8.py), with the draft
 // probabilities read from the slot-indexed buffer (strides) and the Philox seed / offset from element 0 of the
 // per-request arrays (as flashinfer). See vp_rejection.py for the rounds.
+// TP16 (12-06): -DVP_RANKS=16 builds the same rounds on 16 shards of 12628. The <= 32-row split keeps the probs kernel's
+// 8 slices of 25256, so a slice is two shards: the even rank folds its half per thread and hands the 512 thread states
+// to the odd rank, which continues them over its half and reduces the slice.
 #include <cfloat>
 #include <cuda/std/functional>
 #include <flashinfer/sampling.cuh>
 
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda.h>
+#include <cstdio>
 
 namespace vpdense {
 
 // -DVP_STAMPS: globaltimer stamps g_st[kernel][cta][k] (k 0 = CTA start, 1.. = phases)
-__device__ unsigned long long g_st[8][256][8];
+__device__ unsigned long long g_st[8][384][8];
 __device__ __forceinline__ unsigned long long gtime() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 #ifdef VP_STAMPS
 #define ST(kern, k) if (threadIdx.x == 0 && blockIdx.y == 0) g_st[kern][blockIdx.x][k] = gtime()
@@ -25,20 +30,42 @@ __device__ __forceinline__ unsigned long long gtime() { unsigned long long t; as
 using namespace flashinfer;
 using namespace flashinfer::sampling;
 
-constexpr int RANKS = 8;
-constexpr int SHARD = 25256;
+#ifndef VP_RANKS
+#define VP_RANKS 8
+#endif
+constexpr int RANKS = VP_RANKS;
+static_assert(RANKS == 8 || RANKS == 16, "vp_dense: TP8 or TP16");
+constexpr int SHARD = 202048 / RANKS;
 constexpr int VOCAB = RANKS * SHARD;
 constexpr int CT = 1024;
 constexpr int VEC = 4;
 constexpr int CHUNK = CT * VEC;
 constexpr int NCHUNK = (VOCAB + CHUNK - 1) / CHUNK;
-constexpr int NFULL = 6;
+// a shard's whole chunks: at most NFULL (6 at TP8, 3 at TP16); a chunk straddles at most two shards
+constexpr int nfull_of(int r)
+{
+    const int start = r * SHARD, end = start + SHARD, c0 = start / CHUNK, c1 = (end - 1) / CHUNK;
+    const int full0 = start % CHUNK != 0 ? c0 + 1 : c0;
+    return ((r < RANKS - 1 && end % CHUNK != 0) ? c1 - 1 : c1) - full0 + 1;
+}
+constexpr int nfull_max()
+{
+    int m = 0;
+    for (int r = 0; r < RANKS; ++r) m = nfull_of(r) > m ? nfull_of(r) : m;
+    return m;
+}
+constexpr int NFULL = nfull_max();
+static_assert(SHARD > CHUNK && (RANKS != 8 || NFULL == 6) && (RANKS != 16 || NFULL == 3), "vp_dense: chunk layout");
 constexpr int SIDE = 66;
-constexpr int REC = 148;  // 1 + 2 NFULL + 2 SIDE = 145, padded
+constexpr int REC = (1 + 2 * NFULL + 2 * SIDE + 3) / 4 * 4;  // 148 at TP8, 140 at TP16
 constexpr int OFF_FULL = 1, OFF_LO = 1 + 2 * NFULL, OFF_HI = OFF_LO + SIDE;
 constexpr int SPLIT_BLOCK = 512;
-constexpr int MAX_ROWS = 256;
-constexpr int MAX_B = 32;
+// the probs kernel's <= 32-row split: SPLITS slices of VOCAB / SPLITS, PER shards each
+constexpr int SPLITS = 8;
+constexpr int PER = RANKS / SPLITS;
+constexpr int SLICE = VOCAB / SPLITS;
+constexpr int MAX_ROWS = 384;
+constexpr int MAX_B = 48;
 constexpr uint32_t SENT = 0xffffffffu;
 // word offsets of one parity region
 constexpr size_t P_SPLIT = 0;                                       // [RANKS][MAX_ROWS][4]
@@ -124,28 +151,71 @@ __host__ __device__ inline ShardChunks shard_chunks(int r)
 __host__ __device__ inline int split_thread(int r) { return (r * SHARD % CHUNK) / VEC; }
 
 // ---- round 0 ------------------------------------------------------------------------------------------------------
+// rows <= 32: slice k's 512-thread fold (element j of the slice on thread j % 512, in order) and BlockReduce; at TP8 a
+// slice is the rank's shard, at TP16 the shards of ranks 2k (first half) and 2k + 1 (second half)
 __global__ void __launch_bounds__(SPLIT_BLOCK) vpd_split_kernel(const __nv_bfloat16* __restrict__ local,
-    const float* __restrict__ temps, float m, float invCap, float cap, int rank, uint32_t* mc, float* sbuf)
+    const float* __restrict__ temps, float m, float invCap, float cap, int rank, uint32_t* own, uint32_t* next_uc,
+    uint32_t* mc, float* sbuf)
 {
     const int row = blockIdx.x, tid = threadIdx.x;
     ST(0, 0);
     const float ti = tinv(temps, row);
     const __nv_bfloat16* lrow = local + static_cast<size_t>(row) * SHARD;
-    const int begin = rank * SHARD;
+    const int slice = rank / PER, half = rank % PER;
+    const int begin = slice * SLICE;
     OnlineSoftmax s{-FLT_MAX, 0.0f, begin};
     float* srow = sbuf + static_cast<size_t>(row) * SHARD;
-    for (int j = tid; j < SHARD; j += SPLIT_BLOCK)
+    if (half == 0)
     {
-        const float x = scaled(lrow, j, m, invCap, cap, ti);
-        srow[j] = x;
-        s = combineOnlineSoftmax(s, OnlineSoftmax{x, 1.0f, begin + j});
+        for (int j = tid; j < SHARD; j += SPLIT_BLOCK)
+        {
+            const float x = scaled(lrow, j, m, invCap, cap, ti);
+            srow[j] = x;
+            s = combineOnlineSoftmax(s, OnlineSoftmax{x, 1.0f, begin + j});
+        }
+        if constexpr (PER == 2)
+        {
+            // the thread's state continues on rank + 1 (its P_RING words, as the ring's)
+            uint32_t* out = next_uc + P_RING + (static_cast<size_t>(row) * 1024 + tid) * 2;
+            st_mc(out, __float_as_uint(s.max));
+            st_mc(out + 1, __float_as_uint(s.sum));
+            ST(0, 1);
+            return;
+        }
+    }
+    else
+    {
+        // second half: slice element SHARD + i is thread (SHARD + i) % 512's, so this thread's first i is i0
+        constexpr int NV = (SHARD + SPLIT_BLOCK - 1) / SPLIT_BLOCK;
+        const int i0 = ((tid - SHARD % SPLIT_BLOCK) % SPLIT_BLOCK + SPLIT_BLOCK) % SPLIT_BLOCK;
+        float xs[NV];
+#pragma unroll
+        for (int k = 0; k < NV; ++k)
+        {
+            const int i = i0 + k * SPLIT_BLOCK;
+            if (i < SHARD)
+            {
+                xs[k] = scaled(lrow, i, m, invCap, cap, ti);
+                srow[i] = xs[k];
+            }
+        }
+        uint32_t* in = own + P_RING + (static_cast<size_t>(row) * 1024 + tid) * 2;
+        s.max = __uint_as_float(poll(in));
+        s.sum = __uint_as_float(poll(in + 1));
+        ST(0, 2);
+#pragma unroll
+        for (int k = 0; k < NV; ++k)
+        {
+            const int i = i0 + k * SPLIT_BLOCK;
+            if (i < SHARD) s = combineOnlineSoftmax(s, OnlineSoftmax{xs[k], 1.0f, begin + SHARD + i});
+        }
     }
     using BR = cub::BlockReduce<OnlineSoftmax, SPLIT_BLOCK>;
     __shared__ typename BR::TempStorage temp;
     const OnlineSoftmax p = BR(temp).Reduce(s, OnlineSoftmaxOp());
     if (tid == 0)
     {
-        uint32_t* d = mc + P_SPLIT + (static_cast<size_t>(rank) * MAX_ROWS + row) * 4;
+        uint32_t* d = mc + P_SPLIT + (static_cast<size_t>(slice) * MAX_ROWS + row) * 4;
         st_mc(d, __float_as_uint(p.max));
         st_mc(d + 1, __float_as_uint(p.sum));
         st_mc(d + 2, static_cast<uint32_t>(p.argmax));
@@ -229,12 +299,12 @@ __global__ void vpd_merge_kernel(uint32_t* own, int rows, float* stats)
     if (rows <= 32)
     {
         OnlineSoftmax s{};
-        for (int r = 0; r < RANKS; ++r)
+        for (int k = 0; k < SPLITS; ++k)
         {
-            uint32_t* d = own + P_SPLIT + (static_cast<size_t>(r) * MAX_ROWS + row) * 4;
+            uint32_t* d = own + P_SPLIT + (static_cast<size_t>(k) * MAX_ROWS + row) * 4;
             OnlineSoftmax p{__uint_as_float(poll(d)), __uint_as_float(poll(d + 1)), static_cast<int>(poll(d + 2))};
             poll(d + 3);
-            s = r == 0 ? p : combineOnlineSoftmax(s, p);
+            s = k == 0 ? p : combineOnlineSoftmax(s, p);
         }
         stats[2 * row] = s.max;
         stats[2 * row + 1] = s.sum;
@@ -411,7 +481,7 @@ __global__ void __launch_bounds__(CT) vpd_final_kernel(uint32_t* own, uint32_t* 
     using WRF = cub::WarpReduce<float>;
     using Temp = SamplingTempStorage<CT, BLOCK_SCAN_WARP_SCANS, BLOCK_REDUCE_WARP_REDUCTIONS>;
     __shared__ Temp temp_storage;
-    __shared__ typename WRF::TempStorage tw[8];
+    __shared__ typename WRF::TempStorage tw[RANKS];
     __shared__ int s_stop;
     __shared__ float s_u, s_agg;
     __shared__ float s_cs[NCHUNK];
@@ -543,13 +613,47 @@ __global__ void __launch_bounds__(CT) vpd_final_kernel(uint32_t* own, uint32_t* 
 
 }  // namespace vpdense
 
+// ---- progress markers (vprej15): one 32-bit stage word in mapped pinned host memory, written by stream memory
+// operations between the kernels (no extra kernels; captured into CUDA graphs as memop nodes). 1 = verify entered,
+// 2 = after split / ring, 3 merge, 4 qdraft, 5 accept, 6 rowspos, 7 final. Read on the host without a sync, so a hang
+// names the kernel it is in. Silently off where stream memops are unavailable.
+namespace vpprog {
+using WriteValue32 = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+static uint32_t* g_host = nullptr;
+static CUdeviceptr g_dev = 0;
+static WriteValue32 g_wv = nullptr;
+static bool g_init = false;
+static void init()
+{
+    if (g_init) return;
+    g_init = true;
+    void* fn = nullptr;
+    cudaDriverEntryPointQueryResult q;
+    if (cudaGetDriverEntryPointByVersion("cuStreamWriteValue32", &fn, 12000, cudaEnableDefault, &q) != cudaSuccess
+        || q != cudaDriverEntryPointSuccess || fn == nullptr)
+        return;
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, 64 * sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return;
+    void* d = nullptr;
+    if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) return;
+    g_host = static_cast<uint32_t*>(h);
+    g_host[0] = 7;
+    g_dev = reinterpret_cast<CUdeviceptr>(d);
+    g_wv = reinterpret_cast<WriteValue32>(fn);
+}
+static void mark(cudaStream_t s, uint32_t stage)
+{
+    if (g_wv && g_wv(reinterpret_cast<CUstream>(s), g_dev, stage, 0) != CUDA_SUCCESS) g_wv = nullptr;
+}
+}  // namespace vpprog
+
 // ---- bindings -----------------------------------------------------------------------------------------------------
 int64_t vpd_parity_words() { return static_cast<int64_t>(vpdense::P_WORDS); }
 
 void vpd_verify(torch::Tensor local, torch::Tensor temps, double m, double invCap, double cap, int64_t rank,
     int64_t own_ptr, int64_t mc_ptr, int64_t next_ptr, torch::Tensor stats, torch::Tensor sbuf, torch::Tensor draft_probs,
     torch::Tensor slot_ids, int64_t /*max_draft*/, torch::Tensor draft_ids, torch::Tensor tokens,
-    torch::Tensor accepted, torch::Tensor emitted, torch::Tensor seed, torch::Tensor offset)
+    torch::Tensor accepted, torch::Tensor emitted, torch::Tensor seed, torch::Tensor offset, int64_t progress)
 {
     using namespace vpdense;
     const int rows = local.size(0), B = draft_ids.size(0), S = draft_ids.size(1);
@@ -566,28 +670,51 @@ void vpd_verify(torch::Tensor local, torch::Tensor temps, double m, double invCa
     const int64_t s0 = draft_probs.stride(0), s1 = draft_probs.stride(1);
     const float* dp = draft_probs.data_ptr<float>();
     const int* sid = slot_ids.data_ptr<int>();
+    // progress marks (memops between the kernels) only when asked: MUSESPARK_OPEN_TEP8_VP_DENSE_PROGRESS
+    const bool pm = progress != 0;
+    if (pm) vpprog::init();
+    if (pm) vpprog::mark(stream, 1);
     if (rows <= 32)
-        vpd_split_kernel<<<rows, SPLIT_BLOCK, 0, stream>>>(L, temps.data_ptr<float>(), fm, fi, fc, (int)rank, mc, sb);
+        vpd_split_kernel<<<rows, SPLIT_BLOCK, 0, stream>>>(L, temps.data_ptr<float>(), fm, fi, fc, (int)rank, own, nxt,
+            mc, sb);
     else if (rows <= 128)
         vpd_ring_kernel<1024><<<rows, 1024, 0, stream>>>(L, temps.data_ptr<float>(), fm, fi, fc, (int)rank, own, nxt, mc, sb);
     else
         vpd_ring_kernel<512><<<rows, 512, 0, stream>>>(L, temps.data_ptr<float>(), fm, fi, fc, (int)rank, own, nxt, mc, sb);
+    if (pm) vpprog::mark(stream, 2);
     vpd_merge_kernel<<<(rows + 63) / 64, 64, 0, stream>>>(own, rows, stats.data_ptr<float>());
+    if (pm) vpprog::mark(stream, 3);
     auto dec = torch::empty({B, 2}, stats.options());
     vpd_qdraft_kernel<<<B, 32, 0, stream>>>(sb, (int)rank, stats.data_ptr<float>(), draft_ids.data_ptr<int>(), S, mc);
+    if (pm) vpprog::mark(stream, 4);
     vpd_accept_kernel<<<B, 32, 0, stream>>>(own, dp, sid, s0, s1, draft_ids.data_ptr<int>(), S,
         reinterpret_cast<const uint64_t*>(seed.data_ptr()), reinterpret_cast<const uint64_t*>(offset.data_ptr()),
         tokens.data_ptr<int>(), accepted.data_ptr<int>(), emitted.data_ptr<int>(), dec.data_ptr<float>());
+    if (pm) vpprog::mark(stream, 5);
     vpd_rowspos_kernel<<<dim3(B, NFULL + 2), CT, 0, stream>>>(sb, (int)rank, stats.data_ptr<float>(), dp, sid, s0, s1,
         S, dec.data_ptr<float>(), mc);
+    if (pm) vpprog::mark(stream, 6);
     vpd_final_kernel<<<B, CT, 0, stream>>>(own, mc, sb, (int)rank, stats.data_ptr<float>(), dp, sid, s0, s1, S,
         dec.data_ptr<float>(), tokens.data_ptr<int>());
+    if (pm) vpprog::mark(stream, 7);
+}
+
+int64_t vpd_progress() { return vpprog::g_host ? static_cast<int64_t>(*(volatile uint32_t*)vpprog::g_host) : -1; }
+
+std::vector<int64_t> vpd_ring_occupancy()
+{
+    int dev = 0, sms = 0, o512 = 0, o1024 = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o512, vpdense::vpd_ring_kernel<512>, 512, 0);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1024, vpdense::vpd_ring_kernel<1024>, 1024, 0);
+    return {sms, o512, o1024};
 }
 
 torch::Tensor vpd_stamps()
 {
-    auto t = torch::empty({8, 256, 8}, torch::TensorOptions().dtype(torch::kInt64));
-    cudaMemcpyFromSymbol(t.data_ptr(), vpdense::g_st, sizeof(unsigned long long) * 8 * 256 * 8);
+    auto t = torch::empty({8, 384, 8}, torch::TensorOptions().dtype(torch::kInt64));
+    cudaMemcpyFromSymbol(t.data_ptr(), vpdense::g_st, sizeof(unsigned long long) * 8 * 384 * 8);
     return t;
 }
 
@@ -596,4 +723,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("vpd_stamps", &vpd_stamps);
     m.def("vpd_parity_words", &vpd_parity_words);
     m.def("vpd_verify", &vpd_verify);
+    m.def("vpd_progress", &vpd_progress);
+    m.def("vpd_ring_occupancy", &vpd_ring_occupancy);
 }
