@@ -23,9 +23,9 @@ is counted with its reason. The design (stand-in, plain case, kernel) is the col
 ``kernels/multi_request_split_kv`` (xiaow TensorRT-LLM 7a520d5f, served on cv2b's verify steps),
 restated for the dep8 attention with all 16 KV heads of a rank.
 
-Numerics: ``multi_request_split_kv``'s (not bitwise the built-in FMHA: the same E4M3 Q, K and V,
-P rounded to E4M3 after a 2^7 scale-up, FP16 partials, fp32 combine); deterministic; no cache byte
-changes.
+Numerics: ``multi_request_split_kv``'s precise build (not bitwise the built-in FMHA: the same E4M3 Q,
+K and V and the same device scales, P rounded to E4M3 at the built-in's 448 scale against the exact
+running maximum, fp32 partials, fp32 combine); deterministic; no cache byte changes.
 
 Engagement: ``CENSUS`` counts on the host, per rank, the intercepted calls that launched the kernel
 and the fallbacks by reason (eager calls and captures: a CUDA-graph replay runs what its capture

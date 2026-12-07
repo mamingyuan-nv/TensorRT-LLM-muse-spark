@@ -20,10 +20,11 @@ layer, the window's first page for a sliding-window layer) are concatenated in r
 (``N`` pages in all), and CTA ``c`` of ``W = min(num_work, ceil(N / min_pages))`` takes
 concatenated pages ``[c N / W, (c + 1) N / W)``. That range is cut at request boundaries into
 segments; the CTA runs its segments one after the other with the ring, the barriers and the
-TMEM buffers continuing across them, and stores one partial per segment (normalized O in FP16
-and a log2-sum-exp per (token, query head)) at slot ``c + b`` (``b`` the request): along the
-concatenation, consecutive segments step ``c`` or ``b`` (or both), so ``c + b`` is unique and
-request ``b``'s slots are the contiguous ``[c_first(b) + b, c_last(b) + b]``.
+TMEM buffers continuing across them, and stores one partial per segment (normalized O, fp32 in
+the op's build, and a log2-sum-exp per (token, query head)) at slot ``c + b`` (``b`` the
+request): along the concatenation, consecutive segments step ``c`` or ``b`` (or both), so
+``c + b`` is unique and request ``b``'s slots are the contiguous
+``[c_first(b) + b, c_last(b) + b]``.
 
 Per segment the softmax warps build that request's Q' in one of two Q buffers (segment parity;
 the next-but-one segment's Q is built right after a segment's epilogue, when every MMA that
@@ -35,8 +36,11 @@ buffer indexed by segment parity.
 Every tensor is built here from a raw pointer and explicit extents and strides.
 
 Provenance (dep8): copied from the colleague's sm_107 TEP target (xiaow TensorRT-LLM 7a520d5f, the build cv2b
-served on its DFlash verify steps); changed here: 16 KV heads per rank (attention DP keeps every head on a rank).
+served on its DFlash verify steps); changed here: 16 KV heads per rank (attention DP keeps every head on a rank),
+and the precise numerics by default (``P_PRE_LOG2``, ``PARTIAL_DTYPES``).
 """
+
+import math
 
 import cutlass
 import cutlass.cute as cute
@@ -86,6 +90,14 @@ MAX_REQUESTS = REQUEST_BUILDS[-1]
 ID_CHUNK = 32
 #: log2(e): a device bmm1 scale times this is the softmax's exp2 scale.
 LOG2E = 1.4426950408889634
+#: The op's build rounds P = 448 * 2^((s - m) sc) to E4M3 against the exact running maximum ``m``
+#: (``rescale_log2`` 0: O and the sum are rescaled on every rise of a row's maximum), the built-in
+#: trtllm-gen kernel's scale: a row's largest P is 448, E4M3's largest finite value, which is exact
+#: (an exponent a few fp32 ulps above log2(448) still rounds to 448 under RN satfinite).
+P_PRE_LOG2 = math.log2(448.0)
+#: Partial O storage of a build (``partial_dtype``): fp32 in the op's build; BF16 and the legacy
+#: FP16 for the tests and benches only.
+PARTIAL_DTYPES = (Float32, BF16, F16)
 
 
 class MultiRequestSplitKvKernel:
@@ -97,9 +109,12 @@ class MultiRequestSplitKvKernel:
     ``qk_scale_ptr[0]`` (fp32, times log2 e) after the dependency wait instead of taking
     ``qk_scale_log2`` as a launch argument. ``window`` 0 builds the full-attention
     kernel; ``window > 0`` the sliding-window one (row t of a request attends keys
-    ``(L - M + t - window, L - M + t]``). ``rescale_cols`` is how many O columns the rare
+    ``(L - M + t - window, L - M + t]``). ``rescale_cols`` is how many O columns the
     rescale holds in registers at once (16: the spill-free build). ``max_requests`` is the
-    build's request capacity (``REQUEST_BUILDS``).
+    build's request capacity (``REQUEST_BUILDS``). ``rescale_log2``, ``p_pre_log2`` and
+    ``partial_dtype`` are the numerics: the op's build rescales on every rise of a row's maximum
+    (tau 0), rounds P = 448 * 2^((s - m) sc) to E4M3 and stores fp32 partial O; other values
+    (the legacy build: tau 1, pre 7, FP16) are for tests and benches only.
     """
 
     def __init__(
@@ -110,8 +125,8 @@ class MultiRequestSplitKvKernel:
         window: int = 0,
         stages: int = 16,
         rescale_cols: int = 16,
-        rescale_log2: float = 4.0,
-        p_pre_log2: float = 4.0,
+        rescale_log2: float = 0.0,
+        p_pre_log2: float = P_PRE_LOG2,
         regs_softmax: int = 208,
         regs_other: int = 64,
         min_pages: int = 4,
@@ -119,8 +134,10 @@ class MultiRequestSplitKvKernel:
         q_fp8: bool = False,
         device_scale: bool = False,
         max_requests: int = REQUEST_BUILDS[0],
+        partial_dtype=Float32,
     ):
         assert kv_heads in RANK_KV_HEADS, kv_heads
+        assert partial_dtype in PARTIAL_DTYPES, partial_dtype
         assert max_requests in REQUEST_BUILDS, max_requests
         assert nq in (1, 2), nq
         assert not q_fp8 or nq == 1, "an E4M3 Q is one term"
@@ -138,6 +155,7 @@ class MultiRequestSplitKvKernel:
         self.rescale_cols = rescale_cols
         self.tau = rescale_log2
         self.pre = p_pre_log2
+        self.partial_dtype = partial_dtype
         self.regs_softmax = regs_softmax
         self.regs_other = regs_other
         self.min_pages = min_pages
@@ -163,7 +181,7 @@ class MultiRequestSplitKvKernel:
         pool_ptr: cute.Pointer,  # F8 [num_blocks, kv_heads, 32, 64], contiguous
         table_ptr: cute.Pointer,  # Int32 [requests, 2, table_width]
         seq_lens_ptr: cute.Pointer,  # Int32 [requests]
-        part_o_ptr: cute.Pointer,  # F16 [slots, MAX_ROWS * hq, 64]
+        part_o_ptr: cute.Pointer,  # partial_dtype [slots, MAX_ROWS * hq, 64]
         part_lse_ptr: cute.Pointer,  # Float32 [slots, MAX_ROWS * hq]
         num_requests: Int32,
         rows: Int32,
@@ -950,7 +968,7 @@ class MultiRequestSplitKvKernel:
         rPh1 = cute.make_rmem_tensor(tPcPh.shape, Float32)
         rPh1_i32 = cute.recast_tensor(rPh1, Int32)
 
-        # O of this row's head in chunks of RC columns (the rare rescale).
+        # O of this row's head in chunks of RC columns (the rescale).
         RC = self.rescale_cols
         o_chunk_layout = cute.composition(o_acc_layout, cute.make_layout((128, RC)))
         tOtO_ref = cute.make_tensor(tmem_ptr + 256, o_chunk_layout)
@@ -1165,9 +1183,14 @@ class MultiRequestSplitKvKernel:
             slot = cta + b
             if row_valid:
                 poff = cute.assume((slot * slot_rows + R) * D + wg * (D // 2), divby=8)
-                cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(
-                    res.load().to(F16)
-                )
+                if cutlass.const_expr(self.partial_dtype == Float32):
+                    cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(
+                        res.load()
+                    )
+                else:
+                    cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(
+                        res.load().to(self.partial_dtype)
+                    )
                 if wg == 0:
                     part_lse[slot * slot_rows + R] = cutlass.select_(
                         lsum > Float32(0.0),

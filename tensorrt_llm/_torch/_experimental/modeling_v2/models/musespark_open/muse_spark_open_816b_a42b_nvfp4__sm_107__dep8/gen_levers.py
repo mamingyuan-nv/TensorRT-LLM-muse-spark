@@ -21,8 +21,9 @@ live in ``levers``):
   rows per request) the built-in attention runs with its trtllm-gen decode FMHA call intercepted
   and replaced by ``multi_request_split_kv`` (the colleague's sm_107 TEP CuTe tcgen05 kernel,
   served on cv2b's verify steps, copied at 16 KV heads) on the call's own E4M3 Q, pool view, block
-  tables and lengths. Not bitwise the built-in FMHA (E4M3 P after a 2^7 scale-up; the verify
-  call's K/V append and Q quantization run flashinfer's generation preprocess). DFlash
+  tables and lengths. Not bitwise the built-in FMHA (E4M3 P at the built-in's 448 scale against the
+  exact running maximum, fp32 partials and combine; the verify call's K/V append and Q
+  quantization run flashinfer's generation preprocess). DFlash
   (``dflash7``) deployments only: named elsewhere it raises. Installed at construction (its kernel
   builds compile before any capture), collectively over the TP group like a construct fast path.
 * ``swa_tc_decode`` (``kernels/swa_tc_decode``): on the 46 sliding-window layers' pure decode steps of

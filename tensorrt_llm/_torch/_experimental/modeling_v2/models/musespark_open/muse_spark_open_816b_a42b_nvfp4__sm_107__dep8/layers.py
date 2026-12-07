@@ -240,11 +240,13 @@ def install_global_verify_split_kv(
         return tuple(a.layer_idx for a in attentions)
 
     indices = _dispatch.agreed_install(_mapping(model), install)
+    part, tau, pre = _verify._mr.NUMERICS[_verify._mr.PRECISE]
     logger.info(
         f"{_dispatch.TAG} dep8 global_verify_split_kv installed: the pure decode steps of "
         f"{_verify.MIN_REQUESTS if min_requests is None else max(2, int(min_requests))} or more requests of the {len(indices)} global layers {list(indices)} run the built-in attention "
         "with its trtllm-gen decode FMHA replaced by multi_request_split_kv (16 KV heads, E4M3 Q + device "
-        "scales, P scale-up 2^7)"
+        f"scales; {_verify._mr.PRECISE} build: {str(part).replace('torch.', '')} partials, P scaled by {2 ** pre:g} "
+        f"against the {'exact' if tau == 0 else 'rounded'} running max, fp32 combine)"
     )
     return indices
 
