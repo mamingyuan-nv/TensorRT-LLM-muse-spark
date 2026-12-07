@@ -1090,8 +1090,8 @@ def apply(
 # context server, the attention-DP 16 generation server and the TP16 generation server. Each profile is the
 # representative point's exported switches that ENV_CLEANUP_PLAN.md classes "default", with the approved
 # precision fixes: no MUSESPARK_OPEN_MI_FMHA_EX2F16, the U1 exact / FAST sliding-window set at every TP8 cap,
-# and no global_verify_split_kv on the attention-DP generation server. Switches read before routing (at the import
-# of a module loaded before the router, e.g. TRTLLM_LOW_M_GEMM_BACKEND, or at start-up, e.g.
+# and the precise global_verify_split_kv build on the attention-DP generation server. Switches read before routing
+# (at the import of a module loaded before the router, e.g. TRTLLM_LOW_M_GEMM_BACKEND, or at start-up, e.g.
 # TRTLLM_DFLASH_WINDOWED_CTX_ARENA in llm_args) are not in these profiles: they stay in the role environment.
 # =============================================================================================================
 
@@ -1954,7 +1954,7 @@ GB300_TEP8_GEN: Mapping[Tuple[int, bool], Mapping[str, str]] = {
 
 #: sm_103 attention-DP 16 generation server, max_batch_size 32 (PB1a; Mingyuan Ma's DEP16 role).
 GB300_DEP16_GEN_B32: Mapping[str, str] = {
-    'MUSESPARK_OPEN_DEP8_GEN_LEVERS': 'swa_tc_decode,a2a_verify_256,prep_rows,route_fused,drafter_conv_fused,free_stale_attn_scales,drafter_topk_fused,router_pool_overlap_512,vocab_parallel_embed,a2a_bf16_rows,router_fused_sum,dense_lt_algos,dense_lt_rows,router_tail,router_staged,prep_append_fold,free_replaced_drafter_head,softcap_fused,sm103_expert_stack,a2a_dispatch_tok,a2a_dispatch_lean,cute_fc1,cute_fc1_early_release,bf16_expert_tactics_gen,drafter_logit_fold,drafter_ctx_hoist,step_staging,gen_pad_route',
+    'MUSESPARK_OPEN_DEP8_GEN_LEVERS': 'global_verify_split_kv,swa_tc_decode,a2a_verify_256,prep_rows,route_fused,drafter_conv_fused,free_stale_attn_scales,drafter_topk_fused,router_pool_overlap_512,vocab_parallel_embed,a2a_bf16_rows,router_fused_sum,dense_lt_algos,dense_lt_rows,router_tail,router_staged,prep_append_fold,free_replaced_drafter_head,softcap_fused,sm103_expert_stack,a2a_dispatch_tok,a2a_dispatch_lean,cute_fc1,cute_fc1_early_release,bf16_expert_tactics_gen,drafter_logit_fold,drafter_ctx_hoist,step_staging,gen_pad_route',
     'MUSESPARK_OPEN_DEP8_PREP_GUARD_FUSED': '1',
     'MUSESPARK_OPEN_DEP8_ROUTER_TAIL_CUDA': '1',
     'MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE': '1',
