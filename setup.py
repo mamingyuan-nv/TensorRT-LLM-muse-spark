@@ -256,6 +256,17 @@ package_data += [
     'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/placement/*.json',
     # The Mooncake store connector's device-segment extension, compiled at first use (device_segment.py).
     '_torch/pyexecutor/connectors/mooncake_store/csrc/*.cpp',
+    # The musespark_open sm103 targets (GB300 TEP8 / DWDP CTX / TEP16) compile CUDA sources and read vendored headers,
+    # manifests and placements at first use, like the sm107 DEP target above; the sm_103__tep head-sampler globs predate
+    # the tep -> tep8 rename. The two _prerouted/library.py loaders sit in directories without an __init__.py.
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.cu',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.cuh',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.h',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.hpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.cpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.json',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.sha256',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/_prerouted/library.py',
 ]
 
 
