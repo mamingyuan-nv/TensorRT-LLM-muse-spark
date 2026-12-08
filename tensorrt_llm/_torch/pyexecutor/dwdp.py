@@ -151,7 +151,8 @@ class DwdpManager:
         # TRTLLM_DWDP_JIT_FORM_LAYERS=k (default 0 = off): the overlap executor schedules the next batch only once the
         # forward in flight has passed its k-th-to-last MoE layer, so requests arriving during that forward join the
         # next pass instead of the one after it, while the host still prepares the batch before the GPU goes idle.
-        self._jit_layers = int(os.environ.get("TRTLLM_DWDP_JIT_FORM_LAYERS", "0") or 0)
+        # Read in setup(): this constructor runs before the model is built, i.e. before the deployment defaults are set.
+        self._jit_layers = 0
         self._jit_layer = None
         self._near_end_event = None
 
@@ -258,6 +259,9 @@ class DwdpManager:
             num_dense_slots=self.config.num_dense_slots,
         )
         self._model_ref = weakref.ref(model)
+        self._jit_layers = int(os.environ.get("TRTLLM_DWDP_JIT_FORM_LAYERS", "0") or 0)
+        logger.info(f"[DwdpManager] JIT batch formation: last {self._jit_layers} MoE layer(s) "
+                    f"(TRTLLM_DWDP_JIT_FORM_LAYERS, 0 = off)")
         return self._weight_manager
 
     # ------------------------------------------------------------------
