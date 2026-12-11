@@ -213,6 +213,12 @@ def _bind_a2a_stack(path: str) -> SimpleNamespace:
     lib.dep8_a2a_stack_finalize_lean.argtypes = [ctypes.POINTER(FinalizeArgs), c_i, c_i, c_vp]
     lib.dep8_a2a_stack_combine.restype = c_i
     lib.dep8_a2a_stack_combine.argtypes = [ctypes.POINTER(CombineArgs), c_i, c_vp]
+
+    class CombinePfArgs(ctypes.Structure):  # astk::CombinePfArgs (gen lever a2a_combine_prefetch)
+        _fields_ = [("p0", c_vp), ("n0", c_i64), ("p1", c_vp), ("n1", c_i64), ("chunk", c_i64)]
+
+    lib.dep8_a2a_stack_combine_pf.restype = c_i
+    lib.dep8_a2a_stack_combine_pf.argtypes = [ctypes.POINTER(CombineArgs), ctypes.POINTER(CombinePfArgs), c_i, c_vp]
     for name in ("dep8_a2a_stack_fill32", "dep8_a2a_stack_garbage"):
         getattr(lib, name).restype = c_i
         getattr(lib, name).argtypes = [c_vp, c_i64, ctypes.c_uint32, c_vp]
@@ -243,7 +249,7 @@ def _bind_a2a_stack(path: str) -> SimpleNamespace:
         raise RuntimeError(f"{path}: dispatch-region layout probes {list(report[12:])} are not the shipped layout's")
     return SimpleNamespace(
         path=path, lib=lib, ctypes=ctypes, DispatchArgs=DispatchArgs, FinalizeArgs=FinalizeArgs,
-        CombineArgs=CombineArgs, sizes=sizes, max_tokens=report[7], max_local=report[8], epoch_d_offset=report[9],
+        CombineArgs=CombineArgs, CombinePfArgs=CombinePfArgs, sizes=sizes, max_tokens=report[7], max_local=report[8], epoch_d_offset=report[9],
         epoch_c_offset=report[10], max_ep=report[11],
     )
 

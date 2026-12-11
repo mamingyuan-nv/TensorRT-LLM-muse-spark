@@ -457,6 +457,53 @@ __global__ void __launch_bounds__(512) shc_combine_kernel(const V2CombineArgs a,
     }
 }
 
+// L2 prefetch ranges of the combine's wait (gen lever a2a_combine_prefetch): up to two byte ranges [p, p + n) -- the
+// weights the GEMMs right after the combine read (the layer's unpooler, a slice of the next layer's qkv) -- issued as
+// cp.async.bulk.prefetch.L2 in `chunk`-byte pieces spread over the combine's threads before they poll. A prefetch moves
+// bytes into L2 only: it never changes what any kernel computes. p and chunk 16-byte aligned, n a multiple of 16.
+struct CombinePfArgs
+{
+    uint8_t const* p0;
+    int64_t n0;
+    uint8_t const* p1;
+    int64_t n1;
+    int64_t chunk;
+};
+
+DEP8_DI void combine_l2_prefetch(CombinePfArgs const& pf)
+{
+    int64_t const c0 = pf.n0 > 0 ? (pf.n0 + pf.chunk - 1) / pf.chunk : 0;
+    int64_t const c1 = pf.n1 > 0 ? (pf.n1 + pf.chunk - 1) / pf.chunk : 0;
+    int64_t const stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; j < c0 + c1; j += stride)
+    {
+        uint8_t const* base = j < c0 ? pf.p0 : pf.p1;
+        int64_t const n = j < c0 ? pf.n0 : pf.n1;
+        int64_t const off = (j < c0 ? j : j - c0) * pf.chunk;
+        int64_t const left = n - off;
+        uint32_t const bytes = (uint32_t) (left < pf.chunk ? left : pf.chunk);
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + off), "r"(bytes) : "memory");
+    }
+}
+
+// shc combine with the L2 prefetch of CombinePfArgs issued first (gds_mode 2 only: griddepcontrol.wait at the end),
+// otherwise shc_combine_kernel<false>'s body statement for statement: the same polls, reduce, stores and epoch word.
+__global__ void __launch_bounds__(512) shc_combine_pf_kernel(const V2CombineArgs a, const CombinePfArgs pf)
+{
+    __shared__ int s_tg[kV2TopK], s_ix[kV2TopK];
+    int const b = blockIdx.x;
+    cudaTriggerProgrammaticLaunchCompletion();
+    combine_l2_prefetch(pf);
+    uint8_t* const my_ws = a.ws0 + (int64_t) a.me * a.ws_stride;
+    uint8_t* const my_sy = a.sy0 + (int64_t) a.me * a.sy_stride;
+    uint32_t const ed = *reinterpret_cast<uint32_t volatile const*>(my_sy + kHyOffEpochD);
+    int const par = (int) ((ed >> 1) & 1u);
+    if (b == 0 && threadIdx.x == 0)
+        *reinterpret_cast<uint32_t volatile*>(my_sy + kHyOffEpochC) = ed + 1u;
+    hop_reduce<false>(a, b, par, my_ws, my_sy, s_tg, s_ix, nullptr);
+    cudaGridDependencySynchronize();
+}
+
 // shk combine: CTAs [0, npush) copy this rank's finalized rows (local combine region) into the sources' CIN after
 // griddepcontrol.wait; CTAs [npush, ...) reduce as shc (no wait).
 template <bool STAMP>

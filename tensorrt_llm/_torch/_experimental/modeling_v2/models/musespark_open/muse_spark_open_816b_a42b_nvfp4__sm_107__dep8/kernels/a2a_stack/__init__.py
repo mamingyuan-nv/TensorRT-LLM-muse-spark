@@ -105,6 +105,9 @@ class StackProtocol:
         #: Task 2 item 3.2 (gen lever a2a_finalize_lean): the finalize push from ``fin2_lean_kernel`` -- the same
         #: values, pushes and resets as ``fin2_kernel`` at 4 CTAs per SM on a persistent grid.
         self.finalize_lean = False
+        #: gen lever ``a2a_combine_prefetch``: up to two ``(address, bytes)`` weight ranges this layer's combine moves
+        #: into L2 before it polls (None: the served combine kernel).
+        self.combine_prefetch = None
         #: gen16w5 (gen lever cute_fc1): this layer's ``cute_fc1.CuteFc1Call``; a round it takes runs the CuTe FC1
         #: + TRTLLM-Gen FC2 on the same metadata. None: the served experts on every round.
         self.cute_fc1 = None
@@ -284,6 +287,7 @@ class StackProtocol:
             transport.COMBINE_SPLIT,
             self.timeout_cycles,
             pdl=self.pdl,
+            prefetch=self.combine_prefetch,
         )
         return out
 

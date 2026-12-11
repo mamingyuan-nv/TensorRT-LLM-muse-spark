@@ -607,6 +607,60 @@ def test_a2a_finalize_lean_switches_every_stack_protocol(monkeypatch):
     assert all(p.finalize_lean and not p.token_grid and not p.lean for p in stacks)
     assert gen_levers.install_a2a_finalize_lean(shell) is False
 
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="the ranges are CUDA weights")
+def test_a2a_combine_prefetch_sets_each_layers_ranges(monkeypatch):
+    """DECODE_SOL: the lever gives each a2a_stack layer's own protocol the L2 prefetch ranges of its combine -- the
+    layer's unpooler weight and the first MiB of the next layer's qkv weight (env, default 32) -- is idempotent, refuses
+    (agreed) without the protocol or with a malformed MiB value, and installs at load right after a2a_finalize_lean."""
+    import torch
+
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.a2a_stack import (  # noqa: E501
+        StackProtocol,
+    )
+
+    assert gen_levers.LEVERS.index("a2a_combine_prefetch") == gen_levers.LEVERS.index("a2a_finalize_lean") + 1
+    monkeypatch.setattr(gen_levers, "_weights_mapping", lambda shell: None)
+    monkeypatch.setattr(dispatch, "agreed_refusal", lambda mapping, reason: reason)
+    mib = 1 << 20
+
+    def layer(protocols, unpool_mib=64, qkv_mib=288):
+        moe = SimpleNamespace(unpooler=SimpleNamespace(weight=torch.empty(unpool_mib * mib, dtype=torch.uint8,
+                                                                           device="cuda")))
+        protos = []
+        for _ in range(protocols):
+            p = object.__new__(StackProtocol)
+            p.moe, p.combine_prefetch = moe, None
+            protos.append(p)
+        moe.experts = SimpleNamespace(comm=SimpleNamespace(_d8_protocols=tuple(protos)) if protos else None)
+        attn = SimpleNamespace(qkv_proj=SimpleNamespace(weight=torch.empty(qkv_mib * mib, dtype=torch.uint8,
+                                                                           device="cuda")))
+        return SimpleNamespace(feed_forward=moe, self_attn=attn), protos
+
+    def shell_of(layers_):
+        return SimpleNamespace(llm=SimpleNamespace(model=SimpleNamespace(layers=[lay for lay, _ in layers_])))
+
+    with pytest.raises(ValueError, match="needs the a2a_stack protocol"):
+        gen_levers.install_a2a_combine_prefetch(shell_of([layer(0), layer(0)]), {})
+    with pytest.raises(ValueError, match="non-negative integer"):
+        gen_levers.install_a2a_combine_prefetch(shell_of([layer(1), layer(1)]), {gen_levers.COMBINE_PREFETCH_QKV_MB_ENV: "x"})
+    layers_ = [layer(1), layer(0), layer(1), layer(1)]
+    shell = shell_of(layers_)
+    assert gen_levers.load_gen_levers(shell, {ENV: "a2a_combine_prefetch"}) == ("a2a_combine_prefetch",)
+    for i, (lay, protos) in enumerate(layers_):
+        if not protos:
+            continue
+        ranges = protos[0].combine_prefetch
+        unpool = lay.feed_forward.unpooler.weight
+        assert ranges[0] == (unpool.data_ptr(), 64 * mib)
+        if i + 1 < len(layers_):
+            assert ranges[1] == (layers_[i + 1][0].self_attn.qkv_proj.weight.data_ptr(), 32 * mib)
+        else:
+            assert len(ranges) == 1, "the last layer has no next qkv"
+    assert gen_levers.install_a2a_combine_prefetch(shell, {}) is False
+    gen_levers.install_a2a_combine_prefetch(shell, {gen_levers.COMBINE_PREFETCH_QKV_MB_ENV: "0"})
+    assert all(len(p[0].combine_prefetch) == 1 for _, p in layers_ if p)
+
+
 def test_step_folds_check_at_load_and_install_at_post(monkeypatch):
     """GEN r22g item 3: verify_fold / path_walk_tail refuse a non-dflash7 deployment at either stage, do nothing at
     "load" on dflash7, and at "post" need the worker (and, for path_walk_tail, a DFlash 2 selector), then hand both to

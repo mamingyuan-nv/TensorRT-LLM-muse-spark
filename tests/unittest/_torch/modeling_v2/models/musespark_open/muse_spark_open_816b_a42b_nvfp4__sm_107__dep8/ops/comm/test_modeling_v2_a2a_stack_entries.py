@@ -187,9 +187,9 @@ class OneRank:
                            rmax, par, tile, TIMEOUT, trigger_late=trigger_late)
         return par
 
-    def combine(self, L, rmax):
+    def combine(self, L, rmax, prefetch=None):
         out = torch.empty((max(L, 1), HID), dtype=torch.bfloat16, device="cuda")[:L]
-        a2a_stack_combine(self.ws, self.hy, *self.offs, out, 0, 1, L, rmax, HID, 4, TIMEOUT)
+        a2a_stack_combine(self.ws, self.hy, *self.offs, out, 0, 1, L, rmax, HID, 4, TIMEOUT, prefetch=prefetch)
         return out
 
     def topk(self, L):
@@ -511,7 +511,7 @@ def test_prerouted_experts_cells_are_the_catalog_op_bitwise(cell):
 # ----------------------------------------------------------------------------------------------- whole round
 
 
-def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False):
+def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False, prefetch=None):
     """One stack round on one rank: dispatch, experts on its metadata, finalize push, combine (``combine=False``:
     the round stops after the finalize push, as an abandoned round does)."""
     lib = moe_library.library()
@@ -531,7 +531,7 @@ def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True, lean=False):
     finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True, lean=lean)
     if not combine:
         return None, (g2, sizes, (tile, config))
-    return r.combine(L, rmax), (g2, sizes, (tile, config))
+    return r.combine(L, rmax, prefetch=prefetch), (g2, sizes, (tile, config))
 
 
 def _reference_round(wts, payloads, L, rmax, nw, tactic, eps=1e-5):
@@ -571,6 +571,44 @@ def test_a_whole_round_is_the_served_chain_bitwise_and_leaves_the_regions_clean(
     want = _reference_round(wts, payloads, L, rmax, nw, tactic)
     assert ndiff(out.cpu(), want) == 0
     assert r.non_sentinel() == (0, 0), "a completed round left non-sentinel words"
+
+
+@pytest.mark.parametrize("tokens", [20, 32, 128, "uneven"])
+def test_the_prefetching_combine_is_the_served_round_bitwise(tokens):
+    """Gen lever a2a_combine_prefetch: the combine that first moves two weight ranges (64 MiB + 32 MiB, as the lever's
+    unpooler + qkv slice) into L2 gives the served chain's output bitwise and leaves the regions clean; the weights
+    are untouched."""
+    L, rmax = L_of(tokens), rmax_of(tokens)
+    r = OneRank()
+    wts = Weights(experts=EXPERTS1)
+    nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
+    w0 = torch.randn(8192, 4096, dtype=torch.bfloat16, device="cuda")
+    w1 = torch.randn(4096, 4096, dtype=torch.bfloat16, device="cuda")
+    keep = (w0.clone(), w1.clone())
+    prefetch = ((w0.data_ptr(), w0.numel() * 2), (w1.data_ptr(), 32 << 20))
+    payloads = payloads_of(L, "uniform", 11 + L)
+    out, (_g2, _sizes, tactic) = _round(r, wts, payloads, L, rmax, nw, prefetch=prefetch)
+    torch.cuda.synchronize()
+    want = _reference_round(wts, payloads, L, rmax, nw, tactic)
+    assert ndiff(out.cpu(), want) == 0
+    assert r.non_sentinel() == (0, 0), "a completed round left non-sentinel words"
+    assert torch.equal(w0, keep[0]) and torch.equal(w1, keep[1]), "a prefetch changed the prefetched bytes"
+
+
+def test_the_prefetching_combine_refuses_misaligned_ranges():
+    r = OneRank()
+    lib = r.lib
+    c = lib.CombineArgs()
+    c.ep, c.rmax, c.L, c.hidden, c.split, c.out = 1, 4, 0, 4096, 4, 0
+    w = torch.empty(1 << 20, dtype=torch.uint8, device="cuda")
+    s = r.stream()
+    for p0, n0, chunk, why in ((w.data_ptr() + 8, 4096, 4096, "address"), (w.data_ptr(), 4100, 4096, "size"),
+                               (w.data_ptr(), 4096, 8, "chunk"), (0, 4096, 4096, "null range")):
+        pf = lib.CombinePfArgs()
+        pf.p0, pf.n0, pf.p1, pf.n1, pf.chunk = p0, n0, 0, 0, chunk
+        assert lib.lib.dep8_a2a_stack_combine_pf(ctypes.byref(c), ctypes.byref(pf), 1, s) < 0, why
+    torch.cuda.synchronize()
+    assert r.non_sentinel() == (0, 0), "a refused launch touched the regions"
 
 
 def test_two_rounds_in_a_cuda_graph_replay_like_eager():

@@ -196,6 +196,29 @@ EXPORT int dep8_a2a_stack_combine(dep8a2a::V2CombineArgs const* a, int pdl, cuda
     return launch(shc_combine_kernel<false>, dim3(grid), dim3(block), s, pdl, *a, 2);
 }
 
+// The combine of dep8_a2a_stack_combine with an L2 prefetch issued before the polls (shc_combine_pf_kernel; gen lever
+// a2a_combine_prefetch). The same envelope; the ranges must be 16-byte aligned, their sizes multiples of 16 and the
+// chunk a multiple of 16 in [16, 1 MiB].
+EXPORT int dep8_a2a_stack_combine_pf(dep8a2a::V2CombineArgs const* a, CombinePfArgs const* pf, int pdl, cudaStream_t s)
+{
+    if (a->ep < 1 || a->ep > 32 || a->rmax < 1 || a->rmax > kHyMaxTok || a->L < 0 || a->L > a->rmax)
+        return -1;
+    if (a->L > 0 && a->out == nullptr)
+        return -2;
+    int const nvec = a->hidden * 2 / 16;
+    if (a->hidden != kH || a->split < 1 || nvec % a->split != 0)
+        return -3;
+    int const block = nvec / a->split;
+    if (block < 32 || block > 512 || block % 32 != 0)
+        return -4;
+    if (pf->chunk < 16 || pf->chunk > (1 << 20) || pf->chunk % 16 || pf->n0 < 0 || pf->n1 < 0 || pf->n0 % 16
+        || pf->n1 % 16 || ((uintptr_t) pf->p0 % 16) || ((uintptr_t) pf->p1 % 16) || (pf->n0 > 0 && pf->p0 == nullptr)
+        || (pf->n1 > 0 && pf->p1 == nullptr))
+        return -5;
+    int const grid = (a->L > 0 ? a->L : 1) * a->split;
+    return launch(shc_combine_pf_kernel, dim3(grid), dim3(block), s, pdl, *a, *pf);
+}
+
 // Region helpers (no PDL): fill with a 32-bit / 64-bit word, count words that differ from it, resync the epochs.
 EXPORT int dep8_a2a_stack_fill32(uint8_t* p, int64_t bytes, uint32_t v, cudaStream_t s)
 {

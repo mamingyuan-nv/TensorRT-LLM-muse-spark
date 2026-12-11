@@ -136,6 +136,14 @@ live in ``levers``):
   21.03 -> 12.64 / 25.27 -> 16.09 us at 1/16 / 2/16 / 3/16 local slots (rmax 160 / 192: 30-40 % faster); in situ
   fin2 is 25.1 us per layer own cost (gen-only bed 2155231, 16 ranks, with the NVLink pushes), the lean kernel not
   measured in situ yet. Needs the a2a_stack protocol (refusal agreed).
+* ``a2a_combine_prefetch`` (load, after ``a2a_finalize_lean``; DECODE_SOL 12-11): every a2a_stack layer's combine
+  first issues ``cp.async.bulk.prefetch.L2`` over the weights the GEMMs right after it read -- the layer's unpooler
+  (BF16 4,096 -> 8,192, 64 MiB) and the first ``MUSESPARK_OPEN_DEP8_COMBINE_PREFETCH_QKV_MB`` (default 32) MiB of the
+  next layer's qkv+gate projection -- then polls (``shc_combine_pf_kernel``). The combine waits ~45-60 us per layer on
+  the expert-hottest rank's finalize while this rank's HBM idles (M2 trace 2864708); one GB300 (M6 2866537): the
+  unpool GEMM at 248 rows 23.1 -> 16.4 us with its weight in L2, qkv+gate 72.3 -> 67.6 us with 32 MiB in L2. A
+  prefetch moves bytes into L2 only: every value any kernel computes is unchanged (bitwise by construction). Needs the
+  a2a_stack protocol (``sm103_expert_stack``; refusal agreed).
 * ``expert_tactic_rows`` (load, after ``expert_tactics``): the dispatched-row spans named by
   ``MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS`` (``<first>-<last>:<tile>,<config>``, ``;``-separated) take that
   tactic instead of their tuning bucket's, on every flat MoE layer (``ExpertTactics.overrides``; the one-hop
@@ -319,7 +327,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "swa_tc_decode", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
-                            "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_finalize_lean",
+                            "a2a_dispatch_tok", "a2a_dispatch_lean", "a2a_finalize_lean", "a2a_combine_prefetch",
                             "expert_tactic_rows", "cute_fc1", "cute_fc1_early_release", "bf16_expert_tactics_gen",
                             "drafter_conv_fused",
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
@@ -1185,6 +1193,77 @@ def install_a2a_finalize_lean(shell: Any) -> bool:
     return changed > 0
 
 
+COMBINE_PREFETCH_QKV_MB_ENV = "MUSESPARK_OPEN_DEP8_COMBINE_PREFETCH_QKV_MB"
+#: MiB of the next layer's qkv+gate weight ``a2a_combine_prefetch`` adds to the unpooler's 64 MiB (L2 is 129 MiB).
+COMBINE_PREFETCH_QKV_MB_DEFAULT = 32
+
+
+def install_a2a_combine_prefetch(shell: Any, environ: Mapping[str, str] = os.environ) -> bool:
+    """``a2a_combine_prefetch``: every a2a_stack layer's protocol gets the L2 prefetch ranges of its combine (module
+    docstring): the layer's unpooler weight and the first MiB of the next decoder layer's qkv+gate weight. Returns
+    whether this call set any. Collective over the TP group (refusal agreed).
+
+    Raises:
+        ValueError: no a2a_stack protocol (name ``sm103_expert_stack`` first), or a malformed MiB value.
+    """
+    from tensorrt_llm.logger import logger
+
+    from .comm import moe_comms
+    from .kernels.a2a_stack import StackProtocol
+
+    import torch
+
+    raw = (environ.get(COMBINE_PREFETCH_QKV_MB_ENV) or "").strip()
+    try:
+        qkv_mb = COMBINE_PREFETCH_QKV_MB_DEFAULT if not raw else int(raw)
+    except ValueError:
+        qkv_mb = -1
+    text_model = shell.llm.model
+    layers = list(text_model.layers)
+
+    def weight_range(module: Any, limit: Optional[int] = None):
+        w = getattr(module, "weight", None)
+        if not isinstance(w, torch.Tensor) or not w.is_cuda or not w.is_contiguous() or w.data_ptr() % 16:
+            return None
+        n = w.numel() * w.element_size()
+        n = (min(n, limit) if limit is not None else n) // 16 * 16
+        return (int(w.data_ptr()), int(n)) if n > 0 else None
+
+    plans = []
+    for (index, comm), layer in zip(moe_comms(text_model), layers):
+        moe = getattr(layer, "feed_forward", None)
+        protos = [p for p in getattr(comm, "_d8_protocols", ()) if isinstance(p, StackProtocol)]
+        mine = [p for p in protos if getattr(p, "moe", None) is moe] or protos
+        if not mine or moe is None:
+            continue
+        ranges = [weight_range(getattr(moe, "unpooler", None))]
+        if qkv_mb > 0 and index + 1 < len(layers):
+            attn = getattr(layers[index + 1], "self_attn", None)
+            ranges.append(weight_range(getattr(attn, "qkv_proj", None), qkv_mb << 20))
+        ranges = tuple(r for r in ranges if r is not None)
+        if ranges:
+            plans.append((mine[0], ranges))
+
+    def install():
+        if qkv_mb < 0:
+            raise ValueError(f"{_dispatch.TAG} dep8 {COMBINE_PREFETCH_QKV_MB_ENV}={raw!r}: a non-negative integer (MiB)")
+        if not plans:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_combine_prefetch needs the a2a_stack protocol "
+                             f"(sm103_expert_stack, installed before it)")
+        changed = sum(1 for p, r in plans if p.combine_prefetch != r)
+        for p, r in plans:
+            p.combine_prefetch = r
+        return changed
+
+    changed = _dispatch.agreed_install(_weights_mapping(shell), install)
+    if changed:
+        total = sum(n for _, r in plans for _, n in r) / len(plans) / 2**20
+        logger.info(f"{_dispatch.TAG} dep8 gen lever a2a_combine_prefetch: {len(plans)} a2a_stack layers' combines "
+                    f"prefetch {total:.1f} MiB into L2 before polling (unpooler + {qkv_mb} MiB of the next qkv; "
+                    f"L2 prefetch only, values unchanged)")
+    return changed > 0
+
+
 def _weights_mapping(shell: Any):
     from .weights import _mapping
 
@@ -1514,6 +1593,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         done.append("a2a_dispatch_lean")
     if "a2a_finalize_lean" in names and install_a2a_finalize_lean(shell):
         done.append("a2a_finalize_lean")
+    if "a2a_combine_prefetch" in names and install_a2a_combine_prefetch(shell, environ):
+        done.append("a2a_combine_prefetch")
     if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
         done.append("expert_tactic_rows")
     if "cute_fc1" in names and install_cute_fc1(shell):

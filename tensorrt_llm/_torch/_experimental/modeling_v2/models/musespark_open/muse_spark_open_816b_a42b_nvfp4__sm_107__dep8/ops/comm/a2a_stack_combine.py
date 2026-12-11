@@ -15,11 +15,15 @@ kernel's end (its completion then implies its predecessor's).
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Tuple
 
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+
+#: Bytes per ``cp.async.bulk.prefetch.L2`` the prefetching combine issues (one per thread per chunk).
+PREFETCH_CHUNK = 4096
 
 
 class A2AStackCombine(OpWrapper):
@@ -71,8 +75,11 @@ class A2AStackCombine(OpWrapper):
         split: int,
         timeout_cycles: int,
         pdl: bool = True,
+        prefetch: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> None:
-        """``workspace`` / ``hop`` are the symmetric MNNVL views ``[ep_size, bytes]``."""
+        """``workspace`` / ``hop`` are the symmetric MNNVL views ``[ep_size, bytes]``. ``prefetch``: up to two
+        ``(address, bytes)`` ranges (16-byte aligned, multiples of 16 bytes) the kernel moves into L2 before it polls
+        (gen lever ``a2a_combine_prefetch``); None or empty launches the served kernel unchanged."""
         from ._a2a import library
 
         lib = library.a2a_stack()
@@ -86,7 +93,17 @@ class A2AStackCombine(OpWrapper):
         a.rmax, a.hidden = int(runtime_max_tokens_per_rank), int(hidden)
         a.split, a.sig_fence = int(split), 0
         a.timeout, a.stamps = int(timeout_cycles), 0
-        rc = lib.lib.dep8_a2a_stack_combine(lib.ctypes.byref(a), 1 if pdl else 0, torch.cuda.current_stream().cuda_stream)
+        stream = torch.cuda.current_stream().cuda_stream
+        if prefetch:
+            ranges = list(prefetch) + [(0, 0)] * (2 - len(prefetch))
+            if len(ranges) != 2:
+                raise ValueError(f"a2a_stack_combine: at most two prefetch ranges, got {len(prefetch)}")
+            pf = lib.CombinePfArgs()
+            (pf.p0, pf.n0), (pf.p1, pf.n1) = ((int(p), int(n)) for p, n in ranges)
+            pf.chunk = PREFETCH_CHUNK
+            rc = lib.lib.dep8_a2a_stack_combine_pf(lib.ctypes.byref(a), lib.ctypes.byref(pf), 1 if pdl else 0, stream)
+        else:
+            rc = lib.lib.dep8_a2a_stack_combine(lib.ctypes.byref(a), 1 if pdl else 0, stream)
         if rc != 0:
             raise RuntimeError(f"a2a_stack_combine: launch failed (rc={rc}; < 0: outside the kernel's envelope)")
 
@@ -122,8 +139,16 @@ class A2AStackCombine(OpWrapper):
         split: int,
         timeout_cycles: int,
         pdl: bool = True,
+        prefetch: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> None:
         from ._a2a import library
+
+        if prefetch:
+            assert len(prefetch) <= 2, "at most two prefetch ranges"
+            for address, nbytes in prefetch:
+                assert int(address) % 16 == 0 and int(nbytes) % 16 == 0 and int(nbytes) >= 0, (
+                    "a prefetch range must start 16-byte aligned and be a multiple of 16 bytes"
+                )
 
         if local_num_tokens > 0:
             assert out is not None and out.dtype == torch.bfloat16 and out.is_contiguous(), (
