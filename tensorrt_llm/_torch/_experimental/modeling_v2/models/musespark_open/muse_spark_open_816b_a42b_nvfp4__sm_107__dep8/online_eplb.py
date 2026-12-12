@@ -31,6 +31,13 @@ Self-check (``MUSESPARK_OPEN_DEP8_ONLINE_EPLB_CHECK=1``): every rank's table mus
 every slot's per-tensor checksums must equal the checksums its expert had at load (agreed at install).
 
 Knobs: ``MUSESPARK_OPEN_DEP8_ONLINE_EPLB_CONF`` = comma-separated ``field=value`` of ``Config``.
+``MUSESPARK_OPEN_DEP8_ONLINE_EPLB_REMAP_HIST=1``: the in-step kernel counts with one per-program histogram of up to
+2,048 ids and one atomic per non-empty expert (``_remap_count_hist``) instead of one atomic per id. The remapped ids
+are the same values and the counts the same integers (integer sums do not depend on order), so the routing, the
+experts and every update are unchanged. Why: at a DEP16 verify step (~248 rows x top-8) the served kernel takes
+~7.8 us (1,984 contended atomics on 256 counters), the histogram form ~1.9 us (one GB300, CUDA graph, bitwise ids and
+counts: GEN_PROFILE remap_bench); it runs on the router side stream that the dispatch waits for, whose chain is longer
+than the main stream's pool GEMM + quant by about this kernel (in situ 0.70 ms of main-stream wait per step).
 """
 
 from __future__ import annotations
@@ -51,6 +58,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_ONLINE_EPLB"
 CONF_ENV = "MUSESPARK_OPEN_DEP8_ONLINE_EPLB_CONF"
 CHECK_ENV = "MUSESPARK_OPEN_DEP8_ONLINE_EPLB_CHECK"
+REMAP_HIST_ENV = "MUSESPARK_OPEN_DEP8_ONLINE_EPLB_REMAP_HIST"
 ROLE_ENV = "MUSESPARK_OPEN_DEP8_SERVER_ROLE"
 NUM_EXPERTS = 256
 
@@ -120,8 +128,27 @@ def _kernel():
             tl.store(out_ptr + offs, tl.where(ok, slot, e), mask=mask)
             tl.atomic_add(counts_ptr + e, 1, mask=ok)
 
-        _KERNEL = (_remap_count, triton)
+        @triton.jit
+        def _remap_count_hist(ids_ptr, out_ptr, table_ptr, counts_ptr, n, num_experts, BLOCK: tl.constexpr,
+                              BINS: tl.constexpr):
+            # The same remap as _remap_count; the counts as one histogram per program (ids outside 0..num_experts-1
+            # go to bin BINS - 1, never added) and one relaxed atomic per non-empty expert.
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            e = tl.load(ids_ptr + offs, mask=mask, other=0)
+            ok = mask & (e >= 0) & (e < num_experts)
+            slot = tl.load(table_ptr + e, mask=ok, other=0)
+            tl.store(out_ptr + offs, tl.where(ok, slot, e), mask=mask)
+            h = tl.histogram(tl.where(ok, e, BINS - 1), BINS)
+            b = tl.arange(0, BINS)
+            tl.atomic_add(counts_ptr + b, h, mask=(b < num_experts) & (h > 0), sem="relaxed")
+
+        _KERNEL = (_remap_count, triton, _remap_count_hist)
     return _KERNEL
+
+
+def remap_hist_enabled(environ=os.environ) -> bool:
+    return (environ.get(REMAP_HIST_ENV) or "").strip() == "1"
 
 
 class LayerEplb:
@@ -129,11 +156,14 @@ class LayerEplb:
     checkpoint expert since the last update), both rows of the controller's device tensors."""
 
     BLOCK = 1024
+    HIST_BLOCK = 2048
+    HIST_BINS = 512  # > NUM_EXPERTS: the last bin takes the ids that are not counted
 
     def __init__(self, layer: int, table: torch.Tensor, counts: torch.Tensor) -> None:
         self.layer = int(layer)
         self.table = table
         self.counts = counts
+        self.hist = remap_hist_enabled()
 
     def ids(self, ids: torch.Tensor) -> torch.Tensor:
         """The routed ids rewritten into slots, counted. Out of place: the routing method may still hold ``ids`` in
@@ -142,9 +172,13 @@ class LayerEplb:
             out = torch.empty_like(ids)
             n = ids.numel()
             if n:
-                kernel, triton = _kernel()
-                kernel[(triton.cdiv(n, self.BLOCK),)](ids, out, self.table, self.counts, n, NUM_EXPERTS,
-                                                      BLOCK=self.BLOCK)
+                kernel, triton, hist = _kernel()
+                if self.hist:
+                    hist[(triton.cdiv(n, self.HIST_BLOCK),)](ids, out, self.table, self.counts, n, NUM_EXPERTS,
+                                                             BLOCK=self.HIST_BLOCK, BINS=self.HIST_BINS)
+                else:
+                    kernel[(triton.cdiv(n, self.BLOCK),)](ids, out, self.table, self.counts, n, NUM_EXPERTS,
+                                                          BLOCK=self.BLOCK)
             return out
         return self._torch_ids(ids)
 
@@ -651,4 +685,7 @@ def install(shell: Any) -> Optional[Controller]:
     ctrl = Controller(shell, moes, role, conf, check=(os.environ.get(CHECK_ENV) or "").strip() == "1")
     shell._d8_oeplb_ctrl = ctrl
     _install_engine_hook()
+    logger.info(f"{_dispatch.TAG} dep8 online_eplb ({role}): in-step remap + count kernel "
+                f"{'_remap_count_hist (one histogram per 2,048 ids, ' + REMAP_HIST_ENV + '=1)' if remap_hist_enabled() else '_remap_count'}"
+                f" on {len(moes)} layers")
     return ctrl
