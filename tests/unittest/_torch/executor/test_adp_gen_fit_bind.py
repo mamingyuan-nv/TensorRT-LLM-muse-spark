@@ -55,7 +55,7 @@ COST = GenFitCost(tokens_per_block=TPB, extra_tokens=DRAFT + EXTRA, growth_pages
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    for name in (GEN_FIT_BIND_ENV, GEN_FIT_BIND_MAX_ROUNDS_ENV, LATE):
+    for name in (GEN_FIT_BIND_ENV, GEN_FIT_BIND_MAX_ROUNDS_ENV, LATE, "TLLM_ADP_GEN_FIT_NET_RECLAIM"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(HELD_KV, "1")
     monkeypatch.setattr(pe, "merge_requests", lambda reqs, **kwargs: list(reqs))
@@ -394,3 +394,38 @@ def test_init_turns_itself_off_without_its_preconditions(monkeypatch, case):
     ex._init_gen_fit_bind()
     assert not ex._gen_fit_active and ex.adp_router.gen_fit is None and ex.adp_router.kv_room_fn is None
     assert (len(warnings) == 0) if case == "no_knob" else any(GEN_FIT_BIND_ENV in m for m in warnings)
+
+
+@pytest.mark.parametrize("net", [False, True])
+@pytest.mark.parametrize("pending", [0, 1, 2])
+def test_pending_prompts_consume_reclaimable_pages(monkeypatch, net, pending):
+    monkeypatch.setenv(GEN_FIT_BIND_ENV, "1")
+    if net:
+        monkeypatch.setenv("TLLM_ADP_GEN_FIT_NET_RECLAIM", "1")
+    monkeypatch.setattr(pe, "get_draft_token_length", lambda req: DRAFT)
+    sched = SimpleNamespace(_gen_growth_reserve_tokens=GROWTH, _gen_init_headroom=lambda reqs: _gate(3000, 955, 26))
+    ex = _init_executor(sched)
+    ex._kv_hooks = SimpleNamespace(reclaimable_pages=lambda pg: {0: 12000}[pg])
+    ex._init_gen_fit_bind()
+    req = _holder(prompt=300000)
+    req.state = LlmRequestState.DISAGG_GENERATION_INIT
+    pages, slots = ex._gen_fit_room([req] * pending)
+    balance = 3000 - 27 * COST.growth_pages - pending * COST.bind_pages(req.prompt_len)
+    assert pages == (max(0, balance + 12000) if net else max(0, balance) + 12000)
+    assert slots == (955 - 26 * 2) // 68 - pending
+    assert ex._gen_fit_credit_adjustments == int(net and balance < 0)
+    if net and pending:
+        assert pages < COST.prompt_pages(req.prompt_len)
+
+
+def test_net_reclaim_uses_physical_pages_in_their_own_pool(monkeypatch):
+    monkeypatch.setenv(GEN_FIT_BIND_ENV, "1")
+    monkeypatch.setenv("TLLM_ADP_GEN_FIT_NET_RECLAIM", "1")
+    gate = _GenInitHeadroom({0: (300, [None, None]), 1: (1000, [None]), 2: (68, [2048])}, TPB, GROWTH)
+    sched = SimpleNamespace(_gen_growth_reserve_tokens=GROWTH, _gen_init_headroom=lambda reqs: gate)
+    ex = _init_executor(sched)
+    ex._kv_hooks = SimpleNamespace(reclaimable_pages=lambda pg: {0: 1000, 1: 0}[pg])
+    ex._init_gen_fit_bind()
+    assert ex._gen_fit_room([]) == (650 - COST.growth_pages, 1)
+    sched._gen_init_headroom = lambda reqs: _GenInitHeadroom({2: (0, [2048])}, TPB, GROWTH)
+    assert ex._gen_fit_room([]) == (-1, 0)

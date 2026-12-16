@@ -8390,6 +8390,9 @@ class PyExecutor:
         every rank (rank 0 says why) and placement is unchanged.
         """
         self._gen_fit_active = False
+        self._gen_fit_net_reclaim = os.environ.get(
+            "TLLM_ADP_GEN_FIT_NET_RECLAIM", "0") == "1"
+        self._gen_fit_credit_adjustments = 0
         self._gen_fit_requeued = 0
         self._gen_fit_rounds_held = 0
         self._gen_fit_first_hold_logged = False
@@ -8463,7 +8466,10 @@ class PyExecutor:
         pulls in flight the directory expects to land by then
         (``fit_reclaim_pages``); held pages awaiting a pull not issued yet
         never do. ``(-1, -1)`` (unknown: no filter on this rank) when the
-        gate is not available this pass."""
+        gate is not available this pass. With TLLM_ADP_GEN_FIT_NET_RECLAIM=1,
+        each external pool's reclaimable pages offset outstanding reservations
+        in that pool before the room is rounded down and clamped to zero.
+        """
         build = getattr(self.scheduler, "_gen_init_headroom", None)
         if build is None:
             return -1, -1
@@ -8486,13 +8492,35 @@ class PyExecutor:
                 draft = get_draft_token_length(req)
                 gate.commit(req, req.prompt_len + draft + extra, draft)
         draft = max(int(getattr(self, "max_draft_len", 0) or 0), 0)
+        hooks = getattr(self, "_kv_hooks", None)
+        net = getattr(self, "_gen_fit_net_reclaim", False)
         pages, slots = gen_fit_room_of_gate(gate, gate.cap + draft)
+        if (net and hooks is not None
+                and hasattr(hooks, "reclaimable_pages") and pages >= 0):
+            # Settle each pool's pending commitments before clipping the
+            # signed balance. The gate is private to this routing round.
+            credits = {
+                pg: int(hooks.reclaimable_pages(pg))
+                for pg in gate.free if None in gate.windows[pg]
+            }
+            if any(credits.values()):
+                previous = pages + min(credits.values())
+                for pg, credit in credits.items():
+                    gate.free[pg] += credit
+                pages, slots = gen_fit_room_of_gate(gate, gate.cap + draft)
+                if pages != previous:
+                    self._gen_fit_credit_adjustments += 1
+                    count = self._gen_fit_credit_adjustments
+                    if count & (count - 1) == 0:
+                        logger.info(
+                            f"gen fit credit adjustments={count} "
+                            f"before={previous} after={pages}")
         pool = getattr(self, "_kv_pool_gen", None)
         if pool is not None and getattr(pool, "keep_budget", False):
             from .kv_pool.gen_side import fit_eta_s
             pages += pool.fit_reclaim_pages(fit_eta_s())
-        hooks = getattr(self, "_kv_hooks", None)
-        if hooks is not None and hasattr(hooks, "reclaimable_pages") and pages >= 0:
+        if (not net and hooks is not None
+                and hasattr(hooks, "reclaimable_pages") and pages >= 0):
             # admission counts in-flight KV only: full-attention pages an external pool holds for no running
             # request come back on demand (on_kv_deficit)
             pages += int(min((hooks.reclaimable_pages(pg) for pg in gate.free
