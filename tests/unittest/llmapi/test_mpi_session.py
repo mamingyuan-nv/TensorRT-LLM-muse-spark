@@ -631,6 +631,89 @@ def _global_executor_state():
     (MPINodeState._global_comm_executor, MPINodeState._global_mpi_pool) = saved
 
 
+@pytest.fixture
+def _global_pool(monkeypatch, _global_executor_state):
+    from unittest.mock import MagicMock, Mock
+
+    import tensorrt_llm.llmapi.mpi_session as module
+
+    comm = Mock()
+    comm.Get_rank.return_value = 0
+    comm.Get_size.return_value = 2
+    executor = MagicMock()
+    monkeypatch.setattr(module, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(module, "mpi4py", Mock(), raising=False)
+    module.mpi4py.MPI.COMM_WORLD = comm
+    monkeypatch.setattr(module, "MPICommExecutor", executor, raising=False)
+    MPINodeState._global_comm_executor = MPINodeState._global_mpi_pool = None
+    return module.MpiCommSession, comm, executor, executor.return_value.__enter__.return_value
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enabled, size, probes", [(None, 2, 0), ("0", 2, 0),
+                                                   ("1", 1, 0), ("1", 2, 1)])
+def test_global_pool_readiness(monkeypatch, _global_pool, enabled, size,
+                               probes) -> None:
+    session_type, comm, executor, pool = _global_pool
+    if enabled is None:
+        monkeypatch.delenv("TRTLLM_MPI_PROBE_COMM_WORLD", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_MPI_PROBE_COMM_WORLD", enabled)
+    comm.Get_size.return_value = size
+
+    def ready(timeout: int) -> int:
+        assert timeout == 120
+        assert MPINodeState._global_mpi_pool is None
+        assert MPINodeState._global_comm_executor is None
+        return 0
+
+    pool.submit.return_value.result.side_effect = ready
+    for _ in range(2):
+        session = session_type(n_workers=size)
+        assert session.mpi_pool is pool
+        session.shutdown()
+    executor.assert_called_once_with(comm)
+    assert pool.submit.call_count == probes
+    assert pool.submit.return_value.result.call_count == probes
+    if probes:
+        pool.submit.assert_called_once_with(int, 0)
+    comm.Abort.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure", [TimeoutError(), RuntimeError("worker")])
+def test_global_pool_readiness_failure(monkeypatch, _global_pool,
+                                       failure) -> None:
+    session_type, comm, _, pool = _global_pool
+    monkeypatch.setenv("TRTLLM_MPI_PROBE_COMM_WORLD", "1")
+    pool.submit.return_value.result.side_effect = failure
+    with pytest.raises(type(failure)):
+        session_type(n_workers=2)
+    comm.Abort.assert_called_once_with(1)
+    assert MPINodeState._global_comm_executor is None
+    assert MPINodeState._global_mpi_pool is None
+
+
+@pytest.mark.cpu_only
+def test_global_pool_readiness_subcomm(monkeypatch, _global_pool) -> None:
+    from unittest.mock import Mock
+
+    session_type, _, executor, pool = _global_pool
+    monkeypatch.setenv("TRTLLM_MPI_PROBE_COMM_WORLD", "1")
+    comm = Mock()
+    comm.Get_rank.return_value = 0
+    comm.Get_size.return_value = 2
+    session = session_type(comm=comm, n_workers=2)
+    executor.assert_called_once_with(comm)
+    assert session.mpi_pool is pool
+    assert session.owns_mpi_pool
+    pool.submit.assert_not_called()
+    assert MPINodeState._global_comm_executor is None
+    assert MPINodeState._global_mpi_pool is None
+    session.shutdown()
+    pool.shutdown.assert_called_once_with(wait=True)
+
+
 @pytest.mark.cpu_only
 def test_server_close_releases_the_global_comm_executor(_global_executor_state):
     """The server's final shutdown must close the shared COMM_WORLD executor.

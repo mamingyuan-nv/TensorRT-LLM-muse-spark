@@ -13,6 +13,7 @@ import traceback
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from concurrent.futures import wait as futures_wait
+from contextlib import nullcontext
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeVar
 
 import zmq
@@ -170,6 +171,7 @@ class MPINodeState:
     state = None
     # Global MPICommExecutor instance to be reused across multiple MpiCommSession instances
     # This is necessary because MPICommExecutor can only be created once per MPI process
+    _global_comm_lock = threading.Lock()
     _global_comm_executor = None
     _global_mpi_pool = None
 
@@ -668,16 +670,23 @@ class MpiCommSession(MpiSession):
                 f"_start_mpi_pool: Checking if self.comm == mpi4py.MPI.COMM_WORLD: {self.comm == mpi4py.MPI.COMM_WORLD}\n",
                 "grey")
         if ENABLE_MULTI_DEVICE and self.comm == mpi4py.MPI.COMM_WORLD:
-            if MPINodeState._global_comm_executor is None:
-                logger_debug("Creating global MPICommExecutor for COMM_WORLD\n",
-                             "yellow")
-                MPINodeState._global_comm_executor = MPICommExecutor(self.comm)
-                MPINodeState._global_mpi_pool = MPINodeState._global_comm_executor.__enter__(
-                )
-            else:
-                logger_debug("Reusing global MPICommExecutor for COMM_WORLD\n",
-                             "yellow")
-            self.mpi_pool = MPINodeState._global_mpi_pool
+            wait_ready = (self.n_workers > 1
+                          and os.getenv("TRTLLM_MPI_PROBE_COMM_WORLD") == "1")
+            lock = MPINodeState._global_comm_lock
+            with lock if wait_ready else nullcontext():
+                if MPINodeState._global_comm_executor is None:
+                    logger_debug(
+                        "Creating global MPICommExecutor for COMM_WORLD\n",
+                        "yellow")
+                    executor = MPICommExecutor(self.comm)
+                    pool = self._enter_global_pool(executor, wait_ready)
+                    MPINodeState._global_mpi_pool = pool
+                    MPINodeState._global_comm_executor = executor
+                else:
+                    logger_debug(
+                        "Reusing global MPICommExecutor for COMM_WORLD\n",
+                        "yellow")
+                self.mpi_pool = MPINodeState._global_mpi_pool
             self.owns_mpi_pool = False
         else:
             logger_debug(
@@ -687,6 +696,24 @@ class MpiCommSession(MpiSession):
             comm_executor = MPICommExecutor(self.comm)
             self.mpi_pool = comm_executor.__enter__()
             self.owns_mpi_pool = True
+
+    def _enter_global_pool(self, executor: "MPICommExecutor",
+                           wait_ready: bool) -> "MPIPoolExecutor":
+        if not wait_ready:
+            return executor.__enter__()
+
+        # The manager can still be splitting COMM_WORLD after __enter__.
+        # Complete a remote round trip before rank zero starts a collective.
+        try:
+            pool = executor.__enter__()
+            if pool.submit(int, 0).result(timeout=120) != 0:
+                raise RuntimeError("Unexpected MPI worker readiness response")
+        except Exception as error:  # noqa: BLE001 - peers may be stuck in MPI
+            logger.critical(f"MPI worker startup failed: {error!r}")
+            self.abort()
+            raise
+        logger.info("MPI worker readiness probe completed")
+        return pool
 
     def __del__(self):
         self.shutdown_abort()
